@@ -325,8 +325,15 @@ function policyCacheKey(policy: SigmaExecutionPolicy): string {
   ].join(':');
 }
 
-function makeReadOnlyKvView(kvCache: SigmaKvCacheSlab): SigmaKvCacheSlab {
-  const clampedMat = clampInt(kvCache.materializedLen, 0, kvCache.capacity);
+function makeReadOnlyKvView(
+  kvCache: SigmaKvCacheSlab,
+  materializedLen?: number,
+): SigmaKvCacheSlab {
+  const maxMat = clampInt(kvCache.materializedLen, 0, kvCache.capacity);
+  const clampedMat =
+    materializedLen !== undefined
+      ? clampInt(materializedLen, 0, maxMat)
+      : maxMat;
   return {
     ...kvCache,
     materializedLen: clampedMat,
@@ -444,6 +451,8 @@ interface FormationEvalStepData {
   readonly headLogits: Float32Array | null;
   /** Unsteered `e_fb` entering this step (`ExactMiniature` only; `null` on quarantined `A-77`). */
   readonly eFbIn: Float32Array | null;
+  /** Pre-commit materialized KV prefix length active when this step was evaluated (`st.coord.kvMaterializedLen`). */
+  readonly kvMaterializedLen: number;
 }
 
 interface ResolvedFormationTrajectory {
@@ -632,6 +641,7 @@ function resolveFormationTrajectory(
           maxProbs: post.maxProbs,
           headLogits: null,
           eFbIn: null,
+          kvMaterializedLen: branch.kvCache.materializedLen,
         }),
       );
     }
@@ -652,6 +662,7 @@ function resolveFormationTrajectory(
         maxProbs: termPost.maxProbs,
         headLogits: null,
         eFbIn: null,
+        kvMaterializedLen: branch.kvCache.materializedLen,
       }),
     );
 
@@ -727,6 +738,7 @@ function resolveFormationTrajectory(
         maxProbs: maxProbsF64,
         headLogits: st.headLogits,
         eFbIn: st.eFbIn,
+        kvMaterializedLen: st.coord.kvMaterializedLen,
       }),
     );
   }
@@ -799,6 +811,10 @@ function resolveFormationTrajectory(
       maxProbs: termMaxProbsF64,
       headLogits: term.headLogits,
       eFbIn: trace.finalEFb,
+      kvMaterializedLen:
+        trace.steps.length > 0
+          ? trace.steps[trace.steps.length - 1]!.coord.kvMaterializedLen
+          : branch.kvCache.materializedLen,
     }),
   );
 
@@ -1137,10 +1153,13 @@ function evaluateFormationLookaheadDrag(
   // Path 2: `ExactMiniature` full bidirectional backbone + `Op-LogitPost` coupled evaluation
   const baseHeadLogits =
     baseStep.headLogits ?? new Float32Array(blockSize * vocabSize);
+  const useSelfCond =
+    baseStep.eFbIn !== null &&
+    (traj.exactTrace?.mode !== 'A_prime' || traj.branch.policy.dmdSelfCondFlag === 1);
   const dualBaseState = {
     zT: baseStep.zT,
     eFb: baseStep.eFbIn,
-    useSelfCond: baseStep.eFbIn !== null,
+    useSelfCond,
     gamma: baseStep.gamma,
     seqLen: blockSize,
     baseHeadLogits,
@@ -1150,8 +1169,10 @@ function evaluateFormationLookaheadDrag(
   };
 
   // Run fast Tier-A Layer-0 preview for immediate delta telemetry + full 26L/34L bidirectional pass
+  // Rewind read-only KV prefix view strictly to the step's pre-commit `kvMaterializedLen`
+  // so RoPE positions `[T_before..T_before+L'-1]` and prefix keys match `baseStep` identically!
   const preview = previewDualPathDrag(dualBaseState, draggedSlotIndex, dragDeltaZ, traj.weights);
-  const kvView = makeReadOnlyKvView(traj.branch.kvCache);
+  const kvView = makeReadOnlyKvView(traj.branch.kvCache, baseStep.kvMaterializedLen);
   const fullEval = evaluateDualPathDragFull(
     dualBaseState,
     draggedSlotIndex,
@@ -2698,28 +2719,28 @@ export function buildSigmaFormationScene(
       0.45,
     );
   } else {
-    // Compact low-profile `A-44` reference dock rail at the back edge (keeps `paradigm_strip` pickable)
-    const railZ = Z_PARADIGM_RAIL + 0.25;
+    // Compact subtle low-profile `A-44` reference dock rail at the back edge (keeps `paradigm_strip` pickable)
+    const railZ = Z_PARADIGM_RAIL + 0.15;
     solids.push({
       cx: fabricCenterX,
-      cy: 0.08,
+      cy: 0.025,
       cz: railZ,
-      ex: fabricWidth * 0.72,
-      ey: 0.10,
-      ez: 0.30,
+      ex: fabricWidth * 0.68,
+      ey: 0.04,
+      ez: 0.14,
       cellFamily: CELL_NEUTRAL,
       bayId: 0,
       highlight: initialOpts.hoveredPartId === SIGMA_FORMATION_PART_IDS.paradigmRail ? 1 : 0,
     });
     lines.pushBoxFrameXZ(
-      fabricCenterX - fabricWidth * 0.36,
-      railZ - 0.15,
-      fabricCenterX + fabricWidth * 0.36,
-      railZ + 0.15,
-      0.13,
-      0.9,
+      fabricCenterX - fabricWidth * 0.34,
+      railZ - 0.08,
+      fabricCenterX + fabricWidth * 0.34,
+      railZ + 0.08,
+      0.05,
+      0.75,
       LINE_STYLE_GUIDE,
-      0.42,
+      0.26,
     );
     const railFields = encodeSigmaPickMetadata({
       viewId: 'formation',
@@ -2773,7 +2794,7 @@ export function buildSigmaFormationScene(
   // Landmark 1: Active Vertical Axis & Geometry Honesty
   landmarks.push({
     id: 'formation_lm_axis',
-    world: [xLeft - 0.18, Y_TRACK_CEIL + 0.30, 0.0],
+    world: [xLeft - 0.18, Y_TRACK_CEIL + 0.22, 0.0],
     label:
       zAxisMode === 'trajectory'
         ? 'Y: q_1^T z_t (Linear)'
@@ -2786,37 +2807,40 @@ export function buildSigmaFormationScene(
         : 'True Z/Y Data-Buffer Swap',
     partId: SIGMA_FORMATION_PART_IDS.floorElevationSheet,
     tone: zAxisMode === 'stability' ? 'cyan' : 'default',
+    align: 'left',
     tier: 'primary',
   });
 
   // Landmark 2: Commit-Stride Guillotine + True vs Nominal NFE/token
   landmarks.push({
     id: 'formation_lm_guillotine',
-    world: [xGuillotine, guillY1 + 0.30, Z_HALF_SPAN * 0.35],
+    world: [xGuillotine, guillY1 + 0.12, Z_HALF_SPAN * 0.35],
     label: isSplitGuillotine
       ? `Guillotine S=${commitStrideS}/${blockSize}`
       : `Commit S=${commitStrideS}/${blockSize}`,
     sublabel: `True ${formatSigmaFixed(trueNfePerToken, 2)} vs Nom ${formatSigmaFixed(nominalNfePerToken, 2)} NFE/tok`,
     partId: SIGMA_FORMATION_PART_IDS.guillotine,
     tone: isSplitGuillotine ? 'gold' : 'cyan',
+    align: 'top',
     tier: 'primary',
   });
 
   // Landmark 3: `A-43` Non-Freezing Hypothesis Braids
   landmarks.push({
     id: 'formation_lm_braids',
-    world: [xLeft + 0.45, Y_BRAID_DECK + 0.24, Z_HALF_SPAN * 0.55],
+    world: [xLeft - 0.12, Y_BRAID_DECK + 0.12, Z_HALF_SPAN * 0.62],
     label: 'A-43 Non-Freezing Braids',
     sublabel: `Top-${braidSet.topK} + Other = 1.00 (0 locks)`,
     partId: SIGMA_FORMATION_PART_IDS.slotBraid(0),
     tone: 'default',
+    align: 'left',
     tier: 'primary',
   });
 
   // Landmark 4: Retrospective `0.9` Stabilization (Guard #1)
   landmarks.push({
     id: 'formation_lm_stabilization',
-    world: [fabricCenterX, 0.48, Z_STAB_APRON + 0.35],
+    world: [fabricCenterX, 0.24, Z_STAB_APRON + 0.35],
     label: 'Post-Hoc p>=0.9 Ranks',
     sublabel:
       neverStabilizedCount > 0
@@ -2824,6 +2848,7 @@ export function buildSigmaFormationScene(
         : `${stabilizedCount}/${blockSize} stabilized (lowest-rank ties)`,
     partId: SIGMA_FORMATION_PART_IDS.slotStabilization(0),
     tone: neverStabilizedCount > 0 ? 'gold' : 'cyan',
+    align: 'bottom',
     tier: 'primary',
   });
 

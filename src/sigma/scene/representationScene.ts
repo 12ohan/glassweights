@@ -1899,9 +1899,10 @@ function buildReadoutStage(ctx: StageBuildContext): void {
       id: 'repr_lm_plinth_a',
       label: `Plinth A: h^(N_L) [1x${d}]`,
       sublabel: `||h||=${formatSigmaFixed(hiddenNorm, 2)} · L${weights.config.numHiddenLayers}`,
-      world: [-7.35, 1.35, -1.25],
+      world: [-7.35, 0.35, -1.25],
       partId: 'repr_plinth_a_hidden',
       tone: 'default',
+      align: 'top',
       tier: 'primary',
     },
     {
@@ -1910,9 +1911,10 @@ function buildReadoutStage(ctx: StageBuildContext): void {
       sublabel: state.outputPriorEnabled
         ? `Prior ON · ||prior||=${formatSigmaFixed(state.priorLogitNorm, 2)}`
         : 'Prior OFF (Head Only)',
-      world: [-3.4, 1.65, -2.05],
+      world: [-3.4, 0.28, -1.78],
       partId: 'repr_plinth_b_logit_post',
       tone: state.outputPriorEnabled ? 'gold' : 'muted',
+      align: 'top',
       tier: 'primary',
     },
     {
@@ -1921,36 +1923,40 @@ function buildReadoutStage(ctx: StageBuildContext): void {
       sublabel: state.terminalMapBypassed
         ? 'Skips softmax@E + U at terminal argmax'
         : 'Computes & discards softmax@E + U',
-      world: [shutterX, 2.68, 0.0],
+      world: [shutterX, 2.38, 0.0],
       partId: 'repr_terminal_map_shutter',
       tone: state.terminalMapBypassed ? 'cyan' : 'gold',
+      align: 'top',
       tier: 'primary',
     },
     {
       id: 'repr_lm_plinth_c',
       label: `Plinth C: V=${V} Sparse Spikes`,
       sublabel: `top-1 "${state.argmaxTokenText}" p=${formatSigmaFixed(state.argmaxProb, 3)}`,
-      world: [2.25, 2.65, -1.75],
+      world: [2.25, 2.35, -1.75],
       partId: `repr_prob_spike_${state.argmaxTokenId}`,
       tone: 'default',
+      align: 'top',
       tier: 'primary',
     },
     {
       id: 'repr_lm_plinth_d',
       label: 'Plinth D: e_c in conv(S^15)',
       sublabel: `||e_c||_2=${formatSigmaFixed(state.expectedEmbed16dNorm, 3)} <= 1`,
-      world: [6.9, 3.45, -0.35],
+      world: [6.9, 3.25, -0.35],
       partId: 'repr_plinth_d_ec_strip',
       tone: 'cyan',
+      align: 'top',
       tier: 'primary',
     },
     {
       id: 'repr_lm_a12',
       label: `A-12 Top-${progressiveAccum.topK} + m_tail`,
       sublabel: `Other p_tail=${formatSigmaFixed(progressiveAccum.tailProb, 3)}`,
-      world: [7.8, 1.15, 1.95],
+      world: [7.8, 0.55, 1.85],
       partId: 'repr_a12_progressive_accum',
       tone: 'default',
+      align: 'right',
       tier: 'detail',
     },
   );
@@ -2562,68 +2568,75 @@ function buildUnfoldStage(ctx: StageBuildContext): void {
     ],
   });
 
-  // Stage 2 Landmarks (7 <= 8)
+  // Stage 2 Landmarks (7 <= 8 — perimeter-aligned so 1x16 strips, Q_3^T & A-04 bars stay unobstructed)
   landmarks.push(
     {
       id: 'repr_lm_unfold_ec_strip',
       label: 'e_c [1x16] RG32F Strip',
       sublabel: `||e_c||_2=${formatSigmaFixed(state.expectedEmbed16dNorm, 3)} (16D)`,
-      world: [stripCenterX, 1.15, -1.45],
+      world: [stripCenterX - stripLenX * 0.42, 0.36, -0.78],
       partId: 'repr_unfold_ec_strip',
       tone: 'cyan',
+      align: 'left',
       tier: 'primary',
     },
     {
       id: 'repr_lm_unfold_zt_strip',
       label: 'z_t [1x16] RG32F Strip',
       sublabel: `||z_t||_2=${formatSigmaFixed(state.zt16dNorm, 3)} (16D)`,
-      world: [stripCenterX, 1.15, 1.45],
+      world: [stripCenterX - stripLenX * 0.46, 0.34, 0.78],
       partId: 'repr_unfold_zt_strip',
       tone: 'gold',
+      align: 'left',
       tier: 'primary',
     },
     {
       id: 'repr_lm_unfold_q3',
       label: `FP64 Q_3^T (${formatBasisModeLabel(basis.mode)})`,
       sublabel: 'Orthonormal q_1, q_2, q_3 (0 S^2 re-norm)',
-      world: [stripCenterX, 0.82, 3.25],
+      world: [stripCenterX - 0.2, 0.22, 3.28],
       partId: 'repr_unfold_q3_matrix',
       tone: 'default',
+      align: 'bottom',
       tier: 'detail',
     },
     {
       id: 'repr_lm_unfold_morph',
       label: `A-05 Morph (t=${formatSigmaFixed(unfoldT, 2)})`,
       sublabel: '1x16 coordinates -> Q_3^T x',
-      world: [-0.45, 3.05, 0.0],
+      world: [-0.45, 2.75, -0.25],
       tone: 'default',
+      align: 'top',
       tier: 'primary',
     },
     {
       id: 'repr_lm_unfold_ec_3d',
       label: `Q_3^T e_c · rho_3=${formatPct(projectedEc.retainedEnergyRho3)}`,
       sublabel: 'vs 18.75% isotropic ref (3/16)',
-      world: [ecTargetWorld[0] - 0.1, ecTargetWorld[1] + 0.65, ecTargetWorld[2] - 0.15],
+      world: [ecTargetWorld[0] + 0.08, ecTargetWorld[1] + 0.12, ecTargetWorld[2] + 0.05],
       partId: 'repr_unfold_ec_3d',
       tone: 'cyan',
+      align: 'right',
       tier: 'primary',
     },
     {
       id: 'repr_lm_unfold_zt_3d',
       label: `Q_3^T z_t · rho_3=${formatPct(projectedZt.retainedEnergyRho3)}`,
       sublabel: 'vs 18.75% isotropic ref (3/16)',
-      world: [ztTargetWorld[0] + 0.25, ztTargetWorld[1] + 0.55, ztTargetWorld[2] + 0.2],
+      world: [ztTargetWorld[0] + 0.12, ztTargetWorld[1] + 0.28, ztTargetWorld[2] - 0.1],
       partId: 'repr_unfold_zt_3d',
       tone: 'gold',
+      align: 'right',
       tier: 'primary',
     },
     {
       id: 'repr_lm_unfold_a04',
       label: 'A-04 Full-16D Norms & rho_3',
       sublabel: 'Isotropic 3/16 = 18.75% marker',
-      world: [a04Center[0], 0.85, a04Center[2] + 0.65],
+      world: [a04Center[0], 0.22, a04Center[2] + 0.45],
       partId: 'repr_unfold_a04_strip',
       tone: 'default',
+      align: 'bottom',
       tier: 'detail',
     },
   );
@@ -2682,13 +2695,13 @@ function buildGeometryStage(ctx: StageBuildContext): void {
   flow.pushSphereShell3D(
     origin,
     ambientR,
-    withSigmaAlpha(SIGMA_COLORS.ambientShell, 0.06),
+    withSigmaAlpha(SIGMA_COLORS.ambientShell, 0.075),
     12,
     24,
     0,
   );
-  pushDashedRing3D(lines, origin, [1, 0, 0], [0, 0, 1], ambientR, 48, 1.05, LINE_STYLE_GUIDE, 0.5);
-  pushDashedRing3D(lines, origin, [1, 0, 0], [0, 1, 0], ambientR, 40, 0.85, LINE_STYLE_GUIDE, 0.3);
+  pushDashedRing3D(lines, origin, [1, 0, 0], [0, 0, 1], ambientR, 48, 1.35, LINE_STYLE_NEUTRAL, 0.64);
+  pushDashedRing3D(lines, origin, [1, 0, 0], [0, 1, 0], ambientR, 40, 1.1, LINE_STYLE_NEUTRAL, 0.44);
 
   // Zone 2: Unit Sphere S^15 Translucent Shell (`R = 1.0`, gentle alpha `0.10`) + Orthogonal Wireframes
   flow.pushSphereShell3D(
@@ -3362,59 +3375,65 @@ function buildGeometryStage(ctx: StageBuildContext): void {
     cellGrid: a04Grid,
   });
 
-  // Stage 3 Landmarks (6..8 <= 8, airy and well-spaced around the 3-zone hypersphere)
+  // Stage 3 Landmarks (7/7 visible with explicit perimeter align hints fanned cleanly outside the sphere)
   landmarks.push(
-    {
-      id: 'repr_lm_zone1_ambient',
-      label: 'Zone 1: Ambient R^16 (R=1.65)',
-      sublabel: `Noise shell sigma*sqrt(3)=${formatSigmaFixed(projectedNoiseRms, 2)}`,
-      world: [ambientR * 0.92, origin[1] + 0.5, -1.25],
-      partId: 'repr_sphere_zt',
-      tone: 'gold',
-      tier: 'primary',
-    },
     {
       id: 'repr_lm_zone2_sphere',
       label: 'Zone 2: Unit Sphere S^15 (R=1.0)',
       sublabel: `Top-${projectedAnchors.length} linear B^3 anchors · 0 S^2 re-norm`,
-      world: [-S * 1.05, origin[1] + S * 0.88, 0.0],
+      world: [-S * 0.88, origin[1] + S * 0.56, 0.0],
       partId: projectedAnchors.length > 0 ? 'repr_sphere_anchor_0' : undefined,
       tone: 'default',
+      align: 'left',
       tier: 'primary',
     },
     {
-      id: 'repr_lm_rms_ring',
-      label: 'RMS projected radius sqrt(3/16) = 0.4330',
-      sublabel: 'NOT arithmetic mean · isotropic 3/16 = 18.75%',
-      world: [rmsR * 0.85, origin[1] + 0.25, rmsR * 1.15],
+      id: 'repr_lm_zone1_ambient',
+      label: 'Zone 1: Ambient R^16 (R=1.65)',
+      sublabel: `Noise shell sigma*sqrt(3)=${formatSigmaFixed(projectedNoiseRms, 2)}`,
+      world: [ambientR * 0.68, origin[1] + ambientR * 0.62, -0.45],
+      partId: 'repr_sphere_zt',
       tone: 'gold',
+      align: 'right',
       tier: 'primary',
     },
     {
       id: 'repr_lm_zone3_ec',
       label: 'Zone 3: e_c in B^16',
       sublabel: `||e_c||=${formatSigmaFixed(state.expectedEmbed16dNorm, 3)} · rho_3=${formatPct(projectedEc.retainedEnergyRho3)}`,
-      world: [ecWorld[0] - 0.35, ecWorld[1] + 0.55, ecWorld[2] + 0.25],
+      world: [ecWorld[0], ecWorld[1], ecWorld[2]],
       partId: 'repr_sphere_ec',
       tone: 'cyan',
+      align: 'left',
       tier: 'primary',
     },
     {
       id: 'repr_lm_zt',
       label: 'Noisy z_t (Ambient)',
       sublabel: `||z_t||=${formatSigmaFixed(state.zt16dNorm, 2)} · rho_3=${formatPct(projectedZt.retainedEnergyRho3)}`,
-      world: [ztWorld[0] + 0.35, ztWorld[1] + 0.55, ztWorld[2] - 0.2],
+      world: [ztWorld[0], ztWorld[1], ztWorld[2]],
       partId: 'repr_sphere_zt',
       tone: 'gold',
+      align: 'right',
+      tier: 'primary',
+    },
+    {
+      id: 'repr_lm_rms_ring',
+      label: 'RMS projected radius sqrt(3/16) = 0.4330',
+      sublabel: 'NOT arith mean · iso 3/16 = 18.75%',
+      world: [rmsR * 0.9, origin[1], rmsR * 0.44],
+      tone: 'gold',
+      align: 'right',
       tier: 'primary',
     },
     {
       id: 'repr_lm_a04_rail',
       label: 'A-04 Full-16D Norm Strip',
       sublabel: `||E_tilde||=${formatSigmaFixed(top1AnchorNorm, 3)} · ref 18.75%`,
-      world: [railCenter[0], 0.72, railCenter[2] + 0.78],
+      world: [railCenter[0], 0.16, railCenter[2] + 0.78],
       partId: 'repr_a04_norm_strip',
       tone: 'default',
+      align: 'bottom',
       tier: 'detail',
     },
   );
@@ -3424,9 +3443,10 @@ function buildGeometryStage(ctx: StageBuildContext): void {
       id: 'repr_lm_a68',
       label: `A-68 ${formatRegKindLabel(a68Summary.regKind)} Repulsion`,
       sublabel: `err=${formatSmallScientific(a68Summary.maxUnitNormError)} · r_eff=${formatSigmaFixed(a68Summary.effectiveRank, 1)}`,
-      world: [-S * 1.38, origin[1] - 0.85, 1.55],
+      world: [-S * 0.86, origin[1] - S * 0.62, 0.82],
       partId: 'repr_a68_repulsion_0',
       tone: 'cyan',
+      align: 'left',
       tier: 'detail',
     });
   }
@@ -3444,6 +3464,7 @@ function buildGeometryStage(ctx: StageBuildContext): void {
       ],
       partId: 'repr_drag_ec_ghost',
       tone: 'gold',
+      align: 'top',
       tier: 'primary',
     });
   }
@@ -3728,7 +3749,7 @@ export function buildSigmaRepresentationScene(
 
   // Finalize geometry bounds, camera preset, and back-to-front translucent depth sorting
   const bounds: AABB = computeSigmaBoundsFromPoints(ctx.boundPoints, 0.45);
-  const stageDistanceScale = stage === 'readout' ? 1.05 : stage === 'unfold' ? 1.02 : 1.0;
+  const stageDistanceScale = stage === 'readout' ? 1.05 : stage === 'unfold' ? 1.0 : 0.90;
   const cameraPreset = buildDefaultSigmaCameraPreset('representation', bounds, stageDistanceScale);
   const defaultCamPos = computeDefaultCameraPosFromPreset(cameraPreset);
 

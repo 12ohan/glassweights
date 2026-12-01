@@ -107,6 +107,24 @@ interface ScreenRect {
   readonly y1: number;
 }
 
+interface SoftKeepOutZone {
+  readonly rect: ScreenRect;
+  readonly weight: number;
+}
+
+interface LeaderSegment {
+  readonly x1: number;
+  readonly y1: number;
+  readonly x2: number;
+  readonly y2: number;
+}
+
+interface PillCandidate {
+  readonly x: number;
+  readonly y: number;
+  readonly alignPenalty: number;
+}
+
 interface PreviewInternalState {
   viewId: SigmaSpatial3DViewId;
   scale: SigmaModelScale;
@@ -235,6 +253,101 @@ function rectWithinBounds(
   maxY: number,
 ): boolean {
   return r.x0 >= minX && r.y0 >= minY && r.x1 <= maxX && r.y1 <= maxY;
+}
+
+function rectOverlapArea(a: ScreenRect, b: ScreenRect): number {
+  const ox = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0);
+  if (ox <= 0) return 0;
+  const oy = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
+  if (oy <= 0) return 0;
+  return ox * oy;
+}
+
+function orient2D(ax: number, ay: number, bx: number, by: number, cx: number, cy: number): number {
+  return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+}
+
+function segmentsIntersect(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  dx: number,
+  dy: number,
+): boolean {
+  const d1 = orient2D(ax, ay, bx, by, cx, cy);
+  const d2 = orient2D(ax, ay, bx, by, dx, dy);
+  const d3 = orient2D(cx, cy, dx, dy, ax, ay);
+  const d4 = orient2D(cx, cy, dx, dy, bx, by);
+  return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+}
+
+function segmentIntersectsRect(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  r: ScreenRect,
+): boolean {
+  const minX = Math.min(x1, x2);
+  const maxX = Math.max(x1, x2);
+  const minY = Math.min(y1, y2);
+  const maxY = Math.max(y1, y2);
+  if (maxX < r.x0 || minX > r.x1 || maxY < r.y0 || minY > r.y1) {
+    return false;
+  }
+  if (
+    (x1 >= r.x0 && x1 <= r.x1 && y1 >= r.y0 && y1 <= r.y1) ||
+    (x2 >= r.x0 && x2 <= r.x1 && y2 >= r.y0 && y2 <= r.y1)
+  ) {
+    return true;
+  }
+  return (
+    segmentsIntersect(x1, y1, x2, y2, r.x0, r.y0, r.x1, r.y0) ||
+    segmentsIntersect(x1, y1, x2, y2, r.x1, r.y0, r.x1, r.y1) ||
+    segmentsIntersect(x1, y1, x2, y2, r.x1, r.y1, r.x0, r.y1) ||
+    segmentsIntersect(x1, y1, x2, y2, r.x0, r.y1, r.x0, r.y0)
+  );
+}
+
+function projectWorldAabbToScreenRect(
+  min: Vec3,
+  max: Vec3,
+  snapshot: CameraSnapshot,
+  padPx: number,
+): ScreenRect | null {
+  let sx0 = Number.POSITIVE_INFINITY;
+  let sy0 = Number.POSITIVE_INFINITY;
+  let sx1 = Number.NEGATIVE_INFINITY;
+  let sy1 = Number.NEGATIVE_INFINITY;
+  let visibleCount = 0;
+
+  for (let ix = 0; ix <= 1; ix += 1) {
+    const x = ix === 0 ? min[0] : max[0];
+    for (let iy = 0; iy <= 1; iy += 1) {
+      const y = iy === 0 ? min[1] : max[1];
+      for (let iz = 0; iz <= 1; iz += 1) {
+        const z = iz === 0 ? min[2] : max[2];
+        const p = projectWorldToHostCss([x, y, z], snapshot);
+        if (p.visible && Number.isFinite(p.x) && Number.isFinite(p.y)) {
+          if (p.x < sx0) sx0 = p.x;
+          if (p.y < sy0) sy0 = p.y;
+          if (p.x > sx1) sx1 = p.x;
+          if (p.y > sy1) sy1 = p.y;
+          visibleCount += 1;
+        }
+      }
+    }
+  }
+  if (visibleCount === 0) return null;
+  return {
+    x0: sx0 - padPx,
+    y0: sy0 - padPx,
+    x1: sx1 + padPx,
+    y1: sy1 + padPx,
+  };
 }
 
 function dist3(a: Vec3, b: Vec3): number {
@@ -559,12 +672,13 @@ export function mountSigmaPreviewHarness(host: HTMLElement): SigmaPreviewDebugHa
 
   function syncLandmarkContents(landmarks: readonly LandmarkAnchor[]): void {
     ensureLandmarkPoolSize(landmarks.length);
+    const sizeBucket = (host.clientWidth || window.innerWidth || 1280) <= 1120 ? 'compact' : 'wide';
     for (let i = 0; i < landmarks.length; i += 1) {
       const lm = landmarks[i]!;
       const node = landmarkPool[i]!;
       const safeLabel = sanitizeUiText(lm.label);
       const safeSub = lm.sublabel !== undefined ? sanitizeUiText(lm.sublabel) : '';
-      const textKey = `${safeLabel}\n${safeSub}\n${lm.tone ?? 'default'}`;
+      const textKey = `${sizeBucket}\n${safeLabel}\n${safeSub}\n${lm.tone ?? 'default'}`;
 
       if (node.lastTextKey !== textKey || node.measuredWidth <= 0) {
         node.labelEl.textContent = safeLabel;
@@ -618,43 +732,122 @@ export function mountSigmaPreviewHarness(host: HTMLElement): SigmaPreviewDebugHa
     return rects;
   }
 
+  function collectHeroKeepOutZones(
+    scene: SigmaSpatialScene,
+    snapshot: CameraSnapshot,
+  ): SoftKeepOutZone[] {
+    const zones: SoftKeepOutZone[] = [];
+    const addBox = (min: Vec3, max: Vec3, padPx: number, weight: number): void => {
+      const rect = projectWorldAabbToScreenRect(min, max, snapshot, padPx);
+      if (rect !== null) {
+        zones.push({ rect, weight });
+      }
+    };
+
+    if (scene.viewData.kind === 'representation') {
+      if (scene.viewData.stage === 'geometry') {
+        // Protect the entire S^15 unit sphere + interior B^3 anchors from pill occlusion
+        addBox([-2.45, 0.15, -2.45], [2.45, 4.95, 2.45], 10, 140);
+        // Protect the front A-04 16D norm strip + 3 vertical norm gauge bars
+        addBox([-3.15, 0.0, 2.75], [3.75, 0.95, 4.35], 8, 90);
+        // Gentle preference to clear the outer Zone 1 ambient shell (R=1.65) when margin permits
+        addBox([-3.88, -1.33, -3.88], [3.88, 6.43, 3.88], 4, 1.8);
+      } else if (scene.viewData.stage === 'unfold') {
+        // Protect left RG32F 1x16 strips & Q_3^T basis matrix
+        addBox([-6.1, 0.0, -1.55], [-1.3, 0.72, 3.55], 8, 95);
+        // Protect right orthonormal projection sphere
+        addBox([1.1, 0.35, -1.95], [5.45, 4.65, 1.95], 8, 110);
+        // Protect front-right A-04 norm & rho_3 bars
+        addBox([0.15, 0.0, 2.2], [4.55, 0.65, 3.3], 8, 95);
+      }
+    } else if (scene.viewData.kind === 'steering') {
+      // Protect center S^15 sphere + apex e_c + orange Reachable Affine Steering Cone
+      addBox([-2.1, 0.35, -2.1], [3.4, 4.4, 2.1], 10, 140);
+      // Protect left emerald siphon bay + A-17 4-bar deck
+      addBox([-5.4, 0.95, -1.4], [-3.7, 3.4, 0.1], 8, 85);
+      // Protect front A-15 3-plate + e_hat output RG32F deck
+      addBox([-4.2, 0.0, 2.55], [4.55, 0.55, 4.55], 8, 115);
+      // Protect right A-41 CRN sampler sphere & plinth
+      addBox([3.15, 0.0, -1.9], [5.95, 3.5, 0.95], 8, 85);
+    } else if (scene.viewData.kind === 'formation') {
+      // Gently clear the central spacetime track lanes, braids & left floor elevation sheet
+      addBox([-4.5, 0.05, -2.9], [4.5, 3.55, 2.9], 4, 18);
+      addBox([-7.6, 0.0, -3.0], [-4.9, 0.3, 3.0], 4, 35);
+    } else if (scene.viewData.kind === 'macro') {
+      // Keep pills cleanly outside the central weight-tied spine & upper feedback ribbons
+      addBox([-2.2, 0.3, -1.8], [2.4, 13.4, 1.8], 6, 45);
+      addBox([4.6, 1.0, -2.8], [7.2, 12.8, 3.0], 4, 22);
+    }
+
+    return zones;
+  }
+
   function buildCandidatePillPositions(
     px: number,
     py: number,
     w: number,
     h: number,
     align: LandmarkAnchor['align'],
-  ): readonly { readonly x: number; readonly y: number }[] {
-    const gap = 12;
-    const farGap = 24;
-    const cTop = { x: px - w * 0.5, y: py - h - gap };
-    const cBottom = { x: px - w * 0.5, y: py + gap };
-    const cRight = { x: px + gap, y: py - h * 0.5 };
-    const cLeft = { x: px - w - gap, y: py - h * 0.5 };
-    const cTopRight = { x: px + gap, y: py - h - gap };
-    const cTopLeft = { x: px - w - gap, y: py - h - gap };
-    const cBotRight = { x: px + gap, y: py + gap };
-    const cBotLeft = { x: px - w - gap, y: py + gap };
-    const cFarTop = { x: px - w * 0.5, y: py - h - farGap };
-    const cFarBottom = { x: px - w * 0.5, y: py + farGap };
+  ): readonly PillCandidate[] {
+    const out: PillCandidate[] = [];
+    const primaryDir: 'top' | 'bottom' | 'left' | 'right' =
+      align === 'left' || align === 'right' || align === 'bottom' ? align : 'top';
+    const dirOrder: readonly ('top' | 'bottom' | 'left' | 'right')[] =
+      primaryDir === 'left'
+        ? ['left', 'top', 'bottom', 'right']
+        : primaryDir === 'right'
+          ? ['right', 'top', 'bottom', 'left']
+          : primaryDir === 'bottom'
+            ? ['bottom', 'left', 'right', 'top']
+            : ['top', 'left', 'right', 'bottom'];
 
-    if (align === 'left') {
-      return [cLeft, cTopLeft, cBotLeft, cTop, cBottom, cRight, cTopRight, cBotRight, cFarTop];
+    const primaryDists = [14, 28, 46, 68, 94, 124, 158, 196, 238] as const;
+    const primaryCross = [0, -22, 22, -48, 48, -78, 78, -112, 112] as const;
+    const secondaryDists = [18, 44, 78, 118, 162, 210] as const;
+    const secondaryCross = [0, -34, 34, -72, 72] as const;
+
+    for (let dIdx = 0; dIdx < dirOrder.length; dIdx += 1) {
+      const dir = dirOrder[dIdx]!;
+      const isPrimary = dIdx === 0;
+      const dists = isPrimary ? primaryDists : secondaryDists;
+      const crossOffsets = isPrimary ? primaryCross : secondaryCross;
+      const basePenalty = isPrimary ? 0 : dIdx === 3 ? 260 : 150;
+
+      for (let i = 0; i < dists.length; i += 1) {
+        const dist = dists[i]!;
+        for (let j = 0; j < crossOffsets.length; j += 1) {
+          const cross = crossOffsets[j]!;
+          let x: number;
+          let y: number;
+          if (dir === 'left') {
+            x = px - w - dist;
+            y = py - h * 0.5 + cross;
+          } else if (dir === 'right') {
+            x = px + dist;
+            y = py - h * 0.5 + cross;
+          } else if (dir === 'bottom') {
+            x = px - w * 0.5 + cross;
+            y = py + dist;
+          } else {
+            x = px - w * 0.5 + cross;
+            y = py - h - dist;
+          }
+          const crossPenalty = Math.abs(cross) <= 24 ? 0 : Math.abs(cross) * 0.35;
+          out.push({ x, y, alignPenalty: basePenalty + crossPenalty });
+        }
+      }
     }
-    if (align === 'right') {
-      return [cRight, cTopRight, cBotRight, cTop, cBottom, cLeft, cTopLeft, cBotLeft, cFarTop];
-    }
-    if (align === 'bottom') {
-      return [cBottom, cBotRight, cBotLeft, cRight, cLeft, cTop, cTopRight, cTopLeft, cFarBottom];
-    }
-    return [cTop, cTopRight, cTopLeft, cRight, cLeft, cBottom, cBotRight, cBotLeft, cFarTop];
+
+    return out;
   }
 
   function updateLandmarksOverlay(scene: SigmaSpatialScene, snapshot: CameraSnapshot): void {
     const landmarks = scene.landmarks;
     const metrics = snapshot.metrics;
     const avoidRects = collectHudAvoidRects(metrics);
+    const keepOutZones = collectHeroKeepOutZones(scene, snapshot);
     const placedRects: ScreenRect[] = [];
+    const placedLeaders: LeaderSegment[] = [];
 
     leaderSvg.setAttribute('viewBox', `0 0 ${metrics.hostWidth} ${metrics.hostHeight}`);
     leaderSvg.innerHTML = '';
@@ -719,6 +912,10 @@ export function mountSigmaPreviewHarness(host: HTMLElement): SigmaPreviewDebugHa
       const offsets = buildCandidatePillPositions(item.px, item.py, w, h, item.lm.align);
 
       let chosen: ScreenRect | null = null;
+      let bestCost = Number.POSITIVE_INFINITY;
+      let chosenNearX = item.px;
+      let chosenNearY = item.py;
+
       for (let k = 0; k < offsets.length; k += 1) {
         const pos = offsets[k]!;
         const x0 = Math.round(pos.x);
@@ -746,8 +943,43 @@ export function mountSigmaPreviewHarness(host: HTMLElement): SigmaPreviewDebugHa
         }
         if (collides) continue;
 
-        chosen = rect;
-        break;
+        const nearX = Math.max(rect.x0, Math.min(rect.x1, item.px));
+        const nearY = Math.max(rect.y0, Math.min(rect.y1, item.py));
+        const leaderDist = Math.hypot(nearX - item.px, nearY - item.py);
+
+        let cost = pos.alignPenalty + leaderDist * 0.45;
+        for (let z = 0; z < keepOutZones.length; z += 1) {
+          const ko = keepOutZones[z]!;
+          const overlap = rectOverlapArea(rect, ko.rect);
+          if (overlap > 0) {
+            cost += overlap * ko.weight;
+          }
+        }
+
+        if (leaderDist > 4) {
+          for (let p = 0; p < placedRects.length; p += 1) {
+            if (segmentIntersectsRect(item.px, item.py, nearX, nearY, placedRects[p]!)) {
+              cost += 14_000;
+            }
+          }
+          for (let s = 0; s < placedLeaders.length; s += 1) {
+            const seg = placedLeaders[s]!;
+            if (segmentsIntersect(item.px, item.py, nearX, nearY, seg.x1, seg.y1, seg.x2, seg.y2)) {
+              cost += 9_000;
+            }
+          }
+        }
+
+        if (cost < bestCost) {
+          bestCost = cost;
+          chosen = rect;
+          chosenNearX = nearX;
+          chosenNearY = nearY;
+          // Fast early-out if zero hero/crossing penalty at tight distance
+          if (cost < 18) {
+            break;
+          }
+        }
       }
 
       if (chosen === null) {
@@ -768,20 +1000,24 @@ export function mountSigmaPreviewHarness(host: HTMLElement): SigmaPreviewDebugHa
         item.py <= metrics.hostHeight - 4
       ) {
         const stroke = landmarkToneStroke(item.lm.tone);
-        const nearX = Math.max(chosen.x0, Math.min(chosen.x1, item.px));
-        const nearY = Math.max(chosen.y0, Math.min(chosen.y1, item.py));
-        const leaderDist = Math.hypot(nearX - item.px, nearY - item.py);
+        const leaderDist = Math.hypot(chosenNearX - item.px, chosenNearY - item.py);
 
         if (leaderDist > 4) {
           const line = makeSvgEl('line');
           line.setAttribute('x1', item.px.toFixed(1));
           line.setAttribute('y1', item.py.toFixed(1));
-          line.setAttribute('x2', nearX.toFixed(1));
-          line.setAttribute('y2', nearY.toFixed(1));
+          line.setAttribute('x2', chosenNearX.toFixed(1));
+          line.setAttribute('y2', chosenNearY.toFixed(1));
           line.setAttribute('stroke', stroke);
-          line.setAttribute('stroke-opacity', '0.52');
+          line.setAttribute('stroke-opacity', '0.56');
           line.setAttribute('stroke-width', '1.15');
           leaderSvg.appendChild(line);
+          placedLeaders.push({
+            x1: item.px,
+            y1: item.py,
+            x2: chosenNearX,
+            y2: chosenNearY,
+          });
         }
 
         const dot = makeSvgEl('circle');
@@ -1270,10 +1506,10 @@ export function mountSigmaPreviewHarness(host: HTMLElement): SigmaPreviewDebugHa
 
   function setFormationStrideInternal(strideS: number): SigmaPreviewStateSnapshot {
     const clamped = Number.isFinite(strideS) ? Math.max(1, Math.min(8, Math.trunc(strideS))) : 4;
+    const switchedView = state.viewId !== 'formation';
+    state.viewId = 'formation';
     state.formationStrideS = clamped;
-    if (state.viewId === 'formation') {
-      rebuildScene(false);
-    }
+    rebuildScene(switchedView);
     return getStateSnapshot();
   }
 
@@ -1281,10 +1517,10 @@ export function mountSigmaPreviewHarness(host: HTMLElement): SigmaPreviewDebugHa
     if (source !== 'ExactMiniature' && source !== 'AnalyticPosterior') {
       return getStateSnapshot();
     }
+    const switchedView = state.viewId !== 'formation';
+    state.viewId = 'formation';
     state.formationSource = source;
-    if (state.viewId === 'formation') {
-      rebuildScene(false);
-    }
+    rebuildScene(switchedView);
     return getStateSnapshot();
   }
 
@@ -1362,6 +1598,7 @@ export function mountSigmaPreviewHarness(host: HTMLElement): SigmaPreviewDebugHa
   );
 
   window.addEventListener('resize', () => {
+    syncLandmarkContents(currentScene.landmarks);
     cameraPose = fitCameraToScenePreset(currentScene);
     requestRender();
   });

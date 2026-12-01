@@ -97,7 +97,6 @@ import type {
   SigmaKvCacheSlab,
   SigmaProjectionBasis3D,
   SigmaSamplerKind,
-  SigmaSignFlipStatus,
   SigmaTimeGridKind,
   SigmaWeights,
 } from '../types';
@@ -488,6 +487,15 @@ function makeReadOnlyKvView(kvCache: SigmaKvCacheSlab, materializedLen: number):
   };
 }
 
+function computeKvTokenDigest(kvCache: SigmaKvCacheSlab, len: number): number {
+  const clamped = Math.max(0, Math.min(len, kvCache.tokenIds.length));
+  let h = 0x811c9dc5 >>> 0;
+  for (let i = 0; i < clamped; i += 1) {
+    h = Math.imul(h ^ (kvCache.tokenIds[i]! >>> 0), 0x01000193) >>> 0;
+  }
+  return h;
+}
+
 // ============================================================================
 // READ-ONLY LIVE STATE EXTRACTION (ZERO SESSION / BRANCH / KV MUTATION)
 // ============================================================================
@@ -788,10 +796,12 @@ function getOrRunCrnBundle(
 ): CachedCrnBundle {
   const { branch, weights, blockSize, timeGrid } = state;
   const prefixLen = branch.kvCache.materializedLen;
+  const kvDigest = computeKvTokenDigest(branch.kvCache, prefixLen);
   const cacheKey = [
     weights.weightHash,
     branch.branchId,
     prefixLen,
+    kvDigest,
     branch.windowIndex,
     branch.crnSeed >>> 0,
     blockSize,
@@ -943,7 +953,6 @@ function buildCrnTrajectoryVisualData(
     const stepFlipped: boolean[] = [];
 
     let hasSignFlipStep = false;
-    let repSignFlip: SigmaSignFlipStatus | null = null;
 
     for (let i = 0; i < trace.steps.length; i += 1) {
       const st = trace.steps[i]!;
@@ -955,9 +964,6 @@ function buildCrnTrajectoryVisualData(
       stepFlipped.push(st.signFlip.isSignFlipped);
       if (st.signFlip.isSignFlipped) {
         hasSignFlipStep = true;
-        if (repSignFlip === null) {
-          repSignFlip = st.signFlip;
-        }
       }
     }
 
@@ -1352,7 +1358,7 @@ export function buildSigmaSteeringScene(
     flow.pushConeFan3D(
       ecWorld,
       outerRimWorld,
-      withSigmaAlpha(SIGMA_COLORS.steeringConeFill, 0.22 * coneEmphasis),
+      withSigmaAlpha(SIGMA_COLORS.steeringConeFill, 0.28 * coneEmphasis),
       3,
       false,
     );
@@ -1361,24 +1367,24 @@ export function buildSigmaSteeringScene(
     lines.pushSegment(
       ecWorld,
       outerRimWorld[0]!,
-      isCfgFocus ? 2.0 : 1.35,
+      isCfgFocus ? 2.3 : 1.55,
       LINE_STYLE_ACTIVE,
-      0.86 * coneEmphasis,
+      0.94 * coneEmphasis,
     );
     lines.pushSegment(
       ecWorld,
       outerRimWorld[outerRimWorld.length - 1]!,
-      isStFocus ? 2.0 : 1.35,
+      isStFocus ? 2.3 : 1.55,
       LINE_STYLE_BF16_GOLD,
-      0.86 * coneEmphasis,
+      0.94 * coneEmphasis,
     );
     for (let i = 0; i < outerRimWorld.length - 1; i += 2) {
       lines.pushSegment(
         outerRimWorld[i]!,
         outerRimWorld[i + 1]!,
-        1.1,
-        LINE_STYLE_GUIDE,
-        0.65 * coneEmphasis,
+        1.45,
+        LINE_STYLE_BF16_GOLD,
+        0.78 * coneEmphasis,
       );
     }
 
@@ -1426,16 +1432,16 @@ export function buildSigmaSteeringScene(
     flow.pushConeFan3D(
       ecWorld,
       boundedRimWorld,
-      withSigmaAlpha(SIGMA_COLORS.steeringBoundedFill, 0.28 * coneEmphasis),
+      withSigmaAlpha(SIGMA_COLORS.steeringBoundedFill, 0.36 * coneEmphasis),
       4,
       false,
     );
     const boundedOutline: Vec3[] = [ecWorld, ...boundedRimWorld];
     lines.pushPolyline3D(
       boundedOutline,
-      1.65,
+      2.0,
       LINE_STYLE_BF16_GOLD,
-      0.92 * coneEmphasis,
+      0.96 * coneEmphasis,
       true,
     );
 
@@ -1484,10 +1490,19 @@ export function buildSigmaSteeringScene(
       );
     }
   } else if (analysis.rank === 1) {
-    // Guard #5 Rank-1 Fallback: strictly 1D active ray (NEVER fabricate a 2D cone fan!)
-    const activeDir16 = cone.normU > cone.normV ? cone.rayU : cone.rayV;
-    const activeDir3 = projectTo3D(activeDir16, basis);
-    const rayEnd3 = clipRayToBall3D(ec3D, activeDir3, rClip);
+    // Guard #5 Rank-1 Fallback: strictly 1D active ray (or both opposing rays when u, v are antiparallel collinear)
+    const uActive = cone.normU > 1e-7;
+    const vActive = cone.normV > 1e-7;
+    let uvDot = 0;
+    if (uActive && vActive) {
+      for (let j = 0; j < dE; j += 1) {
+        uvDot += cone.rayU[j]! * cone.rayV[j]!;
+      }
+    }
+    const isAntiparallel = uActive && vActive && uvDot < 0;
+    const primaryDir16 = cone.normU >= cone.normV ? cone.rayU : cone.rayV;
+    const primaryDir3 = projectTo3D(primaryDir16, basis);
+    const rayEnd3 = clipRayToBall3D(ec3D, primaryDir3, rClip);
     const rayEndWorld = toWorldOnSphere(origin, S, rayEnd3);
     coneCenterPts.push(rayEndWorld);
 
@@ -1500,6 +1515,24 @@ export function buildSigmaSteeringScene(
       4,
     );
     lines.pushSegment(ecWorld, rayEndWorld, 2.0, LINE_STYLE_BF16_GOLD, 0.92 * coneEmphasis);
+
+    if (isAntiparallel) {
+      const oppDir16 = cone.normU >= cone.normV ? cone.rayV : cone.rayU;
+      const oppDir3 = projectTo3D(oppDir16, basis);
+      const oppEnd3 = clipRayToBall3D(ec3D, oppDir3, rClip);
+      const oppEndWorld = toWorldOnSphere(origin, S, oppEnd3);
+      coneCenterPts.push(oppEndWorld);
+
+      flow.pushRibbonStrip3D(
+        [ecWorld, oppEndWorld],
+        0.055,
+        [0, 1, 0],
+        withSigmaAlpha(SIGMA_COLORS.ochreWeir, 0.86 * coneEmphasis),
+        true,
+        4,
+      );
+      lines.pushSegment(ecWorld, oppEndWorld, 2.0, LINE_STYLE_BF16_GOLD, 0.92 * coneEmphasis);
+    }
   } else {
     // Guard #5 Rank-0 Fallback: fixed-point halo strictly at `e_c`
     lines.pushRing3D(ecWorld, [1, 0, 0], [0, 1, 0], 0.24, 24, 1.5, LINE_STYLE_BF16_GOLD, 0.88);
@@ -1998,6 +2031,25 @@ export function buildSigmaSteeringScene(
   // Compact `A-17` Zero-Halving Contraction-Row Bar Deck directly beneath the siphon bay
   const a17BaseY = 1.15;
   const a17Center: Vec3 = [SIPHON_BAY_CENTER[0], a17BaseY, SIPHON_BAY_CENTER[2]];
+  // Subtle vertical tie-in guides linking the emerald siphon bay directly to the A-17 bar deck beneath it
+  lines.pushDashedSegment(
+    [SIPHON_BAY_CENTER[0] - 0.45, SIPHON_BAY_CENTER[1] - 0.22, SIPHON_BAY_CENTER[2]],
+    [a17Center[0] - 0.45, a17BaseY + 0.25, a17Center[2]],
+    0.09,
+    0.07,
+    1.0,
+    LINE_STYLE_GUIDE,
+    0.58 * siphonEmphasis,
+  );
+  lines.pushDashedSegment(
+    [SIPHON_BAY_CENTER[0] + 0.45, SIPHON_BAY_CENTER[1] - 0.22, SIPHON_BAY_CENTER[2]],
+    [a17Center[0] + 0.45, a17BaseY + 0.25, a17Center[2]],
+    0.09,
+    0.07,
+    1.0,
+    LINE_STYLE_GUIDE,
+    0.58 * siphonEmphasis,
+  );
   solids.push({
     cx: a17Center[0],
     cy: a17BaseY - 0.08,
@@ -2008,6 +2060,13 @@ export function buildSigmaSteeringScene(
     cellFamily: CELL_NEUTRAL,
     bayId: 3,
   });
+  lines.pushBoxFrame(
+    [a17Center[0], a17BaseY - 0.08, a17Center[2]],
+    [1.55, 0.12, 0.9],
+    0.9,
+    LINE_STYLE_NEUTRAL,
+    0.55 * siphonEmphasis,
+  );
   const a17Bars: readonly { readonly rows: number; readonly family: number; readonly dx: number }[] = [
     { rows: a17RowsUnguided, family: CELL_ACTIVATION_GREEN, dx: -0.52 },
     { rows: a17RowsEmbCfgSc, family: CELL_SSM_CYAN, dx: -0.18 },
@@ -2431,7 +2490,7 @@ export function buildSigmaSteeringScene(
     0.5 * samplerEmphasis,
   );
 
-  // Subtle plinth pad below the `A-41` comparator
+  // Subtle plinth pad below the `A-41` comparator + vertical tie-in axis from sphere to legend pad
   solids.push({
     cx: SAMPLER_STAGE_ORIGIN[0],
     cy: 0.08,
@@ -2445,9 +2504,18 @@ export function buildSigmaSteeringScene(
   lines.pushBoxFrame(
     [SAMPLER_STAGE_ORIGIN[0], 0.08, SAMPLER_STAGE_ORIGIN[2]],
     [2.55, 0.12, 2.35],
-    0.85,
+    0.95,
+    LINE_STYLE_NEUTRAL,
+    0.52 * samplerEmphasis,
+  );
+  lines.pushDashedSegment(
+    [SAMPLER_STAGE_ORIGIN[0], SAMPLER_STAGE_ORIGIN[1] - SAMPLER_STAGE_SCALE, SAMPLER_STAGE_ORIGIN[2]],
+    [SAMPLER_STAGE_ORIGIN[0], 0.16, SAMPLER_STAGE_ORIGIN[2]],
+    0.08,
+    0.06,
+    0.95,
     LINE_STYLE_GUIDE,
-    0.42 * samplerEmphasis,
+    0.52 * samplerEmphasis,
   );
 
   // Helper to build piecewise-linear `U1` / `U2` track
@@ -2733,53 +2801,58 @@ export function buildSigmaSteeringScene(
     {
       id: 'steering_lm_cone',
       label: coneTitleLandmark,
-      sublabel: `w=${formatSigmaFixed(w, 2)}, tau=${formatSigmaFixed(tau, 2)} · ||e_hat||=${formatSigmaFixed(cone.normEHat, 3)} (${cone.escapesUnitBall ? '>1 exterior' : '<=1 in B^16'})`,
-      world: [Math.max(eHatWorld[0] + 0.45, origin[0] + 1.05), origin[1] + 0.72, eHatWorld[2] + 0.25],
+      sublabel: `w=${formatSigmaFixed(w, 2)}, tau=${formatSigmaFixed(tau, 2)} · ||e_hat||=${formatSigmaFixed(cone.normEHat, 3)} ${cone.escapesUnitBall ? '(>1 ext)' : '(in B^16)'}`,
+      world: [Math.max(eHatWorld[0] + 0.15, origin[0] + 0.85), Math.max(eHatWorld[1] + 0.12, origin[1] + 0.45), eHatWorld[2]],
       partId: SIGMA_STEERING_PART_IDS.cone,
       tone: cone.escapesUnitBall ? 'gold' : 'cyan',
+      align: 'top',
       tier: 'primary',
     },
     {
       id: 'steering_lm_sphere',
       label: 'S^15 (R=1.0) · RMS 0.4330',
       sublabel: `R_clip=${formatSigmaFixed(rClip, 1)} · Rank ${analysis.rank} (${analysis.canInvert2D ? `kappa_2=${formatKappa(analysis.conditionNumber)}` : 'drag locked'})`,
-      world: [-S * 0.92, origin[1] + S * 1.48, -0.3],
+      world: [-S * 0.72, origin[1] + S * 0.88, -0.25],
       partId: SIGMA_STEERING_PART_IDS.sphereUnit,
       tone: 'default',
+      align: 'top',
       tier: 'primary',
     },
     {
       id: 'steering_lm_ec',
       label: 'Apex e_c in B^16',
       sublabel: `||e_c||=${formatSigmaFixed(cone.normECond, 3)} · u=e_c-e_u, v=e_c-z_t/a_t`,
-      world: [ecWorld[0] - 0.55, ecWorld[1] - 0.72, ecWorld[2] + 0.45],
+      world: [ecWorld[0], ecWorld[1], ecWorld[2]],
       partId: SIGMA_STEERING_PART_IDS.pointEc,
       tone: 'cyan',
+      align: 'bottom',
       tier: 'primary',
     },
     {
       id: 'steering_lm_siphon',
       label: 'Emerald e_fb <- e_c Siphon',
-      sublabel: `Unsteered (NEVER e_hat) · A-17 LCFG+SC=${a17RowsPrenormLcfgSc} rows`,
-      world: [SIPHON_BAY_CENTER[0], SIPHON_BAY_CENTER[1] + 0.85, SIPHON_BAY_CENTER[2]],
+      sublabel: `Unsteered (NEVER e_hat) · A-17=${a17RowsPrenormLcfgSc} rows`,
+      world: [SIPHON_BAY_CENTER[0] - 0.45, SIPHON_BAY_CENTER[1] + 0.25, SIPHON_BAY_CENTER[2]],
       partId: SIGMA_STEERING_PART_IDS.siphonEFb,
       tone: 'cyan',
+      align: 'left',
       tier: 'primary',
     },
     {
       id: 'steering_lm_a15',
       label: 'A-15 3-Plate RG32F -> e_hat',
-      sublabel: '1x16 plates: e_c, e_u, z_t/alpha_t -> e_hat(w, tau)',
-      world: [0.35, 0.88, 4.45],
+      sublabel: '1x16: e_c, e_u, z_t/a_t -> e_hat(w,tau)',
+      world: [outputX - 0.65, 0.16, 4.02],
       partId: SIGMA_STEERING_PART_IDS.plateEHat,
       tone: 'default',
+      align: 'bottom',
       tier: 'detail',
     },
     {
       id: 'steering_lm_a41',
       label: 'A-41 CRN Samplers (U1 | U2 | U3)',
       sublabel: `${formatSamplerShort(samplerKind)} · ${activeSignFlip.isSignFlipped ? 'Sign Flip c_z < 0' : 'c_z >= 0'} (${signFlipThreshLabel})`,
-      world: [SAMPLER_STAGE_ORIGIN[0], SAMPLER_STAGE_ORIGIN[1] + SAMPLER_STAGE_SCALE + 0.65, SAMPLER_STAGE_ORIGIN[2]],
+      world: [SAMPLER_STAGE_ORIGIN[0], SAMPLER_STAGE_ORIGIN[1] + SAMPLER_STAGE_SCALE + 0.18, SAMPLER_STAGE_ORIGIN[2]],
       partId:
         samplerKind === 'U1_ddpm'
           ? SIGMA_STEERING_PART_IDS.trackU1
@@ -2787,6 +2860,7 @@ export function buildSigmaSteeringScene(
             ? SIGMA_STEERING_PART_IDS.trackU2
             : SIGMA_STEERING_PART_IDS.trackU3,
       tone: activeSignFlip.isSignFlipped ? 'gold' : 'default',
+      align: 'top',
       tier: 'primary',
     },
   );
@@ -2802,10 +2876,11 @@ export function buildSigmaSteeringScene(
       id: 'steering_lm_exit',
       label: `Sphere Exit s_max=${formatSigmaFixed(cone.sphereExitParam, 2)}`,
       sublabel: 'Exact S^15 crossing (||x_exit||=1.000)',
-      world: [exitWorld[0] + 0.2, exitWorld[1] - 0.45, exitWorld[2] + 0.35],
+      world: [exitWorld[0], exitWorld[1], exitWorld[2]],
       partId: SIGMA_STEERING_PART_IDS.exitMarker,
       tone: 'gold',
-      tier: 'detail',
+      align: 'bottom',
+      tier: 'primary',
     });
   }
 
@@ -2830,7 +2905,7 @@ export function buildSigmaSteeringScene(
   // FINALIZE BOUNDS, CAMERA PRESET, BACK-TO-FRONT SORTER, ATLAS & TELEMETRY
   // ============================================================================
   const bounds: AABB = computeSigmaBoundsFromPoints(boundPoints, 0.42);
-  const cameraPreset = buildDefaultSigmaCameraPreset('steering', bounds, 1.02);
+  const cameraPreset = buildDefaultSigmaCameraPreset('steering', bounds, 0.93);
   const defaultCamPos = computeDefaultCameraPosFromPreset(cameraPreset);
 
   let initialCamPos: Vec3 = defaultCamPos;
@@ -2942,10 +3017,17 @@ export function buildSigmaSteeringScene(
     );
   }
 
+  const rankSummaryDetail = analysis.canInvert2D
+    ? `k2=${formatKappa(analysis.conditionNumber)}`
+    : analysis.rank === 0
+      ? 'fixed point'
+      : analysis.rank === 1
+        ? '1D fallback'
+        : 'drag locked';
   const summaryMetrics: SigmaSummaryMetric[] = [
     Object.freeze({
       label: 'Cone Rank',
-      value: `Rank ${analysis.rank} (${analysis.canInvert2D ? `k2=${formatKappa(analysis.conditionNumber)}` : '1D fallback'})`,
+      value: `Rank ${analysis.rank} (${rankSummaryDetail})`,
       tone: analysis.canInvert2D ? 'emerald' : 'ochre',
     }),
     Object.freeze({

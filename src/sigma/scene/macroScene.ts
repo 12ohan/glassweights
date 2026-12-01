@@ -2853,7 +2853,7 @@ export function buildSigmaMacroScene(
   // 15. Finalize 128x128 RG32F atlas, world AABB, camera preset, and back-to-front translucent sort!
   const { atlas, atlasAudit, atlasContentKey } = atlasPacker.build();
   const bounds: AABB = computeSigmaBoundsFromPoints(boundsPoints, 0.55);
-  const cameraPreset = buildDefaultSigmaCameraPreset('macro', bounds, 1.0);
+  const cameraPreset = buildDefaultSigmaCameraPreset('macro', bounds, 0.92);
 
   let initialCamPos: Vec3;
   if (options?.cameraViewDir !== undefined) {
@@ -2958,7 +2958,7 @@ export function buildSigmaMacroScene(
       id: 'lm_macro_u_quarantine',
       label: 'Violet U Quarantine (M3)',
       sublabel: '0 prefix reads · 1x KV conservation',
-      world: [5.65, layerNLY - 0.65, -2.25],
+      world: [6.45, layerNLY - 0.45, -2.25],
       bayId: 0,
       partId: SIGMA_MACRO_PART_IDS.uQuarantineLane,
       tone: 'default',

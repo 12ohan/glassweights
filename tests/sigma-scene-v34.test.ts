@@ -687,6 +687,78 @@ describe('1. View 3 (Steering & Samplers) — 4 Subtabs, Rank 2|1|0, U1/U2/U3, S
     expect(rank0Scene.landmarks.find((l) => l.id === 'steering_lm_cone')?.label).toBe(
       'Fixed Point e_c (Rank 0)',
     );
+    expect(rank0Scene.summaryMetrics[0]?.value).toBe('Rank 0 (fixed point)');
+
+    // 4. Rank 1 antiparallel collinear subcase (`u ~= -v`, both active): renders BOTH opposing rays!
+    const antiSession = makeSession({ scale: '3b', mode: 'A', prefill: true });
+    antiSession.stepModeA({ numSteps: 2, guidanceScale: 2.0, scoreTemp: 0.75, sampler: 'U2_ddim' });
+    const branchAnti = antiSession.getActiveBranch();
+    const antiOrigTrace = branchAnti.lastModeATrace!;
+    const antiLastIdx = antiOrigTrace.steps.length - 1;
+    const antiOrigStep = antiOrigTrace.steps[antiLastIdx]!;
+    const antiEc = Float32Array.from(antiOrigStep.eC);
+    const antiEu = Float32Array.from(antiOrigStep.eU!);
+    // Construct z_t so v = e_c - z_t / alpha_t = -(e_c - e_u) = -u (strictly antiparallel collinear!)
+    const antiZ = new Float64Array(antiOrigStep.zT.length);
+    for (let i = 0; i < antiEc.length; i += 1) {
+      const uVal = antiEc[i]! - antiEu[i]!;
+      antiZ[i] = antiOrigStep.alpha * (antiEc[i]! + uVal);
+    }
+    const antiStep = {
+      ...antiOrigStep,
+      eC: antiEc,
+      eCond: antiEc,
+      eU: antiEu,
+      eUncond: antiEu,
+      zT: antiZ,
+    };
+    branchAnti.lastModeATrace = {
+      ...antiOrigTrace,
+      steps: antiOrigTrace.steps.map((s, idx) => (idx === antiLastIdx ? antiStep : s)),
+    };
+    const antiScene = buildSigmaSteeringScene(antiSession, {
+      subtab: 'cfg',
+      w: 2.0,
+      tau: 0.75,
+      samplerKind: 'U2_ddim',
+      slotIndex: 0,
+    });
+    assertSigmaSceneHealthy(antiScene, 'steering:rank1-antiparallel', VIEW_64K_BUDGET);
+    const vdAnti = antiScene.viewData as SteeringViewTelemetry;
+    expect(vdAnti.rank).toBe(1);
+    expect(vdAnti.cone.normU).toBeGreaterThan(1e-6);
+    expect(vdAnti.cone.normV).toBeGreaterThan(1e-6);
+    expect(antiScene.summaryMetrics[0]?.value).toBe('Rank 1 (1D fallback)');
+    // Single-ray rank-1 has fewer cone segments than antiparallel dual-ray rank-1
+    expect(antiScene.lineCount).toBeGreaterThan(rank0Scene.lineCount);
+  });
+
+  it('isolates CRN comparator cache across sessions with equal prefixLen & crnSeed but distinct prompt tokens', () => {
+    const sessA = createSigmaSession({
+      modelScale: '3b',
+      mode: 'A',
+      promptTokenIds: [SIGMA_BOS_TOKEN_ID, 6, 12, 18, 24],
+    });
+    const sessB = createSigmaSession({
+      modelScale: '3b',
+      mode: 'A',
+      promptTokenIds: [SIGMA_BOS_TOKEN_ID, 91, 92, 93, 94],
+    });
+    expect(sessA.getActiveBranch().kvCache.materializedLen).toBe(
+      sessB.getActiveBranch().kvCache.materializedLen,
+    );
+    expect(sessA.getActiveBranch().crnSeed).toBe(sessB.getActiveBranch().crnSeed);
+
+    const sceneA = buildSigmaSteeringScene(sessA, { subtab: 'sampler', w: 2.0, tau: 0.75 });
+    const sceneB = buildSigmaSteeringScene(sessB, { subtab: 'sampler', w: 2.0, tau: 0.75 });
+    assertSigmaSceneHealthy(sceneA, 'steering:crn-prompt-a', VIEW_64K_BUDGET);
+    assertSigmaSceneHealthy(sceneB, 'steering:crn-prompt-b', VIEW_64K_BUDGET);
+
+    const vdA = sceneA.viewData as SteeringViewTelemetry;
+    const vdB = sceneB.viewData as SteeringViewTelemetry;
+    const u2A = vdA.samplerTracks.find((t) => t.sampler === 'U2_ddim')!;
+    const u2B = vdB.samplerTracks.find((t) => t.sampler === 'U2_ddim')!;
+    expect(Math.abs(u2A.finalZtNorm - u2B.finalZtNorm)).toBeGreaterThan(1e-7);
   });
 
   it('verifies CRN U1/U2/U3 samplers (Paper Alg. 3 M vs. HF M+1) and exact dual sign-flip triggers (U1: tau < kappa, U2: tau < eta, U3: never)', () => {
@@ -1360,16 +1432,30 @@ describe('2. View 4 (Formation & Braids) — True Z/Y Swap, Piecewise-Linear, A-
     session.stepModeA({ numSteps: 6, guidanceScale: 1.5, scoreTemp: 0.9, sampler: 'U2_ddim' });
     const kvSnap = snapshotKvBits(session.getActiveBranch().kvCache);
 
+    const tinyDeltaZ = new Float64Array(16);
+    tinyDeltaZ[0] = 1e-8; // Above non-zero guard (||dz||^2 = 1e-16 > 1e-18), vanishing perturbation control
+
     const dragDeltaZ = new Float64Array(16);
     for (let d = 0; d < 16; d += 1) {
       dragDeltaZ[d] = (d % 2 === 0 ? 1.35 : -1.15) * (1 + 0.05 * d);
     }
+
+    // Confirm default commitAfterWindow=true advanced KV cache past the pre-commit window prefix!
+    const preCommitLen = session.getActiveBranch().lastModeATrace!.steps[0]!.coord.kvMaterializedLen;
+    expect(session.getActiveBranch().kvCache.materializedLen).toBeGreaterThan(preCommitLen);
 
     for (const source of ['ExactMiniature', 'AnalyticPosterior'] as const) {
       const idleScene = buildSigmaFormationScene(session, {
         zAxisMode: 'trajectory',
         commitStrideS: 4,
         source,
+      });
+      const tinyDragScene = buildSigmaFormationScene(session, {
+        zAxisMode: 'trajectory',
+        commitStrideS: 4,
+        source,
+        draggedSlotIndex: 6,
+        dragDeltaZ: tinyDeltaZ,
       });
       const dragScene = buildSigmaFormationScene(session, {
         zAxisMode: 'trajectory',
@@ -1380,12 +1466,28 @@ describe('2. View 4 (Formation & Braids) — True Z/Y Swap, Piecewise-Linear, A-
       });
 
       assertSigmaSceneHealthy(idleScene, `formation:a45-idle:${source}`, VIEW_64K_BUDGET);
+      assertSigmaSceneHealthy(tinyDragScene, `formation:a45-tiny:${source}`, VIEW_64K_BUDGET);
       assertSigmaSceneHealthy(dragScene, `formation:a45-drag:${source}`, VIEW_64K_BUDGET);
       assertZeroForbiddenStringsDeep(dragScene, `formation:a45-drag:${source}`);
       assertKvBitIdentical(session.getActiveBranch().kvCache, kvSnap, `formation:a45:${source}`);
 
       const idleVd = idleScene.viewData as FormationViewTelemetry;
+      const tinyVd = tinyDragScene.viewData as FormationViewTelemetry;
       const dragVd = dragScene.viewData as FormationViewTelemetry;
+
+      // Control assertion: vanishing perturbation ||dragDeltaZ|| = 1e-8 MUST yield delta -> 0
+      // (proving exact pre-commit KV prefix rewind & RoPE alignment with zero post-commit future-token leak!)
+      expect(tinyVd.lookaheadDrag).not.toBeNull();
+      const tinyDrag = tinyVd.lookaheadDrag!;
+      expect(
+        tinyDrag.maxCommittedSlotProbDelta,
+        `${source}: vanishing dragDeltaZ must produce near-zero prob delta (no KV/RoPE mismatch)`,
+      ).toBeLessThan(1e-5);
+      expect(
+        tinyDrag.maxCommittedSlotEmbedDelta,
+        `${source}: vanishing dragDeltaZ must produce near-zero embed delta (no KV/RoPE mismatch)`,
+      ).toBeLessThan(1e-5);
+      expect(tinyDrag.committedArgmaxFlipped).toBe(false);
 
       expect(idleVd.lookaheadDrag).toBeNull();
       expect(idleVd.committedSlotCount).toBe(4);
@@ -1401,10 +1503,10 @@ describe('2. View 4 (Formation & Braids) — True Z/Y Swap, Piecewise-Linear, A-
       expect(drag.perSlotProbDelta).toHaveLength(dragVd.blockSize);
       // Doomed trailing slot i* = 6 MUST genuinely perturb committed prefix slots j < 4!
       expect(drag.maxCommittedSlotProbDelta, `${source}: doomed slot must perturb prefix probs`).toBeGreaterThan(
-        0,
+        Math.max(1e-4, tinyDrag.maxCommittedSlotProbDelta * 100),
       );
       expect(drag.maxCommittedSlotEmbedDelta, `${source}: doomed slot must perturb prefix embeds`).toBeGreaterThan(
-        0,
+        Math.max(1e-4, tinyDrag.maxCommittedSlotEmbedDelta * 100),
       );
       const prefixDeltas = drag.perSlotProbDelta.slice(0, 4);
       expect(Math.max(...prefixDeltas)).toBeCloseTo(drag.maxCommittedSlotProbDelta, 8);
