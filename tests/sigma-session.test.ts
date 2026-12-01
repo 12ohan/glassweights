@@ -1271,11 +1271,134 @@ describe('SIGMA2 SigmaSession: Memory Ceiling (<= 12.00 MiB), CoW Immutability &
 
     expect(out.cancelled).toBe(true);
     expect(out.invariantReport).toBeNull();
-    // Zero stale writes to branch state or KV cache
+    // Zero stale writes to branch state, replayLog, or KV cache
     expect(branch.mode).toBe(prevMode);
     expect(branch.stepIndex).toBe(prevStepIndex);
     expect(branch.lastModeDResult).toBeUndefined();
+    expect(branch.replayLog).toHaveLength(0);
     assertKvSlabBitIdentical(branch.kvCache, kvSnap, 'Branch after cancelled cooperative Mode D');
+
+    // Completed cooperative Mode D appends to replayLog so deterministic_replay reproduces it cleanly
+    const completed = await session.runModeDCooperativeOnBranch({
+      branchId: branch.branchId,
+      candidateTokenIds: [70, 75, 88, 97, 101],
+      kDiff: 4,
+      kRec: 2,
+      kappaFb: 1,
+      sliceBudgetMs: 8,
+      yieldTurn: () => Promise.resolve(),
+    });
+    expect(completed.cancelled).toBe(false);
+    expect(completed.invariantReport?.allPassed).toBe(true);
+    expect(branch.replayLog).toHaveLength(1);
+    expect(branch.replayLog[0].kind).toBe('modeD');
+
+    const replayedD = session.requestConfigSwitch(
+      { modelScale: '8b', disableOutputPrior: true },
+      'deterministic_replay',
+      { branchId: branch.branchId },
+    );
+    expect(replayedD.modelScale).toBe('8b');
+    expect(replayedD.lastModeDResult).toBeDefined();
+    expect(replayedD.lastModeDResult?.scale).toBe('8b');
+    expect(replayedD.replayLog).toHaveLength(1);
+    expect(replayedD.lastInvariantReport?.allPassed).toBe(true);
+  });
+
+  it('guards 0-token prompt branches with deferred Mode A commits against unguarded requestConfigSwitch', () => {
+    const session = createSigmaSession({
+      weights: CO_RESIDENT,
+      modelScale: '3b',
+      mode: 'A',
+    });
+    const branch = session.getActiveBranch();
+    const deferred = session.stepModeA({
+      branchId: branch.branchId,
+      numSteps: 2,
+      deferCommitToNextM4: true,
+    });
+    expect(deferred.invariantReport.allPassed).toBe(true);
+    expect(branch.kvCache.materializedLen).toBe(0);
+    expect(branch.kvCache.committedLen).toBe(0);
+    expect(branch.committedTokens.length).toBeGreaterThan(0);
+    expect(branch.pendingCleanTokenIds.length).toBe(branch.committedTokens.length);
+
+    let caught: unknown = null;
+    try {
+      session.requestConfigSwitch({ modelScale: '8b' }, undefined, { branchId: branch.branchId });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(SigmaMidSessionMutationError);
+    expect((caught as SigmaMidSessionMutationError).committedLen).toBe(branch.committedTokens.length);
+
+    // Explicit deterministic_replay and clean_reset resolve the deferred-commit branch cleanly
+    const replayed = session.requestConfigSwitch({ modelScale: '8b' }, 'deterministic_replay', {
+      branchId: branch.branchId,
+    });
+    expect(replayed.modelScale).toBe('8b');
+    expect(replayed.kvCache.numLayers).toBe(34);
+    expect(replayed.committedTokens.length).toBeGreaterThan(0);
+    expect(replayed.lastInvariantReport?.allPassed).toBe(true);
+
+    const reset = session.requestConfigSwitch({ modelScale: '3b' }, 'clean_reset', {
+      branchId: branch.branchId,
+    });
+    expect(reset.modelScale).toBe('3b');
+    expect(reset.kvCache.numLayers).toBe(26);
+    expect(reset.committedTokens).toHaveLength(0);
+    expect(reset.pendingCleanTokenIds).toHaveLength(0);
+    expect(reset.lastInvariantReport?.allPassed).toBe(true);
+  });
+
+  it('flushes pending Mode C bonus token to KV before stepModeB with an explicit tokenId so committedTokens and KV slots stay strictly aligned', () => {
+    const session = createSigmaSession({
+      weights: CO_RESIDENT,
+      modelScale: '3b',
+      mode: 'C',
+      promptTokenIds: CANONICAL_PROMPT,
+    });
+    const branch = session.getActiveBranch();
+
+    // Schedule III-A ends with k_pend = 1 (bonus token committed logically, unmaterialized in KV)
+    const mcOut = session.stepModeC({ branchId: branch.branchId, schedule: 'III-A' });
+    expect(mcOut.round.kPendOut).toBe(1);
+    expect(branch.pendingBonusTokenId).not.toBeNull();
+    const pendingBonusTok = branch.pendingBonusTokenId as number;
+    const matBefore = branch.kvCache.materializedLen;
+    expect(branch.committedTokens.length).toBe(matBefore + 1);
+    expect(branch.committedTokens[matBefore]).toBe(pendingBonusTok);
+
+    const explicitTokenId = 42;
+    const mbOut = session.stepModeB({ branchId: branch.branchId, tokenId: explicitTokenId });
+    expect(mbOut.invariantReport.allPassed).toBe(true);
+    expect(branch.pendingBonusTokenId).toBeNull();
+    expect(branch.kvCache.materializedLen).toBe(matBefore + 2);
+    expect(branch.kvCache.committedLen).toBe(matBefore + 2);
+    expect(branch.committedTokens.length).toBe(matBefore + 2);
+    expect(mbOut.step.positionId).toBe(matBefore + 1);
+
+    // Every materialized KV slot must match committedTokens 1-to-1
+    for (let slot = 0; slot < branch.kvCache.materializedLen; slot++) {
+      expect(branch.kvCache.tokenIds[slot]).toBe(branch.committedTokens[slot]);
+    }
+    expect(branch.committedTokens[matBefore]).toBe(pendingBonusTok);
+    expect(branch.committedTokens[matBefore + 1]).toBe(explicitTokenId);
+
+    // kvTailRail must have no duplicate slot indices and both bonus + explicit token must be materialized
+    const seenSlots = new Set<number>();
+    for (const entry of branch.kvTailRail) {
+      expect(seenSlots.has(entry.slotIndex)).toBe(false);
+      seenSlots.add(entry.slotIndex);
+      expect(entry.materialized).toBe(true);
+      expect(entry.kPend).toBe(0);
+    }
+    const bonusRailEntry = branch.kvTailRail.find((e) => e.slotIndex === matBefore);
+    const explicitRailEntry = branch.kvTailRail.find((e) => e.slotIndex === matBefore + 1);
+    expect(bonusRailEntry?.tokenId).toBe(pendingBonusTok);
+    expect(bonusRailEntry?.origin).toBe('modeC_bonus_materialized');
+    expect(explicitRailEntry?.tokenId).toBe(explicitTokenId);
+    expect(explicitRailEntry?.origin).toBe('modeB_ar');
   });
 });
 
@@ -1406,6 +1529,98 @@ describe('SIGMA2 Fault Lab: All 6 Boundary Breakers vs. Healthy Oracle & assertS
     const directAudit = assertSpecInvariants(sourceBranch, W_C1);
     expect(directAudit.allPassed).toBe(true);
     expect(directAudit.passCount).toBe(6);
+  });
+
+  it('handles sequential persistFaultBranch switches while viewing an active fault branch without dangling activeBranchId or cloning a fault branch as Healthy Oracle', () => {
+    const session = createSigmaSession({
+      weights: CO_RESIDENT,
+      modelScale: '3b',
+      mode: 'A',
+      promptTokenIds: CANONICAL_PROMPT,
+    });
+    const primary = session.getActiveBranch();
+    session.stepModeB({ branchId: primary.branchId });
+    const primaryKvSnap = snapshotKvSlabBits(primary.kvCache);
+
+    // 1. Persist first fault breaker (mutates faultBranch KV via Stream-2 writeback leak) and activate it
+    const f1 = session.runFaultBreakerComparison('stream2_kv_writeback_leak', {
+      persistFaultBranch: true,
+    });
+    expect(f1.oracleInvariantReport.allPassed).toBe(true);
+    expect(f1.violatedInvariants).toEqual(['kv_immutability_and_bounds']);
+    session.setActiveBranch(f1.faultBranch.branchId);
+    expect(session.getActiveBranch().branchId).toBe(f1.faultBranch.branchId);
+
+    // 2. Switch directly to a second persisted fault breaker while viewing f1 (sourceBranchId omitted)
+    const f2 = session.runFaultBreakerComparison('m3_prefix_leak_to_u', {
+      persistFaultBranch: true,
+    });
+    expect(f2.sourceBranchId).toBe(session.primaryBranchId);
+    expect(f2.oracleBranch.isFaultBranch).toBe(false);
+    expect(f2.oracleInvariantReport.allPassed).toBe(true);
+    expect(f2.oracleInvariantReport.failedIds).toEqual([]);
+    expect(f2.invariantReport.allPassed).toBe(false);
+    expect(f2.violatedInvariants).toEqual(['mask_pair_parity']);
+    expect(f2.violatedInvariants).not.toContain('kv_immutability_and_bounds');
+    // activeBranchId MUST NOT dangle; follows the newly attached fault branch cleanly
+    expect(session.getBranch(f1.faultBranch.branchId)).toBeUndefined();
+    expect(session.activeBranchId).toBe(f2.faultBranch.branchId);
+    expect(session.getActiveBranch()).toBe(f2.faultBranch);
+    expect(session.branches.size).toBe(2);
+
+    // 3. Switch to a third persisted fault breaker with explicit primaryBranchId while viewing f2
+    const f3 = session.runFaultBreakerComparison('post_expectation_unit_norm', {
+      sourceBranchId: session.primaryBranchId,
+      persistFaultBranch: true,
+    });
+    expect(f3.sourceBranchId).toBe(session.primaryBranchId);
+    expect(f3.oracleInvariantReport.allPassed).toBe(true);
+    expect(f3.violatedInvariants).toEqual(['sphere_and_ball_bounds']);
+    expect(session.getBranch(f2.faultBranch.branchId)).toBeUndefined();
+    expect(session.getActiveBranch()).toBe(f3.faultBranch);
+
+    // 4. Explicit fault sourceBranchId MUST be rejected rather than cloned as Healthy Oracle
+    expect(() =>
+      session.runFaultBreakerComparison('m3_prefix_leak_to_u', {
+        sourceBranchId: f3.faultBranch.branchId,
+      }),
+    ).toThrow(RangeError);
+
+    // 5. Healthy derived parent resolution (8B) and fallback to primaryBranchId if derived parent is evicted
+    const derived8b = session.forkBranch(primary.branchId, 'Derived 8B Healthy', {
+      modelScale: '8b',
+      activate: true,
+    });
+    const fDerived1 = session.runFaultBreakerComparison('stream2_kv_writeback_leak', {
+      persistFaultBranch: true,
+    });
+    expect(fDerived1.sourceBranchId).toBe(derived8b.branchId);
+    expect(fDerived1.oracleBranch.modelScale).toBe('8b');
+    session.setActiveBranch(fDerived1.faultBranch.branchId);
+
+    const fDerived2 = session.runFaultBreakerComparison('m3_prefix_leak_to_u', {
+      persistFaultBranch: true,
+    });
+    expect(fDerived2.sourceBranchId).toBe(derived8b.branchId);
+    expect(fDerived2.oracleBranch.modelScale).toBe('8b');
+    expect(fDerived2.oracleInvariantReport.allPassed).toBe(true);
+    expect(fDerived2.violatedInvariants).toEqual(['mask_pair_parity']);
+    expect(session.getActiveBranch()).toBe(fDerived2.faultBranch);
+
+    // Evict derived8b while viewing fDerived2; next switch must fall back cleanly to primaryBranchId (3B)
+    expect(session.evictBranch(derived8b.branchId)).toBe(true);
+    expect(session.getActiveBranch()).toBe(fDerived2.faultBranch);
+    const fFallback = session.runFaultBreakerComparison('steered_feedback_leak', {
+      persistFaultBranch: true,
+    });
+    expect(fFallback.sourceBranchId).toBe(session.primaryBranchId);
+    expect(fFallback.oracleBranch.modelScale).toBe('3b');
+    expect(fFallback.oracleInvariantReport.allPassed).toBe(true);
+    expect(fFallback.violatedInvariants).toEqual(['unsteered_self_conditioning']);
+    expect(session.getActiveBranch()).toBe(fFallback.faultBranch);
+
+    // Primary healthy branch KV slab remained 100% bit-for-bit untouched across every switch
+    assertKvSlabBitIdentical(primary.kvCache, primaryKvSnap, 'Primary after sequential Fault Lab switches');
   });
 });
 

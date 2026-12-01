@@ -847,7 +847,12 @@ function prefillBranchInPlace(
     );
   }
 
-  if (resetExisting || branch.kvCache.materializedLen > 0 || branch.kvCache.committedLen > 0) {
+  if (
+    resetExisting ||
+    branch.kvCache.materializedLen > 0 ||
+    branch.kvCache.committedLen > 0 ||
+    branch.committedTokens.length > 0
+  ) {
     branch.kvCache = createKvCacheSlab(weights, capacity, {
       branchId: branch.branchId,
       weightHash: weights.weightHash,
@@ -1640,6 +1645,54 @@ export function auditSigmaSessionMemory(
 // 6 ICONIC BOUNDARY FAULT BREAKERS RUNNER (ISOLATED FORK VS. HEALTHY ORACLE)
 // ============================================================================
 
+function resolveHealthyFaultSourceBranch(
+  session: SigmaSession,
+  faultId: SigmaFaultBreakerId,
+  explicitSourceBranchId?: string,
+): SigmaBranchState {
+  if (explicitSourceBranchId !== undefined) {
+    const requested = session.getBranch(explicitSourceBranchId);
+    if (!requested) {
+      throw new RangeError(
+        `Cannot run fault breaker "${faultId}": unknown branch "${explicitSourceBranchId}".`,
+      );
+    }
+    if (requested.isFaultBranch) {
+      throw new RangeError(
+        `Cannot run fault breaker "${faultId}": branch "${explicitSourceBranchId}" is a Fault Lab branch and cannot be cloned as the Healthy Oracle. Supply a healthy branchId or omit sourceBranchId.`,
+      );
+    }
+    return requested;
+  }
+
+  // When sourceBranchId is omitted, never clone an active Fault Lab branch as the Healthy Oracle:
+  // walk up parentBranchId, then fall back to primaryBranchId or the first healthy branch.
+  const visited = new Set<string>();
+  let cursor: SigmaBranchState | undefined = session.getBranch(session.activeBranchId);
+  while (cursor !== undefined && cursor.isFaultBranch && !visited.has(cursor.branchId)) {
+    visited.add(cursor.branchId);
+    cursor = cursor.parentBranchId !== null ? session.getBranch(cursor.parentBranchId) : undefined;
+  }
+  if (cursor !== undefined && !cursor.isFaultBranch) {
+    return cursor;
+  }
+
+  const primary = session.getBranch(session.primaryBranchId);
+  if (primary !== undefined && !primary.isFaultBranch) {
+    return primary;
+  }
+
+  for (const candidate of session.branches.values()) {
+    if (!candidate.isFaultBranch) {
+      return candidate;
+    }
+  }
+
+  throw new RangeError(
+    `Cannot run fault breaker "${faultId}": no healthy source branch exists in session.`,
+  );
+}
+
 function prepareIsolatedFaultPair(
   session: SigmaSession,
   faultId: SigmaFaultBreakerId,
@@ -1651,11 +1704,7 @@ function prepareIsolatedFaultPair(
   readonly faultBranch: SigmaBranchState;
   readonly faultSeed: number;
 } {
-  const sourceBranchId = opts?.sourceBranchId ?? session.activeBranchId;
-  const sourceBranch = session.getBranch(sourceBranchId);
-  if (!sourceBranch) {
-    throw new RangeError(`Cannot run fault breaker "${faultId}": unknown branch "${sourceBranchId}".`);
-  }
+  const sourceBranch = resolveHealthyFaultSourceBranch(session, faultId, opts?.sourceBranchId);
   const weights = session.getWeightsForScale(sourceBranch.modelScale);
   const breaker = SIGMA_FAULT_BREAKERS[faultId];
 
@@ -3061,6 +3110,19 @@ export class SigmaSession {
     return oldest;
   }
 
+  private resolveFallbackHealthyBranchId(): string | undefined {
+    const primary = this.branches.get(this.primaryBranchId);
+    if (primary !== undefined && !primary.isFaultBranch) {
+      return primary.branchId;
+    }
+    for (const branch of this.branches.values()) {
+      if (!branch.isFaultBranch) {
+        return branch.branchId;
+      }
+    }
+    return undefined;
+  }
+
   /**
    * Explicitly evicts a branch to free a slot within `MAX_SIGMA_BRANCHES = 3`.
    * Refuses to evict the final remaining branch in the session.
@@ -3074,8 +3136,9 @@ export class SigmaSession {
     }
     this.branches.delete(branchId);
     if (this._activeBranchId === branchId) {
-      if (this.branches.has(this.primaryBranchId)) {
-        this._activeBranchId = this.primaryBranchId;
+      const fallbackHealthy = this.resolveFallbackHealthyBranchId();
+      if (fallbackHealthy !== undefined) {
+        this._activeBranchId = fallbackHealthy;
       } else {
         const firstRemaining = this.branches.keys().next().value;
         if (firstRemaining !== undefined) {
@@ -3209,7 +3272,7 @@ export class SigmaSession {
         replayLog: [],
       };
       if (source.promptTokenIds.length > 0) {
-        prefillBranchInPlace(forked, source.promptTokenIds, targetWeights, true);
+        prefillBranchInPlace(forked, source.promptTokenIds, targetWeights, false);
       }
     }
 
@@ -3225,11 +3288,19 @@ export class SigmaSession {
 
   /** Internal helper for optional Crimson Fault Lab attachment respecting `<= 3` branch cap. */
   _attachFaultBranchInternal(faultBranch: SigmaBranchState): void {
+    let replacedActiveFault = false;
     // Replace any existing fault branch first.
-    for (const [id, b] of this.branches.entries()) {
+    for (const [id, b] of Array.from(this.branches.entries())) {
       if (b.isFaultBranch) {
         this.branches.delete(id);
+        if (id === this._activeBranchId) {
+          replacedActiveFault = true;
+        }
       }
+    }
+    // Keep _activeBranchId valid even if capacity eviction runs below.
+    if (replacedActiveFault) {
+      this._activeBranchId = this.resolveFallbackHealthyBranchId() ?? faultBranch.branchId;
     }
     if (this.branches.size >= MAX_SIGMA_BRANCHES) {
       const oldest = this.findOldestNonPrimaryDerivedBranch(this._activeBranchId);
@@ -3240,6 +3311,9 @@ export class SigmaSession {
       }
     }
     this.branches.set(faultBranch.branchId, faultBranch);
+    if (replacedActiveFault) {
+      this._activeBranchId = faultBranch.branchId;
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -3274,7 +3348,7 @@ export class SigmaSession {
    * Guards mid-session switches of `modelScale`, `mode`, `disableOutputPrior`, `modeCSchedule`,
    * `modeCDrafter`, `trajectorySource`, or execution policy (`Audit §5.4`).
    *
-   * - If the target branch has a populated KV cache (`kvCache.materializedLen > 0 || kvCache.committedLen > 0`)
+   * - If the target branch has populated state (`kvCache.materializedLen > 0 || kvCache.committedLen > 0 || committedTokens.length > 0`)
    *   and `resolution` is omitted: THROWS `SigmaMidSessionMutationError` (NEVER silently mutates a populated KV slab!).
    * - `'cow_fork'`: forks a clean derived branch applying the new config from `promptTokenIds` without touching parent.
    * - `'clean_reset'`: clears KV slab & resets the target branch cleanly to its initial prompt under the new config.
@@ -3313,13 +3387,16 @@ export class SigmaSession {
       ...(change.modeCDrafter !== undefined ? { modeCDrafter: change.modeCDrafter } : {}),
     });
 
-    const isPopulated = branch.kvCache.materializedLen > 0 || branch.kvCache.committedLen > 0;
+    const isPopulated =
+      branch.kvCache.materializedLen > 0 ||
+      branch.kvCache.committedLen > 0 ||
+      branch.committedTokens.length > 0;
 
     if (isPopulated && resolution === undefined) {
       throw new SigmaMidSessionMutationError({
         branchId: branch.branchId,
         kvMaterializedLen: branch.kvCache.materializedLen,
-        committedLen: branch.kvCache.committedLen,
+        committedLen: Math.max(branch.kvCache.committedLen, branch.committedTokens.length),
         attemptedChange: change,
       });
     }
@@ -3406,7 +3483,7 @@ export class SigmaSession {
       };
 
       if (branch.promptTokenIds.length > 0) {
-        prefillBranchInPlace(derived, branch.promptTokenIds, nextWeights, true);
+        prefillBranchInPlace(derived, branch.promptTokenIds, nextWeights, false);
       }
       derived.lastInvariantReport = assertSpecInvariants(derived, nextWeights);
       this.branches.set(newBranchId, derived);
@@ -3423,10 +3500,6 @@ export class SigmaSession {
       branch.mode = nextMode;
       branch.policy = nextPolicy;
       branch.trajectorySource = nextTrajectorySource;
-      branch.kvCache = createKvCacheSlab(nextWeights, this._kvCapacity, {
-        branchId: branch.branchId,
-        weightHash: nextWeights.weightHash,
-      });
       prefillBranchInPlace(branch, savedPrompt, nextWeights, true);
       branch.lastInvariantReport = assertSpecInvariants(branch, nextWeights);
       return branch;
@@ -3443,10 +3516,6 @@ export class SigmaSession {
     branch.policy = nextPolicy;
     branch.trajectorySource = nextTrajectorySource;
     branch.crnSeed = savedSeed;
-    branch.kvCache = createKvCacheSlab(nextWeights, this._kvCapacity, {
-      branchId: branch.branchId,
-      weightHash: nextWeights.weightHash,
-    });
     prefillBranchInPlace(branch, savedPrompt, nextWeights, true);
 
     if (!modeChanged) {
@@ -3812,6 +3881,24 @@ export class SigmaSession {
     let inputTokenId: number;
     let consumedPendingBonus = false;
     if (opts?.tokenId !== undefined) {
+      if (
+        !Number.isInteger(opts.tokenId) ||
+        opts.tokenId < 0 ||
+        opts.tokenId >= weights.config.vocabSize
+      ) {
+        throw new RangeError(
+          `Invalid Mode B tokenId ${String(opts.tokenId)}: expected integer in [0, ${weights.config.vocabSize - 1}].`,
+        );
+      }
+      if (
+        branch.pendingBonusTokenId !== null &&
+        branch.kvCache.materializedLen + 1 >= branch.kvCache.capacity
+      ) {
+        throw new RangeError(
+          `Mode B KV cache cannot materialize pending bonus token and explicit tokenId: materializedLen (${branch.kvCache.materializedLen}) + 2 > capacity (${branch.kvCache.capacity}).`,
+        );
+      }
+      this.flushPendingBonusToKv(branch, weights, branch.policy);
       inputTokenId = opts.tokenId;
     } else if (branch.pendingBonusTokenId !== null) {
       inputTokenId = branch.pendingBonusTokenId;
@@ -4169,6 +4256,20 @@ export class SigmaSession {
       gamma: result.gamma0,
       streamBranch: 'C',
       slotIndex: Math.max(0, result.candidateLen - 1),
+    });
+
+    const {
+      branchId: _omitId,
+      cancellation: _omitCancel,
+      onProgress: _omitProg,
+      ...recordedOpts
+    } = opts;
+    branch.replayLog.push({
+      kind: 'modeD',
+      opts: {
+        ...recordedOpts,
+        candidateTokenIds: Int32Array.from(opts.candidateTokenIds),
+      },
     });
 
     const invariantReport = assertSpecInvariants(branch, weights);

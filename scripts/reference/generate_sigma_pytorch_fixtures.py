@@ -1291,13 +1291,16 @@ def build_cat06_a11_and_a10(
         raise RuntimeError(f"PyTorch A-10 V=256 exceeded 1 ULP: {ulp_256}")
 
     # 3. A-10 Online Tiled Readout at V=1,920 (30 x 64 tiles, exported a10 fixture)
+    a10_gamma = float(a10_meta["gamma"])
+    a10_alpha_t = alpha_fp64(a10_gamma)
+    a10_sigma_t = sigma_fp64(a10_gamma)
     dense_1920 = dense_readout(
         a10_w["hidden"], a10_w["diffusion_head"], a10_w["e_tilde"], a10_w["z_t"],
-        float(a10_meta["alphaT"]), float(a10_meta["sigmaT"]), exact_fp64_dot=True,
+        a10_alpha_t, a10_sigma_t, exact_fp64_dot=True,
     )
     tiled_1920 = tiled_readout_online_fp64_acc(
         a10_w["hidden"], a10_w["diffusion_head"], a10_w["e_tilde"], a10_w["z_t"],
-        float(a10_meta["alphaT"]), float(a10_meta["sigmaT"]), tile_size=64, exact_fp64_dot=True,
+        a10_alpha_t, a10_sigma_t, tile_size=64, exact_fp64_dot=True,
     )
     ulp_1920 = max_float32_ulp_distance(tiled_1920["expectedEmbed"], dense_1920["expectedEmbed"])
     if ulp_1920 > 1:
