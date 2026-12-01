@@ -2287,6 +2287,8 @@ function buildUnfoldStage(ctx: StageBuildContext): void {
 
   // Live 16-coordinate morph particles flying from `1 x 16` strips -> `Q_3^T x`
   const cellPitch = stripLenX / dE;
+  let topMorphWorld: Vec3 = [-0.45, 1.85, -0.25];
+  let topMorphY = Number.NEGATIVE_INFINITY;
   for (let j = 0; j < dE; j += 1) {
     const cellX = stripCenterX - stripLenX * 0.5 + (j + 0.5) * cellPitch;
     const ecStart: Vec3 = [cellX, 0.28, -0.78];
@@ -2318,6 +2320,15 @@ function buildUnfoldStage(ctx: StageBuildContext): void {
     const ztMag = Math.min(1.0, Math.abs(state.zTSlot[j]!) * 0.9);
     const ecCube = lerp(0.065, 0.12, ecMag);
     const ztCube = lerp(0.065, 0.12, ztMag);
+
+    if (ecCur[1] + ecCube * 0.5 > topMorphY) {
+      topMorphY = ecCur[1] + ecCube * 0.5;
+      topMorphWorld = [ecCur[0], topMorphY, ecCur[2]];
+    }
+    if (ztCur[1] + ztCube * 0.5 > topMorphY) {
+      topMorphY = ztCur[1] + ztCube * 0.5;
+      topMorphWorld = [ztCur[0], topMorphY, ztCur[2]];
+    }
 
     solids.push({
       cx: ecCur[0],
@@ -2604,7 +2615,7 @@ function buildUnfoldStage(ctx: StageBuildContext): void {
       id: 'repr_lm_unfold_morph',
       label: `A-05 Morph (t=${formatSigmaFixed(unfoldT, 2)})`,
       sublabel: '1x16 coordinates -> Q_3^T x',
-      world: [-0.45, 2.75, -0.25],
+      world: topMorphWorld,
       tone: 'default',
       align: 'top',
       tier: 'primary',
@@ -3404,7 +3415,7 @@ function buildGeometryStage(ctx: StageBuildContext): void {
       world: [ecWorld[0], ecWorld[1], ecWorld[2]],
       partId: 'repr_sphere_ec',
       tone: 'cyan',
-      align: 'left',
+      align: 'right',
       tier: 'primary',
     },
     {
@@ -3421,9 +3432,9 @@ function buildGeometryStage(ctx: StageBuildContext): void {
       id: 'repr_lm_rms_ring',
       label: 'RMS projected radius sqrt(3/16) = 0.4330',
       sublabel: 'NOT arith mean · iso 3/16 = 18.75%',
-      world: [rmsR * 0.9, origin[1], rmsR * 0.44],
+      world: [origin[0] - rmsR * 0.9, origin[1], origin[2] + rmsR * 0.44],
       tone: 'gold',
-      align: 'right',
+      align: 'left',
       tier: 'primary',
     },
     {

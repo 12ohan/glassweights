@@ -1155,7 +1155,8 @@ function evaluateFormationLookaheadDrag(
     baseStep.headLogits ?? new Float32Array(blockSize * vocabSize);
   const useSelfCond =
     baseStep.eFbIn !== null &&
-    (traj.exactTrace?.mode !== 'A_prime' || traj.branch.policy.dmdSelfCondFlag === 1);
+    (traj.exactTrace?.mode !== 'A_prime' ||
+      (traj.exactTrace.dmdSelfCondFlag ?? traj.branch.policy.dmdSelfCondFlag) === 1);
   const dualBaseState = {
     zT: baseStep.zT,
     eFb: baseStep.eFbIn,

@@ -198,7 +198,7 @@ export const SIGMA_STEERING_SPHERE_ORIGIN: Vec3 = Object.freeze([0.0, 2.55, 0.0]
 export const SIGMA_STEERING_WORLD_SCALE = 1.55 as const;
 
 /** World-space origin & scale of the dedicated right-wing `A-41` CRN sampler stage. */
-const SAMPLER_STAGE_ORIGIN: Vec3 = Object.freeze([5.25, 2.4, -0.55]);
+const SAMPLER_STAGE_ORIGIN: Vec3 = Object.freeze([6.55, 2.4, -0.65]);
 const SAMPLER_STAGE_SCALE = 1.05;
 
 /** World-space destination of the elevated emerald `e_fb <- e_c` siphon bay. */
@@ -590,7 +590,12 @@ function resolveSteeringState(
   const disableOutputPrior = branch.policy.disableOutputPrior;
 
   const trace = branch.lastModeATrace;
-  if (trace !== undefined && trace.steps.length > 0) {
+  if (
+    trace !== undefined &&
+    trace.steps.length > 0 &&
+    trace.scale === weights.scale &&
+    trace.weightHash === weights.weightHash
+  ) {
     const blockSize = trace.blockSize;
     const slotIndex = clamp(Math.trunc(opts.slotIndex ?? 0), 0, Math.max(0, blockSize - 1));
     const stepIndex =
@@ -810,8 +815,8 @@ function getOrRunCrnBundle(
     branch.policy.disableOutputPrior ? '1' : '0',
     branch.policy.usePackedM3 ? '1' : '0',
     branch.policy.dmdSelfCondFlag,
-    w.toFixed(3),
-    tau.toFixed(3),
+    String(w),
+    String(tau),
   ].join('|');
 
   const cached = crnComparatorCache.get(cacheKey);
@@ -1206,8 +1211,8 @@ export function buildSigmaSteeringScene(
   const samplerEmphasis = isSamplerFocus ? 1.0 : 0.44;
 
   // Drafting-table architectural ground frame (`#F7F8FA` stage discipline)
-  lines.pushDashedFrameXZ(-5.6, -3.2, 6.8, 4.9, 0.0, LINE_STYLE_GUIDE, 0.28, 0.32, 0.2, 0.85);
-  boundPoints.push([-5.2, 0.0, -2.6], [6.6, 4.4, 4.6]);
+  lines.pushDashedFrameXZ(-5.6, -3.2, 8.2, 4.9, 0.0, LINE_STYLE_GUIDE, 0.28, 0.32, 0.2, 0.85);
+  boundPoints.push([-5.2, 0.0, -2.6], [8.0, 4.4, 4.6]);
 
   // ============================================================================
   // ZONE A — UNIT SPHERE `S^15`, RMS RING, `R_clip = 2.5` & `A-14` STEERING CONE
@@ -2802,7 +2807,10 @@ export function buildSigmaSteeringScene(
       id: 'steering_lm_cone',
       label: coneTitleLandmark,
       sublabel: `w=${formatSigmaFixed(w, 2)}, tau=${formatSigmaFixed(tau, 2)} · ||e_hat||=${formatSigmaFixed(cone.normEHat, 3)} ${cone.escapesUnitBall ? '(>1 ext)' : '(in B^16)'}`,
-      world: [Math.max(eHatWorld[0] + 0.15, origin[0] + 0.85), Math.max(eHatWorld[1] + 0.12, origin[1] + 0.45), eHatWorld[2]],
+      world:
+        analysis.rank === 2
+          ? [coneCenter[0], Math.max(coneCenter[1], origin[1] + 0.45), coneCenter[2]]
+          : [Math.max(eHatWorld[0] + 0.15, origin[0] + 0.85), Math.max(eHatWorld[1] + 0.12, origin[1] + 0.45), eHatWorld[2]],
       partId: SIGMA_STEERING_PART_IDS.cone,
       tone: cone.escapesUnitBall ? 'gold' : 'cyan',
       align: 'top',
@@ -2825,7 +2833,7 @@ export function buildSigmaSteeringScene(
       world: [ecWorld[0], ecWorld[1], ecWorld[2]],
       partId: SIGMA_STEERING_PART_IDS.pointEc,
       tone: 'cyan',
-      align: 'bottom',
+      align: 'left',
       tier: 'primary',
     },
     {
@@ -2852,7 +2860,11 @@ export function buildSigmaSteeringScene(
       id: 'steering_lm_a41',
       label: 'A-41 CRN Samplers (U1 | U2 | U3)',
       sublabel: `${formatSamplerShort(samplerKind)} · ${activeSignFlip.isSignFlipped ? 'Sign Flip c_z < 0' : 'c_z >= 0'} (${signFlipThreshLabel})`,
-      world: [SAMPLER_STAGE_ORIGIN[0], SAMPLER_STAGE_ORIGIN[1] + SAMPLER_STAGE_SCALE + 0.18, SAMPLER_STAGE_ORIGIN[2]],
+      world: [
+        SAMPLER_STAGE_ORIGIN[0] + SAMPLER_STAGE_SCALE * 0.62,
+        SAMPLER_STAGE_ORIGIN[1] + SAMPLER_STAGE_SCALE * 0.85,
+        SAMPLER_STAGE_ORIGIN[2],
+      ],
       partId:
         samplerKind === 'U1_ddpm'
           ? SIGMA_STEERING_PART_IDS.trackU1
@@ -2860,7 +2872,7 @@ export function buildSigmaSteeringScene(
             ? SIGMA_STEERING_PART_IDS.trackU2
             : SIGMA_STEERING_PART_IDS.trackU3,
       tone: activeSignFlip.isSignFlipped ? 'gold' : 'default',
-      align: 'top',
+      align: 'right',
       tier: 'primary',
     },
   );
@@ -2879,7 +2891,7 @@ export function buildSigmaSteeringScene(
       world: [exitWorld[0], exitWorld[1], exitWorld[2]],
       partId: SIGMA_STEERING_PART_IDS.exitMarker,
       tone: 'gold',
-      align: 'bottom',
+      align: 'top',
       tier: 'primary',
     });
   }

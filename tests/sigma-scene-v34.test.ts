@@ -1025,6 +1025,70 @@ describe('1. View 3 (Steering & Samplers) — 4 Subtabs, Rank 2|1|0, U1/U2/U3, S
     expect(siphonMeta!.badge).toContain('e_fb === e_c');
     expect(siphonMeta!.summary).toContain('NEVER e_hat');
     expect((mildScene.viewData as SteeringViewTelemetry).unsteeredSelfCondCarried).toBe(true);
+
+    // Visual Gate 1 spatial clearance & CRN cache precision guards:
+    // A-41 CRN sampler stage sits cleanly to the right of the `R_clip = 2.5` cone radius (`3.875`),
+    // and sub-5e-4 `tau` parameter sweeps never coalesce inside the CRN comparator cache.
+    const lmA41 = clippedScene.landmarks.find((l) => l.id === 'steering_lm_a41');
+    expect(lmA41).toBeDefined();
+    expect(lmA41!.align).toBe('right');
+    expect(lmA41!.world[0]).toBeGreaterThan(2.5 * SIGMA_STEERING_WORLD_SCALE + 2.0);
+
+    const fineA = buildSigmaSteeringScene(session, {
+      subtab: 'sampler',
+      w: 2.0,
+      tau: 0.7501,
+      samplerKind: 'U2_ddim',
+    });
+    const fineB = buildSigmaSteeringScene(session, {
+      subtab: 'sampler',
+      w: 2.0,
+      tau: 0.7504,
+      samplerKind: 'U2_ddim',
+    });
+    const vdFineA = fineA.viewData as SteeringViewTelemetry;
+    const vdFineB = fineB.viewData as SteeringViewTelemetry;
+    expect(vdFineA.samplerTracks[1]!.finalZtNorm).not.toBe(vdFineB.samplerTracks[1]!.finalZtNorm);
+  });
+
+  it('guards resolveSteeringState against mismatched trace scale/weightHash and aligns Mode A_prime dmdSelfCondFlag=0 override in View 4 A-45 drag', () => {
+    // 1. View 3 defensive trace scale/weightHash check
+    const session3b = makeSession({ scale: '3b', mode: 'A', prefill: true });
+    session3b.stepModeA({ numSteps: 2, guidanceScale: 2.0, scoreTemp: 0.75, sampler: 'U2_ddim' });
+    const branch3b = session3b.getActiveBranch() as unknown as {
+      lastModeATrace?: { scale: string; weightHash: string };
+    };
+    const origTrace = branch3b.lastModeATrace;
+    expect(origTrace).toBeDefined();
+    branch3b.lastModeATrace = { ...(origTrace as object), scale: '8b', weightHash: 'stale_hash' } as unknown as {
+      scale: string;
+      weightHash: string;
+    };
+    const fallbackScene = buildSigmaSteeringScene(session3b, { subtab: 'cfg', w: 2.0, tau: 0.75 });
+    assertSigmaSceneHealthy(fallbackScene, 'steering:stale-trace-fallback', VIEW_64K_BUDGET);
+    branch3b.lastModeATrace = origTrace;
+
+    // 2. View 4 Mode A_prime per-call `dmdSelfCondFlag: 0` override on a `policy.dmdSelfCondFlag === 1` branch
+    const sessionDmd = makeSession({ scale: '3b', mode: 'A_prime', prefill: true });
+    expect(sessionDmd.getActiveBranch().policy.dmdSelfCondFlag).toBe(1);
+    sessionDmd.stepModeAPrime({
+      numPhases: 4,
+      dmdSelfCondFlag: 0,
+      commitStride: 4,
+    });
+    const tinyDeltaZ = new Float64Array(16);
+    tinyDeltaZ[0] = 1e-8;
+    const tinyDragScene = buildSigmaFormationScene(sessionDmd, {
+      zAxisMode: 'trajectory',
+      commitStrideS: 4,
+      source: 'ExactMiniature',
+      draggedSlotIndex: 5,
+      dragDeltaZ: tinyDeltaZ,
+    });
+    assertSigmaSceneHealthy(tinyDragScene, 'formation:dmd-override-tiny-drag', VIEW_64K_BUDGET);
+    const tinyDragVd = tinyDragScene.viewData as FormationViewTelemetry;
+    expect(tinyDragVd.lookaheadDrag).not.toBeNull();
+    expect(tinyDragVd.lookaheadDrag!.maxCommittedSlotProbDelta).toBeLessThan(1e-5);
   });
 });
 

@@ -1512,6 +1512,28 @@ describe('3. View 2 `Representation` Scene Tests & §12 Scientific Invariants (r
       expect(Number.isFinite(regVd.a68Summary!.minPairwiseDist)).toBe(true);
       expect(Number.isFinite(regVd.a68Summary!.meanPairwiseCosine)).toBe(true);
     }
+
+    // 4. Visual Gate 1 landmark layout guards:
+    //    - Stage 3 `geometry`: `Zone 3: e_c` aligns right while `RMS projected radius` anchors on left arc
+    //    - Stage 2 `unfold`: `A-05 Morph` attaches directly to the mid-flight morphing coordinate cubes
+    const lmEc = baseGeom.landmarks.find((l) => l.id === 'repr_lm_zone3_ec');
+    const lmRms = baseGeom.landmarks.find((l) => l.id === 'repr_lm_rms_ring');
+    expect(lmEc).toBeDefined();
+    expect(lmRms).toBeDefined();
+    expect(lmEc!.align).toBe('right');
+    expect(lmRms!.align).toBe('left');
+    expect(lmRms!.world[0]).toBeLessThan(0);
+
+    const unfoldScene = buildSigmaRepresentationScene(session, {
+      stage: 'unfold',
+      unfoldT: 0.55,
+      basisMode: 'trajectory',
+    });
+    assertSigmaSceneHealthy(unfoldScene, 'repr:unfold-morph-anchor');
+    const lmMorph = unfoldScene.landmarks.find((l) => l.id === 'repr_lm_unfold_morph');
+    expect(lmMorph).toBeDefined();
+    expect(lmMorph!.world[1]).toBeGreaterThan(0.4);
+    expect(lmMorph!.world[1]).toBeLessThan(2.45);
   });
 });
 

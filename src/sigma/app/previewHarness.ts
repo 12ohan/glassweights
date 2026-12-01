@@ -43,15 +43,12 @@ import type { LandmarkAnchor, Vec3 } from '../../render/primitives';
 import { FlatFlowRibbonsPass, RibbonsPass } from '../../render/ribbons';
 import { SheetsPass } from '../../render/sheets';
 import { SolidsPass } from '../../render/solids';
-import { buildSigmaFormationScene } from '../scene/formationScene';
-import { buildSigmaMacroScene } from '../scene/macroScene';
+import { buildSigmaSpatialScene } from '../scene';
 import {
   findForbiddenSigmaString,
   formatSigmaFixed,
   SIGMA_COLOR_HEX,
 } from '../scene/provenance';
-import { buildSigmaRepresentationScene } from '../scene/representationScene';
-import { buildSigmaSteeringScene } from '../scene/steeringScene';
 import {
   DEFAULT_SIGMA_FORMATION_SCENE_OPTIONS,
   DEFAULT_SIGMA_MACRO_SCENE_OPTIONS,
@@ -560,19 +557,19 @@ export function mountSigmaPreviewHarness(host: HTMLElement): SigmaPreviewDebugHa
     requestRender();
   });
 
-  // 4. Scene Building Directly From the 4 Individual Scene Modules
+  // 4. Scene Building via the Unified Validated 4-View Spatial Dispatcher
   function buildCurrentScene(): SigmaSpatialScene {
     switch (state.viewId) {
       case 'macro': {
         const defaultFocus = state.scale === '8b' ? 17 : DEFAULT_SIGMA_MACRO_SCENE_OPTIONS.focusLayerIndex;
-        return buildSigmaMacroScene(session, {
+        return buildSigmaSpatialScene('macro', session, {
           focusLayerIndex: defaultFocus,
           ablateLayerIndex: state.pruneLayerNL ? (state.scale === '8b' ? 34 : 26) : null,
           openingBeatMorph: 1.0,
         });
       }
       case 'representation':
-        return buildSigmaRepresentationScene(session, {
+        return buildSigmaSpatialScene('representation', session, {
           stage: state.representationStage,
           basisMode: DEFAULT_SIGMA_REPRESENTATION_SCENE_OPTIONS.basisMode,
           showA11Proof: state.representationA11,
@@ -581,14 +578,14 @@ export function mountSigmaPreviewHarness(host: HTMLElement): SigmaPreviewDebugHa
           topKFocus: DEFAULT_SIGMA_REPRESENTATION_SCENE_OPTIONS.topKFocus,
         });
       case 'steering':
-        return buildSigmaSteeringScene(session, {
+        return buildSigmaSpatialScene('steering', session, {
           subtab: state.steeringSubtab,
           w: state.steeringW,
           tau: state.steeringTau,
           samplerKind: DEFAULT_SIGMA_STEERING_SCENE_OPTIONS.samplerKind,
         });
       case 'formation':
-        return buildSigmaFormationScene(session, {
+        return buildSigmaSpatialScene('formation', session, {
           zAxisMode: state.formationAxis,
           commitStrideS: state.formationStrideS,
           source: state.formationSource,
@@ -618,7 +615,7 @@ export function mountSigmaPreviewHarness(host: HTMLElement): SigmaPreviewDebugHa
       azimuthDeg: preset.azimuthDeg,
       elevationDeg: preset.elevationDeg,
       topInsetPx: 62,
-      bottomInsetPx: 72,
+      bottomInsetPx: 116,
       leftInsetPx: 20,
       rightInsetPx: 20,
       fillFraction: 0.85,
@@ -761,14 +758,15 @@ export function mountSigmaPreviewHarness(host: HTMLElement): SigmaPreviewDebugHa
         addBox([0.15, 0.0, 2.2], [4.55, 0.65, 3.3], 8, 95);
       }
     } else if (scene.viewData.kind === 'steering') {
-      // Protect center S^15 sphere + apex e_c + orange Reachable Affine Steering Cone
-      addBox([-2.1, 0.35, -2.1], [3.4, 4.4, 2.1], 10, 140);
+      // Protect center S^15 sphere tightly and orange Reachable Affine Steering Cone separately
+      addBox([-1.65, 0.95, -1.65], [1.65, 4.15, 1.65], 8, 140);
+      addBox([0.6, 2.1, -0.75], [3.9, 3.85, 0.75], 6, 120);
       // Protect left emerald siphon bay + A-17 4-bar deck
       addBox([-5.4, 0.95, -1.4], [-3.7, 3.4, 0.1], 8, 85);
       // Protect front A-15 3-plate + e_hat output RG32F deck
       addBox([-4.2, 0.0, 2.55], [4.55, 0.55, 4.55], 8, 115);
-      // Protect right A-41 CRN sampler sphere & plinth
-      addBox([3.15, 0.0, -1.9], [5.95, 3.5, 0.95], 8, 85);
+      // Protect right A-41 CRN sampler sphere & plinth (shifted right for cone clearance)
+      addBox([5.15, 0.0, -2.0], [7.95, 3.52, 0.8], 6, 85);
     } else if (scene.viewData.kind === 'formation') {
       // Gently clear the central spacetime track lanes, braids & left floor elevation sheet
       addBox([-4.5, 0.05, -2.9], [4.5, 3.55, 2.9], 4, 18);
@@ -802,9 +800,9 @@ export function mountSigmaPreviewHarness(host: HTMLElement): SigmaPreviewDebugHa
             : ['top', 'left', 'right', 'bottom'];
 
     const primaryDists = [14, 28, 46, 68, 94, 124, 158, 196, 238] as const;
-    const primaryCross = [0, -22, 22, -48, 48, -78, 78, -112, 112] as const;
+    const primaryCross = [0, -22, 22, -48, 48, -78, 78, -112, 112, -156, 156, -204, 204] as const;
     const secondaryDists = [18, 44, 78, 118, 162, 210] as const;
-    const secondaryCross = [0, -34, 34, -72, 72] as const;
+    const secondaryCross = [0, -34, 34, -72, 72, -120, 120] as const;
 
     for (let dIdx = 0; dIdx < dirOrder.length; dIdx += 1) {
       const dir = dirOrder[dIdx]!;
@@ -953,6 +951,13 @@ export function mountSigmaPreviewHarness(host: HTMLElement): SigmaPreviewDebugHa
           const overlap = rectOverlapArea(rect, ko.rect);
           if (overlap > 0) {
             cost += overlap * ko.weight;
+          }
+        }
+
+        for (let s = 0; s < placedLeaders.length; s += 1) {
+          const seg = placedLeaders[s]!;
+          if (segmentIntersectsRect(seg.x1, seg.y1, seg.x2, seg.y2, rect)) {
+            cost += 14_000;
           }
         }
 
