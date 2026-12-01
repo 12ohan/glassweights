@@ -1,8 +1,9 @@
 /**
  * Headless Barrel for NVIDIA Nemotron-Labs-Sigma (3B / 8B) (`src/sigma/index.ts`)
  *
- * Pure headless TypeScript entry point re-exporting all `SIGMA1` core math and
- * 5-mode execution modules:
+ * Pure headless TypeScript entry point re-exporting all `SIGMA1` core math / 5-mode
+ * execution modules and `SIGMA2` micro-fixtures, architectural readouts, and stateful
+ * session controller modules:
  *   - Shared contracts & 9-axis execution coordinates (`types`)
  *   - Production 3B/8B & `FullDepth-Narrow` C1/C2 specs, 14-checkpoint inventory,
  *     dual-scale disclosure & 256-token miniature vocabulary (`spec`)
@@ -25,6 +26,15 @@
  *     `+a / (L' - a)` verification & `A-54` mismatch scissor) (`modeC`)
  *   - Mode D Paper-only `FP64` single-block `M5` 3-term NELBO, cooperative `4L` runner,
  *     `requestGenId` cancellation, replicate SE & `A-59` ranker (`modeD`)
+ *   - 4 separated micro-fixtures: quarantined `A-77` analytic coupled-factor posterior,
+ *     `A-62` GB200-TC `BF16` tie-flip, `N1–N11` 4-category cliff oscilloscope, `A-64`
+ *     dual `0.0` vs. `1e-8` `U`-repair, `A-68` high-`d_e` tangent-retracted packing,
+ *     and `A-10` `V = 1,920` (`30 x 64`) online tiling diagnostic (`fixtures`)
+ *   - Spec-scale 3B/8B formula engine, strictly linear 5-mode rooflines to `T = 65,536`,
+ *     read-only `A-69` / `A-71` training cards & isolated `A-44` masked reference (`archReadouts`)
+ *   - Stateful headless `SigmaSession`, bounded `<= 3` CoW CRN branching, mid-session
+ *     immutability guards, 6 Crimson Fault Lab boundary breakers + Healthy Oracle,
+ *     6-way `assertSpecInvariants()` & exact `<= 12 MiB` RAM auditor (`session`)
  *
  * Strictly zero DOM, WebGL, Node built-ins, ambient RNG, or sibling-app imports.
  */
@@ -43,3 +53,6 @@ export * from './steering';
 export * from './forward';
 export * from './modeC';
 export * from './modeD';
+export * from './fixtures';
+export * from './archReadouts';
+export * from './session';
