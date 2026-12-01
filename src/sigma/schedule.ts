@@ -45,8 +45,8 @@ export const SIGMA_DEFAULT_SINUSOIDAL_FREQ_COUNT = 32 as const;
 /** Taylor switch threshold for cancellation-safe `Delta_var(gamma_1)` (`u = sigmoid(-gamma_1) < 1e-4`). */
 const DELTA_VAR_TAYLOR_U_THRESHOLD = 1e-4;
 
-/** Precomputed `omega_k = exp(linspace(-5, 5, 32))` in `FP64` for fast `mFreq = 32` feature assembly. */
-const CACHED_SINUSOIDAL_FREQS_32: Float64Array = buildSinusoidalFrequenciesFp64(
+/** Precomputed `omega_k = exp(linspace(-5, 5, 32))` in `FP32` matching `modeling:358–361`. */
+const CACHED_SINUSOIDAL_FREQS_32_FP32: Float32Array = buildSinusoidalFrequenciesFp32(
   SIGMA_DEFAULT_SINUSOIDAL_FREQ_COUNT,
 );
 
@@ -68,6 +68,30 @@ export function buildSinusoidalFrequenciesFp64(
   for (let k = 0; k < mFreq; k++) {
     const exponent = -5.0 + (10.0 * k) / denom;
     freqs[k] = Math.exp(exponent);
+  }
+  return freqs;
+}
+
+/**
+ * Builds `omega_k = torch.linspace(-5.0, 5.0, mFreq, dtype=torch.float32).exp()` in `FP32`
+ * (`modeling_nemotron_labs_sigma.py:358–361`).
+ */
+export function buildSinusoidalFrequenciesFp32(
+  mFreq: number = SIGMA_DEFAULT_SINUSOIDAL_FREQ_COUNT,
+): Float32Array {
+  if (!Number.isInteger(mFreq) || mFreq < 1) {
+    throw new RangeError(`Invalid sinusoidal frequency count ${String(mFreq)}: expected integer >= 1.`);
+  }
+  const freqs = new Float32Array(mFreq);
+  if (mFreq === 1) {
+    freqs[0] = Math.fround(Math.exp(-5.0));
+    return freqs;
+  }
+  const denom = mFreq - 1;
+  for (let k = 0; k < mFreq; k++) {
+    const exponent =
+      k === 0 ? -5.0 : k === denom ? 5.0 : Math.fround(-5.0 + (10.0 * k) / denom);
+    freqs[k] = Math.fround(Math.exp(exponent));
   }
   return freqs;
 }
@@ -336,14 +360,36 @@ export function evalBernsteinDeCasteljauFp64(
 // VARIANT A (LEGACY MONOTONIC 1024-MLP SCHEDULE) — FP64 + ANALYTICAL DERIVATIVE
 // ============================================================================
 
+/** Canonical output scaling factor `0.01` applied to `softplus(W2)` in `NLCDNoiseSchedule`. */
+export const SIGMA_LEGACY_MLP_OUTPUT_SCALE = 0.01 as const;
+
+/** Overflow-safe `FP64` `softplus(x) = ln(1 + exp(x))`. */
+function softplusFp64(x: number): number {
+  if (x > 0.0) {
+    return x + Math.log1p(Math.exp(-x));
+  }
+  return Math.log1p(Math.exp(x));
+}
+
+/** Overflow- and cancellation-safe `FP64` `sech^2(x) = (2 * exp(-|x|) / (1 + exp(-2|x|)))^2`. */
+function sechSqFp64(x: number): number {
+  const e = Math.exp(-Math.abs(x));
+  const sech = (2.0 * e) / (1.0 + e * e);
+  return sech * sech;
+}
+
 /**
- * Exact `FP64` evaluation of Variant A Legacy monotonic positive-weight MLP schedule:
+ * Exact `FP64` evaluation of canonical Variant A Legacy `NLCDNoiseSchedule` 1024-MLP
+ * (`modeling_nemotron_labs_sigma.py:291–314`, `SIGMA0_ARCHITECTURE_AUDIT.md` §4.5, §8.1 S8):
  *
- *   f(t) = |w_1| * t + b_1 + sum_j |w_{3,j}| * sigmoid(|w_{2,j}| * t + b_{2,j}) + b_3
- *   gamma_tilde(t) = (f(t) - f(0)) / (f(1) - f(0)) in [0, 1]
+ *   w1_j = softplus(W1_j),   w2_j = 0.01 * softplus(W2_j)
+ *   g(x) = sum_{j=0}^{H-1} w2_j * tanh(w1_j * (x - 0.5) + b1_j)   (zero linear skip term)
+ *   gamma_tilde(t) = (g(t) - g(0)) / (g(1) - g(0)) in [0, 1]
+ *   d(gamma_tilde)/dt = g'(t) / (g(1) - g(0)),
+ *     g'(t) = sum_{j=0}^{H-1} w2_j * w1_j * sech^2(w1_j * (t - 0.5) + b1_j).
  *
- * Cancels `b_1 + b_3` analytically in `f(t) - f(0)` so `gamma_tilde(0) === 0` and
- * `gamma_tilde(1) === 1` exactly, with exact analytical derivative `d(gamma_tilde)/dt > 0`.
+ * Sums non-negative per-unit differences `w2_j * (tanh(a_t) - tanh(a_0))` directly so
+ * `gamma_tilde(0) === 0`, `gamma_tilde(1) === 1`, and cross-unit cancellation is avoided.
  */
 export function evalLegacyMlpScheduleFp64(
   t: number,
@@ -361,50 +407,52 @@ export function evalLegacyMlpScheduleFp64(
   if (
     !Number.isInteger(h) ||
     h < 1 ||
-    legacyMlp.l2Weight.length !== h ||
-    legacyMlp.l2Bias.length !== h ||
-    legacyMlp.l3Weight.length !== h
+    legacyMlp.w1.length !== h ||
+    legacyMlp.b1.length !== h ||
+    legacyMlp.w2.length !== h
   ) {
     throw new RangeError(
-      `Invalid SigmaLegacyMlpWeights dimensions: hiddenDim=${String(h)}, l2W=${legacyMlp.l2Weight.length}, l2B=${legacyMlp.l2Bias.length}, l3W=${legacyMlp.l3Weight.length}.`,
+      `Invalid SigmaLegacyMlpWeights dimensions: hiddenDim=${String(h)}, w1=${legacyMlp.w1.length}, b1=${legacyMlp.b1.length}, w2=${legacyMlp.w2.length}.`,
     );
   }
-  if (!Number.isFinite(legacyMlp.l1Weight)) {
-    throw new RangeError('SigmaLegacyMlpWeights.l1Weight must be finite.');
-  }
 
-  const w1 = Math.abs(legacyMlp.l1Weight);
-  let deltaT = w1 * t;
-  let delta1 = w1;
-  let dfDt = w1;
+  const xT = t - 0.5;
+  let deltaT = 0.0;
+  let delta1 = 0.0;
+  let gPrimeT = 0.0;
 
   for (let j = 0; j < h; j++) {
-    const w2 = Math.abs(legacyMlp.l2Weight[j]);
-    const b2 = legacyMlp.l2Bias[j];
-    const w3 = Math.abs(legacyMlp.l3Weight[j]);
+    const rawW1 = legacyMlp.w1[j];
+    const b1 = legacyMlp.b1[j];
+    const rawW2 = legacyMlp.w2[j];
+    if (!Number.isFinite(rawW1) || !Number.isFinite(b1) || !Number.isFinite(rawW2)) {
+      throw new RangeError(`SigmaLegacyMlpWeights contains non-finite entry at index ${j}.`);
+    }
 
-    const z0 = b2;
-    const zT = w2 * t + b2;
-    const z1 = w2 + b2;
+    const w1 = softplusFp64(rawW1);
+    const w2 = SIGMA_LEGACY_MLP_OUTPUT_SCALE * softplusFp64(rawW2);
 
-    const s0 = sigmoidFp64(z0);
-    const sT = sigmoidFp64(zT);
-    const s1 = sigmoidFp64(z1);
-    const oneMinusST = sigmoidFp64(-zT);
+    const a0 = -0.5 * w1 + b1;
+    const aT = w1 * xT + b1;
+    const a1 = 0.5 * w1 + b1;
 
-    deltaT += w3 * (sT - s0);
-    delta1 += w3 * (s1 - s0);
-    dfDt += w3 * w2 * sT * oneMinusST;
+    const th0 = Math.tanh(a0);
+    const thT = Math.tanh(aT);
+    const th1 = Math.tanh(a1);
+
+    deltaT += w2 * (thT - th0);
+    delta1 += w2 * (th1 - th0);
+    gPrimeT += w2 * w1 * sechSqFp64(aT);
   }
 
   if (!Number.isFinite(delta1) || delta1 <= 0.0) {
     throw new RangeError(
-      `Legacy MLP schedule is non-monotonic or degenerate (f(1) - f(0) = ${String(delta1)}).`,
+      `Legacy MLP schedule is non-monotonic or degenerate (g(1) - g(0) = ${String(delta1)}).`,
     );
   }
 
   const gammaTilde = t === 0.0 ? 0.0 : t === 1.0 ? 1.0 : Math.min(1.0, Math.max(0.0, deltaT / delta1));
-  const dGammaTildeDt = dfDt / delta1;
+  const dGammaTildeDt = gPrimeT / delta1;
 
   return finalizeScheduleEval(t, gammaTilde, dGammaTildeDt, gammaBounds, latentDim);
 }
@@ -991,12 +1039,14 @@ export function stepSamplerFp64(
 // ============================================================================
 
 /**
- * Computes Layer-0 `FP32` sinusoidal log-NSR time features:
+ * Computes Layer-0 `FP32` sinusoidal log-NSR time features (`modeling_nemotron_labs_sigma.py:358–361`):
  *
- *   phi(gamma) = [sin(gamma * omega_0), ..., sin(gamma * omega_{m-1}),
- *                 cos(gamma * omega_0), ..., cos(gamma * omega_{m-1})] in R^{2 * mFreq}
+ *   omega_k = float32(exp(float32(linspace(-5, 5, mFreq))))
+ *   phase_k = float32(float32(gamma) * omega_k)
+ *   phi(gamma) = [sin(phase_0), ..., sin(phase_{m-1}), cos(phase_0), ..., cos(phase_{m-1})]
  *
- * with `omega_k = exp(linspace(-5, 5, mFreq))` (default `mFreq = 32` -> `Float32Array(64)`).
+ * Evaluates `omega_k * float32(gamma)` strictly in `FP32` for `SIGMA2` PyTorch `2.15.0`
+ * `abs <= 1e-5` parity alignment (default `mFreq = 32` -> `Float32Array(64)`).
  */
 export function computeSinusoidalGammaFeaturesFp32(
   gamma: number,
@@ -1009,12 +1059,13 @@ export function computeSinusoidalGammaFeaturesFp32(
   }
   const freqs =
     mFreq === SIGMA_DEFAULT_SINUSOIDAL_FREQ_COUNT
-      ? CACHED_SINUSOIDAL_FREQS_32
-      : buildSinusoidalFrequenciesFp64(mFreq);
+      ? CACHED_SINUSOIDAL_FREQS_32_FP32
+      : buildSinusoidalFrequenciesFp32(mFreq);
 
+  const gammaF32 = Math.fround(gamma);
   const out = new Float32Array(2 * mFreq);
   for (let k = 0; k < mFreq; k++) {
-    const phase = gamma * freqs[k];
+    const phase = Math.fround(gammaF32 * freqs[k]);
     out[k] = Math.sin(phase);
     out[mFreq + k] = Math.cos(phase);
   }

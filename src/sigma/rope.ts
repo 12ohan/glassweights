@@ -247,16 +247,15 @@ export function buildSigmaRopeTables(
   );
 
   const low = Math.max(Math.floor(rawLow), 0);
-  let high = Math.min(Math.ceil(rawHigh), config.headDim - 1);
-  if (low === high) {
-    high += 0.001;
-  }
+  const high = Math.min(Math.ceil(rawHigh), config.headDim - 1);
+  // Matches `modeling_nemotron_labs_sigma.py:56` unconditionally even when `betaSlow > betaFast` (`high < low`).
+  const rampDenom = Math.max(high - low, 0.001);
 
   const invFreq = new Float64Array(halfDim);
   for (let i = 0; i < halfDim; i++) {
     const baseInvFreq = Math.pow(config.ropeTheta, -(2 * i) / config.headDim);
     const interpInvFreq = baseInvFreq / effectiveFactor;
-    const linearRamp = (i - low) / (high - low);
+    const linearRamp = (i - low) / rampDenom;
     const clampedRamp = Math.min(1.0, Math.max(0.0, linearRamp));
     // mask = 1 -> pure extrapolation (high frequencies); mask = 0 -> pure interpolation (low frequencies).
     const extrapMask = 1.0 - clampedRamp;

@@ -267,32 +267,22 @@ export function listCanonicalSigmaWeightTensors(
       data: new Float64Array([weights.gammaBounds[0], weights.gammaBounds[1]]),
     },
     {
-      name: 'legacy_mlp.scalars',
-      dtype: 'float64',
-      shape: [3],
-      data: new Float64Array([
-        weights.legacyMlp.l1Weight,
-        weights.legacyMlp.l1Bias,
-        weights.legacyMlp.l3Bias,
-      ]),
-    },
-    {
-      name: 'legacy_mlp.l2_weight',
+      name: 'legacy_mlp.w1',
       dtype: 'float64',
       shape: [weights.legacyMlp.hiddenDim],
-      data: weights.legacyMlp.l2Weight,
+      data: weights.legacyMlp.w1,
     },
     {
-      name: 'legacy_mlp.l2_bias',
+      name: 'legacy_mlp.b1',
       dtype: 'float64',
       shape: [weights.legacyMlp.hiddenDim],
-      data: weights.legacyMlp.l2Bias,
+      data: weights.legacyMlp.b1,
     },
     {
-      name: 'legacy_mlp.l3_weight',
+      name: 'legacy_mlp.w2',
       dtype: 'float64',
       shape: [weights.legacyMlp.hiddenDim],
-      data: weights.legacyMlp.l3Weight,
+      data: weights.legacyMlp.w2,
     },
   ];
 
@@ -468,30 +458,34 @@ function initBernsteinIncrements(
   return psi;
 }
 
+function softplusFp64Init(x: number): number {
+  return x > 0.0 ? x + Math.log1p(Math.exp(-x)) : Math.log1p(Math.exp(x));
+}
+
 function initLegacyMlpWeights(
   rng: SigmaPrng,
   hiddenDim: number,
 ): SigmaLegacyMlpWeights {
-  const l2Weight = new Float64Array(hiddenDim);
-  const l2Bias = new Float64Array(hiddenDim);
-  const l3Weight = new Float64Array(hiddenDim);
+  const w1 = new Float64Array(hiddenDim);
+  const b1 = new Float64Array(hiddenDim);
+  const w2 = new Float64Array(hiddenDim);
 
   for (let j = 0; j < hiddenDim; j++) {
-    const w2 = 1.5 + 4.5 * rng.nextFloat64();
-    const inflection = 0.1 + 0.8 * rng.nextFloat64();
-    l2Weight[j] = w2;
-    l2Bias[j] = -inflection * w2;
-    l3Weight[j] = (0.5 + rng.nextFloat64()) / hiddenDim;
+    // Span negative and positive raw values well within [-1, 4] (far from softplus threshold=20)
+    // so both branches of softplus(W1) and 0.01 * softplus(W2) are actively exercised.
+    const rawW1 = -1.0 + 5.0 * rng.nextFloat64();
+    const effW1 = softplusFp64Init(rawW1);
+    const center = -0.4 + 0.8 * rng.nextFloat64();
+    w1[j] = rawW1;
+    b1[j] = -center * effW1;
+    w2[j] = -1.0 + 3.0 * rng.nextFloat64();
   }
 
   return Object.freeze({
     hiddenDim,
-    l1Weight: 0.5,
-    l1Bias: 0.0,
-    l2Weight,
-    l2Bias,
-    l3Weight,
-    l3Bias: 0.0,
+    w1,
+    b1,
+    w2,
   });
 }
 
@@ -697,9 +691,9 @@ export function measureWeightsBytes(weights: SigmaWeights): number {
   track(weights.aC);
   track(weights.aT);
   track(weights.bernsteinIncrements);
-  track(weights.legacyMlp.l2Weight);
-  track(weights.legacyMlp.l2Bias);
-  track(weights.legacyMlp.l3Weight);
+  track(weights.legacyMlp.w1);
+  track(weights.legacyMlp.b1);
+  track(weights.legacyMlp.w2);
   track(weights.drafter.wOut2Draft);
 
   for (let i = 0; i < weights.layers.length; i++) {

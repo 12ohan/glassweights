@@ -439,17 +439,22 @@ export interface SigmaDrafterAdapter {
 
 /**
  * Variant A Legacy `NLCDNoiseSchedule` monotonic 1024-MLP weights (`modeling:291–314`).
- * Monotonic network `f(t) = w1 * t + b1 + sum_j w3_j * sigmoid(w2_j * t + b2_j)` with
- * positive weights (via softplus/abs), normalized to `[0, 1]` via `(f(t) - f(0)) / (f(1) - f(0))`.
+ *
+ * Canonical 3-tensor (`3,072` scalars for `hiddenDim = 1024`) parameterization:
+ *   w1 = softplus(W1),  w2 = 0.01 * softplus(W2)
+ *   g(x) = sum_{j=0}^{H-1} w2_j * tanh(w1_j * (x - 0.5) + b1_j)
+ *   gamma_tilde(t) = (g(t) - g(0)) / (g(1) - g(0)) in [0, 1]
+ *   d(gamma_tilde)/dt = g'(t) / (g(1) - g(0)),
+ *     g'(t) = sum_{j=0}^{H-1} w2_j * w1_j * sech^2(w1_j * (t - 0.5) + b1_j).
  */
 export interface SigmaLegacyMlpWeights {
   readonly hiddenDim: number;
-  readonly l1Weight: number;
-  readonly l1Bias: number;
-  readonly l2Weight: Float64Array;
-  readonly l2Bias: Float64Array;
-  readonly l3Weight: Float64Array;
-  readonly l3Bias: number;
+  /** Raw unconstrained input weights `W1`: `[hiddenDim]` (`FP64`), transformed via `softplus(W1)`. */
+  readonly w1: Float64Array;
+  /** Hidden biases `b1`: `[hiddenDim]` (`FP64`). */
+  readonly b1: Float64Array;
+  /** Raw unconstrained output weights `W2`: `[hiddenDim]` (`FP64`), transformed via `0.01 * softplus(W2)`. */
+  readonly w2: Float64Array;
 }
 
 export interface SigmaCanonicalWeightTensor {
@@ -685,6 +690,8 @@ export interface SigmaCoplanarDisk2D {
   /** Orthonormal plane basis vectors `q1`, `q2` (`[16]`, `FP64`); `q2` zeroed if `rank < 2`. */
   readonly basisQ1: Float64Array;
   readonly basisQ2: Float64Array;
+  /** Perpendicular affine offset `c_perp = e_c - Q_2 (Q_2^T e_c)` (`[16]`, `FP64`). */
+  readonly cPerp: Float64Array;
   /** Perpendicular distance `d_perp = ||c_perp||_2 in [0, 1]`. */
   readonly dPerp: number;
   /** Exact 2D section disk radius `r_sec = sqrt(max(0, 1 - d_perp^2))`. */

@@ -14,6 +14,7 @@ import {
   SIGMA_LAYER_NL_OPERATORS,
   SIGMA_LEDGER_COUNTS,
   SIGMA_LEDGER_ENTRIES,
+  SIGMA_LEGACY_MLP_OUTPUT_SCALE,
   SIGMA_MINI_CONFIGS,
   SIGMA_MINI_VOCAB,
   SIGMA_MODE_D_ENDPOINT_LABEL,
@@ -35,6 +36,7 @@ import {
   buildSigmaAttentionMask,
   buildSigmaRopeTables,
   buildSigmaWeights,
+  buildSinusoidalFrequenciesFp32,
   buildTimeGrid,
   checkSignFlip,
   cloneKvCacheSlab,
@@ -108,8 +110,10 @@ import {
   stepU2DdimFp64,
   tiledReadoutOnlineFp64Acc,
   verifyDrawOrderShuffleInvariance,
+  type SigmaCoplanarDisk2D,
   type SigmaExecutionPolicy,
   type SigmaLedgerId,
+  type SigmaLegacyMlpWeights,
   type SigmaModeDProgress,
   type SigmaWeights,
 } from '../src/sigma/index';
@@ -416,6 +420,16 @@ describe('SIGMA1 Spec, Ledger, Vocabulary & Co-Resident Weights', () => {
       expect(maxAbsDiff(tA[i].data, tB[i].data)).toBe(0);
     }
 
+    // Canonical legacy MLP uses strictly 3 tensors (w1, b1, w2; 3,072 scalars) with no linear skip
+    const legacyTensors = tA.filter((t) => t.name.startsWith('legacy_mlp.'));
+    expect(legacyTensors.map((t) => t.name)).toEqual([
+      'legacy_mlp.w1',
+      'legacy_mlp.b1',
+      'legacy_mlp.w2',
+    ]);
+    expect(legacyTensors.every((t) => t.dtype === 'float64')).toBe(true);
+    expect(legacyTensors.reduce((acc, t) => acc + t.data.length, 0)).toBe(3072);
+
     // Mutating a single weight bit alters SHA-256 digest; alternate seed alters digest
     const c1AltSeed = buildSigmaWeights('3b', W_C1.seed + 1);
     expect(c1AltSeed.weightHash).not.toBe(W_C1.weightHash);
@@ -423,6 +437,11 @@ describe('SIGMA1 Spec, Ledger, Vocabulary & Co-Resident Weights', () => {
     perturbedEmbed[0] += 1e-4;
     const mutatedHash = computeSigmaWeightsHash({ ...W_C1, embedTokens: perturbedEmbed });
     expect(mutatedHash).not.toBe(W_C1.weightHash);
+    const perturbedW1 = new Float64Array(W_C1.legacyMlp.w1);
+    perturbedW1[0] += 1e-6;
+    expect(
+      computeSigmaWeightsHash({ ...W_C1, legacyMlp: { ...W_C1.legacyMlp, w1: perturbedW1 } }),
+    ).not.toBe(W_C1.weightHash);
 
     // Combined C1 + C2 static weight bytes fit easily inside 12 MiB cap
     const totalWeightBytes = measureWeightsBytes(W_C1) + measureWeightsBytes(W_C2);
@@ -523,6 +542,103 @@ describe('SIGMA1 Schedules, Grids, Sign-Flip Thresholds & Mode-D Exclusive SNR\'
     const mMinus2 = evalLegacyMlpScheduleFp64(0.42 - 2 * h, W_C1.legacyMlp, bounds);
     const fdMlp = (-mPlus2.gammaTilde + 8 * mPlus.gammaTilde - 8 * mMinus.gammaTilde + mMinus2.gammaTilde) / (12 * h);
     expect(Math.abs(mMid.dGammaTildeDt - fdMlp)).toBeLessThanOrEqual(1e-10);
+  });
+
+  it('matches canonical NLCDNoiseSchedule 1024-MLP equations (3,072 scalars, softplus, centered tanh, sech^2, zero linear skip)', () => {
+    const bounds = W_C1.gammaBounds;
+    expect(SIGMA_LEGACY_MLP_OUTPUT_SCALE).toBe(0.01);
+    expect(W_C1.legacyMlp.hiddenDim).toBe(1024);
+    expect(W_C1.legacyMlp.w1).toHaveLength(1024);
+    expect(W_C1.legacyMlp.b1).toHaveLength(1024);
+    expect(W_C1.legacyMlp.w2).toHaveLength(1024);
+    // Default initialization spans both negative and positive raw weights to exercise both softplus branches
+    expect(Array.from(W_C1.legacyMlp.w1).some((v) => v < 0)).toBe(true);
+    expect(Array.from(W_C1.legacyMlp.w1).some((v) => v > 0)).toBe(true);
+    expect(Array.from(W_C1.legacyMlp.w2).some((v) => v < 0)).toBe(true);
+    expect(Array.from(W_C1.legacyMlp.w2).some((v) => v > 0)).toBe(true);
+
+    // Strict monotonicity across 101 points and 4th-order finite-difference derivative accuracy
+    let prevTilde = -1;
+    for (let i = 0; i <= 100; i++) {
+      const t = i / 100;
+      const ev = evalLegacyMlpScheduleFp64(t, W_C1.legacyMlp, bounds);
+      expect(ev.gammaTilde).toBeGreaterThan(prevTilde);
+      expect(ev.dGammaTildeDt).toBeGreaterThan(0);
+      prevTilde = ev.gammaTilde;
+    }
+    const h = 2e-4;
+    for (const t of [0.05, 0.25, 0.5, 0.78, 0.93]) {
+      const ev = evalLegacyMlpScheduleFp64(t, W_C1.legacyMlp, bounds);
+      const p1 = evalLegacyMlpScheduleFp64(t + h, W_C1.legacyMlp, bounds);
+      const m1 = evalLegacyMlpScheduleFp64(t - h, W_C1.legacyMlp, bounds);
+      const p2 = evalLegacyMlpScheduleFp64(t + 2 * h, W_C1.legacyMlp, bounds);
+      const m2 = evalLegacyMlpScheduleFp64(t - 2 * h, W_C1.legacyMlp, bounds);
+      const fd = (-p2.gammaTilde + 8 * p1.gammaTilde - 8 * m1.gammaTilde + m2.gammaTilde) / (12 * h);
+      expect(Math.abs(ev.dGammaTildeDt - fd)).toBeLessThanOrEqual(1e-10);
+    }
+
+    // Closed-form exact check 1: single unit W1=[0], b1=[0], W2=[0]
+    // softplus(0) = ln(2), tanh(0.5*ln(2)) = 1/3 => gamma_tilde(0.5) = 0.5, d(gamma_tilde)/dt(0.5) = 1.5*ln(2)
+    const symMlp: SigmaLegacyMlpWeights = {
+      hiddenDim: 1,
+      w1: new Float64Array([0.0]),
+      b1: new Float64Array([0.0]),
+      w2: new Float64Array([0.0]),
+    };
+    const symMid = evalLegacyMlpScheduleFp64(0.5, symMlp, bounds);
+    expect(Math.abs(symMid.gammaTilde - 0.5)).toBeLessThan(1e-14);
+    expect(Math.abs(symMid.dGammaTildeDt - 1.5 * Math.LN2)).toBeLessThan(1e-14);
+
+    // Closed-form exact check 2: asymmetric multi-unit with negative raw W1/W2 and nonzero b1
+    const asymMlp: SigmaLegacyMlpWeights = {
+      hiddenDim: 2,
+      w1: new Float64Array([-2.0, 1.5]),
+      b1: new Float64Array([0.4, -0.7]),
+      w2: new Float64Array([-1.5, 2.0]),
+    };
+    const sp = (x: number): number => Math.log1p(Math.exp(x));
+    const evalRefG = (x: number): number => {
+      let sum = 0;
+      for (let j = 0; j < 2; j++) {
+        const w1 = sp(asymMlp.w1[j]);
+        const w2 = 0.01 * sp(asymMlp.w2[j]);
+        sum += w2 * Math.tanh(w1 * (x - 0.5) + asymMlp.b1[j]);
+      }
+      return sum;
+    };
+    const evalRefGPrime = (x: number): number => {
+      let sum = 0;
+      for (let j = 0; j < 2; j++) {
+        const w1 = sp(asymMlp.w1[j]);
+        const w2 = 0.01 * sp(asymMlp.w2[j]);
+        const c = Math.cosh(w1 * (x - 0.5) + asymMlp.b1[j]);
+        sum += (w2 * w1) / (c * c);
+      }
+      return sum;
+    };
+    const refDenom = evalRefG(1.0) - evalRefG(0.0);
+    for (const t of [0.1, 0.35, 0.5, 0.85]) {
+      const ev = evalLegacyMlpScheduleFp64(t, asymMlp, bounds);
+      const refGammaTilde = (evalRefG(t) - evalRefG(0.0)) / refDenom;
+      const refDeriv = evalRefGPrime(t) / refDenom;
+      expect(Math.abs(ev.gammaTilde - refGammaTilde)).toBeLessThan(1e-14);
+      expect(Math.abs(ev.dGammaTildeDt - refDeriv)).toBeLessThan(1e-14);
+    }
+
+    // Mode D executes cleanly with scheduleKind: 'legacy_mlp'
+    const legacyModeD = runModeDSync({
+      weights: W_C1,
+      promptTokenIds: [1, 6, 64],
+      candidateTokenIds: [70, 75, 88, 97],
+      scheduleKind: 'legacy_mlp',
+      kappaFb: 1,
+      kDiff: 4,
+      kRec: 2,
+      seed: 123,
+    });
+    expect(legacyModeD.scheduleKind).toBe('legacy_mlp');
+    expect(Number.isFinite(legacyModeD.nelbo)).toBe(true);
+    expect(legacyModeD.lDiff).toBeGreaterThan(0);
   });
 
   it('computes direct sigma = sqrt(sigmoid(gamma)) nonzero at gamma=-20 where FP32 sqrt(1-alpha^2) hits 0', () => {
@@ -675,12 +791,32 @@ describe('SIGMA1 Schedules, Grids, Sign-Flip Thresholds & Mode-D Exclusive SNR\'
       expect(() => computeModeDSnrPrimeFp64(ev, forbiddenMode)).toThrow(/exclusive to Mode D/i);
     }
 
-    // 64D sinusoidal gamma features unit-circle identity
+    // 64D sinusoidal gamma features unit-circle identity and pure FP32 phase alignment
     const phi = computeSinusoidalGammaFeaturesFp32(-2.3);
     expect(phi).toHaveLength(64);
     for (let k = 0; k < 32; k++) {
       expect(phi[k] * phi[k] + phi[32 + k] * phi[32 + k]).toBeCloseTo(1.0, 5);
     }
+
+    const freqsFp32 = buildSinusoidalFrequenciesFp32(32);
+    expect(freqsFp32).toHaveLength(32);
+    for (const gamma of [-5.4150390625, 4.8548903465271]) {
+      const phiGamma = computeSinusoidalGammaFeaturesFp32(gamma, 32);
+      const gammaF32 = Math.fround(gamma);
+      for (let k = 0; k < 32; k++) {
+        const expectedExp = k === 0 ? -5.0 : k === 31 ? 5.0 : Math.fround(-5.0 + (10.0 * k) / 31);
+        const expectedFreq = Math.fround(Math.exp(expectedExp));
+        expect(freqsFp32[k]).toBe(expectedFreq);
+        const expectedPhase = Math.fround(gammaF32 * expectedFreq);
+        expect(phiGamma[k]).toBe(Math.fround(Math.sin(expectedPhase)));
+        expect(phiGamma[32 + k]).toBe(Math.fround(Math.cos(expectedPhase)));
+      }
+    }
+    // Verify k=31 at |gamma| ~ 5.4 matches FP32 multiplication rather than FP64 phase (> 2e-5 distinct)
+    const g0 = -5.4150390625;
+    const phiG0 = computeSinusoidalGammaFeaturesFp32(g0, 32);
+    const fp64Sin31 = Math.fround(Math.sin(g0 * Math.exp(5.0)));
+    expect(Math.abs(phiG0[31] - fp64Sin31)).toBeGreaterThan(1e-5);
   });
 });
 
@@ -725,6 +861,42 @@ describe('SIGMA1 DeepSeek-V3 YaRN RoPE, Llama-4 Query Scaling & p=257 BF16 Snap'
     applySplitHalfRopeInPlace(q2, 1, 4, 5, miniTables);
     applySplitHalfRopeInPlace(k2, 1, 4, 0, miniTables);
     expect(dot(q1, k1)).toBeCloseTo(dot(q2, k2), 5);
+
+    // Non-standard YaRN bounds: low === high AND high < low (betaSlow > betaFast) use Math.max(high - low, 0.001)
+    for (const [betaFast, betaSlow] of [
+      [8.0, 8.0],
+      [1.0, 32.0],
+    ] as const) {
+      const invertedCfg = {
+        ...prodBase,
+        betaFast,
+        betaSlow,
+      };
+      const invTbl = buildSigmaRopeTables(invertedCfg, 8);
+      expect(invTbl.invFreq).toHaveLength(64);
+      const rawLow =
+        (invertedCfg.headDim *
+          Math.log(invertedCfg.originalMaxPositionEmbeddings / (betaFast * 2.0 * Math.PI))) /
+        (2.0 * Math.log(invertedCfg.ropeTheta));
+      const rawHigh =
+        (invertedCfg.headDim *
+          Math.log(invertedCfg.originalMaxPositionEmbeddings / (betaSlow * 2.0 * Math.PI))) /
+        (2.0 * Math.log(invertedCfg.ropeTheta));
+      const low = Math.max(Math.floor(rawLow), 0);
+      const high = Math.min(Math.ceil(rawHigh), invertedCfg.headDim - 1);
+      if (betaSlow > betaFast) {
+        expect(high).toBeLessThan(low);
+      }
+      const denom = Math.max(high - low, 0.001);
+      for (let i = 0; i < invTbl.halfDim; i++) {
+        const baseFreq = Math.pow(invertedCfg.ropeTheta, -(2 * i) / invertedCfg.headDim);
+        const interpFreq = baseFreq / invertedCfg.effectiveFactor;
+        const ramp = Math.min(1.0, Math.max(0.0, (i - low) / denom));
+        const expected = interpFreq * ramp + baseFreq * (1.0 - ramp);
+        expect(Number.isFinite(invTbl.invFreq[i])).toBe(true);
+        expect(Math.abs(invTbl.invFreq[i] - expected)).toBeLessThan(1e-14);
+      }
+    }
   });
 
   it('applies Llama-4 query scaling exact 1.0 for pos < 16384 and > 1.0 for pos >= 16384', () => {
@@ -1323,6 +1495,29 @@ describe('SIGMA1 16D Hypersphere Projection, Steering Cone, 2D Inversion, Guard 
     expect(Math.abs(inv.scoreTemp - tau)).toBeLessThan(1e-10);
     expect(inv.residualNorm).toBeLessThan(1e-10);
     expect(maxAbsDiff(inv.eHat, direct.eHat)).toBeLessThan(1e-10);
+
+    // Bare SigmaCoplanarDisk2D (without Extended eCond/rayU/rayV) retains exact 16D cPerp reconstruction
+    expect(analysis.disk.dPerp).toBeGreaterThan(1e-2);
+    const bareDisk: SigmaCoplanarDisk2D = {
+      rank: analysis.disk.rank,
+      isInvertible2D: analysis.disk.isInvertible2D,
+      basisQ1: analysis.disk.basisQ1,
+      basisQ2: analysis.disk.basisQ2,
+      cPerp: analysis.disk.cPerp,
+      dPerp: analysis.disk.dPerp,
+      diskRadius: analysis.disk.diskRadius,
+      eCond2D: analysis.disk.eCond2D,
+      eHat2D: analysis.disk.eHat2D,
+      rayU2D: analysis.disk.rayU2D,
+      rayV2D: analysis.disk.rayV2D,
+      clipRadius: analysis.disk.clipRadius,
+      conditionNumber: analysis.disk.conditionNumber,
+      fallbackNotice: analysis.disk.fallbackNotice,
+    };
+    const invBare = invertSteeringPoint2D(bareDisk, analysis.eHat2D, 5.0, 0.2);
+    expect(invBare.valid).toBe(true);
+    expect(maxAbsDiff(invBare.eHat, direct.eHat)).toBeLessThan(1e-10);
+    expect(maxAbsDiff(invBare.eHat, inv.eHat)).toBeLessThan(1e-12);
   });
 
   it('cleanly disables 2D inversion for degenerate rank=1 (e_u==e_c, collinear, ill-conditioned) and rank=0', () => {
@@ -1370,6 +1565,27 @@ describe('SIGMA1 16D Hypersphere Projection, Steering Cone, 2D Inversion, Guard 
     expect(r0.canInvert2D).toBe(false);
     expect(r0.conditionNumber).toBeNull();
     expect(invertSteeringPoint2D(r0.disk, [0.5, 0.5], 4.0, 0.2).valid).toBe(false);
+
+    // Bare rank-1 disk refusal still preserves cPerp in reconstructed base eHat === e_c
+    const bareR1: SigmaCoplanarDisk2D = {
+      rank: r1Equal.disk.rank,
+      isInvertible2D: r1Equal.disk.isInvertible2D,
+      basisQ1: r1Equal.disk.basisQ1,
+      basisQ2: r1Equal.disk.basisQ2,
+      cPerp: r1Equal.disk.cPerp,
+      dPerp: r1Equal.disk.dPerp,
+      diskRadius: r1Equal.disk.diskRadius,
+      eCond2D: r1Equal.disk.eCond2D,
+      eHat2D: r1Equal.disk.eHat2D,
+      rayU2D: r1Equal.disk.rayU2D,
+      rayV2D: r1Equal.disk.rayV2D,
+      clipRadius: r1Equal.disk.clipRadius,
+      conditionNumber: r1Equal.disk.conditionNumber,
+      fallbackNotice: r1Equal.disk.fallbackNotice,
+    };
+    const bareR1Inv = invertSteeringPoint2D(bareR1, [0.5, 0.5], 4.0, 0.2);
+    expect(bareR1Inv.valid).toBe(false);
+    expect(maxAbsDiff(bareR1Inv.eHat, eC)).toBeLessThan(1e-12);
   });
 
   it('enforces A-17 zero-halving truth table (LCFG w/ SC = 2L\', LT w/ SC = 2L\', uncomposed throws)', () => {
@@ -1882,6 +2098,92 @@ describe('SIGMA1 Mode C Self-Speculative Decoding (III-A === III-B, +a/(L\'-a), 
     expect(m8b.prodPerTokenElementRatio).toBe(4352);
     expect(m8b.miniPerTokenElementRatio).toBe(34);
   });
+
+  it('matches runModeBSequence exact greedy tokens and proves paper_lora alters draft headLogits while keeping row0Logits & verifyLogits bit-exact', () => {
+    const prompt = [1, 6, 64, 70];
+    const rng = createSigmaPrng(7777);
+    const noises = [
+      rng.fillGaussianF64(new Float64Array(8 * 16)),
+      rng.fillGaussianF64(new Float64Array(8 * 16)),
+      rng.fillGaussianF64(new Float64Array(8 * 16)),
+    ];
+
+    // Exact greedy token equality against Mode B across III-A, III-B, hf_eager & both drafter modes
+    for (const schedule of ['III-A', 'III-B', 'hf_eager'] as const) {
+      for (const drafterMode of ['paper_lora', 'hf_zero_lora'] as const) {
+        const kvC = createKvCacheSlab(W_C1, 64);
+        const defer = schedule !== 'hf_eager';
+        const pre = prefillModeCPrompt(prompt, kvC, W_C1, { deferLastToken: defer });
+        const seqC = runModeCSequence({
+          weights: W_C1,
+          kvCache: kvC,
+          numRounds: 3,
+          schedule,
+          drafterMode,
+          initialPendingBonusTokenId: defer ? pre.pendingBonusTokenId : null,
+          initialPrefixLastLogits: defer ? null : pre.prefixLastLogits,
+          perRoundNoises: noises,
+        });
+        expect(seqC.totalEmittedTokens).toBeGreaterThanOrEqual(3);
+
+        const seqB = runModeBSequence(prompt, seqC.totalEmittedTokens, W_C1);
+        expect(Array.from(seqC.emittedTokenIds)).toEqual(Array.from(seqB.generatedTokenIds));
+      }
+    }
+
+    // Explicit Pass-1 paper_lora vs hf_zero_lora isolation check:
+    // (a) Full W_C1 drafter alters draftReadout.headLogits while keeping row0Logits bit-exact (0 diff)
+    const kvBase = createKvCacheSlab(W_C1, 64);
+    const pre = prefillModeCPrompt(prompt, kvBase, W_C1, { deferLastToken: true });
+    const roundFullLora = runModeCRound({
+      weights: W_C1,
+      kvCache: cloneKvCacheSlab(kvBase),
+      schedule: 'III-A',
+      drafterMode: 'paper_lora',
+      pendingBonusTokenId: pre.pendingBonusTokenId,
+      draftNoiseZ1: noises[0],
+      roundIndex: 2,
+    });
+    const roundZeroLora = runModeCRound({
+      weights: W_C1,
+      kvCache: cloneKvCacheSlab(kvBase),
+      schedule: 'III-A',
+      drafterMode: 'hf_zero_lora',
+      pendingBonusTokenId: pre.pendingBonusTokenId,
+      draftNoiseZ1: noises[0],
+      roundIndex: 2,
+    });
+    expect(maxAbsDiff(roundFullLora.draftReadout.headLogits, roundZeroLora.draftReadout.headLogits)).toBeGreaterThan(
+      1e-3,
+    );
+    expect(maxAbsDiff(roundFullLora.row0Logits, roundZeroLora.row0Logits)).toBe(0);
+
+    // (b) Matched-draft subtle Q,V LoRA perturbation: alters draftReadout.headLogits (> 1e-6) without
+    //     flipping draftTokenIds, proving BOTH row0Logits AND Pass-2 verifyLogits remain bit-exact (0 diff)
+    const subtleWeights: SigmaWeights = {
+      ...W_C1,
+      drafter: {
+        ...W_C1.drafter,
+        alphaScale: 1e-4,
+        wOut2Draft: W_C1.diffusionHead,
+      },
+    };
+    const roundSubtleLora = runModeCRound({
+      weights: subtleWeights,
+      kvCache: cloneKvCacheSlab(kvBase),
+      schedule: 'III-A',
+      drafterMode: 'paper_lora',
+      pendingBonusTokenId: pre.pendingBonusTokenId,
+      draftNoiseZ1: noises[0],
+      roundIndex: 2,
+    });
+    expect(
+      maxAbsDiff(roundSubtleLora.draftReadout.headLogits, roundZeroLora.draftReadout.headLogits),
+    ).toBeGreaterThan(1e-6);
+    expect(Array.from(roundSubtleLora.draftTokenIds)).toEqual(Array.from(roundZeroLora.draftTokenIds));
+    expect(maxAbsDiff(roundSubtleLora.row0Logits, roundZeroLora.row0Logits)).toBe(0);
+    expect(maxAbsDiff(roundSubtleLora.verifyLogits, roundZeroLora.verifyLogits)).toBe(0);
+  });
 });
 
 // ============================================================================
@@ -2119,11 +2421,63 @@ describe('SIGMA1 Mode D FP64 3-Term NELBO, Replicate SE, Cooperative 4L Runner &
         seed: 303,
       },
     );
+    expect(Array.isArray(ranked)).toBe(true);
+    expect(ranked.cancelled).toBe(false);
     expect(ranked).toHaveLength(2);
     expect(ranked[0].rank).toBe(1);
     expect(ranked[1].rank).toBe(2);
     expect(ranked[0].nelboPerChar).toBeLessThanOrEqual(ranked[1].nelboPerChar);
     expect(ranked.every((c) => c.candidateLenDiffersFromBlockSize)).toBe(true);
+
+    // Synchronous rankModeDCandidates short-circuits and surfaces cancelled=true on pre-cancelled and mid-run tokens
+    const syncPreCancelled = rankModeDCandidates(
+      [
+        { id: 'short', tokenIds: [70, 75, 88, 97, 101] },
+        { id: 'long', tokenIds: [70, 75, 88, 97, 101, 102, 118, 121, 125, 130, 141] },
+      ],
+      {
+        weights: W_C1,
+        promptTokenIds,
+        kappaFb: 1,
+        kDiff: 4,
+        kRec: 2,
+        seed: 303,
+        cancellation: token1,
+      },
+    );
+    expect(syncPreCancelled).toHaveLength(0);
+    expect(syncPreCancelled.cancelled).toBe(true);
+    expect(syncPreCancelled.requestGenId).toBe(token1.requestGenId);
+
+    let cancelChecks = 0;
+    const midCancelToken = {
+      requestGenId: 42,
+      isCancelled(): boolean {
+        cancelChecks += 1;
+        return cancelChecks >= 6;
+      },
+    };
+    const syncMidCancelled = rankModeDCandidates(
+      [
+        { id: 'c0', tokenIds: [70, 75, 88, 97, 101] },
+        { id: 'c1', tokenIds: [70, 75, 88, 97, 101, 102, 118, 121, 125, 130, 141] },
+        { id: 'c2', tokenIds: [70, 75, 88, 97, 101, 102] },
+      ],
+      {
+        weights: W_C1,
+        promptTokenIds,
+        kappaFb: 1,
+        kDiff: 4,
+        kRec: 2,
+        seed: 303,
+        cancellation: midCancelToken,
+      },
+    );
+    expect(syncMidCancelled).toHaveLength(0);
+    expect(syncMidCancelled.cancelled).toBe(true);
+    expect(syncMidCancelled.requestGenId).toBe(42);
+    // Short-circuited well before running all 3 candidates
+    expect(cancelChecks).toBeLessThan(20);
   });
 });
 

@@ -324,6 +324,11 @@ export interface SigmaModeDRankCandidateEx extends SigmaModeDRankCandidate {
   readonly candidateLenDiffersFromBlockSize: boolean;
 }
 
+export type SigmaModeDRankSyncResult = readonly SigmaModeDRankCandidateEx[] & {
+  readonly cancelled: boolean;
+  readonly requestGenId: number;
+};
+
 export interface SigmaModeDRankCooperativeResult {
   readonly candidates: readonly SigmaModeDRankCandidateEx[];
   readonly cancelled: boolean;
@@ -2708,32 +2713,74 @@ function sortAndFreezeRankedCandidates(
   return Object.freeze(ranked);
 }
 
+function attachRankSyncMeta(
+  candidates: readonly SigmaModeDRankCandidateEx[],
+  cancelled: boolean,
+  requestGenId: number,
+): SigmaModeDRankSyncResult {
+  const arr = [...candidates] as SigmaModeDRankCandidateEx[] & {
+    cancelled: boolean;
+    requestGenId: number;
+  };
+  Object.defineProperty(arr, 'cancelled', {
+    value: cancelled,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  Object.defineProperty(arr, 'requestGenId', {
+    value: requestGenId,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  return Object.freeze(arr) as SigmaModeDRankSyncResult;
+}
+
 /**
  * Synchronous `A-59` multi-candidate char-length ranker (`rankModeDCandidates`).
  *
  * Scores arbitrarily many candidates (potentially with differing lengths `L_cand != L'`, zero
  * `L'`-chunking) against a shared clean prefix KV cache, computing `nelboTotal`, `nelboPerToken`,
  * and `nelboPerChar = nelboTotal / charLength`, returned sorted ascending!
+ *
+ * Short-circuits immediately whenever `opts.cancellation?.isCancelled()` or `res.cancelled`
+ * triggers, returning an empty frozen array with `.cancelled === true` and `.requestGenId`.
  */
 export function rankModeDCandidates(
   candidates: readonly SigmaModeDCandidateInput[],
   opts: SigmaModeDRankOptions,
-): readonly SigmaModeDRankCandidateEx[] {
+): SigmaModeDRankSyncResult {
+  const requestGenId = opts.cancellation?.requestGenId ?? opts.requestGenId ?? 0;
+  const isCancelled = (): boolean =>
+    opts.cancellation !== undefined && opts.cancellation.isCancelled();
+
   if (candidates.length === 0) {
-    return Object.freeze([]);
+    return attachRankSyncMeta([], isCancelled(), requestGenId);
   }
+  if (isCancelled()) {
+    return attachRankSyncMeta([], true, requestGenId);
+  }
+
   const rankBy = opts.rankBy ?? 'nelboPerChar';
   const blockSize = opts.weights.config.blockSize;
   const { kvCache, promptTokenIds } = materializeSharedPromptKvSync(opts);
+  if (isCancelled()) {
+    return attachRankSyncMeta([], true, requestGenId);
+  }
+
   const sharedSeed =
     opts.seed ?? deriveSigmaSeed(opts.weights.seed, 'modeD_rank', kvCache?.materializedLen ?? 0);
 
   const scored: {
     readonly entry: Omit<SigmaModeDRankCandidateEx, 'rank'>;
     readonly originalIndex: number;
-  }[] = new Array(candidates.length);
+  }[] = [];
 
   for (let i = 0; i < candidates.length; i++) {
+    if (isCancelled()) {
+      return attachRankSyncMeta([], true, requestGenId);
+    }
     const cand = candidates[i];
     const res = runModeDSync({
       ...opts,
@@ -2742,10 +2789,13 @@ export function rankModeDCandidates(
       candidateTokenIds: cand.tokenIds,
       seed: sharedSeed,
     });
-    scored[i] = buildRankedCandidateEntry(cand, i, res, blockSize);
+    if (res.cancelled || isCancelled()) {
+      return attachRankSyncMeta([], true, requestGenId);
+    }
+    scored.push(buildRankedCandidateEntry(cand, i, res, blockSize));
   }
 
-  return sortAndFreezeRankedCandidates(scored, rankBy);
+  return attachRankSyncMeta(sortAndFreezeRankedCandidates(scored, rankBy), false, requestGenId);
 }
 
 /**

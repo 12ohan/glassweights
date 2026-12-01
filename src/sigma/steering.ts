@@ -979,6 +979,12 @@ export function invertSteeringPoint2D(
 
   const dim = disk.basisQ1.length;
   const hasFullContext = isExtendedDisk(disk);
+  const cPerp = disk.cPerp;
+  if (cPerp !== undefined && cPerp.length !== dim) {
+    throw new RangeError(
+      `Invalid disk.cPerp length ${cPerp.length}: expected ${dim} matching basisQ1.`,
+    );
+  }
 
   const buildBaseEHat = (): Float64Array => {
     if (hasFullContext) {
@@ -988,7 +994,8 @@ export function invertSteeringPoint2D(
     const e1 = disk.eCond2D[0];
     const e2 = disk.eCond2D[1];
     for (let i = 0; i < dim; i++) {
-      base[i] = e1 * disk.basisQ1[i] + e2 * disk.basisQ2[i];
+      base[i] =
+        (cPerp !== undefined ? cPerp[i] : 0.0) + e1 * disk.basisQ1[i] + e2 * disk.basisQ2[i];
     }
     return base;
   };
@@ -1117,7 +1124,8 @@ export function invertSteeringPoint2D(
     const recX = disk.eCond2D[0] + finalLambdaU * u1 + finalLambdaV * v1;
     const recY = disk.eCond2D[1] + finalLambdaU * u2 + finalLambdaV * v2;
     for (let i = 0; i < dim; i++) {
-      eHat[i] = recX * disk.basisQ1[i] + recY * disk.basisQ2[i];
+      eHat[i] =
+        (cPerp !== undefined ? cPerp[i] : 0.0) + recX * disk.basisQ1[i] + recY * disk.basisQ2[i];
     }
   }
 
