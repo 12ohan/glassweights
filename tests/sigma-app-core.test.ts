@@ -1,0 +1,2285 @@
+/**
+ * Milestone `SIGMA5` — Wave 3 Comprehensive Node-Runnable App-Core & Guardrail Test Suite
+ * (`tests/sigma-app-core.test.ts`).
+ *
+ * Authoritative Specification: `SIGMA0_ARCHITECTURE_AUDIT.md` (§9.2, §11.1, §11.2, §15 SIGMA5).
+ *
+ * Verifies in headless Node (zero real browser or WebGL2 required):
+ *   1. `createIdleRafScheduler`: idle initial rest (`isActive() === false`), one-shot `requestFrame()`
+ *      coalescing + immediate return to idle, continuous reasons (`orbit`, `camera_fly`) with `dtMs`
+ *      clamping & immediate idle settle on clear, and Native-2D view halting (`stop()` / `dispose()` +
+ *      full 3D->2D view switch in `createSigmaSpatialApp`).
+ *   2. `createAtlasUploadTracker` + `computeSigmaAtlasContentKey`: dual-hash content-addressed
+ *      `RG32F` GPU upload deduplication (`shouldUpload` true on first upload, false + `skipCount++`
+ *      on identical key, true + `uploadCount++` on any 1-texel R-value or G-mask change, `null`
+ *      pass-through for Native-2D views, and context-loss `reset()`).
+ *   3. `buildSigmaSwitcherEntries`: 6-model switcher list (`nano`, `twotower`, `diffusion`, `uni`,
+ *      `dory`, `sigma`) with valid resolved paths for both `/` and `/llm-viz/` without mutating
+ *      `MODEL_REGISTRY`, plus post-`SIGMA7` duplicate-free idempotence.
+ *   4. Mode D cooperative `requestGenId` cancellation & stale-write suppression: mid-run cancellation
+ *      via `SigmaSession` and superseding requests return `cancelled: true` with `0` stale progress
+ *      callbacks and `0` stale branch/UI mutations, plus app-shell `runModeDAsync` / `cancelModeD`.
+ *   5. View control budget (`<= 3` primary controls per view across all 7 `Hybrid C+` views) &
+ *      clean UI strings audit: zero literal `Infinity`, `∞`, `NaN`, or `undefined` across all 4
+ *      3D scenes, all 5 Native-2D surfaces (`collectCharts2DTextAudit`), Timeline Dock, Research
+ *      Drawer (all 4 Tier-1 tabs), Spatial Overlay, and static AST string scan of `src/sigma/app/*.ts`
+ *      and `src/sigma/scene/*.ts`.
+ *   6. Clean-room boundary isolation (AST import audit across `src/sigma/app/*` & `src/sigma/**`)
+ *      and static CSS class coverage check verifying key semantic classes across `spatialApp.ts`,
+ *      `charts2d.ts`, `timelineDock.ts`, `researchDrawer.ts`, and `spatialOverlay.ts` are defined
+ *      in `spatial.css` (plus embedded `charts2d.ts` styles for `.sigma-c2d-*`).
+ *   7. Core app-shell invariants: `spatialOverlay` `<= 64` cell-num / `<= 24` axis-header pools
+ *      with zero post-mount `createElement` calls in `update()`, `timelineDock` in-place slider
+ *      DOM identity & lock guards, `researchDrawer` closed-by-default Tier-1 vs `SIGMA6`-gated
+ *      Tier-2 separation, and `window.__sigmaSpatialDebug` 7-view lifecycle.
+ *
+ * 100% clean-room original TypeScript — zero runtime npm deps, zero ambient RNG.
+ */
+
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { builtinModules } from 'node:module';
+import { dirname, join, relative, resolve, sep } from 'node:path';
+import ts from 'typescript';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  buildCameraSnapshot,
+  fitOpBoundsCamera,
+  makeViewportMetrics,
+} from '../src/render/camera';
+import { createRg32fAtlas } from '../src/scene/atlasPacker';
+import {
+  MODEL_REGISTRY,
+  resolveModelHref,
+  type ModelEntryMeta,
+} from '../src/shared/modelRegistry';
+import { collectCharts2DTextAudit } from '../src/sigma/app/charts2d';
+import { createSigmaResearchDrawer } from '../src/sigma/app/researchDrawer';
+import {
+  buildSigmaSwitcherEntries,
+  createAtlasUploadTracker,
+  createIdleRafScheduler,
+  createSigmaSpatialApp,
+} from '../src/sigma/app/spatialApp';
+import {
+  createSigmaSpatialOverlay,
+  sanitizeSigmaOverlayText,
+} from '../src/sigma/app/spatialOverlay';
+import {
+  buildTimelineDockStateFromSession,
+  createSigmaTimelineDock,
+} from '../src/sigma/app/timelineDock';
+import {
+  createDefaultSigmaAppState,
+  SIGMA_APP_THEME,
+  SIGMA_BG_HEX,
+  SIGMA_DRAWER_TABS,
+  SIGMA_MAX_OVERLAY_AXIS_HEADER_NODES,
+  SIGMA_MAX_OVERLAY_CELL_NUM_NODES,
+  SIGMA_STANDALONE_MODEL_META,
+  type SigmaDrawerPolishPlugin,
+  type SigmaLawfulProbeId,
+} from '../src/sigma/app/types';
+import {
+  buildSigmaSpatialScene,
+  computeSigmaAtlasContentKey,
+  findForbiddenSigmaString,
+  SIGMA_EXPECTED_4VIEW_ATLAS_BYTES,
+  SIGMA_MAX_PRIMARY_CONTROLS_PER_VIEW,
+  SIGMA_MAX_TOTAL_ATLAS_BYTES,
+  SIGMA_NATIVE_2D_VIEW_IDS,
+  SIGMA_SPATIAL_3D_VIEW_IDS,
+  SIGMA_VIEW_DESCRIPTORS,
+  type SigmaSpatialScene,
+  type SigmaViewId,
+} from '../src/sigma/scene';
+import {
+  createSigmaSession,
+  SIGMA_FAULT_BREAKER_LIST,
+  type SigmaSession,
+} from '../src/sigma/session';
+import { SIGMA_BOS_TOKEN_ID } from '../src/sigma/spec';
+import type { SigmaModeDProgress } from '../src/sigma/types';
+
+// ============================================================================
+// SHARED FIXTURES & NODE HELPERS (ZERO BROWSER / WEBGL REQUIRED)
+// ============================================================================
+
+const REPO_ROOT = resolve(__dirname, '..');
+const SIGMA_ROOT = resolve(REPO_ROOT, 'src/sigma');
+const SIGMA_APP_DIR = resolve(SIGMA_ROOT, 'app');
+const SIGMA_SCENE_DIR = resolve(SIGMA_ROOT, 'scene');
+const SAMPLE_PROMPT = Object.freeze([SIGMA_BOS_TOKEN_ID, 6, 64, 67, 70, 75]);
+const SAMPLE_MODED_CANDIDATE = Object.freeze([64, 65, 67, 68, 70, 71, 75, 76]);
+
+function toPosix(p: string): string {
+  return p.split(sep).join('/');
+}
+
+function stripComments(source: string): string {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:\\])\/\/.*$/gm, '$1');
+}
+
+function collectTsFilesRecursive(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry);
+    const st = statSync(full);
+    if (st.isDirectory()) {
+      out.push(...collectTsFilesRecursive(full));
+    } else if (entry.endsWith('.ts')) {
+      out.push(full);
+    }
+  }
+  return out.sort();
+}
+
+function extractTsModuleSpecifiers(code: string, fileName: string): readonly string[] {
+  const sf = ts.createSourceFile(
+    fileName,
+    code,
+    ts.ScriptTarget.Latest,
+    false,
+    ts.ScriptKind.TS,
+  );
+  const specifiers: string[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+      specifiers.push(node.moduleSpecifier.text);
+    } else if (
+      ts.isExportDeclaration(node) &&
+      node.moduleSpecifier &&
+      ts.isStringLiteral(node.moduleSpecifier)
+    ) {
+      specifiers.push(node.moduleSpecifier.text);
+    } else if (
+      ts.isCallExpression(node) &&
+      node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+      node.arguments.length >= 1 &&
+      ts.isStringLiteralLike(node.arguments[0]!)
+    ) {
+      specifiers.push(node.arguments[0]!.text);
+    } else if (
+      ts.isImportTypeNode(node) &&
+      ts.isLiteralTypeNode(node.argument) &&
+      ts.isStringLiteral(node.argument.literal)
+    ) {
+      specifiers.push(node.argument.literal.text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return specifiers;
+}
+
+function findAstMathRandomAccesses(code: string, fileName: string): number {
+  const sf = ts.createSourceFile(
+    fileName,
+    code,
+    ts.ScriptTarget.Latest,
+    false,
+    ts.ScriptKind.TS,
+  );
+  let count = 0;
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isPropertyAccessExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === 'Math' &&
+      node.name.text === 'random'
+    ) {
+      count += 1;
+    } else if (
+      ts.isElementAccessExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === 'Math' &&
+      ts.isStringLiteralLike(node.argumentExpression) &&
+      node.argumentExpression.text === 'random'
+    ) {
+      count += 1;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return count;
+}
+
+function extractStringFragments(node: ts.Node | undefined): string[] {
+  if (!node) return [];
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+    return [node.text];
+  }
+  if (ts.isTemplateExpression(node)) {
+    const out = [node.head.text];
+    for (const span of node.templateSpans) {
+      out.push(...extractStringFragments(span.expression));
+      out.push(span.literal.text);
+    }
+    return out;
+  }
+  if (ts.isConditionalExpression(node)) {
+    return [
+      ...extractStringFragments(node.whenTrue),
+      ...extractStringFragments(node.whenFalse),
+    ];
+  }
+  if (
+    ts.isBinaryExpression(node) &&
+    node.operatorToken.kind === ts.SyntaxKind.PlusToken
+  ) {
+    return [
+      ...extractStringFragments(node.left),
+      ...extractStringFragments(node.right),
+    ];
+  }
+  return [];
+}
+
+function extractEmittedClassesFromTs(filePath: string): ReadonlySet<string> {
+  const raw = readFileSync(filePath, 'utf8');
+  const sf = ts.createSourceFile(filePath, raw, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const out = new Set<string>();
+
+  const pushTokens = (rawStr: string): void => {
+    for (const token of rawStr.split(/\s+/)) {
+      const cls = token.trim();
+      if (cls.length > 0 && /^(?:sigma-|is-|has-)[a-z0-9_-]+$/.test(cls)) {
+        out.add(cls);
+      }
+    }
+  };
+
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+      if (node.expression.text === 'makeEl' && node.arguments.length >= 2) {
+        for (const s of extractStringFragments(node.arguments[1])) pushTokens(s);
+      }
+    }
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isPropertyAccessExpression(node.left) &&
+      node.left.name.text === 'className'
+    ) {
+      for (const s of extractStringFragments(node.right)) pushTokens(s);
+    }
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.name.text === 'setAttribute' &&
+      node.arguments.length >= 2 &&
+      ts.isStringLiteral(node.arguments[0]!) &&
+      node.arguments[0]!.text === 'class'
+    ) {
+      for (const s of extractStringFragments(node.arguments[1])) pushTokens(s);
+    }
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      ts.isPropertyAccessExpression(node.expression.expression) &&
+      node.expression.expression.name.text === 'classList'
+    ) {
+      const method = node.expression.name.text;
+      if (method === 'add' || method === 'remove' || method === 'toggle') {
+        const limit = method === 'toggle' ? 1 : node.arguments.length;
+        for (let i = 0; i < limit; i += 1) {
+          for (const s of extractStringFragments(node.arguments[i])) pushTokens(s);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+
+  visit(sf);
+  return out;
+}
+
+function createSampleSession(): SigmaSession {
+  const session = createSigmaSession({
+    modelScale: '3b',
+    mode: 'A',
+    promptTokenIds: SAMPLE_PROMPT,
+  });
+  session.stepModeA({ numSteps: 4, guidanceScale: 2.0, scoreTemp: 0.75, commitStride: 4 });
+  return session;
+}
+
+function collectSceneUiStrings(scene: SigmaSpatialScene): string[] {
+  const out: string[] = [];
+  for (const lm of scene.landmarks) {
+    out.push(lm.label);
+    if (lm.sublabel !== undefined) out.push(lm.sublabel);
+  }
+  for (const cal of scene.calipers) {
+    out.push(cal.label);
+  }
+  for (const badge of scene.provenanceBadges) {
+    out.push(badge.label);
+    if (badge.detail !== undefined) out.push(badge.detail);
+  }
+  for (const metric of scene.summaryMetrics) {
+    out.push(metric.label, metric.value);
+  }
+  for (const meta of Object.values(scene.pickMetaByPartId)) {
+    out.push(meta.title, meta.summary, meta.semanticTag);
+    if (meta.badge !== undefined) out.push(meta.badge);
+    for (const m of meta.metrics) {
+      out.push(m.label, m.value);
+    }
+    if (meta.popover) {
+      out.push(
+        meta.popover.tensorLabel,
+        meta.popover.coordLabel,
+        meta.popover.equation,
+        meta.popover.valueText,
+      );
+      if (meta.popover.badge !== undefined) out.push(meta.popover.badge);
+    }
+  }
+  if (scene.viewData.kind === 'macro') {
+    out.push(scene.viewData.ablation.statusLabel, scene.viewData.auxStrip.dualScaleDisclosure);
+  } else if (scene.viewData.kind === 'representation') {
+    out.push(scene.viewData.rmsProjectedRadiusLabel, scene.viewData.argmaxTokenText);
+    for (const anchor of scene.viewData.projectedAnchors) {
+      out.push(anchor.label);
+    }
+  } else if (scene.viewData.kind === 'steering') {
+    out.push(scene.viewData.steeringConeLabel);
+    if (scene.viewData.coplanarDisk.fallbackNotice !== null) {
+      out.push(scene.viewData.coplanarDisk.fallbackNotice);
+    }
+    for (const tr of scene.viewData.samplerTracks) {
+      out.push(tr.label);
+    }
+  } else if (scene.viewData.kind === 'formation') {
+    if (scene.viewData.quarantinePlaque !== null) {
+      out.push(scene.viewData.quarantinePlaque);
+    }
+    for (const b of scene.viewData.braids) {
+      out.push(b.tokenText);
+    }
+  }
+  return out;
+}
+
+// ============================================================================
+// LIGHTWEIGHT HEADLESS MOCK DOM HARNESS FOR NODE-RUNNABLE APP-SHELL TESTS
+// ============================================================================
+
+interface MockDomNode {
+  tagName: string;
+  id: string;
+  href: string;
+  type: string;
+  placeholder: string;
+  htmlFor: string;
+  className: string;
+  textContent: string;
+  value: string;
+  min: string;
+  max: string;
+  step: string;
+  checked: boolean;
+  disabled: boolean;
+  hidden: boolean;
+  tabIndex: number;
+  title: string;
+  isConnected: boolean;
+  clientWidth: number;
+  clientHeight: number;
+  offsetWidth: number;
+  offsetHeight: number;
+  style: Record<string, string>;
+  dataset: Record<string, string>;
+  attributes: Record<string, string>;
+  classes: Set<string>;
+  children: MockDomNode[];
+  parentNode: MockDomNode | null;
+  readonly parentElement: MockDomNode | null;
+  readonly firstElementChild: MockDomNode | null;
+  listeners: Map<string, Set<(...args: unknown[]) => void>>;
+  classList: {
+    toggle(cls: string, force?: boolean): boolean;
+    add(...cls: string[]): void;
+    remove(...cls: string[]): void;
+    contains(cls: string): boolean;
+  };
+  setAttribute(k: string, v: string): void;
+  getAttribute(k: string): string | null;
+  addEventListener(type: string, fn: (...args: unknown[]) => void): void;
+  removeEventListener(type: string, fn: (...args: unknown[]) => void): void;
+  dispatchEvent(evOrType: string | Record<string, unknown>, event?: Record<string, unknown>): boolean;
+  click(): void;
+  contains(target: unknown): boolean;
+  closest(selector: string): MockDomNode | null;
+  querySelector(selector: string): MockDomNode | null;
+  querySelectorAll(selector: string): MockDomNode[];
+  getBoundingClientRect(): {
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+    width: number;
+    height: number;
+  };
+  appendChild(child: MockDomNode): MockDomNode;
+  append(...nodes: MockDomNode[]): void;
+  removeChild(child: MockDomNode): MockDomNode;
+  remove(): void;
+  focus(): void;
+  getContext?: () => null;
+  innerHTML: string;
+}
+
+function createMockDomHarness(): {
+  readonly makeNode: (tag: string) => MockDomNode;
+  readonly getCreateElementCount: () => number;
+  readonly getCreateElementNsCount: () => number;
+  readonly resetCounts: () => void;
+  readonly findByTestId: (rootNode: MockDomNode, id: string) => MockDomNode | null;
+  readonly collectAllTextAndLabels: (rootNode: MockDomNode) => string[];
+  readonly stubGlobalDocument: () => { readonly head: MockDomNode };
+  readonly stubGlobalWindow: (opts?: {
+    readonly width?: number;
+    readonly height?: number;
+  }) => {
+    readonly winObj: Record<string, unknown>;
+    readonly getQueuedRafCount: () => number;
+    readonly getCancelledRafCount: () => number;
+    readonly flushRaf: (nowMs?: number) => void;
+  };
+} {
+  let createElementCount = 0;
+  let createElementNsCount = 0;
+  const nodesById = new Map<string, MockDomNode>();
+
+  const matchesSimpleSelector = (node: MockDomNode, rawSel: string): boolean => {
+    const sel = rawSel.trim();
+    if (!sel) return false;
+    if (sel.startsWith('.')) {
+      const cls = sel.slice(1);
+      return node.classes.has(cls) || node.className.split(/\s+/).includes(cls);
+    }
+    if (sel.startsWith('#')) {
+      return node.id === sel.slice(1);
+    }
+    const attrMatch = sel.match(/^\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]$/);
+    if (attrMatch) {
+      const attr = attrMatch[1]!;
+      const expected = attrMatch[2];
+      let actual: string | null = node.attributes[attr] ?? null;
+      if (actual === null && attr.startsWith('data-')) {
+        const camel = attr
+          .slice(5)
+          .replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());
+        actual = node.dataset[camel] ?? null;
+      }
+      return expected === undefined ? actual !== null : actual === expected;
+    }
+    // Support FOCUSABLE_SELECTOR matching (buttons, inputs, links, etc.)
+    if (sel.includes('button') && node.tagName === 'BUTTON' && !node.disabled) return true;
+    if (sel.includes('input') && node.tagName === 'INPUT' && !node.disabled) return true;
+    if (sel.includes('select') && node.tagName === 'SELECT' && !node.disabled) return true;
+    if (sel.includes('a[href]') && node.tagName === 'A' && node.href.length > 0) return true;
+    return node.tagName.toLowerCase() === sel.toLowerCase();
+  };
+
+  const buildNode = (tag: string): MockDomNode => {
+    const classes = new Set<string>();
+    const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+    let rawClassName = '';
+    let rawInnerHtml = '';
+    let rawId = '';
+
+    const node: MockDomNode = {
+      tagName: tag.toUpperCase(),
+      get id(): string {
+        return rawId;
+      },
+      set id(v: string) {
+        if (rawId && nodesById.get(rawId) === node) nodesById.delete(rawId);
+        rawId = v;
+        if (v) nodesById.set(v, node);
+      },
+      href: '',
+      type: '',
+      placeholder: '',
+      htmlFor: '',
+      get className(): string {
+        return rawClassName;
+      },
+      set className(v: string) {
+        rawClassName = v;
+        classes.clear();
+        for (const c of v.split(/\s+/)) {
+          if (c) classes.add(c);
+        }
+      },
+      textContent: '',
+      value: '',
+      min: '0',
+      max: '0',
+      step: '1',
+      checked: false,
+      disabled: false,
+      hidden: false,
+      tabIndex: 0,
+      title: '',
+      isConnected: true,
+      clientWidth: 1280,
+      clientHeight: 760,
+      offsetWidth: 120,
+      offsetHeight: 28,
+      style: {},
+      dataset: {},
+      attributes: {},
+      classes,
+      children: [],
+      parentNode: null,
+      get parentElement(): MockDomNode | null {
+        return node.parentNode;
+      },
+      get firstElementChild(): MockDomNode | null {
+        return node.children[0] ?? null;
+      },
+      listeners,
+      classList: {
+        toggle(cls: string, force?: boolean): boolean {
+          const next = force !== undefined ? force : !classes.has(cls);
+          if (next) classes.add(cls);
+          else classes.delete(cls);
+          rawClassName = Array.from(classes).join(' ');
+          return next;
+        },
+        add(...cls: string[]): void {
+          for (const c of cls) classes.add(c);
+          rawClassName = Array.from(classes).join(' ');
+        },
+        remove(...cls: string[]): void {
+          for (const c of cls) classes.delete(c);
+          rawClassName = Array.from(classes).join(' ');
+        },
+        contains(cls: string): boolean {
+          return classes.has(cls);
+        },
+      },
+      setAttribute(k: string, v: string): void {
+        node.attributes[k] = v;
+        if (k === 'class') {
+          node.className = v;
+        }
+      },
+      getAttribute(k: string): string | null {
+        if (k === 'class') return node.className;
+        return node.attributes[k] ?? null;
+      },
+      addEventListener(type: string, fn: (...args: unknown[]) => void): void {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(fn);
+      },
+      removeEventListener(type: string, fn: (...args: unknown[]) => void): void {
+        listeners.get(type)?.delete(fn);
+      },
+      dispatchEvent(
+        evOrType: string | Record<string, unknown>,
+        event: Record<string, unknown> = {},
+      ): boolean {
+        const type =
+          typeof evOrType === 'string'
+            ? evOrType
+            : String((evOrType as { type?: unknown }).type ?? '');
+        const set = listeners.get(type);
+        if (!set) return true;
+        const payload =
+          typeof evOrType === 'string'
+            ? {
+                type,
+                target: node,
+                preventDefault: () => {},
+                stopPropagation: () => {},
+                ...event,
+              }
+            : evOrType;
+        for (const fn of Array.from(set)) {
+          fn(payload);
+        }
+        return true;
+      },
+      click(): void {
+        if (node.disabled) return;
+        node.dispatchEvent('click');
+      },
+      contains(target: unknown): boolean {
+        if (target === node) return true;
+        for (const c of node.children) {
+          if (c.contains(target)) return true;
+        }
+        return false;
+      },
+      closest(selector: string): MockDomNode | null {
+        let cur: MockDomNode | null = node;
+        while (cur) {
+          if (matchesSimpleSelector(cur, selector)) return cur;
+          cur = cur.parentNode;
+        }
+        return null;
+      },
+      querySelectorAll(selector: string): MockDomNode[] {
+        const matches: MockDomNode[] = [];
+        const parts = selector.split(',');
+        const walk = (cur: MockDomNode): void => {
+          if (parts.some((p) => matchesSimpleSelector(cur, p))) {
+            matches.push(cur);
+          }
+          for (const c of cur.children) walk(c);
+        };
+        for (const c of node.children) walk(c);
+        return matches;
+      },
+      querySelector(selector: string): MockDomNode | null {
+        return node.querySelectorAll(selector)[0] ?? null;
+      },
+      getBoundingClientRect() {
+        return {
+          left: 0,
+          top: 0,
+          right: node.clientWidth,
+          bottom: node.clientHeight,
+          width: node.clientWidth,
+          height: node.clientHeight,
+        };
+      },
+      appendChild(child: MockDomNode): MockDomNode {
+        if (child.parentNode) {
+          child.parentNode.removeChild(child);
+        }
+        child.parentNode = node;
+        child.isConnected = true;
+        node.children.push(child);
+        return child;
+      },
+      append(...nodes: MockDomNode[]): void {
+        for (const c of nodes) node.appendChild(c);
+      },
+      removeChild(child: MockDomNode): MockDomNode {
+        const idx = node.children.indexOf(child);
+        if (idx >= 0) node.children.splice(idx, 1);
+        child.parentNode = null;
+        child.isConnected = false;
+        return child;
+      },
+      remove(): void {
+        if (node.parentNode) {
+          node.parentNode.removeChild(node);
+        }
+      },
+      focus(): void {
+        // no-op
+      },
+      ...(tag.toLowerCase() === 'canvas' ? { getContext: () => null } : {}),
+      get innerHTML(): string {
+        return rawInnerHtml;
+      },
+      set innerHTML(v: string) {
+        rawInnerHtml = v;
+        for (const c of node.children) {
+          c.parentNode = null;
+          c.isConnected = false;
+        }
+        node.children.length = 0;
+      },
+    };
+    return node;
+  };
+
+  const findByTestId = (rootNode: MockDomNode, id: string): MockDomNode | null => {
+    if (rootNode.dataset.testid === id) return rootNode;
+    for (const c of rootNode.children) {
+      const hit = findByTestId(c, id);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  const collectAllTextAndLabels = (rootNode: MockDomNode): string[] => {
+    const out: string[] = [];
+    const walk = (cur: MockDomNode): void => {
+      if (cur.textContent.length > 0) out.push(cur.textContent);
+      if (cur.title.length > 0) out.push(cur.title);
+      if (cur.innerHTML.length > 0) out.push(cur.innerHTML);
+      const ariaLabel = cur.attributes['aria-label'];
+      if (ariaLabel) out.push(ariaLabel);
+      const ariaValueText = cur.attributes['aria-valuetext'];
+      if (ariaValueText) out.push(ariaValueText);
+      for (const c of cur.children) walk(c);
+    };
+    walk(rootNode);
+    return out;
+  };
+
+  return {
+    makeNode: (tag: string) => buildNode(tag),
+    getCreateElementCount: () => createElementCount,
+    getCreateElementNsCount: () => createElementNsCount,
+    resetCounts: () => {
+      createElementCount = 0;
+      createElementNsCount = 0;
+    },
+    findByTestId,
+    collectAllTextAndLabels,
+    stubGlobalDocument: () => {
+      nodesById.clear();
+      const head = buildNode('head');
+      vi.stubGlobal('document', {
+        head,
+        activeElement: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        getElementById: (id: string) => nodesById.get(id) ?? null,
+        createElement: (tag: string) => {
+          createElementCount += 1;
+          return buildNode(tag);
+        },
+        createElementNS: (_ns: string, tag: string) => {
+          createElementNsCount += 1;
+          return buildNode(tag);
+        },
+      });
+      return { head };
+    },
+    stubGlobalWindow: (opts) => {
+      let nextRafHandle = 1;
+      let cancelledRafCount = 0;
+      const rafQueue = new Map<number, (nowMs: number) => void>();
+      const reqRaf = (cb: (nowMs: number) => void): number => {
+        const h = nextRafHandle++;
+        rafQueue.set(h, cb);
+        return h;
+      };
+      const cancelRaf = (h: number): void => {
+        if (rafQueue.delete(h)) {
+          cancelledRafCount += 1;
+        }
+      };
+      vi.stubGlobal('requestAnimationFrame', reqRaf);
+      vi.stubGlobal('cancelAnimationFrame', cancelRaf);
+      const winObj: Record<string, unknown> = {
+        innerWidth: opts?.width ?? 1440,
+        innerHeight: opts?.height ?? 900,
+        devicePixelRatio: 1,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        matchMedia: () => ({ matches: false }),
+      };
+      vi.stubGlobal('window', winObj);
+      return {
+        winObj,
+        getQueuedRafCount: () => rafQueue.size,
+        getCancelledRafCount: () => cancelledRafCount,
+        flushRaf: (nowMs = 16) => {
+          const batch = Array.from(rafQueue.entries());
+          rafQueue.clear();
+          for (const [, cb] of batch) {
+            cb(nowMs);
+          }
+        },
+      };
+    },
+  };
+}
+
+// ============================================================================
+// 1. `createIdleRafScheduler` TESTS (IDLE REST, ONE-SHOT, CONTINUOUS & 2D STOP)
+// ============================================================================
+
+describe('1. createIdleRafScheduler (idle-at-rest, continuous reasons & Native-2D halting)', () => {
+  it('starts idle, schedules 1 coalesced frame on requestFrame(), runs callback once, and immediately returns to idle', () => {
+    let nextHandle = 1;
+    const queued = new Map<number, (nowMs: number) => void>();
+    const cancelled: number[] = [];
+    const frames: { nowMs: number; dtMs: number }[] = [];
+    let reRequestOnce = false;
+
+    const scheduler = createIdleRafScheduler({
+      requestFrameFn: (cb) => {
+        const h = nextHandle++;
+        queued.set(h, cb);
+        return h;
+      },
+      cancelFrameFn: (h) => {
+        cancelled.push(h);
+        queued.delete(h);
+      },
+      onFrame: (nowMs, dtMs) => {
+        frames.push({ nowMs, dtMs });
+        if (reRequestOnce) {
+          reRequestOnce = false;
+          scheduler.requestFrame();
+        }
+      },
+    });
+
+    // Starts strictly idle
+    expect(scheduler.isActive()).toBe(false);
+    expect(scheduler.getContinuousReasons()).toEqual([]);
+    expect(queued.size).toBe(0);
+
+    // requestFrame() coalesces duplicate requests into 1 scheduled frame
+    scheduler.requestFrame();
+    scheduler.requestFrame();
+    expect(scheduler.isActive()).toBe(true);
+    expect(queued.size).toBe(1);
+
+    // Execute the single frame -> callback runs once and scheduler immediately returns to idle
+    const [h1, cb1] = Array.from(queued.entries())[0]!;
+    queued.delete(h1);
+    cb1(100);
+    expect(frames).toEqual([{ nowMs: 100, dtMs: 0 }]);
+    expect(scheduler.isActive()).toBe(false);
+    expect(queued.size).toBe(0);
+
+    // Re-entrant requestFrame() inside onFrame schedules exactly 1 follow-up frame, then returns to idle
+    reRequestOnce = true;
+    scheduler.requestFrame();
+    expect(scheduler.isActive()).toBe(true);
+    const [h2, cb2] = Array.from(queued.entries())[0]!;
+    queued.delete(h2);
+    cb2(116);
+    expect(scheduler.isActive()).toBe(true);
+    expect(queued.size).toBe(1);
+
+    const [h3, cb3] = Array.from(queued.entries())[0]!;
+    queued.delete(h3);
+    cb3(132);
+    expect(frames[frames.length - 1]).toEqual({ nowMs: 132, dtMs: 16 });
+    expect(scheduler.isActive()).toBe(false);
+    expect(queued.size).toBe(0);
+    expect(cancelled).toEqual([]);
+  });
+
+  it("keeps active while setContinuousReason('orbit', true) is active and immediately returns to idle on false", () => {
+    let nextHandle = 1;
+    const queued = new Map<number, (nowMs: number) => void>();
+    const cancelled: number[] = [];
+    const frames: { nowMs: number; dtMs: number }[] = [];
+
+    const scheduler = createIdleRafScheduler({
+      requestFrameFn: (cb) => {
+        const h = nextHandle++;
+        queued.set(h, cb);
+        return h;
+      },
+      cancelFrameFn: (h) => {
+        cancelled.push(h);
+        queued.delete(h);
+      },
+      onFrame: (nowMs, dtMs) => {
+        frames.push({ nowMs, dtMs });
+      },
+    });
+
+    scheduler.setContinuousReason('orbit', true);
+    expect(scheduler.isActive()).toBe(true);
+    expect(scheduler.getContinuousReasons()).toEqual(['orbit']);
+    expect(queued.size).toBe(1);
+
+    // Tick 1 -> re-queues automatically because 'orbit' is still active
+    const [h1, cb1] = Array.from(queued.entries())[0]!;
+    queued.delete(h1);
+    cb1(200);
+    expect(frames).toEqual([{ nowMs: 200, dtMs: 0 }]);
+    expect(scheduler.isActive()).toBe(true);
+    expect(queued.size).toBe(1);
+
+    // Tick 2 with large timestamp gap -> dtMs clamped safely to <= 100 ms
+    const [h2, cb2] = Array.from(queued.entries())[0]!;
+    queued.delete(h2);
+    cb2(950);
+    expect(frames[frames.length - 1]).toEqual({ nowMs: 950, dtMs: 100 });
+    expect(scheduler.isActive()).toBe(true);
+    expect(queued.size).toBe(1);
+
+    // Add second reason ('camera_fly'), clear 'orbit' -> still active until all reasons cleared
+    scheduler.setContinuousReason('camera_fly', true);
+    expect([...scheduler.getContinuousReasons()].sort()).toEqual(['camera_fly', 'orbit']);
+
+    scheduler.setContinuousReason('orbit', false);
+    expect(scheduler.isActive()).toBe(true);
+    expect(scheduler.getContinuousReasons()).toEqual(['camera_fly']);
+
+    // Clear final reason -> immediately cancels pending RAF and returns to idle
+    scheduler.setContinuousReason('camera_fly', false);
+    expect(scheduler.isActive()).toBe(false);
+    expect(scheduler.getContinuousReasons()).toEqual([]);
+    expect(queued.size).toBe(0);
+    expect(cancelled.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('immediately cancels pending RAF & continuous reasons on stop()/dispose() (Native-2D halt) and ignores post-dispose wakes', () => {
+    let nextHandle = 1;
+    const queued = new Map<number, (nowMs: number) => void>();
+    const cancelled: number[] = [];
+    let frameCount = 0;
+
+    const scheduler = createIdleRafScheduler({
+      requestFrameFn: (cb) => {
+        const h = nextHandle++;
+        queued.set(h, cb);
+        return h;
+      },
+      cancelFrameFn: (h) => {
+        cancelled.push(h);
+        queued.delete(h);
+      },
+      onFrame: () => {
+        frameCount += 1;
+      },
+    });
+
+    // Simulate active 3D view with both one-shot and continuous orbit/fly reasons
+    scheduler.requestFrame();
+    scheduler.setContinuousReason('orbit', true);
+    scheduler.setContinuousReason('camera_fly', true);
+    expect(scheduler.isActive()).toBe(true);
+    expect(queued.size).toBe(1);
+
+    // Switching to Native-2D view calls stop() -> immediately cancels RAF & guarantees isActive() === false
+    scheduler.stop();
+    expect(scheduler.isActive()).toBe(false);
+    expect(scheduler.getContinuousReasons()).toEqual([]);
+    expect(queued.size).toBe(0);
+    expect(cancelled.length).toBe(1);
+    expect(frameCount).toBe(0);
+
+    // Returning to a 3D view can cleanly wake again after stop()
+    scheduler.requestFrame();
+    expect(scheduler.isActive()).toBe(true);
+    expect(queued.size).toBe(1);
+
+    // dispose() permanently cancels pending RAF and suppresses all subsequent wakes
+    scheduler.dispose();
+    expect(scheduler.isActive()).toBe(false);
+    expect(queued.size).toBe(0);
+    expect(cancelled.length).toBe(2);
+
+    scheduler.requestFrame();
+    scheduler.setContinuousReason('orbit', true);
+    expect(scheduler.isActive()).toBe(false);
+    expect(queued.size).toBe(0);
+  });
+
+  it('switches from 3D Macro to Native-2D Views 5-7 inside createSigmaSpatialApp and immediately halts RAF with 0 B atlas', () => {
+    const harness = createMockDomHarness();
+    harness.stubGlobalDocument();
+    const win = harness.stubGlobalWindow();
+
+    try {
+      const host = harness.makeNode('div');
+      const app = createSigmaSpatialApp(host as unknown as HTMLElement, {
+        baseUrl: '/',
+        initialView: 'macro',
+      });
+      const debug = app.getDebugHandle();
+
+      // View 1 (Macro, 3D) queues a single initial render frame
+      expect(debug.getSnapshot().viewId).toBe('macro');
+      expect(debug.getSnapshot().viewKind).toBe('3d');
+      expect(debug.rafActive).toBe(true);
+      expect(win.getQueuedRafCount()).toBe(1);
+
+      // Switching immediately to View 5 (`masks`, Native-2D) cancels pending RAF without even ticking!
+      for (const view2d of SIGMA_NATIVE_2D_VIEW_IDS) {
+        const snap = debug.setView(view2d);
+        expect(snap.viewId).toBe(view2d);
+        expect(snap.viewKind).toBe('2d');
+        expect(snap.rafActive).toBe(false);
+        expect(debug.rafActive).toBe(false);
+        expect(snap.atlasByteLength).toBe(0);
+        expect(snap.atlasKey).toBeNull();
+        expect(win.getQueuedRafCount()).toBe(0);
+        expect(debug.getActiveScene()).toBeNull();
+      }
+      expect(win.getCancelledRafCount()).toBeGreaterThanOrEqual(1);
+
+      // Switching back to 3D View 2 (`representation`) queues 1 frame, then settles to rafActive === false after 1 tick
+      const snap3d = debug.setView('representation');
+      expect(snap3d.viewKind).toBe('3d');
+      expect(snap3d.atlasByteLength).toBe(131_072);
+      expect(debug.rafActive).toBe(true);
+
+      win.flushRaf(32);
+      expect(debug.rafActive).toBe(false);
+      expect(debug.getSnapshot().rafActive).toBe(false);
+      expect(win.getQueuedRafCount()).toBe(0);
+
+      app.destroy();
+      expect(win.winObj.__sigmaSpatialDebug).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+// ============================================================================
+// 2. `createAtlasUploadTracker` DUAL-HASH `RG32F` DEDUP TESTS
+// ============================================================================
+
+describe('2. createAtlasUploadTracker dual-hash RG32F upload deduplication', () => {
+  it('uploads once on first key, skips identical keys (skipCount++, uploadCount stays 1), and re-uploads on 1-texel R or G change', () => {
+    const tracker = createAtlasUploadTracker();
+
+    // Clean initial state
+    expect(tracker.getLastAtlasKey()).toBeNull();
+    expect(tracker.getUploadCount()).toBe(0);
+    expect(tracker.getSkipCount()).toBe(0);
+    expect(tracker.getStats()).toEqual({ uploadCount: 0, skipCount: 0, lastKey: null });
+
+    // Null atlas (Native-2D Views 5-7) never uploads or increments skipCount
+    expect(tracker.shouldUpload(null)).toBe(false);
+    expect(tracker.getUploadCount()).toBe(0);
+    expect(tracker.getSkipCount()).toBe(0);
+
+    // Build a real RG32F value atlas (16x16 = 256 texels, 2 Float32 channels per texel)
+    const atlas = createRg32fAtlas(16, 16);
+    for (let i = 0; i < 16 * 16; i += 1) {
+      atlas.data[i * 2] = (i - 128) * 0.0125;
+      atlas.data[i * 2 + 1] = i % 3 === 0 ? 1.0 : 0.0;
+    }
+
+    const key1 = computeSigmaAtlasContentKey(atlas);
+    expect(key1.length).toBeGreaterThan(16);
+
+    // First upload -> true, uploadCount = 1, skipCount = 0
+    expect(tracker.shouldUpload(key1)).toBe(true);
+    expect(tracker.getUploadCount()).toBe(1);
+    expect(tracker.getSkipCount()).toBe(0);
+    expect(tracker.getLastAtlasKey()).toBe(key1);
+
+    // recordUpload() with already-recorded key is idempotent
+    tracker.recordUpload(key1);
+    expect(tracker.getUploadCount()).toBe(1);
+
+    // Repeated identical key (orbit/hover frames) -> false, skipCount increments, uploadCount stays 1
+    expect(tracker.shouldUpload(key1)).toBe(false);
+    expect(tracker.shouldUpload(key1)).toBe(false);
+    expect(tracker.shouldUpload(key1)).toBe(false);
+    expect(tracker.getUploadCount()).toBe(1);
+    expect(tracker.getSkipCount()).toBe(3);
+
+    // Round-trip through null atlas and back to same key -> still skips (uploadCount stays 1)
+    expect(tracker.shouldUpload(null)).toBe(false);
+    expect(tracker.shouldUpload(key1)).toBe(false);
+    expect(tracker.getUploadCount()).toBe(1);
+    expect(tracker.getSkipCount()).toBe(4);
+
+    // Mutate 1 single texel R-channel value by a tiny delta -> distinct dual-hash key -> uploadCount = 2
+    atlas.data[42 * 2] = atlas.data[42 * 2]! + 1e-5;
+    const keyAfterRChange = computeSigmaAtlasContentKey(atlas);
+    expect(keyAfterRChange).not.toBe(key1);
+    expect(tracker.shouldUpload(keyAfterRChange)).toBe(true);
+    expect(tracker.getUploadCount()).toBe(2);
+    expect(tracker.getSkipCount()).toBe(4);
+    expect(tracker.getLastAtlasKey()).toBe(keyAfterRChange);
+
+    // Mutate 1 single texel G-channel mask flag (0.0 -> 1.0) -> distinct dual-hash key -> uploadCount = 3
+    atlas.data[7 * 2 + 1] = 1.0;
+    const keyAfterGChange = computeSigmaAtlasContentKey(atlas);
+    expect(keyAfterGChange).not.toBe(keyAfterRChange);
+    expect(tracker.shouldUpload(keyAfterGChange)).toBe(true);
+    expect(tracker.getUploadCount()).toBe(3);
+    expect(tracker.getSkipCount()).toBe(4);
+
+    // WebGL2 context loss/restore reset() clears lastKey (preserving cumulative counts) so restore re-uploads
+    tracker.reset();
+    expect(tracker.getLastAtlasKey()).toBeNull();
+    expect(tracker.getUploadCount()).toBe(3);
+    expect(tracker.getSkipCount()).toBe(4);
+    expect(tracker.shouldUpload(keyAfterGChange)).toBe(true);
+    expect(tracker.getUploadCount()).toBe(4);
+  });
+
+  it('deduplicates deterministic live 3D scene atlasContentKey across repeated builds and detects view/scale changes', () => {
+    const session = createSampleSession();
+    const tracker = createAtlasUploadTracker();
+
+    const macroA = buildSigmaSpatialScene('macro', session);
+    const macroB = buildSigmaSpatialScene('macro', session);
+    expect(macroA.atlasContentKey).toBe(macroB.atlasContentKey);
+
+    expect(tracker.shouldUpload(macroA.atlasContentKey)).toBe(true);
+    expect(tracker.shouldUpload(macroB.atlasContentKey)).toBe(false);
+    expect(tracker.getUploadCount()).toBe(1);
+    expect(tracker.getSkipCount()).toBe(1);
+
+    const reprScene = buildSigmaSpatialScene('representation', session);
+    expect(reprScene.atlasContentKey).not.toBe(macroA.atlasContentKey);
+    expect(tracker.shouldUpload(reprScene.atlasContentKey)).toBe(true);
+    expect(tracker.getUploadCount()).toBe(2);
+  });
+});
+
+// ============================================================================
+// 3. `buildSigmaSwitcherEntries` 6-MODEL REGISTRY ADAPTER TESTS
+// ============================================================================
+
+describe('3. buildSigmaSwitcherEntries (6-model navigation without mutating MODEL_REGISTRY)', () => {
+  const expectedIds = ['nano', 'twotower', 'diffusion', 'uni', 'dory', 'sigma'] as const;
+
+  it('returns 6 frozen entries without mutating MODEL_REGISTRY and resolves valid paths for / and /llm-viz/', () => {
+    const registrySnapshotBefore = MODEL_REGISTRY.map((e) => ({ ...e }));
+    const entriesRoot = buildSigmaSwitcherEntries('/');
+    const entriesSubpath = buildSigmaSwitcherEntries('/llm-viz/');
+
+    // MODEL_REGISTRY remains completely untouched
+    expect(MODEL_REGISTRY).toHaveLength(registrySnapshotBefore.length);
+    expect(MODEL_REGISTRY.map((e) => ({ ...e }))).toEqual(registrySnapshotBefore);
+
+    for (const entries of [entriesRoot, entriesSubpath]) {
+      expect(Object.isFrozen(entries)).toBe(true);
+      expect(entries).toHaveLength(6);
+      expect(entries.map((e) => e.id as string)).toEqual([...expectedIds]);
+
+      const sigmaEntry = entries[5]!;
+      expect(sigmaEntry.id as string).toBe('sigma');
+      expect(sigmaEntry.pathSuffix).toBe(SIGMA_STANDALONE_MODEL_META.pathSuffix);
+      expect(sigmaEntry.testId as string).toBe('nav-to-sigma');
+      expect(sigmaEntry.shortLabel.length).toBeGreaterThan(0);
+      expect(sigmaEntry.title.length).toBeGreaterThan(0);
+      expect(sigmaEntry.subtitle.length).toBeGreaterThan(0);
+    }
+
+    // Valid resolved paths for root `/`
+    expect(entriesRoot.map((e) => resolveModelHref('/', e))).toEqual([
+      '/',
+      '/twotower/',
+      '/diffusion/',
+      '/uni/',
+      '/dory/',
+      '/sigma/',
+    ]);
+
+    // Valid resolved paths for GitHub Pages subpath `/llm-viz/`
+    expect(entriesSubpath.map((e) => resolveModelHref('/llm-viz/', e))).toEqual([
+      '/llm-viz/',
+      '/llm-viz/twotower/',
+      '/llm-viz/diffusion/',
+      '/llm-viz/uni/',
+      '/llm-viz/dory/',
+      '/llm-viz/sigma/',
+    ]);
+
+    // Valid relative paths for `../` fallback
+    expect(entriesRoot.map((e) => resolveModelHref('../', e))).toEqual([
+      '../',
+      '../twotower/',
+      '../diffusion/',
+      '../uni/',
+      '../dory/',
+      '../sigma/',
+    ]);
+  });
+
+  it('is idempotent when passed a registry that already contains sigma (post-SIGMA7 zero duplicates)', () => {
+    const sixEntries = buildSigmaSwitcherEntries();
+    const postSigma7 = buildSigmaSwitcherEntries(sixEntries as readonly ModelEntryMeta[]);
+    expect(postSigma7).toBe(sixEntries);
+    expect(postSigma7).toHaveLength(6);
+    expect(postSigma7.filter((e) => (e.id as string) === 'sigma')).toHaveLength(1);
+  });
+});
+
+// ============================================================================
+// 4. MODE D COOPERATIVE `requestGenId` CANCELLATION & STALE-WRITE SUPPRESSION
+// ============================================================================
+
+describe('4. Mode D cooperative requestGenId cancellation & stale-write suppression (Guard #6)', () => {
+  it('cancels cooperative Mode D run mid-flight when requestGenId increments and suppresses ALL stale progress & branch writes', async () => {
+    const session = createSigmaSession({
+      modelScale: '3b',
+      mode: 'A',
+      promptTokenIds: SAMPLE_PROMPT,
+    });
+    const branch = session.getActiveBranch();
+
+    // Snapshot clean pre-run branch state
+    const initialMode = branch.mode;
+    const initialStepIndex = branch.stepIndex;
+    const initialReplayLen = branch.replayLog.length;
+    const initialKvLen = branch.kvCache.materializedLen;
+    const initialCoord = branch.lastCoord;
+    expect(branch.lastModeDResult).toBeUndefined();
+
+    const token = session.createCancellationToken();
+    const runGenId = token.requestGenId;
+    expect(runGenId).toBeGreaterThan(0);
+
+    let progressBeforeCancel = 0;
+    let staleProgressAfterCancel = 0;
+    let cancelTriggered = false;
+    let cancelledGenId = -1;
+
+    const outcome = await session.runModeDCooperativeOnBranch({
+      candidateTokenIds: SAMPLE_MODED_CANDIDATE,
+      kappaFb: 2,
+      kDiff: 16,
+      kRec: 4,
+      sliceBudgetMs: 0.01,
+      cancellation: token,
+      onProgress: (p: SigmaModeDProgress) => {
+        if (cancelTriggered) {
+          staleProgressAfterCancel += 1;
+          return;
+        }
+        expect(p.requestGenId).toBe(runGenId);
+        progressBeforeCancel += 1;
+        // Increment requestGenId mid-run to cancel this cooperative execution!
+        cancelTriggered = true;
+        cancelledGenId = session.nextRequestGenId();
+      },
+    });
+
+    expect(cancelTriggered).toBe(true);
+    expect(progressBeforeCancel).toBe(1);
+    expect(staleProgressAfterCancel).toBe(0);
+    expect(cancelledGenId).toBeGreaterThan(runGenId);
+    expect(session.currentRequestGenId()).toBe(cancelledGenId);
+    expect(token.isCancelled()).toBe(true);
+
+    // Run MUST report cancelled with ZERO stale writes onto the branch
+    expect(outcome.cancelled).toBe(true);
+    expect(outcome.result.cancelled).toBe(true);
+    expect(outcome.invariantReport).toBeNull();
+    expect(branch.lastModeDResult).toBeUndefined();
+    expect(branch.mode).toBe(initialMode);
+    expect(branch.stepIndex).toBe(initialStepIndex);
+    expect(branch.replayLog.length).toBe(initialReplayLen);
+    expect(branch.kvCache.materializedLen).toBe(initialKvLen);
+    expect(branch.lastCoord).toBe(initialCoord);
+  });
+
+  it('supersedes an in-flight Mode D run cleanly when a newer requestGenId starts, writing ONLY the newer result', async () => {
+    const session = createSigmaSession({
+      modelScale: '3b',
+      mode: 'A',
+      promptTokenIds: SAMPLE_PROMPT,
+    });
+    const branch = session.getActiveBranch();
+
+    const token1 = session.createCancellationToken();
+    let staleProgressFromRun1 = 0;
+    let run2Promise: ReturnType<SigmaSession['runModeDCooperativeOnBranch']> | null = null;
+    let token2GenId = -1;
+
+    const run1Promise = session.runModeDCooperativeOnBranch({
+      candidateTokenIds: SAMPLE_MODED_CANDIDATE,
+      kappaFb: 2,
+      kDiff: 16,
+      kRec: 4,
+      sliceBudgetMs: 0.01,
+      cancellation: token1,
+      onProgress: () => {
+        if (run2Promise !== null) {
+          staleProgressFromRun1 += 1;
+          return;
+        }
+        // Issue newer generation mid-run -> automatically invalidates token1!
+        const token2 = session.createCancellationToken();
+        token2GenId = token2.requestGenId;
+        run2Promise = session.runModeDCooperativeOnBranch({
+          candidateTokenIds: [64, 67, 70, 75, 78, 82],
+          kappaFb: 1,
+          kDiff: 2,
+          kRec: 1,
+          sliceBudgetMs: 8,
+          cancellation: token2,
+        });
+      },
+    });
+
+    const outcome1 = await run1Promise;
+    expect(run2Promise).not.toBeNull();
+    const outcome2 = await run2Promise!;
+
+    expect(outcome1.cancelled).toBe(true);
+    expect(staleProgressFromRun1).toBe(0);
+    expect(outcome2.cancelled).toBe(false);
+    expect(outcome2.result.cancelled).toBe(false);
+    expect(outcome2.result.requestGenId).toBe(token2GenId);
+    expect(outcome2.result.candidateLen).toBe(6);
+    expect(branch.lastModeDResult).toBe(outcome2.result);
+    expect(branch.mode).toBe('D');
+  });
+
+  it('cancels in-flight debugHandle.runModeDAsync cleanly via debugHandle.cancelModeD() inside createSigmaSpatialApp', async () => {
+    const harness = createMockDomHarness();
+    harness.stubGlobalDocument();
+    harness.stubGlobalWindow();
+
+    try {
+      const host = harness.makeNode('div');
+      const app = createSigmaSpatialApp(host as unknown as HTMLElement, {
+        baseUrl: '/',
+        initialView: 'mode_d',
+      });
+      const debug = app.getDebugHandle();
+
+      expect(debug.getSnapshot().viewId).toBe('mode_d');
+      expect(debug.rafActive).toBe(false);
+      const genBefore = debug.getSnapshot().modeDRequestGenId;
+
+      const runPromise = debug.runModeDAsync({
+        lCand: 8,
+        kappaFb: 2,
+        sliceBudgetMs: 0.01,
+      });
+
+      expect(debug.getSnapshot().modeDRunning).toBe(true);
+      const genDuring = debug.getSnapshot().modeDRequestGenId;
+      expect(genDuring).toBeGreaterThan(genBefore);
+
+      // Cancel mid-run via debug handle
+      const afterCancelSnap = debug.cancelModeD();
+      expect(afterCancelSnap.modeDRunning).toBe(false);
+      expect(afterCancelSnap.modeDRequestGenId).toBeGreaterThan(genDuring);
+
+      const outcome = await runPromise;
+      expect(outcome.cancelled).toBe(true);
+      expect(outcome.result).toBeNull();
+      expect(debug.getSnapshot().modeDRunning).toBe(false);
+      expect(debug.rafActive).toBe(false);
+
+      app.destroy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+// ============================================================================
+// 5. VIEW CONTROL BUDGET (`<= 3`), CLEAN UI STRINGS & STATIC AST AUDIT
+// ============================================================================
+
+describe('5. View control budget (<= 3 primary controls) & clean UI strings audit', () => {
+  it('enforces 7 Hybrid C+ views (4 3D + 3 2D), 384 KiB <= 512 KiB atlas budget, and <= 3 primary controls per view', () => {
+    expect(SIGMA_MAX_PRIMARY_CONTROLS_PER_VIEW).toBe(3);
+    expect(SIGMA_VIEW_DESCRIPTORS).toHaveLength(7);
+    expect(SIGMA_SPATIAL_3D_VIEW_IDS).toEqual(['macro', 'representation', 'steering', 'formation']);
+    expect(SIGMA_NATIVE_2D_VIEW_IDS).toEqual(['masks', 'spec_kv', 'mode_d']);
+
+    let totalAtlasBytes = 0;
+    for (const desc of SIGMA_VIEW_DESCRIPTORS) {
+      expect(desc.primaryControls.length).toBeGreaterThanOrEqual(1);
+      expect(desc.primaryControls.length).toBeLessThanOrEqual(SIGMA_MAX_PRIMARY_CONTROLS_PER_VIEW);
+
+      // Clean strings in every view descriptor
+      for (const s of [desc.label, desc.shortLabel, desc.description, ...desc.primaryControls]) {
+        expect(findForbiddenSigmaString(s)).toBeNull();
+      }
+
+      if (desc.kind === '3d') {
+        expect(desc.atlasBudgetBytes).toBe(desc.atlasWidth * desc.atlasHeight * 8);
+        expect(desc.atlasBudgetBytes).toBeGreaterThan(0);
+        totalAtlasBytes += desc.atlasBudgetBytes;
+      } else {
+        expect(desc.atlasWidth).toBe(0);
+        expect(desc.atlasHeight).toBe(0);
+        expect(desc.atlasBudgetBytes).toBe(0);
+      }
+    }
+
+    expect(totalAtlasBytes).toBe(SIGMA_EXPECTED_4VIEW_ATLAS_BYTES);
+    expect(totalAtlasBytes).toBeLessThanOrEqual(SIGMA_MAX_TOTAL_ATLAS_BYTES);
+
+    // Also verify mounted DOM header sub-strip renders strictly <= 3 primary controls for every view
+    const harness = createMockDomHarness();
+    harness.stubGlobalDocument();
+    harness.stubGlobalWindow();
+    try {
+      const host = harness.makeNode('div');
+      const app = createSigmaSpatialApp(host as unknown as HTMLElement, { baseUrl: '/' });
+      const primaryHost = harness.findByTestId(host, 'sigma-primary-controls');
+      expect(primaryHost).not.toBeNull();
+
+      for (const desc of SIGMA_VIEW_DESCRIPTORS) {
+        const viewPanel = primaryHost!.children.find((c) => c.dataset.viewControls === desc.id);
+        expect(viewPanel, `Missing primary control panel for view "${desc.id}"`).toBeDefined();
+        const ctrlGroups = viewPanel!.children.filter((c) =>
+          c.classList.contains('sigma-ctrl-group'),
+        );
+        expect(ctrlGroups.length).toBeGreaterThanOrEqual(1);
+        expect(ctrlGroups.length).toBeLessThanOrEqual(SIGMA_MAX_PRIMARY_CONTROLS_PER_VIEW);
+      }
+
+      app.destroy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('emits ZERO forbidden strings (Infinity, ∞, NaN, undefined) across all 4 3D scenes & all 5 Native-2D surfaces', () => {
+    const session = createSampleSession();
+
+    // 1. All 4 True-3D views across key sub-stages, subtabs & data sources
+    const scenes: readonly SigmaSpatialScene[] = [
+      buildSigmaSpatialScene('macro', session, { ablateLayerIndex: 26 }),
+      buildSigmaSpatialScene('representation', session, { stage: 'readout', showA11Proof: true }),
+      buildSigmaSpatialScene('representation', session, { stage: 'unfold' }),
+      buildSigmaSpatialScene('representation', session, { stage: 'geometry' }),
+      buildSigmaSpatialScene('steering', session, { subtab: 'cfg', w: 2.5, tau: 0.75 }),
+      buildSigmaSpatialScene('steering', session, { subtab: 'score_temp', w: 1.0, tau: 0.25 }),
+      buildSigmaSpatialScene('steering', session, { subtab: 'self_cond' }),
+      buildSigmaSpatialScene('steering', session, { subtab: 'sampler', samplerKind: 'U1_ddpm' }),
+      buildSigmaSpatialScene('formation', session, {
+        zAxisMode: 'trajectory',
+        source: 'ExactMiniature',
+      }),
+      buildSigmaSpatialScene('formation', session, {
+        zAxisMode: 'stability',
+        source: 'AnalyticPosterior',
+        showParadigmCompare: true,
+      }),
+    ];
+
+    const sceneViolations: string[] = [];
+    for (const scene of scenes) {
+      for (const txt of collectSceneUiStrings(scene)) {
+        const hit = findForbiddenSigmaString(txt);
+        if (hit !== null) {
+          sceneViolations.push(`${scene.viewId}: forbidden "${hit}" in "${txt.slice(0, 80)}"`);
+        }
+      }
+    }
+    expect(sceneViolations).toEqual([]);
+
+    // 2. All 5 Native-2D instruments (Views 5, 6, 7 + View 3 paired A-16 disk & A-37 quadrant)
+    const chartsAudit = collectCharts2DTextAudit(session);
+    expect(chartsAudit.totalSurfacesAudited).toBeGreaterThanOrEqual(16);
+    expect(chartsAudit.totalForbiddenHits).toBe(0);
+    expect(chartsAudit.ok).toBe(true);
+
+    // 3. Direct sanitizer verification for forbidden edge inputs
+    expect(findForbiddenSigmaString('Infinity')).toBe('Infinity');
+    expect(findForbiddenSigmaString('x -> ∞')).toBe('∞');
+    expect(findForbiddenSigmaString('val=NaN')).toBe('NaN');
+    expect(findForbiddenSigmaString('label undefined')).toBe('undefined');
+    expect(sanitizeSigmaOverlayText('Infinity / ∞ / NaN / undefined')).not.toMatch(
+      /Infinity|∞|\bNaN\b|\bundefined\b/i,
+    );
+  });
+
+  it('statically scans ALL string literals and UI templates in src/sigma/app/*.ts & src/sigma/scene/*.ts for ZERO forbidden DOM literals', () => {
+    const filesToScan = [
+      ...collectTsFilesRecursive(SIGMA_APP_DIR),
+      ...collectTsFilesRecursive(SIGMA_SCENE_DIR),
+    ];
+    expect(filesToScan.length).toBeGreaterThanOrEqual(14);
+
+    const violations: string[] = [];
+
+    const isTypeofUndefinedComparison = (node: ts.Node): boolean => {
+      const parent = node.parent;
+      if (!parent || !ts.isBinaryExpression(parent)) return false;
+      const op = parent.operatorToken.kind;
+      const isEqCheck =
+        op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+        op === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+        op === ts.SyntaxKind.EqualsEqualsToken ||
+        op === ts.SyntaxKind.ExclamationEqualsToken;
+      if (!isEqCheck) return false;
+      const other = parent.left === node ? parent.right : parent.left;
+      return ts.isTypeOfExpression(other);
+    };
+
+    const isInsideForbiddenDetectorFunction = (node: ts.Node): boolean => {
+      let cur: ts.Node | undefined = node.parent;
+      while (cur) {
+        if (
+          ts.isFunctionDeclaration(cur) &&
+          cur.name !== undefined &&
+          (cur.name.text === 'findForbiddenSigmaString' ||
+            cur.name.text === 'auditHtmlSvgMarkup')
+        ) {
+          return true;
+        }
+        cur = cur.parent;
+      }
+      return false;
+    };
+
+    for (const filePath of filesToScan) {
+      const relFile = toPosix(relative(REPO_ROOT, filePath));
+      const raw = readFileSync(filePath, 'utf8');
+      const sf = ts.createSourceFile(filePath, raw, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+
+      const visit = (node: ts.Node): void => {
+        if (
+          ts.isStringLiteral(node) ||
+          ts.isNoSubstitutionTemplateLiteral(node) ||
+          ts.isTemplateHead(node) ||
+          ts.isTemplateMiddle(node) ||
+          ts.isTemplateTail(node)
+        ) {
+          const hit = findForbiddenSigmaString(node.text);
+          if (
+            hit !== null &&
+            !(hit === 'undefined' && isTypeofUndefinedComparison(node)) &&
+            !isInsideForbiddenDetectorFunction(node)
+          ) {
+            const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+            violations.push(`${relFile}:${line + 1} -> forbidden "${hit}" in ${JSON.stringify(node.text)}`);
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(sf);
+    }
+
+    expect(violations).toEqual([]);
+  });
+});
+
+// ============================================================================
+// 6. CLEAN-ROOM BOUNDARY ISOLATION & STATIC CSS CLASS COVERAGE GUARDRAILS
+// ============================================================================
+
+describe('6. Clean-room boundary isolation & static CSS class coverage guardrails', () => {
+  const nodeBuiltinSet = new Set<string>([
+    ...builtinModules,
+    ...builtinModules.map((m) => (m.startsWith('node:') ? m.slice(5) : `node:${m}`)),
+  ]);
+
+  const allowedExternalModules = new Set<string>([
+    'src/render/camera',
+    'src/render/device',
+    'src/render/linePacking',
+    'src/render/lines',
+    'src/render/pick',
+    'src/render/primitives',
+    'src/render/ribbons',
+    'src/render/sheetFrame',
+    'src/render/sheets',
+    'src/render/solids',
+    'src/scene/atlasPacker',
+    'src/shared/a11y',
+    'src/shared/format',
+    'src/shared/modelRegistry',
+    'src/shared/modelSwitcher',
+    'src/shared/modelSwitcher.css',
+    'src/shared/overlayLayout',
+  ]);
+
+  it('enforces clean-room import isolation across src/sigma/app/* and all src/sigma/**/*.ts (ZERO sibling, Nano, or Node built-in imports)', () => {
+    const sigmaFiles = collectTsFilesRecursive(SIGMA_ROOT);
+    const appFiles = collectTsFilesRecursive(SIGMA_APP_DIR);
+    expect(appFiles.length).toBeGreaterThanOrEqual(8);
+    expect(sigmaFiles.length).toBeGreaterThanOrEqual(25);
+
+    const siblingRe = /^src\/(?:twotower|diffusion|uni|dory)(?:\/|$)/i;
+    const forbiddenNanoRe =
+      /^src\/(?:main|scene\/sheetInspector|scene\/spine|ui\/.+|model\/.+|math\/.+|story\/.+)$/i;
+
+    const violations: string[] = [];
+
+    for (const filePath of sigmaFiles) {
+      const relFile = toPosix(relative(REPO_ROOT, filePath));
+      const raw = readFileSync(filePath, 'utf8');
+      const specifiers = extractTsModuleSpecifiers(raw, filePath);
+
+      for (const spec of specifiers) {
+        if (spec.startsWith('node:') || nodeBuiltinSet.has(spec)) {
+          violations.push(`${relFile}: forbidden Node built-in import "${spec}"`);
+          continue;
+        }
+        if (!spec.startsWith('.')) {
+          violations.push(`${relFile}: forbidden bare / external runtime import "${spec}"`);
+          continue;
+        }
+
+        const resolvedPath = toPosix(relative(REPO_ROOT, resolve(dirname(filePath), spec)));
+        const normalized = resolvedPath.endsWith('.css')
+          ? resolvedPath
+          : resolvedPath.replace(/\.(?:[cm]?ts|[cm]?js|tsx|jsx)$/i, '');
+
+        if (normalized.startsWith('src/sigma/')) {
+          continue;
+        }
+
+        if (siblingRe.test(normalized)) {
+          violations.push(`${relFile}: forbidden sibling visualizer import "${normalized}"`);
+        } else if (forbiddenNanoRe.test(normalized)) {
+          violations.push(`${relFile}: forbidden Nano/shared-core import "${normalized}"`);
+        } else if (!allowedExternalModules.has(normalized)) {
+          violations.push(`${relFile}: import "${normalized}" is outside the Sigma shared allowlist`);
+        }
+      }
+
+      // Also verify zero ambient Math.random() calls in src/sigma/**
+      const stripped = stripComments(raw);
+      if (/\bMath\.random\s*\(/.test(stripped) || findAstMathRandomAccesses(raw, filePath) > 0) {
+        violations.push(`${relFile}: forbidden Math.random() call`);
+      }
+    }
+
+    expect(violations).toEqual([]);
+  });
+
+  it('verifies key semantic CSS classes across spatialApp, charts2d, timelineDock, researchDrawer & spatialOverlay are defined in spatial.css', () => {
+    const spatialCssPath = resolve(SIGMA_APP_DIR, 'spatial.css');
+    const spatialCssRaw = readFileSync(spatialCssPath, 'utf8');
+    const spatialCss = spatialCssRaw.replace(/\/\*[\s\S]*?\*\//g, '');
+
+    // Zero external CSS @import or remote http(s) url(...) leaks
+    expect(spatialCss).not.toMatch(/@import\b/i);
+    expect(spatialCss).not.toMatch(/url\(\s*['"]?https?:/i);
+
+    // Light editorial drafting-table palette & root mount selectors
+    expect(SIGMA_APP_THEME).toBe('light');
+    expect(SIGMA_BG_HEX).toBe('#F7F8FA');
+    expect(spatialCss).toMatch(/--sigma-bg\s*:\s*#f7f8fa/i);
+    expect(spatialCss).toMatch(/#sigma-app-root[\s\S]*?height\s*:\s*100%/);
+    expect(spatialCss).toMatch(/#app[\s\S]*?height\s*:\s*100%/);
+
+    // Explicit visual separation between calm Lawful Probes and Crimson Fault Lab
+    expect(spatialCss).toContain("[data-zone='lawful_probe']");
+    expect(spatialCss).toContain("[data-zone='crimson_fault_lab']");
+
+    const spatialCssClasses = new Set<string>();
+    for (const m of spatialCss.matchAll(/\.([a-zA-Z0-9_-]+)/g)) {
+      spatialCssClasses.add(m[1]!);
+    }
+
+    // Extract charts2d.ts embedded editorial stylesheet classes as well
+    const chartsSrc = readFileSync(resolve(SIGMA_APP_DIR, 'charts2d.ts'), 'utf8');
+    const c2dStyleMatch = chartsSrc.match(/style\.textContent\s*=\s*`([\s\S]*?)`;/);
+    expect(c2dStyleMatch).not.toBeNull();
+    const chartsCssClasses = new Set<string>();
+    for (const m of c2dStyleMatch![1]!.matchAll(/\.([a-zA-Z0-9_-]+)/g)) {
+      chartsCssClasses.add(m[1]!);
+    }
+    const combinedCssClasses = new Set<string>([...spatialCssClasses, ...chartsCssClasses]);
+
+    // 1. Key semantic classes from each of the 5 app modules must exist in spatial.css
+    const keySemanticClassesByFile: Readonly<Record<string, readonly string[]>> = {
+      'spatialApp.ts': [
+        'sigma-app-shell',
+        'sigma-topbar',
+        'sigma-topbar-main',
+        'sigma-topbar-left',
+        'sigma-brand',
+        'sigma-brand-mark',
+        'sigma-brand-sub',
+        'sigma-switcher-host',
+        'sigma-view-tablist',
+        'sigma-view-tablist-sep',
+        'sigma-view-tab',
+        'sigma-view-tab-num',
+        'sigma-view-tab-tag',
+        'sigma-topbar-actions',
+        'sigma-header-btn',
+        'sigma-header-btn--drawer',
+        'sigma-header-btn--tour',
+        'sigma-controls-bar',
+        'sigma-controls-primary',
+        'sigma-controls-meta',
+        'sigma-view-meta-pill',
+        'sigma-action-btn',
+        'sigma-view-ctrl-group',
+        'sigma-ctrl-group',
+        'sigma-ctrl-label',
+        'sigma-seg',
+        'sigma-seg-btn',
+        'sigma-slider-wrap',
+        'sigma-slider',
+        'sigma-slider-val',
+        'sigma-workspace',
+        'sigma-stage-column',
+        'sigma-stage-area',
+        'sigma-3d-row',
+        'sigma-3d-viewport',
+        'sigma-webgl-canvas',
+        'sigma-webgl-fallback',
+        'sigma-stage-action-strip',
+        'sigma-stage-pill-row',
+        'sigma-stage-pill-btn',
+        'sigma-camera-hint',
+        'sigma-view3-rail',
+        'sigma-view3-sampler-bar',
+        'sigma-view3-panel-slot',
+        'sigma-2d-stage',
+        'sigma-dock-host',
+        'is-active',
+        'is-dragging',
+        'has-drawer-open',
+      ],
+      'charts2d.ts': ['sigma-c2d-badge', 'sigma-c2d-compact'],
+      'timelineDock.ts': [
+        'sigma-timeline-dock-wrap',
+        'sigma-switch-banner',
+        'sigma-switch-banner-tag',
+        'sigma-switch-banner-text',
+        'sigma-switch-banner-actions',
+        'sigma-switch-btn',
+        'sigma-switch-btn--primary',
+        'sigma-switch-dismiss',
+        'sigma-timeline-dock',
+        'sigma-clock-group',
+        'sigma-clock-label',
+        'sigma-dock-slider',
+        'sigma-dock-slider--win',
+        'sigma-clock-val',
+        'sigma-dock-transport',
+        'sigma-dock-btn',
+        'sigma-dock-btn--icon',
+        'sigma-dock-btn--accent',
+        'sigma-dock-sep',
+        'sigma-prefix-track',
+        'sigma-prefix-hist',
+        'sigma-prefix-pend',
+        'sigma-branch-group',
+        'sigma-branch-pills',
+        'sigma-branch-slot',
+        'sigma-branch-pill',
+        'sigma-branch-fault-dot',
+        'sigma-branch-name',
+        'sigma-branch-meta',
+        'sigma-branch-evict',
+        'sigma-dock-ram-pill',
+        'is-active',
+        'is-fault',
+        'is-playing',
+      ],
+      'researchDrawer.ts': [
+        'sigma-research-drawer',
+        'sigma-drawer-header',
+        'sigma-drawer-title-wrap',
+        'sigma-drawer-title',
+        'sigma-drawer-zone-badge',
+        'sigma-drawer-close-btn',
+        'sigma-drawer-tablist',
+        'sigma-drawer-tab',
+        'sigma-drawer-body',
+        'sigma-drawer-panel',
+        'sigma-drawer-card',
+        'sigma-drawer-card-head',
+        'sigma-drawer-card-title',
+        'sigma-drawer-chip',
+        'sigma-drawer-chip--canonical',
+        'sigma-drawer-seg',
+        'sigma-drawer-seg-btn',
+        'sigma-drawer-btn-primary',
+        'sigma-drawer-btn-sm',
+        'sigma-drawer-note',
+        'sigma-drawer-warn-amber',
+        'sigma-drawer-empty',
+        'sigma-table-wrap',
+        'sigma-drawer-table',
+        'sigma-td-strong',
+        'sigma-td-cite',
+        'sigma-kv-grid',
+        'sigma-kv-cell',
+        'sigma-kv-k',
+        'sigma-kv-v',
+        'sigma-kv-line',
+        'sigma-kv-line--bold',
+        'sigma-c2-diff-grid',
+        'sigma-c2-kv-pill',
+        'sigma-c2-k',
+        'sigma-c2-v',
+        'sigma-formula-code',
+        'sigma-drawer-spark-svg',
+        'sigma-c4-preset-grid',
+        'sigma-c4-preset-btn',
+        'sigma-c4-readout',
+        'sigma-ledger-controls',
+        'sigma-ledger-search',
+        'sigma-ledger-filter-row',
+        'sigma-ledger-filter-btn',
+        'sigma-ledger-count-note',
+        'sigma-ledger-list',
+        'sigma-ledger-item',
+        'sigma-ledger-item-head',
+        'sigma-ledger-id',
+        'sigma-ledger-item-title',
+        'sigma-ledger-badge',
+        'sigma-ledger-comp',
+        'sigma-ledger-side',
+        'sigma-ledger-side-lbl',
+        'sigma-ledger-foot',
+        'sigma-lawful-banner',
+        'sigma-lawful-pill',
+        'sigma-lawful-sub',
+        'sigma-probe-nav',
+        'sigma-probe-pill',
+        'sigma-probe-content',
+        'sigma-probe-card',
+        'sigma-probe-title',
+        'sigma-probe-status-bar',
+        'sigma-probe-status-badge',
+        'sigma-probe-elapsed',
+        'sigma-probe-refute-box',
+        'sigma-cliff-section',
+        'sigma-cliff-title',
+        'sigma-cliff-metrics',
+        'sigma-a68-controls',
+        'sigma-fault-banner',
+        'sigma-fault-banner-pill',
+        'sigma-fault-banner-sub',
+        'sigma-fault-list',
+        'sigma-fault-card',
+        'sigma-fault-card-head',
+        'sigma-fault-ordinal',
+        'sigma-fault-card-title',
+        'sigma-fault-desc',
+        'sigma-fault-oracle-desc',
+        'sigma-fault-card-foot',
+        'sigma-fault-warn-badge',
+        'sigma-fault-run-btn',
+        'sigma-fault-comp-panel',
+        'sigma-fault-comp-title',
+        'sigma-fault-seal-row',
+        'sigma-fault-safe-chip',
+        'sigma-fault-delta-chip',
+        'sigma-fault-violated-chip',
+        'sigma-compare-2col',
+        'sigma-compare-col',
+        'sigma-compare-col--oracle',
+        'sigma-compare-col--fault',
+        'sigma-compare-col-title',
+        'sigma-invariant-card',
+        'sigma-invariant-rows',
+        'sigma-invariant-row',
+        'sigma-invariant-row-top',
+        'sigma-inv-label',
+        'sigma-inv-pill',
+        'sigma-inv-val',
+        'sigma-inv-summary',
+        'sigma-readonly-banner',
+        'sigma-readonly-pill',
+        'sigma-readonly-sub',
+        'sigma-readonly-mini-badge',
+        'sigma-a69-stage-list',
+        'sigma-a69-stage',
+        'sigma-a69-stage-head',
+        'sigma-a69-stage-num',
+        'sigma-ar-lock-badge',
+        'sigma-a69-param-line',
+        'sigma-a69-verdict',
+        'sigma-a69-lock-callout',
+        'sigma-a71-slider-row',
+        'sigma-a71-slider-lbl',
+        'sigma-a71-slot-strip',
+        'sigma-a71-slot-cell',
+        'sigma-a71-legend',
+        'sigma-a71-formulas',
+        'is-bug-preset',
+        'is-highlight-row',
+      ],
+      'spatialOverlay.ts': [
+        'sigma-spatial-overlay',
+        'sigma-leader-svg',
+        'sigma-cells-layer',
+        'sigma-landmarks-layer',
+        'sigma-lm-pill',
+        'sigma-lm-label',
+        'sigma-lm-sublabel',
+        'sigma-caliper-pill',
+        'sigma-ov-cell-num',
+        'sigma-ov-axis-hdr',
+        'sigma-pick-popover',
+        'sigma-popover-head',
+        'sigma-popover-badge',
+        'sigma-popover-pinned',
+        'sigma-popover-title',
+        'sigma-popover-summary',
+        'sigma-popover-equation',
+        'sigma-popover-metrics',
+        'sigma-popover-metric-row',
+        'sigma-popover-metric-k',
+        'sigma-popover-metric-v',
+        'sigma-telemetry-card',
+        'sigma-badges-row',
+        'sigma-badge',
+        'sigma-metrics-row',
+        'sigma-metric-item',
+        'sigma-metric-key',
+        'sigma-metric-val',
+        'is-active',
+        'is-masked',
+      ],
+    };
+
+    const missingInSpatialCss: string[] = [];
+    for (const [fileName, classList] of Object.entries(keySemanticClassesByFile)) {
+      const fileText = readFileSync(resolve(SIGMA_APP_DIR, fileName), 'utf8');
+      for (const cls of classList) {
+        // Confirm class is genuinely referenced in the module AND styled in spatial.css
+        expect(fileText, `${fileName} should reference class "${cls}"`).toContain(cls);
+        if (!spatialCssClasses.has(cls)) {
+          missingInSpatialCss.push(`${fileName} -> .${cls}`);
+        }
+      }
+    }
+    expect(missingInSpatialCss).toEqual([]);
+
+    // 2. 100% AST class coverage on spatialOverlay.ts against spatial.css
+    const overlayEmitted = extractEmittedClassesFromTs(resolve(SIGMA_APP_DIR, 'spatialOverlay.ts'));
+    expect(overlayEmitted.size).toBeGreaterThanOrEqual(25);
+    const missingOverlay = Array.from(overlayEmitted).filter((c) => !spatialCssClasses.has(c));
+    expect(missingOverlay).toEqual([]);
+
+    // 3. 100% coverage of all `.sigma-c2d-*` classes referenced in `class="..."` attributes in charts2d.ts
+    const c2dClassRefs = new Set<string>();
+    for (const m of chartsSrc.matchAll(/class="([^"]+)"/g)) {
+      for (const clsMatch of m[1]!.matchAll(/\bsigma-c2d-[a-z0-9_-]+\b/g)) {
+        c2dClassRefs.add(clsMatch[0]!);
+      }
+    }
+    expect(c2dClassRefs.size).toBeGreaterThanOrEqual(30);
+    const missingC2d = Array.from(c2dClassRefs).filter((c) => !combinedCssClasses.has(c));
+    expect(missingC2d).toEqual([]);
+  });
+});
+
+// ============================================================================
+// 7. CORE APP-SHELL COMPONENT INVARIANTS (OVERLAY, DOCK, DRAWER & 7-VIEW DEBUG)
+// ============================================================================
+
+describe('7. Core app-shell component invariants (spatialOverlay, timelineDock, researchDrawer, spatialApp)', () => {
+  it('spatialOverlay enforces <= 64 cell-num & <= 24 axis-header caps with ZERO post-mount createElement calls in update()', () => {
+    expect(SIGMA_MAX_OVERLAY_CELL_NUM_NODES).toBe(64);
+    expect(SIGMA_MAX_OVERLAY_AXIS_HEADER_NODES).toBe(24);
+
+    // Static check: zero createElement / createElementNS inside update()
+    const overlaySrc = stripComments(
+      readFileSync(resolve(SIGMA_APP_DIR, 'spatialOverlay.ts'), 'utf8'),
+    );
+    const updateIdx = overlaySrc.indexOf('function update(input: SigmaSpatialOverlayUpdateInput)');
+    const clearIdx = overlaySrc.indexOf('function clear(): void', updateIdx);
+    expect(updateIdx).toBeGreaterThan(-1);
+    expect(clearIdx).toBeGreaterThan(updateIdx);
+    const updateBody = overlaySrc.slice(updateIdx, clearIdx);
+    expect(updateBody).not.toContain('createElement(');
+    expect(updateBody).not.toContain('createElementNS(');
+    expect(updateBody).not.toContain('makeEl(');
+    expect(updateBody).not.toContain('makeSvgEl(');
+
+    // Runtime check in mock DOM: 0 post-mount allocations across multiple updates & clean UI strings
+    const harness = createMockDomHarness();
+    harness.stubGlobalDocument();
+    harness.stubGlobalWindow();
+
+    try {
+      const host = harness.makeNode('div');
+      const overlay = createSigmaSpatialOverlay(host as unknown as HTMLElement, {
+        maxCellNumNodes: 999, // Must clamp to <= 64!
+        maxAxisHeaderNodes: 999, // Must clamp to <= 24!
+      });
+
+      const session = createSampleSession();
+      const scene = buildSigmaSpatialScene('macro', session);
+      const metrics = makeViewportMetrics(0, 0, 1440, 900, 1, 0, 0);
+      const pose = fitOpBoundsCamera(scene.cameraPreset.bounds, metrics, {
+        azimuthDeg: scene.cameraPreset.azimuthDeg,
+        elevationDeg: scene.cameraPreset.elevationDeg,
+      });
+      const snapshot = buildCameraSnapshot(pose, scene.bounds, metrics);
+
+      // Reset DOM creation counters strictly after initial mount
+      harness.resetCounts();
+
+      const stats1 = overlay.update({ scene, snapshot });
+      const stats2 = overlay.update({
+        scene,
+        snapshot,
+        hoveredPick: Object.values(scene.pickMetaByPartId)[0]
+          ? {
+              ...Object.values(scene.pickMetaByPartId)[0]!,
+            }
+          : null,
+      });
+
+      expect(harness.getCreateElementCount()).toBe(0);
+      expect(harness.getCreateElementNsCount()).toBe(0);
+      expect(stats1.poolCellNumCapacity).toBe(64);
+      expect(stats1.renderedCellNumNodes).toBeLessThanOrEqual(64);
+      expect(stats1.renderedAxisHeaderNodes).toBeLessThanOrEqual(24);
+      expect(stats2.popoverVisible).toBe(true);
+
+      // Zero forbidden literals in rendered overlay DOM text & ARIA
+      for (const text of harness.collectAllTextAndLabels(host)) {
+        expect(findForbiddenSigmaString(text)).toBeNull();
+      }
+
+      overlay.clear();
+      expect(overlay.getStats().renderedAnchorPills).toBe(0);
+      overlay.dispose();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('timelineDock preserves slider DOM node identity across updates, locks during tourActive/modeDRunning, and emits clean text', () => {
+    const harness = createMockDomHarness();
+    harness.stubGlobalDocument();
+    harness.stubGlobalWindow();
+
+    try {
+      const host = harness.makeNode('div');
+      const resolvedSwitches: string[] = [];
+      const dock = createSigmaTimelineDock(host as unknown as HTMLElement, {
+        onScrubWindow: () => {},
+        onScrubStep: () => {},
+        onStepBack: () => {},
+        onStepForward: () => {},
+        onForkBranch: () => {},
+        onSwitchBranch: () => {},
+        onEvictBranch: () => {},
+        onResetSession: () => {},
+        onResolveMidSessionSwitch: (r) => resolvedSwitches.push(r),
+      });
+
+      const session = createSampleSession();
+      const winSliderRef = harness.findByTestId(host, 'sigma-clock-window-slider')!;
+      const stepSliderRef = harness.findByTestId(host, 'sigma-clock-step-slider')!;
+
+      harness.resetCounts();
+      const dockState = buildTimelineDockStateFromSession(session);
+      dock.update(dockState);
+      dock.update({ ...dockState, stepIndex: 1 });
+
+      // Zero DOM node creation on repeated updates; sliders preserve exact DOM identity
+      expect(harness.getCreateElementCount()).toBe(0);
+      expect(harness.findByTestId(host, 'sigma-clock-window-slider')).toBe(winSliderRef);
+      expect(harness.findByTestId(host, 'sigma-clock-step-slider')).toBe(stepSliderRef);
+      expect(dockState.memoryAudit.within12MiBCeiling).toBe(true);
+
+      // Locking during tourActive or modeDRunning disables interactive controls
+      dock.update({ ...dockState, tourActive: true });
+      expect(harness.findByTestId(host, 'sigma-dock-fork-btn')!.disabled).toBe(true);
+      expect(harness.findByTestId(host, 'sigma-dock-reset-btn')!.disabled).toBe(true);
+      expect(harness.findByTestId(host, 'sigma-dock-step-forward')!.disabled).toBe(true);
+
+      // Mid-session switch banner surfaces & dispatches resolution cleanly
+      dock.update({ ...dockState, tourActive: false, modeDRunning: false });
+      dock.showMidSessionBanner('Switching 3B -> 8B requires CoW Fork, Clean Reset, or Replay.');
+      const banner = harness.findByTestId(host, 'sigma-mid-session-switch-banner')!;
+      expect(banner.hidden).toBe(false);
+      harness.findByTestId(host, 'sigma-switch-resolve-cow-fork')!.click();
+      expect(resolvedSwitches).toEqual(['cow_fork']);
+      expect(banner.hidden).toBe(true);
+
+      for (const text of harness.collectAllTextAndLabels(host)) {
+        expect(findForbiddenSigmaString(text)).toBeNull();
+      }
+
+      dock.destroy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('researchDrawer starts closed, keeps Tier-2 Polish gated until SIGMA6 plugin unlock, separates Lawful Probes vs Fault Lab, and emits clean text', () => {
+    expect(SIGMA_DRAWER_TABS).toHaveLength(5);
+    expect(SIGMA_FAULT_BREAKER_LIST).toHaveLength(6);
+
+    const harness = createMockDomHarness();
+    harness.stubGlobalDocument();
+    harness.stubGlobalWindow();
+
+    try {
+      const host = harness.makeNode('div');
+      const session = createSampleSession();
+      const activeBranch = session.getActiveBranch();
+      const initialKvLen = activeBranch.kvCache.materializedLen;
+      const appState = createDefaultSigmaAppState(activeBranch.branchId);
+
+      const drawer = createSigmaResearchDrawer(
+        host as unknown as HTMLElement,
+        {
+          onToggleOpen: () => {},
+          onSelectTab: () => {},
+          onFilterLedgerGroup: () => {},
+          onSelectLawfulProbe: () => {},
+          onRunFaultBreaker: () => {},
+          onClearFaultComparison: () => {},
+        },
+        { session },
+      );
+
+      // Closed by default (`hidden === true`) & Tier-2 Polish tab hidden/disabled
+      const drawerRoot = harness.findByTestId(host, 'sigma-research-drawer')!;
+      const polishBtn = harness.findByTestId(host, 'sigma-drawer-tab-polish')!;
+      expect(drawerRoot.hidden).toBe(true);
+      expect(polishBtn.hidden).toBe(true);
+      expect(polishBtn.disabled).toBe(true);
+
+      // Requesting 'polish' before unlock falls back cleanly to 'ledger'
+      drawer.update({
+        open: true,
+        activeTab: 'polish',
+        ledgerGroupFilter: 'all',
+        activeLawfulProbe: 'precision_stratigraphy',
+        activeFaultId: null,
+        lastInvariantReport: null,
+        polishUnlocked: false,
+        appState,
+        coord: activeBranch.lastCoord,
+      });
+      expect(drawerRoot.hidden).toBe(false);
+      expect(drawerRoot.dataset.activeTab).toBe('ledger');
+
+      // Exercise ALL 7 Lawful Probes (calm slate/teal zone, strictly NOT fault_lab)
+      const allProbes: readonly SigmaLawfulProbeId[] = [
+        'precision_stratigraphy',
+        'n1_n11_cliffs',
+        'a62_bf16_tie_flip',
+        'a64_u_repair',
+        'a10_tiled_v1920',
+        'a17_zero_halving',
+        'a68_sphere_packing',
+      ];
+      for (const probeId of allProbes) {
+        drawer.update({
+          open: true,
+          activeTab: 'lawful_probes',
+          ledgerGroupFilter: 'all',
+          activeLawfulProbe: probeId,
+          activeFaultId: null,
+          lastInvariantReport: null,
+          polishUnlocked: false,
+          appState,
+          coord: activeBranch.lastCoord,
+        });
+        expect(drawerRoot.dataset.zone).toBe('lawful_probe');
+      }
+
+      // Exercise Crimson Fault Lab + run an isolated breaker -> live source branch stays 100% unmutated!
+      const faultComp = session.runFaultBreakerComparison('steered_feedback_leak');
+      expect(faultComp.sourceBranchUnmutated).toBe(true);
+      expect(activeBranch.kvCache.materializedLen).toBe(initialKvLen);
+      drawer.update({
+        open: true,
+        activeTab: 'fault_lab',
+        ledgerGroupFilter: 'all',
+        activeLawfulProbe: 'precision_stratigraphy',
+        activeFaultId: 'steered_feedback_leak',
+        activeFaultComparison: faultComp,
+        lastInvariantReport: faultComp.invariantReport,
+        polishUnlocked: false,
+        appState,
+        coord: activeBranch.lastCoord,
+      });
+      expect(drawerRoot.dataset.zone).toBe('crimson_fault_lab');
+
+      // Exercise Read-Only Training Cards (`A-69` + `A-71`)
+      drawer.update({
+        open: true,
+        activeTab: 'training_cards',
+        ledgerGroupFilter: 'all',
+        activeLawfulProbe: 'precision_stratigraphy',
+        activeFaultId: null,
+        lastInvariantReport: null,
+        polishUnlocked: false,
+        appState,
+        coord: activeBranch.lastCoord,
+      });
+      expect(drawerRoot.dataset.zone).toBe('readonly_training');
+
+      // Registering SIGMA6 Polish plugin + setting polishUnlocked=true cleanly enables the Tier-2 tab
+      let polishMounted = 0;
+      const plugin: SigmaDrawerPolishPlugin = {
+        unlockedInMilestone: 'SIGMA6',
+        itemIds: Object.freeze(['a38_sign_flip_plane']),
+        mount: () => {
+          polishMounted += 1;
+        },
+        update: () => {},
+        destroy: () => {},
+      };
+      drawer.registerPolishPlugin(plugin);
+      drawer.update({
+        open: true,
+        activeTab: 'polish',
+        ledgerGroupFilter: 'all',
+        activeLawfulProbe: 'precision_stratigraphy',
+        activeFaultId: null,
+        lastInvariantReport: null,
+        polishUnlocked: true,
+        appState,
+        coord: activeBranch.lastCoord,
+      });
+      expect(polishBtn.hidden).toBe(false);
+      expect(polishBtn.disabled).toBe(false);
+      expect(polishMounted).toBe(1);
+
+      // Zero forbidden strings across all rendered drawer text & ARIA
+      for (const text of harness.collectAllTextAndLabels(host)) {
+        expect(findForbiddenSigmaString(text)).toBeNull();
+      }
+
+      drawer.destroy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('cycles all 7 views in createSigmaSpatialApp verifying window.__sigmaSpatialDebug telemetry & <= 12 MiB RAM', () => {
+    const harness = createMockDomHarness();
+    harness.stubGlobalDocument();
+    const win = harness.stubGlobalWindow();
+
+    try {
+      const host = harness.makeNode('div');
+      const app = createSigmaSpatialApp(host as unknown as HTMLElement, {
+        baseUrl: '/llm-viz/',
+      });
+      const debug = app.getDebugHandle();
+      expect(win.winObj.__sigmaSpatialDebug).toBe(debug);
+
+      const allViews: readonly SigmaViewId[] = [
+        'macro',
+        'representation',
+        'steering',
+        'formation',
+        'masks',
+        'spec_kv',
+        'mode_d',
+      ];
+
+      for (const viewId of allViews) {
+        const snap = debug.setView(viewId);
+        expect(snap.viewId).toBe(viewId);
+        expect(snap.glErrorCount).toBe(0);
+        expect(snap.memoryWithin12MiB).toBe(true);
+        expect(snap.memoryTotalBytes).toBeLessThanOrEqual(12_582_912);
+        expect(snap.drawerOpen).toBe(false);
+
+        if (snap.viewKind === '3d') {
+          expect(snap.atlasByteLength).toBeGreaterThan(0);
+          expect(snap.atlasByteLength).toBeLessThanOrEqual(131_072);
+          win.flushRaf(16);
+          expect(debug.rafActive).toBe(false);
+        } else {
+          expect(snap.atlasByteLength).toBe(0);
+          expect(snap.rafActive).toBe(false);
+          expect(debug.rafActive).toBe(false);
+        }
+      }
+
+      // Verify zero forbidden strings in the entire mounted app shell DOM
+      for (const text of harness.collectAllTextAndLabels(host)) {
+        expect(findForbiddenSigmaString(text)).toBeNull();
+      }
+
+      app.destroy();
+      expect(debug.rafActive).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
