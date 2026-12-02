@@ -3,9 +3,9 @@
  * Automated N-Way Bundle-Isolation, Architectural-Boundary & Payload-Budget Gate
  * (`scripts/verify_bundle_isolation.mjs`)
  *
- * Scales dynamically with `ENTRIES` (currently 5: Nano, TwoTower, Diffusion, Uni, Dory; ready for
- * 6+ entries by appending to `ENTRIES`). Enforces all 7 hard gates over a built Vite MPA output
- * directory (default `dist`, or `--dir <path>`):
+ * Scales dynamically with `ENTRIES` (currently 6: Nano, TwoTower, Diffusion, Uni, Dory, Sigma —
+ * 30 directional pairs; ready for 7+ entries by appending to `ENTRIES`). Enforces all 7 hard gates
+ * over a built Vite MPA output directory (default `dist`, or `--dir <path>`):
  *   1. All entry HTML files exist.
  *   2. Parse all `<script src>`, `<link rel="modulepreload" href>`, and `<link rel="stylesheet" href>`
  *      references from all entry HTML files under root (`/`) or subpath (`/llm-viz/`) base paths
@@ -87,19 +87,31 @@ const FORBIDDEN_DORY_MARKERS = Object.freeze([
   'output_shallow',
 ]);
 
+const FORBIDDEN_SIGMA_MARKERS = Object.freeze([
+  '__sigmaSpatialDebug',
+  'Reachable Affine Steering Cone',
+  'SigmaCausalMaskError',
+  'ms_susreg_3b',
+  'sigma-webgl-canvas',
+  'steered_feedback_leak',
+  'post_expectation_unit_norm',
+  'ANALYTIC REFERENCE DENOISER',
+]);
+
 const NANO_ONLY_SOURCE_RE =
   /(?:^|\/)src\/(?:main\.ts|ui\/memoryChart\.ts)$|^(?:main\.ts|ui\/memoryChart\.ts)$/i;
 const TWOTOWER_SOURCE_RE = /(?:^|\/)(?:src\/)?twotower\//i;
 const DIFFUSION_SOURCE_RE = /(?:^|\/)(?:src\/)?diffusion\//i;
 const UNI_SOURCE_RE = /(?:^|\/)(?:src\/)?uni\//i;
 const DORY_SOURCE_RE = /(?:^|\/)(?:src\/)?dory\//i;
+const SIGMA_SOURCE_RE = /(?:^|\/)(?:src\/)?sigma\//i;
 const CONTROLS_SOURCE_RE = /(?:^|\/)(?:src\/)?ui\/controls(?:\.ts)?$/i;
 
 // Gate 4b: Nano UI, controller, walkthrough, and exclusive cutaway modules forbidden in EVERY non-Nano entry.
 const NANO_UI_EXCLUSIVE_SOURCE_RE =
   /^(?:src\/)?(?:main\.ts|ui\/(?:controls|overlay|memoryChart)\.ts|story\/walkthrough\.ts|model\/rcPlayback\.ts|scene\/(?:gqaCutaway|mambaCutaway)\.ts)$/i;
 
-// Gate 4c: Nano/TwoTower 52L hybrid core modules forbidden in EVERY non-hybrid entry (Diffusion, Uni, Dory, and future Models #6+).
+// Gate 4c: Nano/TwoTower 52L hybrid core modules forbidden in EVERY non-hybrid entry (Diffusion, Uni, Dory, Sigma, and future Models #7+).
 const NANO_HYBRID_CORE_SOURCE_RE =
   /^(?:src\/)?(?:scene\/(?:spine|hybridPick|embeddingCutaway|outputCutaway|moeCutaway|gqaSpatial|mambaSpatial|moeSpatial|accumulation)\.ts|math\/(?:gqaSim|mambaSim|moeSim|hybridFlow|incrementalDecode)\.ts|model\/(?:spec|memory|state)\.ts)$/i;
 
@@ -163,6 +175,18 @@ const ENTRIES = Object.freeze([
     sourceRe: DORY_SOURCE_RE,
     sourceDesc: '"src/dory/"',
     markers: FORBIDDEN_DORY_MARKERS,
+  },
+  {
+    key: 'sigma',
+    label: 'Sigma',
+    shortCode: 'sigma',
+    camelKey: 'sigma',
+    pascalKey: 'Sigma',
+    htmlRelPath: 'sigma/index.html',
+    usesNanoHybridMath: false,
+    sourceRe: SIGMA_SOURCE_RE,
+    sourceDesc: '"src/sigma/"',
+    markers: FORBIDDEN_SIGMA_MARKERS,
   },
 ]);
 
@@ -626,7 +650,7 @@ function main() {
   }
 
   // Gate 4b: Every non-Nano entry must have 0 references to Nano UI/controller/walkthrough/cutaway-exclusive sources
-  // (generalizes Locked Decision D4 across TwoTower, Diffusion, Uni, and future Models #5/#6).
+  // (generalizes Locked Decision D4 across TwoTower, Diffusion, Uni, Dory, Sigma, and future Models #7+).
   const nanoUiBoundaryLeaksByEntry = Object.create(null);
   let totalNanoUiBoundaryLeaks = 0;
   for (const entry of ENTRIES) {

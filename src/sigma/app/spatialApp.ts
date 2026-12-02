@@ -61,7 +61,6 @@ import {
 } from '../../shared/a11y';
 import {
   MODEL_REGISTRY,
-  type ModelEntryId,
   type ModelEntryMeta,
 } from '../../shared/modelRegistry';
 import { mountModelSwitcher, type ModelSwitcherHandle } from '../../shared/modelSwitcher';
@@ -374,9 +373,9 @@ export function createAtlasUploadTracker(): SigmaAtlasUploadTrackerEx {
 }
 
 /**
- * Pre-`SIGMA7` model-switcher registry adapter: appends `SIGMA_STANDALONE_MODEL_META` onto
- * `MODEL_REGISTRY` without mutating it whenever `'sigma'` is not yet registered; post-`SIGMA7`
- * returns the registry directly with zero duplicates.
+ * Model-switcher registry adapter: returns `MODEL_REGISTRY` directly once `'sigma'` is registered
+ * (zero duplicates), and appends `SIGMA_STANDALONE_MODEL_META` without mutating the input array
+ * if a custom registry without `'sigma'` is passed.
  */
 export function buildSigmaSwitcherEntries(
   basePathOrRegistry?: string | readonly ModelEntryMeta[],
@@ -385,13 +384,13 @@ export function buildSigmaSwitcherEntries(
     ? basePathOrRegistry
     : MODEL_REGISTRY;
   for (let i = 0; i < registry.length; i += 1) {
-    if ((registry[i]!.id as string) === 'sigma') {
+    if (registry[i]!.id === 'sigma') {
       return registry;
     }
   }
   return Object.freeze([
     ...registry,
-    SIGMA_STANDALONE_MODEL_META as unknown as ModelEntryMeta,
+    SIGMA_STANDALONE_MODEL_META,
   ]);
 }
 
@@ -906,10 +905,10 @@ export function createSigmaSpatialApp(
   );
   const switcherHost = makeEl('div', 'sigma-switcher-host');
   const switcherHandle: ModelSwitcherHandle = mountModelSwitcher(switcherHost, {
-    activeId: 'sigma' as ModelEntryId,
+    activeId: 'sigma',
     baseUrl,
     theme: 'light',
-    entries: buildSigmaSwitcherEntries(baseUrl),
+    entries: buildSigmaSwitcherEntries(),
   });
   topbarLeft.append(brandWrap, switcherHost);
 

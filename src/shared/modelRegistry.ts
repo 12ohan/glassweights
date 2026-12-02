@@ -8,7 +8,7 @@
  * zero forbidden model-internal markers.
  */
 
-export type ModelEntryId = 'nano' | 'twotower' | 'diffusion' | 'uni' | 'dory';
+export type ModelEntryId = 'nano' | 'twotower' | 'diffusion' | 'uni' | 'dory' | 'sigma';
 
 export interface ModelEntryMeta {
   readonly id: ModelEntryId;
@@ -59,6 +59,14 @@ export const MODEL_REGISTRY: readonly ModelEntryMeta[] = Object.freeze([
     subtitle: '72L Looped nGPT · SWA/Full + Self-Spec',
     pathSuffix: 'dory/',
     testId: 'nav-to-dory' as const,
+  }),
+  Object.freeze({
+    id: 'sigma' as const,
+    shortLabel: 'Sigma 3B/8B',
+    title: 'Nemotron-Labs-Sigma (3B / 8B)',
+    subtitle: '26L/34L Dual-Stream · Continuous Diffusion + AR',
+    pathSuffix: 'sigma/',
+    testId: 'nav-to-sigma' as const,
   }),
 ]);
 

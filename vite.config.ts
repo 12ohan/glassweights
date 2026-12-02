@@ -23,9 +23,9 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     sourcemap: true,
-    // TwoTower's self-contained single-chunk bundle is ~655 kB raw (~185 KiB gz, 0 runtime deps);
+    // Sigma's self-contained single-chunk bundle is ~870 kB raw (~262 kB gz, 0 runtime deps);
     // raising the advisory limit suppresses spurious Vite 8 >500 kB chunk warnings without adding waterfalls.
-    chunkSizeWarningLimit: 700,
+    chunkSizeWarningLimit: 950,
     rollupOptions: {
       input: {
         nano: resolve(__dirname, 'index.html'),
@@ -33,6 +33,7 @@ export default defineConfig({
         diffusion: resolve(__dirname, 'diffusion/index.html'),
         uni: resolve(__dirname, 'uni/index.html'),
         dory: resolve(__dirname, 'dory/index.html'),
+        sigma: resolve(__dirname, 'sigma/index.html'),
       },
     },
   },
