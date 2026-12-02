@@ -250,119 +250,144 @@ export function getAppCanvasLocator(page: Page, appId: ModelEntryId): Locator {
       return page.getByTestId('uni-webgl-canvas');
     case 'dory':
       return page.getByTestId('dory-webgl-canvas');
+    case 'sigma':
+      return page.getByTestId('sigma-webgl-canvas');
   }
 }
 
 export async function waitForAppSettled(page: Page, appId: ModelEntryId): Promise<void> {
-  if (appId === 'nano') {
-    await expect(page.locator('#gl-canvas')).toBeVisible();
-    await waitFrames(page, 4);
-    return;
+  switch (appId) {
+    case 'nano':
+      await expect(page.locator('#gl-canvas')).toBeVisible();
+      await waitFrames(page, 4);
+      return;
+    case 'twotower':
+      await expect
+        .poll(
+          () =>
+            page.evaluate(() => {
+              const tel = (
+                window as unknown as { __TWOTOWER_TELEMETRY__?: { readonly rafActive?: boolean } }
+              ).__TWOTOWER_TELEMETRY__;
+              return tel?.rafActive;
+            }),
+          { timeout: 6000 },
+        )
+        .toBe(false);
+      await waitFrames(page, 1);
+      return;
+    case 'diffusion':
+      await expect
+        .poll(
+          () =>
+            page.evaluate(() => {
+              const dbg = (
+                window as unknown as {
+                  __diffusionSpatialDebug?: {
+                    readonly rafActive?: boolean;
+                    readonly frameCount?: number;
+                  };
+                }
+              ).__diffusionSpatialDebug;
+              return dbg ? !dbg.rafActive && (dbg.frameCount ?? 0) > 0 : false;
+            }),
+          { timeout: 6000 },
+        )
+        .toBe(true);
+      await waitFrames(page, 1);
+      return;
+    case 'uni':
+      await expect
+        .poll(
+          () =>
+            page.evaluate(() => {
+              const dbg = (
+                window as unknown as { __uniSpatialDebug?: { readonly rafActive?: boolean } }
+              ).__uniSpatialDebug;
+              return dbg ? !dbg.rafActive : false;
+            }),
+          { timeout: 6000 },
+        )
+        .toBe(true);
+      await waitFrames(page, 1);
+      return;
+    case 'dory':
+      await expect
+        .poll(
+          () =>
+            page.evaluate(() => {
+              const dbg = (
+                window as unknown as { __dorySpatialDebug?: { readonly rafActive?: boolean } }
+              ).__dorySpatialDebug;
+              return dbg ? !dbg.rafActive : false;
+            }),
+          { timeout: 6000 },
+        )
+        .toBe(true);
+      await waitFrames(page, 1);
+      return;
+    case 'sigma':
+      await expect
+        .poll(
+          () =>
+            page.evaluate(() => {
+              const dbg = (
+                window as unknown as { __sigmaSpatialDebug?: { readonly rafActive?: boolean } }
+              ).__sigmaSpatialDebug;
+              return dbg ? !dbg.rafActive : false;
+            }),
+          { timeout: 6000 },
+        )
+        .toBe(true);
+      await waitFrames(page, 1);
+      return;
   }
-  if (appId === 'twotower') {
-    await expect
-      .poll(
-        () =>
-          page.evaluate(() => {
-            const tel = (
-              window as unknown as { __TWOTOWER_TELEMETRY__?: { readonly rafActive?: boolean } }
-            ).__TWOTOWER_TELEMETRY__;
-            return tel?.rafActive;
-          }),
-        { timeout: 6000 },
-      )
-      .toBe(false);
-    await waitFrames(page, 1);
-    return;
-  }
-  if (appId === 'diffusion') {
-    await expect
-      .poll(
-        () =>
-          page.evaluate(() => {
-            const dbg = (
-              window as unknown as {
-                __diffusionSpatialDebug?: {
-                  readonly rafActive?: boolean;
-                  readonly frameCount?: number;
-                };
-              }
-            ).__diffusionSpatialDebug;
-            return dbg ? !dbg.rafActive && (dbg.frameCount ?? 0) > 0 : false;
-          }),
-        { timeout: 6000 },
-      )
-      .toBe(true);
-    await waitFrames(page, 1);
-    return;
-  }
-  if (appId === 'uni') {
-    await expect
-      .poll(
-        () =>
-          page.evaluate(() => {
-            const dbg = (
-              window as unknown as { __uniSpatialDebug?: { readonly rafActive?: boolean } }
-            ).__uniSpatialDebug;
-            return dbg ? !dbg.rafActive : false;
-          }),
-        { timeout: 6000 },
-      )
-      .toBe(true);
-    await waitFrames(page, 1);
-    return;
-  }
-  await expect
-    .poll(
-      () =>
-        page.evaluate(() => {
-          const dbg = (
-            window as unknown as { __dorySpatialDebug?: { readonly rafActive?: boolean } }
-          ).__dorySpatialDebug;
-          return dbg ? !dbg.rafActive : false;
-        }),
-      { timeout: 6000 },
-    )
-    .toBe(true);
-  await waitFrames(page, 1);
 }
 
 export async function getAppGlErrorCount(page: Page, appId: ModelEntryId): Promise<number> {
-  if (appId === 'twotower') {
-    return page.evaluate(
-      () =>
-        (window as unknown as { __TWOTOWER_TELEMETRY__?: { glErrorCount: number } })
-          .__TWOTOWER_TELEMETRY__?.glErrorCount ?? -1,
-    );
+  switch (appId) {
+    case 'nano':
+      return 0;
+    case 'twotower':
+      return page.evaluate(
+        () =>
+          (window as unknown as { __TWOTOWER_TELEMETRY__?: { glErrorCount: number } })
+            .__TWOTOWER_TELEMETRY__?.glErrorCount ?? -1,
+      );
+    case 'diffusion':
+      return page.evaluate(
+        () =>
+          (window as unknown as { __diffusionSpatialDebug?: { glErrorCount: number } })
+            .__diffusionSpatialDebug?.glErrorCount ?? -1,
+      );
+    case 'uni':
+      return page.evaluate(
+        () =>
+          (
+            window as unknown as {
+              __uniSpatialDebug?: { getSnapshot: () => { glErrorCount: number } };
+            }
+          ).__uniSpatialDebug?.getSnapshot().glErrorCount ?? -1,
+      );
+    case 'dory':
+      return page.evaluate(
+        () =>
+          (
+            window as unknown as {
+              __dorySpatialDebug?: { getSnapshot: () => { glErrorCount: number } };
+            }
+          ).__dorySpatialDebug?.getSnapshot().glErrorCount ?? -1,
+      );
+    case 'sigma':
+      return page.evaluate(
+        () =>
+          (
+            window as unknown as {
+              __sigmaSpatialDebug?: { getSnapshot: () => { glErrorCount: number } };
+            }
+          ).__sigmaSpatialDebug?.getSnapshot().glErrorCount ?? -1,
+      );
   }
-  if (appId === 'diffusion') {
-    return page.evaluate(
-      () =>
-        (window as unknown as { __diffusionSpatialDebug?: { glErrorCount: number } })
-          .__diffusionSpatialDebug?.glErrorCount ?? -1,
-    );
-  }
-  if (appId === 'uni') {
-    return page.evaluate(
-      () =>
-        (
-          window as unknown as {
-            __uniSpatialDebug?: { getSnapshot: () => { glErrorCount: number } };
-          }
-        ).__uniSpatialDebug?.getSnapshot().glErrorCount ?? -1,
-    );
-  }
-  if (appId === 'dory') {
-    return page.evaluate(
-      () =>
-        (
-          window as unknown as {
-            __dorySpatialDebug?: { getSnapshot: () => { glErrorCount: number } };
-          }
-        ).__dorySpatialDebug?.getSnapshot().glErrorCount ?? -1,
-    );
-  }
-  return 0;
 }
 
 export async function navigateViaModelSwitcher(

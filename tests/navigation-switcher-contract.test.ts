@@ -39,6 +39,14 @@ const ALL_FORBIDDEN_APP_MARKERS = [
   'dory-nlerp-residual',
   '__dorySpatialDebug',
   'output_shallow',
+  '__sigmaSpatialDebug',
+  'Reachable Affine Steering Cone',
+  'SigmaCausalMaskError',
+  'ms_susreg_3b',
+  'sigma-webgl-canvas',
+  'steered_feedback_leak',
+  'post_expectation_unit_norm',
+  'ANALYTIC REFERENCE DENOISER',
 ] as const;
 
 type Listener = (ev: unknown) => void;
@@ -150,6 +158,7 @@ describe('Shared Multi-Model Top-Bar Switcher Contract', () => {
       'diffusion',
       'uni',
       'dory',
+      'sigma',
     ]);
 
     expect(MODEL_REGISTRY.map((e) => resolveModelHref('/', e))).toEqual([
@@ -158,6 +167,7 @@ describe('Shared Multi-Model Top-Bar Switcher Contract', () => {
       '/diffusion/',
       '/uni/',
       '/dory/',
+      '/sigma/',
     ]);
     expect(MODEL_REGISTRY.map((e) => resolveModelHref('/llm-viz/', e))).toEqual([
       '/llm-viz/',
@@ -165,6 +175,7 @@ describe('Shared Multi-Model Top-Bar Switcher Contract', () => {
       '/llm-viz/diffusion/',
       '/llm-viz/uni/',
       '/llm-viz/dory/',
+      '/llm-viz/sigma/',
     ]);
     expect(MODEL_REGISTRY.map((e) => resolveModelHref('/llm-viz', e))).toEqual([
       '/llm-viz/',
@@ -172,6 +183,7 @@ describe('Shared Multi-Model Top-Bar Switcher Contract', () => {
       '/llm-viz/diffusion/',
       '/llm-viz/uni/',
       '/llm-viz/dory/',
+      '/llm-viz/sigma/',
     ]);
   });
 
@@ -187,7 +199,7 @@ describe('Shared Multi-Model Top-Bar Switcher Contract', () => {
         expect(src, `${rel} must not contain forbidden marker "${marker}"`).not.toContain(marker);
       }
       expect(src).not.toMatch(
-        /from\s+['"][^'"]*(?:twotower|diffusion|uni|dory|ui\/controls|ui\/overlay)/,
+        /from\s+['"][^'"]*(?:twotower|diffusion|uni|dory|sigma|ui\/controls|ui\/overlay)/,
       );
     }
   });
@@ -230,6 +242,7 @@ describe('Shared Multi-Model Top-Bar Switcher Contract', () => {
         '/llm-viz/diffusion/',
         '/llm-viz/uni/',
         '/llm-viz/dory/',
+        '/llm-viz/sigma/',
       ]);
       expect(handle.links[2]!.getAttribute('aria-current')).toBe('page');
       expect(handle.links[0]!.getAttribute('aria-current')).toBeNull();

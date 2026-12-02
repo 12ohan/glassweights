@@ -30,6 +30,14 @@ const FORBIDDEN_SIBLING_MARKERS = [
   'UniSession',
   'buildUniSpatialScene',
   'PackedLinearImageCodec',
+  '__sigmaSpatialDebug',
+  'Reachable Affine Steering Cone',
+  'SigmaCausalMaskError',
+  'ms_susreg_3b',
+  'sigma-webgl-canvas',
+  'steered_feedback_leak',
+  'post_expectation_unit_norm',
+  'ANALYTIC REFERENCE DENOISER',
 ] as const;
 
 type Listener = (ev: unknown) => void;
@@ -132,14 +140,15 @@ class MockElement {
   }
 }
 
-describe('Dory1.0-4B 5-Way MPA Navigation, Switcher & Release Metadata Contract', () => {
-  it('registers dory as the 5th canonical entry in MODEL_REGISTRY for root / and /llm-viz/', () => {
+describe('Dory1.0-4B 6-Way MPA Navigation, Switcher & Release Metadata Contract', () => {
+  it('registers dory as the 5th canonical entry in the 6-way MODEL_REGISTRY for root / and /llm-viz/', () => {
     expect(MODEL_REGISTRY.map((e) => e.id)).toEqual([
       'nano',
       'twotower',
       'diffusion',
       'uni',
       'dory',
+      'sigma',
     ]);
 
     expect(MODEL_REGISTRY.map((e) => resolveModelHref('/', e))).toEqual([
@@ -148,6 +157,7 @@ describe('Dory1.0-4B 5-Way MPA Navigation, Switcher & Release Metadata Contract'
       '/diffusion/',
       '/uni/',
       '/dory/',
+      '/sigma/',
     ]);
     expect(MODEL_REGISTRY.map((e) => resolveModelHref('/llm-viz/', e))).toEqual([
       '/llm-viz/',
@@ -155,6 +165,7 @@ describe('Dory1.0-4B 5-Way MPA Navigation, Switcher & Release Metadata Contract'
       '/llm-viz/diffusion/',
       '/llm-viz/uni/',
       '/llm-viz/dory/',
+      '/llm-viz/sigma/',
     ]);
     expect(MODEL_REGISTRY.map((e) => resolveModelHref('/llm-viz', e))).toEqual([
       '/llm-viz/',
@@ -162,6 +173,7 @@ describe('Dory1.0-4B 5-Way MPA Navigation, Switcher & Release Metadata Contract'
       '/llm-viz/diffusion/',
       '/llm-viz/uni/',
       '/llm-viz/dory/',
+      '/llm-viz/sigma/',
     ]);
 
     const doryMeta = MODEL_REGISTRY.find((e) => e.id === 'dory');
@@ -178,7 +190,7 @@ describe('Dory1.0-4B 5-Way MPA Navigation, Switcher & Release Metadata Contract'
     expect(buildDorySwitcherEntries()).toBe(MODEL_REGISTRY);
   });
 
-  it('uses clean release metadata in dory/index.html and wires all 5 MPA inputs in vite.config.ts', () => {
+  it('uses clean release metadata in dory/index.html and wires all 6 MPA inputs in vite.config.ts', () => {
     const doryHtml = readFileSync(resolve(ROOT, 'dory/index.html'), 'utf8');
     expect(doryHtml).toContain(
       '<title>Nemotron-Labs-Dory1.0-4B — Interactive 3D Architecture Visualizer</title>',
@@ -200,9 +212,10 @@ describe('Dory1.0-4B 5-Way MPA Navigation, Switcher & Release Metadata Contract'
     expect(viteCfg).toContain("resolve(__dirname, 'diffusion/index.html')");
     expect(viteCfg).toContain("resolve(__dirname, 'uni/index.html')");
     expect(viteCfg).toContain("resolve(__dirname, 'dory/index.html')");
+    expect(viteCfg).toContain("resolve(__dirname, 'sigma/index.html')");
   });
 
-  it('keeps shared switcher and all 4 prior entry shells free of forbidden Dory markers and imports', () => {
+  it('keeps shared switcher and all 5 sibling entry shells free of forbidden Dory markers and imports', () => {
     const isolatedFiles = [
       'src/shared/modelRegistry.ts',
       'src/shared/modelSwitcher.ts',
@@ -213,9 +226,11 @@ describe('Dory1.0-4B 5-Way MPA Navigation, Switcher & Release Metadata Contract'
       'twotower/index.html',
       'diffusion/index.html',
       'uni/index.html',
+      'sigma/index.html',
       'src/twotower/app/spatialApp.ts',
       'src/diffusion/app/spatialApp.ts',
       'src/uni/app/spatialApp.ts',
+      'src/sigma/app/spatialApp.ts',
     ];
     for (const rel of isolatedFiles) {
       const src = readFileSync(resolve(ROOT, rel), 'utf8');
@@ -234,7 +249,7 @@ describe('Dory1.0-4B 5-Way MPA Navigation, Switcher & Release Metadata Contract'
     expect(src).toContain('mountModelSwitcher(topActions');
     expect(src).toContain("activeId: 'dory'");
     expect(src).toContain('theme: DORY_APP_THEME');
-    expect(src).not.toMatch(/from\s+['"][^'"]*(?:twotower|diffusion|uni|ui\/controls|ui\/overlay)/);
+    expect(src).not.toMatch(/from\s+['"][^'"]*(?:twotower|diffusion|uni|sigma|ui\/controls|ui\/overlay)/);
     for (const marker of FORBIDDEN_SIBLING_MARKERS) {
       expect(src, `dory spatialApp.ts must not contain sibling marker "${marker}"`).not.toContain(
         marker,
@@ -251,7 +266,7 @@ describe('Dory1.0-4B 5-Way MPA Navigation, Switcher & Release Metadata Contract'
     expect(doryEntrySlice).toContain('usesNanoHybridMath: false');
   });
 
-  it('renders all 5 WAI-ARIA links and keyboard navigation when mounted with activeId="dory"', () => {
+  it('renders all 6 WAI-ARIA links and keyboard navigation when mounted with activeId="dory"', () => {
     const docListeners = new Map<string, Listener[]>();
     const prevDoc = (globalThis as unknown as { document?: unknown }).document;
     const mockDoc = {
@@ -279,15 +294,17 @@ describe('Dory1.0-4B 5-Way MPA Navigation, Switcher & Release Metadata Contract'
         theme: 'light',
       });
 
-      expect(handle.links).toHaveLength(5);
+      expect(handle.links).toHaveLength(6);
       expect(handle.links.map((a) => a.href)).toEqual([
         '/llm-viz/',
         '/llm-viz/twotower/',
         '/llm-viz/diffusion/',
         '/llm-viz/uni/',
         '/llm-viz/dory/',
+        '/llm-viz/sigma/',
       ]);
       expect(handle.links[4]!.getAttribute('aria-current')).toBe('page');
+      expect(handle.links[5]!.getAttribute('aria-current')).toBeNull();
       expect(handle.links[0]!.getAttribute('aria-current')).toBeNull();
 
       // Open via ArrowDown -> focuses first non-current entry (Nano, links[0])
@@ -299,19 +316,19 @@ describe('Dory1.0-4B 5-Way MPA Navigation, Switcher & Release Metadata Contract'
       expect(handle.isOpen()).toBe(true);
       expect(mockDoc.activeElement).toBe(handle.links[0]);
 
-      // End -> focuses last entry (Dory, links[4])
+      // End -> focuses last entry (Sigma, links[5])
       (handle.menu as unknown as MockElement).dispatch('keydown', {
         key: 'End',
         target: handle.links[0],
         preventDefault: () => {},
         stopPropagation: () => {},
       });
-      expect(mockDoc.activeElement).toBe(handle.links[4]);
+      expect(mockDoc.activeElement).toBe(handle.links[5]);
 
       // Escape -> closes and restores focus to trigger
       (handle.menu as unknown as MockElement).dispatch('keydown', {
         key: 'Escape',
-        target: handle.links[4],
+        target: handle.links[5],
         preventDefault: () => {},
         stopPropagation: () => {},
       });
