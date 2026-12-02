@@ -109,6 +109,19 @@ import {
   type SigmaSession,
 } from '../session';
 import { decodeSigmaTokens, SIGMA_BOS_TOKEN_ID } from '../spec';
+import {
+  buildSigmaAppStatePatchFromBeat,
+  captureSigmaFreeExploreRestoreState,
+  createSigmaGuidedTour,
+} from '../story/guidedTour';
+import {
+  SIGMA_TOUR_ACTS,
+  SIGMA_TOUR_TOTAL_BEATS,
+  type SigmaFreeExploreRestoreState,
+  type SigmaGuidedTourController,
+  type SigmaTourActId,
+  type SigmaTourRuntimeState,
+} from '../story/types';
 import type {
   SigmaBasisMode,
   SigmaExecutionPolicy,
@@ -243,13 +256,15 @@ export function createIdleRafScheduler(
       lastTimestampMs === null ? 0 : Math.max(0, Math.min(100, nowMs - lastTimestampMs));
     lastTimestampMs = nowMs;
 
-    options.onFrame(nowMs, dtMs);
-
-    if (!disposed && (pendingOneShot || continuousReasons.size > 0)) {
-      scheduleNext();
-    } else {
-      rafActive = false;
-      lastTimestampMs = null;
+    try {
+      options.onFrame(nowMs, dtMs);
+    } finally {
+      if (!disposed && (pendingOneShot || continuousReasons.size > 0)) {
+        scheduleNext();
+      } else {
+        rafActive = false;
+        lastTimestampMs = null;
+      }
     }
   };
 
@@ -829,12 +844,37 @@ export function createSigmaSpatialApp(
   let drawerFaultComparison: SigmaFaultComparisonResult | null = null;
   let drawerSchedulePresetId: SigmaSchedulePresetId =
     initialScale === '8b' ? 'ms_susreg_8b' : 'ms_susreg_3b';
-  let drawerPolishUnlocked = Boolean(opts.polishPlugin);
+  let drawerPolishUnlocked = true;
 
   let pendingMidSessionSwitch: SigmaConfigSwitchChange | null = null;
   let midSessionGuardNotice: string | null = null;
 
-  let tourHook: SigmaGuidedTourHook | null = opts.tourHook ?? null;
+  const tourController: SigmaGuidedTourController = createSigmaGuidedTour({
+    sceneDispatcher: buildSigmaSpatialScene,
+  });
+  let activeTourRuntime: SigmaTourRuntimeState | null = null;
+  let customTourHook: SigmaGuidedTourHook | null = opts.tourHook ?? null;
+
+  interface FreeExploreTransientRestore {
+    readonly cameraPose: CameraPose | null;
+    readonly lockedRepresentationBasis: SigmaProjectionBasis3D | null;
+    readonly steeringLastInversion: SigmaSteeringInversionResult | null;
+    readonly modeDLastResult: SigmaModeDResultEx | null;
+    readonly modeDReplicateResult: SigmaModeDReplicateSEResult | null;
+    readonly modeDShuffleResult: SigmaModeDDrawOrderInvarianceResult | null;
+    readonly modeDRankedCandidates: readonly SigmaModeDRankCandidateEx[] | null;
+    readonly hoverPick: SigmaPickIdentity | null;
+    readonly selectedPick: SigmaPickIdentity | null;
+  }
+  let savedFreeExploreTransient: FreeExploreTransientRestore | null = null;
+
+  function getActiveSession(): SigmaSession {
+    if (state.tourActive && activeTourRuntime?.tourSession) {
+      return activeTourRuntime.tourSession;
+    }
+    return session;
+  }
+
   let isPlaying = false;
   let playbackAccumMs = 0;
   let activeCameraFly: CameraFlyState | null = null;
@@ -900,6 +940,7 @@ export function createSigmaSpatialApp(
       btn.appendChild(makeEl('span', 'sigma-view-tab-tag', '2D'));
     }
     btn.addEventListener('click', () => {
+      if (state.tourActive) return;
       setViewInternal(desc.id);
     });
     viewTabButtons.push(btn);
@@ -908,6 +949,7 @@ export function createSigmaSpatialApp(
   }
 
   const onViewTablistKeydown = (ev: KeyboardEvent): void => {
+    if (state.tourActive) return;
     handleTablistKeydown(viewTabButtons, ev, (tab) => {
       const id = tab.dataset.viewId as SigmaViewId | undefined;
       if (id) setViewInternal(id);
@@ -923,13 +965,13 @@ export function createSigmaSpatialApp(
   drawerToggleBtn.dataset.testid = 'sigma-drawer-toggle-btn';
   drawerToggleBtn.setAttribute('aria-expanded', 'false');
   drawerToggleBtn.setAttribute('aria-controls', 'sigma-research-drawer');
-  drawerToggleBtn.title = 'Toggle Slim Research Drawer (Ledger, Lawful Probes, Fault Lab, Training)';
+  drawerToggleBtn.title = 'Toggle Slim Research Drawer (Ledger, Lawful Probes, Fault Lab, Training, Polish)';
 
   const tourBtn = makeEl('button', 'sigma-header-btn sigma-header-btn--tour', 'Guided Tour');
   tourBtn.type = 'button';
   tourBtn.dataset.testid = 'sigma-tour-btn';
   tourBtn.setAttribute('aria-pressed', 'false');
-  tourBtn.title = 'A-76 20-Beat Guided Tour (pluggable SIGMA6 controller)';
+  tourBtn.title = 'A-76 20-Beat Guided Tour (5 Acts, isolated session, restores Free-Explore on exit)';
 
   topbarActions.append(drawerToggleBtn, tourBtn);
   topbarMain.append(topbarLeft, viewTablist, topbarActions);
@@ -1273,7 +1315,7 @@ export function createSigmaSpatialApp(
   stageInteractiveStrip.dataset.testid = 'sigma-stage-action-strip';
   stageInteractiveStrip.hidden = true;
 
-  // View 1 Ablation Quick Bar (`A-25`)
+  // View 1 Ablation Quick Bar (`A-25`) + 1-Click `A-61` X-Ray Precision Tint Toggle
   const macroAblationBar = makeEl('div', 'sigma-stage-pill-row');
   macroAblationBar.hidden = true;
   const btnMacroAblateNL = makeEl('button', 'sigma-stage-pill-btn', 'Zero-Out Layer N_L (A-25)');
@@ -1282,7 +1324,13 @@ export function createSigmaSpatialApp(
   const btnMacroAblatePrev = makeEl('button', 'sigma-stage-pill-btn', 'Test L_{N-1}');
   btnMacroAblatePrev.type = 'button';
   btnMacroAblatePrev.dataset.testid = 'sigma-macro-ablate-prev-btn';
-  macroAblationBar.append(btnMacroAblateNL, btnMacroAblatePrev);
+  const btnMacroXRay = makeEl('button', 'sigma-stage-pill-btn', 'X-Ray Tint (A-61)');
+  btnMacroXRay.type = 'button';
+  btnMacroXRay.dataset.testid = 'sigma-macro-xray-btn';
+  btnMacroXRay.setAttribute('aria-pressed', 'false');
+  btnMacroXRay.title =
+    'Toggle A-61 1-click FP64/FP32/BF16 precision tint overlay on View 1 Macro spine & KV slab';
+  macroAblationBar.append(btnMacroAblateNL, btnMacroAblatePrev, btnMacroXRay);
 
   // View 2 Stage-1 `A-11` / Stage-3 `A-06` Dual-Path Drag + `A-68` Reg
   const reprInteractiveBar = makeEl('div', 'sigma-stage-pill-row');
@@ -1384,9 +1432,99 @@ export function createSigmaSpatialApp(
 
   stageArea.append(stage3dRow, stage2dHost);
 
+  // ---- Compact Bottom-Above-Dock `A-76` 20-Beat Guided Tour Banner ----
+  const tourBanner = makeEl('section', 'sigma-tour-banner');
+  tourBanner.dataset.testid = 'sigma-tour-banner';
+  tourBanner.setAttribute('role', 'region');
+  tourBanner.setAttribute('aria-label', 'A-76 20-Beat Guided Tour');
+  tourBanner.hidden = true;
+
+  const tourProgressTrack = makeEl('div', 'sigma-tour-progress');
+  const tourProgressFill = makeEl('div', 'sigma-tour-progress-fill');
+  tourProgressFill.style.width = '5%';
+  tourProgressTrack.appendChild(tourProgressFill);
+
+  const tourInner = makeEl('div', 'sigma-tour-inner');
+
+  const tourHeader = makeEl('div', 'sigma-tour-header');
+  const tourMeta = makeEl('div', 'sigma-tour-meta');
+  const tourBeatPill = makeEl('span', 'sigma-tour-beat-pill', 'Beat 1 / 20');
+  tourBeatPill.dataset.testid = 'sigma-tour-beat-counter';
+  const tourActTitleEl = makeEl('span', 'sigma-tour-act-title', SIGMA_TOUR_ACTS[0]!.title);
+  tourActTitleEl.dataset.testid = 'sigma-tour-act-title';
+  tourMeta.append(tourBeatPill, tourActTitleEl);
+
+  const tourActsBar = makeEl('div', 'sigma-tour-acts');
+  tourActsBar.setAttribute('role', 'group');
+  tourActsBar.setAttribute('aria-label', 'Guided Tour Acts');
+  tourActsBar.dataset.testid = 'sigma-tour-acts';
+  const tourActButtons = new Map<SigmaTourActId, HTMLButtonElement>();
+  const tourActRemovers: Array<() => void> = [];
+  for (let i = 0; i < SIGMA_TOUR_ACTS.length; i += 1) {
+    const act = SIGMA_TOUR_ACTS[i]!;
+    const actBtn = makeEl('button', 'sigma-tour-act-btn', act.shortTitle);
+    actBtn.type = 'button';
+    actBtn.dataset.actId = act.id;
+    actBtn.dataset.testid = `sigma-tour-act-${act.id}`;
+    actBtn.title = sanitizeUiText(`${act.title} (Beats ${act.firstBeatIndex + 1}-${act.lastBeatIndex + 1})`);
+    actBtn.setAttribute('aria-pressed', 'false');
+    const onActClick = (): void => {
+      goToTourActInternal(act.id);
+    };
+    actBtn.addEventListener('click', onActClick);
+    tourActRemovers.push(() => actBtn.removeEventListener('click', onActClick));
+    tourActButtons.set(act.id, actBtn);
+    tourActsBar.appendChild(actBtn);
+  }
+
+  const tourNav = makeEl('div', 'sigma-tour-nav');
+  const tourPrevBtn = makeEl('button', 'sigma-tour-nav-btn', 'Prev');
+  tourPrevBtn.type = 'button';
+  tourPrevBtn.dataset.testid = 'sigma-tour-prev-btn';
+  tourPrevBtn.setAttribute('aria-label', 'Previous tour beat');
+
+  const tourNextBtn = makeEl('button', 'sigma-tour-nav-btn sigma-tour-nav-btn--primary', 'Next');
+  tourNextBtn.type = 'button';
+  tourNextBtn.dataset.testid = 'sigma-tour-next-btn';
+  tourNextBtn.setAttribute('aria-label', 'Next tour beat');
+
+  const tourExitBtn = makeEl('button', 'sigma-tour-nav-btn sigma-tour-nav-btn--exit', 'Exit Tour');
+  tourExitBtn.type = 'button';
+  tourExitBtn.dataset.testid = 'sigma-tour-exit-btn';
+  tourExitBtn.setAttribute('aria-label', 'Exit Guided Tour and restore Free-Explore');
+
+  tourNav.append(tourPrevBtn, tourNextBtn, tourExitBtn);
+  tourHeader.append(tourMeta, tourActsBar, tourNav);
+
+  const tourBody = makeEl('div', 'sigma-tour-body');
+  const tourCopy = makeEl('div', 'sigma-tour-copy');
+  const tourHeadline = makeEl('div', 'sigma-tour-headline');
+  const tourTitleEl = makeEl('h3', 'sigma-tour-title', '');
+  tourTitleEl.dataset.testid = 'sigma-tour-title';
+  const tourFocusBadgeEl = makeEl('span', 'sigma-tour-focus-badge', '');
+  tourFocusBadgeEl.dataset.testid = 'sigma-tour-focus-badge';
+  tourHeadline.append(tourTitleEl, tourFocusBadgeEl);
+
+  const tourNarrationEl = makeEl('p', 'sigma-tour-narration', '');
+  tourNarrationEl.dataset.testid = 'sigma-tour-narration';
+  tourCopy.append(tourHeadline, tourNarrationEl);
+
+  const tourTakeawayBox = makeEl('div', 'sigma-tour-takeaway');
+  const tourTakeawayLabel = makeEl('span', 'sigma-tour-takeaway-label', 'Key Takeaway');
+  const tourTakeawayTextEl = makeEl('p', 'sigma-tour-takeaway-text', '');
+  tourTakeawayTextEl.dataset.testid = 'sigma-tour-takeaway';
+  const tourHandoffChipEl = makeEl('div', 'sigma-tour-handoff-chip', '');
+  tourHandoffChipEl.dataset.testid = 'sigma-tour-handoff-chip';
+  tourHandoffChipEl.hidden = true;
+  tourTakeawayBox.append(tourTakeawayLabel, tourTakeawayTextEl, tourHandoffChipEl);
+
+  tourBody.append(tourCopy, tourTakeawayBox);
+  tourInner.append(tourHeader, tourBody);
+  tourBanner.append(tourProgressTrack, tourInner);
+
   // ---- Bottom 3-Clock Timeline Dock Host (`A-72` + `A-73`) ----
   const dockHost = makeEl('div', 'sigma-dock-host');
-  stageColumn.append(stageArea, dockHost);
+  stageColumn.append(stageArea, tourBanner, dockHost);
 
   workspace.appendChild(stageColumn);
   shell.append(topbar, workspace);
@@ -1624,10 +1762,7 @@ export function createSigmaSpatialApp(
         syncDrawer();
       },
       onToggleXRayPrecisionTint(enabled) {
-        macroShowXRayTint = Boolean(enabled);
-        if (state.activeView === 'macro') {
-          rebuild3DView(false);
-        }
+        setXRayPrecisionTintInternal(Boolean(enabled));
       },
     },
     {
@@ -1739,8 +1874,9 @@ export function createSigmaSpatialApp(
   // --------------------------------------------------------------------------
   function buildActive3DScene(): SigmaSpatialScene {
     const viewId = state.activeView as SigmaSpatial3DViewId;
-    const branch = session.getActiveBranch();
-    const numLayers = session.getWeightsForScale(branch.modelScale).config.numHiddenLayers;
+    const activeSession = getActiveSession();
+    const branch = activeSession.getActiveBranch();
+    const numLayers = activeSession.getWeightsForScale(branch.modelScale).config.numHiddenLayers;
 
     switch (viewId) {
       case 'macro': {
@@ -1749,7 +1885,7 @@ export function createSigmaSpatialApp(
           macroAblateLayerIndex !== null
             ? Math.max(1, Math.min(numLayers, Math.trunc(macroAblateLayerIndex)))
             : null;
-        return buildSigmaSpatialScene('macro', session, {
+        return buildSigmaSpatialScene('macro', activeSession, {
           focusLayerIndex: clampedFocus,
           ablateLayerIndex: clampedAblate,
           openingBeatMorph: macroOpeningBeatMorph,
@@ -1762,7 +1898,7 @@ export function createSigmaSpatialApp(
         const dragDeltaZ = hasDrag
           ? buildDeterministicLatentPerturbation(a06DragAmount * 0.65, lockedRepresentationBasis)
           : undefined;
-        return buildSigmaSpatialScene('representation', session, {
+        return buildSigmaSpatialScene('representation', activeSession, {
           stage: state.representationStage,
           basisMode: state.representationBasisMode,
           ...(representationSlotIndex !== undefined ? { slotIndex: representationSlotIndex } : {}),
@@ -1779,7 +1915,7 @@ export function createSigmaSpatialApp(
         });
       }
       case 'steering':
-        return buildSigmaSpatialScene('steering', session, {
+        return buildSigmaSpatialScene('steering', activeSession, {
           subtab: state.steeringSubtab,
           w: state.steeringW,
           tau: state.steeringTau,
@@ -1787,14 +1923,14 @@ export function createSigmaSpatialApp(
           branchId: branch.branchId,
         });
       case 'formation': {
-        const cfg = session.getWeightsForScale(branch.modelScale).config;
+        const cfg = activeSession.getWeightsForScale(branch.modelScale).config;
         const hasDoomedSlots = state.commitStrideS < cfg.blockSize;
         const hasDrag = hasDoomedSlots && Math.abs(a45DragAmount) > 1e-4;
         const doomedSlot = Math.min(cfg.blockSize - 1, Math.max(0, state.commitStrideS));
         const dragDeltaZ = hasDrag
           ? buildDeterministicLatentPerturbation(a45DragAmount * 0.75, null)
           : undefined;
-        return buildSigmaSpatialScene('formation', session, {
+        return buildSigmaSpatialScene('formation', activeSession, {
           zAxisMode: state.formationAxis,
           commitStrideS: state.commitStrideS,
           source: state.formationSource,
@@ -1836,6 +1972,7 @@ export function createSigmaSpatialApp(
           { ...diskCtx, lastInversion: steeringLastInversion },
           {
             onSteeringDrag(nextW, nextTau, inv) {
+              if (state.tourActive) return;
               steeringLastInversion = inv;
               setSteeringParamsInternal(nextW, nextTau, true);
             },
@@ -1849,7 +1986,7 @@ export function createSigmaSpatialApp(
       }
     }
 
-    const quadCtx = extractUnitPowerQuadrant2DContext(session, state, currentScene3D);
+    const quadCtx = extractUnitPowerQuadrant2DContext(getActiveSession(), state, currentScene3D);
     activeView3QuadHandle = renderView3UnitPowerQuadrant2D(
       view3QuadHost,
       { ...quadCtx, timeGridKind: steeringTimeGrid },
@@ -1858,6 +1995,7 @@ export function createSigmaSpatialApp(
           steeringTimeGrid = grid;
         },
         onSelectSampler(sampler) {
+          if (state.tourActive) return;
           setSteeringSamplerInternal(sampler);
         },
       },
@@ -1943,7 +2081,11 @@ export function createSigmaSpatialApp(
     updateOverlayOnly();
   }
 
-  function rebuild3DView(refitCamera: boolean, skipView3DiskWhileDragging = false): void {
+  function rebuild3DView(
+    refitCamera: boolean,
+    skipView3DiskWhileDragging = false,
+    precomputedScene?: SigmaSpatialScene | null,
+  ): void {
     if (!isSigmaSpatial3DView(state.activeView)) return;
     stage2dHost.hidden = true;
     stage3dRow.hidden = false;
@@ -1956,7 +2098,7 @@ export function createSigmaSpatialApp(
     // Show View 3 right rail BEFORE measuring viewport so camera centers cleanly inside left 3D stage!
     view3Rail.hidden = state.activeView !== 'steering';
 
-    currentScene3D = buildActive3DScene();
+    currentScene3D = precomputedScene ?? buildActive3DScene();
     sceneDirtyForGl = true;
     lastSortedEye = null;
 
@@ -1976,6 +2118,7 @@ export function createSigmaSpatialApp(
     renderView3PairedPanels(skipView3DiskWhileDragging);
     syncHeaderControlsInPlace();
     syncStageInteractiveStrip();
+    syncTourBanner();
     syncDock();
     syncDrawer();
     scheduler.requestFrame();
@@ -1986,6 +2129,7 @@ export function createSigmaSpatialApp(
   // --------------------------------------------------------------------------
   function renderActive2DView(): void {
     if (!isSigmaNative2DView(state.activeView)) return;
+    const activeSession = getActiveSession();
 
     // Immediately halt WebGL2 RAF, hide 3D stage, clear 3D overlay, and release active 3D scene pointer
     isPlaying = false;
@@ -2008,7 +2152,7 @@ export function createSigmaSpatialApp(
       active2DHandle = renderMasksStrideView2D(
         stage2dHost,
         {
-          session,
+          session: activeSession,
           state,
           inspectedHeadIndex: masksInspectedHead,
           selectedCell: masksSelectedCell,
@@ -2016,12 +2160,15 @@ export function createSigmaSpatialApp(
         },
         {
           onSelectMask(maskKind) {
+            if (state.tourActive) return;
             setMasksKindInternal(maskKind);
           },
           onSelectLayerMode(layerMode) {
+            if (state.tourActive) return;
             setMasksLayerModeInternal(layerMode);
           },
           onChangeStrideS(strideS) {
+            if (state.tourActive) return;
             setCommitStrideInternal(strideS);
           },
           onSelectHead(headIndex) {
@@ -2037,16 +2184,18 @@ export function createSigmaSpatialApp(
       active2DHandle = renderSpecKvView2D(
         stage2dHost,
         {
-          session,
+          session: activeSession,
           state,
           forcedScissorA: specKvForcedScissorA,
           bHistBytes: state.specKvBHistBytes,
         },
         {
           onSelectSchedule(schedule) {
+            if (state.tourActive) return;
             setSpecScheduleInternal(schedule);
           },
           onSelectDrafter(drafter) {
+            if (state.tourActive) return;
             setSpecDrafterInternal(drafter);
           },
           onChangeScissorA(nextA) {
@@ -2058,10 +2207,12 @@ export function createSigmaSpatialApp(
             }
           },
           onChangeBHistBytes(bHist) {
+            if (state.tourActive) return;
             state = Object.freeze({ ...state, specKvBHistBytes: bHist });
             syncHeaderControlsInPlace();
           },
           onRunNewRound() {
+            if (state.tourActive) return;
             cancelModeDInternal(false);
             const branch = session.getActiveBranch();
             session.stepModeC({
@@ -2078,22 +2229,27 @@ export function createSigmaSpatialApp(
         },
       );
     } else if (state.activeView === 'mode_d') {
-      const branch = session.getActiveBranch();
+      const branch = activeSession.getActiveBranch();
+      const modeDResultToShow: SigmaModeDResultEx | null =
+        state.tourActive && activeTourRuntime?.lastModeDResult
+          ? (activeTourRuntime.lastModeDResult as SigmaModeDResultEx)
+          : resolveActiveModeDResultForBranch(branch);
       active2DHandle = renderModeDRooflinesView2D(
         stage2dHost,
         {
-          session,
+          session: activeSession,
           state,
-          progress: modeDProgress,
-          result: resolveActiveModeDResultForBranch(branch),
-          replicateResult: modeDReplicateResult,
-          shuffleResult: modeDShuffleResult,
-          rankedCandidates: modeDRankedCandidates,
+          progress: state.tourActive ? null : modeDProgress,
+          result: modeDResultToShow,
+          replicateResult: state.tourActive ? null : modeDReplicateResult,
+          shuffleResult: state.tourActive ? null : modeDShuffleResult,
+          rankedCandidates: state.tourActive ? null : modeDRankedCandidates,
           selectedCandidateId: modeDSelectedCandidateId,
           rooflineMetric: modeDRooflineMetric,
         },
         {
           onRunModeD(req) {
+            if (state.tourActive) return;
             void runModeDAsyncInternal({
               lCand: req?.lCand ?? state.modeDLCand,
               kappaFb: req?.kappaFb ?? state.modeDKappaFb,
@@ -2101,9 +2257,11 @@ export function createSigmaSpatialApp(
             });
           },
           onCancelModeD() {
+            if (state.tourActive) return;
             cancelModeDInternal(true);
           },
           onRunReplicateSE(replicates) {
+            if (state.tourActive) return;
             void runModeDAsyncInternal({
               lCand: state.modeDLCand,
               kappaFb: state.modeDKappaFb,
@@ -2112,21 +2270,26 @@ export function createSigmaSpatialApp(
             });
           },
           onRunDrawOrderShuffle(shuffleRes) {
+            if (state.tourActive) return;
             modeDShuffleResult = shuffleRes;
           },
           onSelectCandidateLen(lCand) {
+            if (state.tourActive) return;
             setModeDLCandInternal(lCand);
           },
           onSelectKappaFb(kappaFb) {
+            if (state.tourActive) return;
             setModeDKappaFbInternal(kappaFb);
           },
           onSelectScaleMode(scaleMode) {
+            if (state.tourActive) return;
             setModeDScaleInternal(scaleMode);
           },
           onSelectRooflineMetric(metric) {
             modeDRooflineMetric = metric;
           },
           onSelectCandidate(candId, tokenIds) {
+            if (state.tourActive) return;
             cancelModeDInternal(false);
             modeDSelectedCandidateId = candId;
             modeDSelectedCandidateTokens = [...tokenIds];
@@ -2136,9 +2299,11 @@ export function createSigmaSpatialApp(
             }
           },
           onRunCandidateRanker() {
+            if (state.tourActive) return;
             void runModeDRankerAsyncInternal();
           },
           onDrilldownToSphere(candId, drawIndex) {
+            if (state.tourActive) return;
             const candList = buildModeDRankCandidateInputs(state.modeDLCand);
             const candIdx = candList.findIndex((c) => c.id === candId);
             if (candIdx >= 0) {
@@ -2163,6 +2328,7 @@ export function createSigmaSpatialApp(
     }
 
     syncHeaderControlsInPlace();
+    syncTourBanner();
     syncDock();
     syncDrawer();
     flushSettledWaiters();
@@ -2515,6 +2681,7 @@ export function createSigmaSpatialApp(
     shell.dataset.activeView = state.activeView;
     shell.dataset.viewKind = isSigmaSpatial3DView(state.activeView) ? '3d' : '2d';
     shell.classList.toggle('has-drawer-open', state.drawerOpen);
+    shell.classList.toggle('is-tour-active', state.tourActive);
 
     // Sync 7-view tablist roving tabindex (`src/shared/a11y.ts`)
     const activeIdx = SIGMA_VIEW_DESCRIPTORS.findIndex((d) => d.id === state.activeView);
@@ -2570,7 +2737,7 @@ export function createSigmaSpatialApp(
     tourBtn.classList.toggle('is-active', state.tourActive);
     tourBtn.setAttribute('aria-pressed', state.tourActive ? 'true' : 'false');
     tourBtn.textContent = state.tourActive
-      ? sanitizeUiText(`Exit Tour (${state.tourBeatIndex + 1}/20)`)
+      ? sanitizeUiText(`Exit Tour (${state.tourBeatIndex + 1}/${SIGMA_TOUR_TOTAL_BEATS})`)
       : 'Guided Tour';
 
     const desc = SIGMA_VIEW_DESCRIPTORS[activeIdx >= 0 ? activeIdx : 0]!;
@@ -2584,6 +2751,80 @@ export function createSigmaSpatialApp(
     }
   }
 
+  function syncTourBanner(): void {
+    if (!state.tourActive) {
+      tourBanner.hidden = true;
+      return;
+    }
+    tourBanner.hidden = false;
+
+    if (activeTourRuntime !== null) {
+      const beat = activeTourRuntime.currentBeat;
+      const pct = Math.max(
+        5,
+        Math.min(100, ((activeTourRuntime.beatIndex + 1) / SIGMA_TOUR_TOTAL_BEATS) * 100),
+      );
+      tourProgressFill.style.width = `${pct.toFixed(1)}%`;
+      tourBeatPill.textContent = sanitizeUiText(`Beat ${beat.beatNumber} / ${SIGMA_TOUR_TOTAL_BEATS}`);
+      tourActTitleEl.textContent = sanitizeUiText(beat.actTitle);
+      tourTitleEl.textContent = sanitizeUiText(beat.title);
+      tourFocusBadgeEl.textContent = sanitizeUiText(beat.focusBadge);
+      tourFocusBadgeEl.hidden = beat.focusBadge.length === 0;
+      tourNarrationEl.textContent = sanitizeUiText(beat.narration);
+      tourTakeawayTextEl.textContent = sanitizeUiText(beat.keyTakeaway);
+
+      const hasHandoff =
+        (beat.handoffFromView4 === true || beat.beatNumber >= 19) &&
+        activeTourRuntime.handoffCandidateIds !== null &&
+        activeTourRuntime.handoffCandidateIds.length > 0;
+      if (hasHandoff && activeTourRuntime.handoffCandidateIds) {
+        const tokenPreview = (activeTourRuntime.handoffCandidateTokens ?? []).join(' ');
+        const nelboSuffix = activeTourRuntime.lastModeDResult
+          ? ` · FP64 NELBO ${formatSigmaFixed(activeTourRuntime.lastModeDResult.nelbo, 4)}`
+          : '';
+        tourHandoffChipEl.textContent = sanitizeUiText(
+          `V4 -> V7 Handoff [${activeTourRuntime.handoffCandidateIds.join(',')}] (${tokenPreview})${nelboSuffix}`,
+        );
+        tourHandoffChipEl.hidden = false;
+      } else {
+        tourHandoffChipEl.hidden = true;
+      }
+
+      for (const [actId, btn] of tourActButtons.entries()) {
+        const active = actId === beat.actId;
+        btn.classList.toggle('is-active', active);
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      }
+      tourPrevBtn.disabled = activeTourRuntime.beatIndex <= 0;
+      tourNextBtn.disabled = activeTourRuntime.beatIndex >= SIGMA_TOUR_TOTAL_BEATS - 1;
+      return;
+    }
+
+    if (customTourHook !== null) {
+      const snap = customTourHook.getCurrentBeat();
+      if (snap) {
+        const total = Math.max(1, snap.totalBeats || SIGMA_TOUR_TOTAL_BEATS);
+        const pct = Math.max(5, Math.min(100, ((snap.beatIndex + 1) / total) * 100));
+        tourProgressFill.style.width = `${pct.toFixed(1)}%`;
+        tourBeatPill.textContent = sanitizeUiText(`Beat ${snap.beatIndex + 1} / ${total}`);
+        const actDesc = SIGMA_TOUR_ACTS[snap.actIndex] ?? SIGMA_TOUR_ACTS[0]!;
+        tourActTitleEl.textContent = sanitizeUiText(actDesc.title);
+        tourTitleEl.textContent = sanitizeUiText(snap.title);
+        tourFocusBadgeEl.hidden = true;
+        tourNarrationEl.textContent = sanitizeUiText(snap.summary);
+        tourTakeawayTextEl.textContent = sanitizeUiText(snap.summary);
+        tourHandoffChipEl.hidden = true;
+        for (const [actId, btn] of tourActButtons.entries()) {
+          const active = actId === actDesc.id;
+          btn.classList.toggle('is-active', active);
+          btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        }
+        tourPrevBtn.disabled = snap.beatIndex <= 0;
+        tourNextBtn.disabled = snap.beatIndex >= total - 1;
+      }
+    }
+  }
+
   function syncStageInteractiveStrip(): void {
     const is3D = isSigmaSpatial3DView(state.activeView);
     if (!is3D) {
@@ -2591,7 +2832,8 @@ export function createSigmaSpatialApp(
       return;
     }
 
-    const numLayers = session.getWeightsForScale(state.modelScale).config.numHiddenLayers;
+    const activeSession = getActiveSession();
+    const numLayers = activeSession.getWeightsForScale(state.modelScale).config.numHiddenLayers;
 
     const showMacro = state.activeView === 'macro';
     const showRepr = state.activeView === 'representation';
@@ -2605,15 +2847,22 @@ export function createSigmaSpatialApp(
     if (showMacro) {
       const nlAblated = macroAblateLayerIndex === numLayers;
       const prevAblated = macroAblateLayerIndex === numLayers - 1;
+      btnMacroAblateNL.disabled = state.tourActive;
       btnMacroAblateNL.classList.toggle('is-active', nlAblated);
       btnMacroAblateNL.setAttribute('aria-pressed', nlAblated ? 'true' : 'false');
       btnMacroAblateNL.textContent = sanitizeUiText(
         nlAblated ? `L${numLayers} Zeroed (0.000000)` : `Zero-Out L${numLayers} (A-25)`,
       );
+      btnMacroAblatePrev.disabled = state.tourActive;
       btnMacroAblatePrev.classList.toggle('is-active', prevAblated);
       btnMacroAblatePrev.setAttribute('aria-pressed', prevAblated ? 'true' : 'false');
       btnMacroAblatePrev.textContent = sanitizeUiText(
         prevAblated ? `L${numLayers - 1} Ablated (Corrupted)` : `Test L${numLayers - 1}`,
+      );
+      btnMacroXRay.classList.toggle('is-active', macroShowXRayTint);
+      btnMacroXRay.setAttribute('aria-pressed', macroShowXRayTint ? 'true' : 'false');
+      btnMacroXRay.textContent = sanitizeUiText(
+        macroShowXRayTint ? 'X-Ray: ON (A-61)' : 'X-Ray Tint (A-61)',
       );
     }
 
@@ -2621,12 +2870,15 @@ export function createSigmaSpatialApp(
       const isReadout = state.representationStage === 'readout';
       const isGeometry = state.representationStage === 'geometry';
       btnReprA11.hidden = !isReadout;
+      btnReprA11.disabled = state.tourActive;
       btnReprA11.classList.toggle('is-active', state.representationShowA11);
       btnReprA11.setAttribute('aria-pressed', state.representationShowA11 ? 'true' : 'false');
 
       ctrlA06Drag.root.hidden = !isGeometry;
       btnA06Reset.hidden = !isGeometry || Math.abs(a06DragAmount) <= 1e-4;
+      btnA06Reset.disabled = state.tourActive;
       btnA68Reg.hidden = !isGeometry;
+      btnA68Reg.disabled = state.tourActive;
       ctrlA06Drag.syncValue(a06DragAmount, formatSigmaFixed(a06DragAmount, 2), state.tourActive);
       btnA68Reg.textContent =
         state.representationA68Reg === 'ms_susreg'
@@ -2638,7 +2890,7 @@ export function createSigmaSpatialApp(
     }
 
     if (showFormation) {
-      const blockSize = session.getWeightsForScale(state.modelScale).config.blockSize;
+      const blockSize = activeSession.getWeightsForScale(state.modelScale).config.blockSize;
       const noDoomedSlots = state.commitStrideS >= blockSize;
       ctrlA45Drag.syncValue(
         noDoomedSlots ? 0 : a45DragAmount,
@@ -2646,13 +2898,16 @@ export function createSigmaSpatialApp(
         state.tourActive || noDoomedSlots,
       );
       btnA45Reset.hidden = noDoomedSlots || Math.abs(a45DragAmount) <= 1e-4;
+      btnA45Reset.disabled = state.tourActive;
+      btnA44Compare.disabled = state.tourActive;
       btnA44Compare.classList.toggle('is-active', formationShowParadigmCompare);
       btnA44Compare.setAttribute('aria-pressed', formationShowParadigmCompare ? 'true' : 'false');
     }
   }
 
   function syncDock(): void {
-    const dockState = buildTimelineDockStateFromSession(session, {
+    const activeSession = getActiveSession();
+    const dockState = buildTimelineDockStateFromSession(activeSession, {
       tourActive: state.tourActive,
       modeDRunning: state.modeDRunning,
       isPlaying,
@@ -2663,7 +2918,12 @@ export function createSigmaSpatialApp(
   }
 
   function syncDrawer(): void {
-    const branch = session.getActiveBranch();
+    const activeSession = getActiveSession();
+    const branch = activeSession.getActiveBranch();
+    const activeCoord =
+      state.tourActive && activeTourRuntime?.activeCoord
+        ? activeTourRuntime.activeCoord
+        : branch.lastCoord;
     drawerHandle.update({
       open: state.drawerOpen,
       activeTab: state.drawerTab,
@@ -2673,11 +2933,23 @@ export function createSigmaSpatialApp(
       lastInvariantReport: branch.lastInvariantReport ?? null,
       polishUnlocked: drawerPolishUnlocked,
       appState: state,
-      coord: branch.lastCoord,
+      coord: activeCoord,
       activeSchedulePresetId: drawerSchedulePresetId,
       activeFaultComparison: drawerFaultComparison,
       activeScene: currentScene3D,
     });
+  }
+
+  function setXRayPrecisionTintInternal(enabled: boolean): void {
+    const next = Boolean(enabled);
+    if (macroShowXRayTint === next) return;
+    macroShowXRayTint = next;
+    if (state.activeView === 'macro') {
+      rebuild3DView(false);
+    } else {
+      syncStageInteractiveStrip();
+      syncDrawer();
+    }
   }
 
   function refreshActiveView(refitCamera: boolean): void {
@@ -3261,8 +3533,299 @@ export function createSigmaSpatialApp(
   }
 
   // --------------------------------------------------------------------------
-  // 4.13 Pluggable `SIGMA6` Guided Tour & Tier-2 Drawer Polish Hooks
+  // 4.13 `A-76` 20-Beat Guided Tour Controller & Tier-2 Drawer Polish Hooks
   // --------------------------------------------------------------------------
+  function captureFullFreeExploreSnapshot(): SigmaFreeExploreRestoreState {
+    const base = captureSigmaFreeExploreRestoreState(state, session);
+    return {
+      ...base,
+      macroFocusLayerIndex,
+      macroAblateLayerIndex,
+      macroOpeningBeatMorph,
+      extraUiState: {
+        macroShowXRayTint,
+        a06DragAmount,
+        representationSlotIndex: representationSlotIndex ?? null,
+        steeringTimeGrid,
+        a45DragAmount,
+        formationShowParadigmCompare,
+        masksInspectedHead,
+        masksSelectedCell,
+        specKvForcedScissorA,
+        modeDSelectedCandidateId,
+        modeDSelectedCandidateTokens: modeDSelectedCandidateTokens
+          ? [...modeDSelectedCandidateTokens]
+          : null,
+        modeDRooflineMetric,
+        drawerSchedulePresetId,
+      },
+    };
+  }
+
+  function captureFreeExploreTransient(): FreeExploreTransientRestore {
+    return {
+      cameraPose: cameraPose ? cloneCameraPose(cameraPose) : null,
+      lockedRepresentationBasis,
+      steeringLastInversion,
+      modeDLastResult,
+      modeDReplicateResult,
+      modeDShuffleResult,
+      modeDRankedCandidates,
+      hoverPick: state.hoverPick,
+      selectedPick: state.selectedPick,
+    };
+  }
+
+  function applyTourRuntimeState(runtimeState: SigmaTourRuntimeState): void {
+    activeTourRuntime = runtimeState;
+    const beat = runtimeState.currentBeat;
+    const tourSession = runtimeState.tourSession;
+    const prevView = state.activeView;
+    const prevScale = state.modelScale;
+    const prevStage = state.representationStage;
+    const prevSubtab = state.steeringSubtab;
+    const beatPatch = buildSigmaAppStatePatchFromBeat(beat);
+    const beatOpts = beat.sceneOptions;
+    const activeTourBranch = tourSession?.getActiveBranch();
+
+    // Sync view-specific extended UI mirrors from the canonical beat options
+    if (beat.viewId === 'macro') {
+      macroOpeningBeatMorph =
+        beatOpts.openingBeatMorph ?? DEFAULT_SIGMA_MACRO_SCENE_OPTIONS.openingBeatMorph;
+      macroFocusLayerIndex =
+        beatOpts.focusLayerIndex ??
+        (beat.scale === '8b' ? 17 : DEFAULT_SIGMA_MACRO_SCENE_OPTIONS.focusLayerIndex);
+      macroAblateLayerIndex =
+        beatOpts.ablateLayerIndex !== undefined ? beatOpts.ablateLayerIndex : null;
+      if (beatOpts.showXRayPrecisionTint !== undefined) {
+        macroShowXRayTint = beatOpts.showXRayPrecisionTint;
+      }
+    } else if (beat.viewId === 'representation') {
+      representationSlotIndex = beatOpts.slotIndex;
+      lockedRepresentationBasis = null;
+      a06DragAmount =
+        beatOpts.dragDeltaZ && beatOpts.dragDeltaZ.length > 0 ? beatOpts.dragDeltaZ[0]! : 0;
+    } else if (beat.viewId === 'formation') {
+      formationShowParadigmCompare = Boolean(beatOpts.showParadigmCompare);
+      a45DragAmount =
+        beatOpts.dragDeltaZ && beatOpts.dragDeltaZ.length > 0 ? beatOpts.dragDeltaZ[0]! : 0;
+    } else if (beat.viewId === 'spec_kv') {
+      specKvForcedScissorA =
+        beatOpts.specKvForcedScissorA !== undefined ? beatOpts.specKvForcedScissorA : null;
+    } else if (beat.viewId === 'mode_d') {
+      if (runtimeState.handoffCandidateIds && runtimeState.handoffCandidateIds.length > 0) {
+        modeDSelectedCandidateId = 'tour_v4_handoff';
+        modeDSelectedCandidateTokens = [...runtimeState.handoffCandidateIds];
+      }
+      modeDLastResult = (runtimeState.lastModeDResult as SigmaModeDResultEx | null) ?? null;
+      modeDProgress = null;
+      modeDReplicateResult = null;
+      modeDShuffleResult = null;
+      modeDRankedCandidates = null;
+    }
+
+    const basePolicy = activeTourBranch?.policy ?? state.policy;
+    const effectivePolicy: SigmaExecutionPolicy = Object.freeze({
+      ...basePolicy,
+      ...(beatOpts.pruneLayerNL !== undefined ? { pruneLayerNL: beatOpts.pruneLayerNL } : {}),
+      ...(beatOpts.disableOutputPrior !== undefined
+        ? { disableOutputPrior: beatOpts.disableOutputPrior }
+        : {}),
+      ...(beatOpts.terminalMapBypass !== undefined
+        ? { terminalMapBypass: beatOpts.terminalMapBypass }
+        : {}),
+      ...(beatOpts.modeCSchedule !== undefined ? { modeCSchedule: beatOpts.modeCSchedule } : {}),
+      ...(beatOpts.modeCDrafter !== undefined ? { modeCDrafter: beatOpts.modeCDrafter } : {}),
+      ...(beatOpts.dmdVariant !== undefined ? { dmdVariant: beatOpts.dmdVariant } : {}),
+    });
+
+    drawerSchedulePresetId = beat.scale === '8b' ? 'ms_susreg_8b' : 'ms_susreg_3b';
+
+    state = Object.freeze({
+      ...state,
+      ...beatPatch,
+      activeView: beat.viewId,
+      modelScale: beat.scale,
+      mode: beat.mode,
+      policy: effectivePolicy,
+      activeBranchId: activeTourBranch?.branchId ?? state.activeBranchId,
+      tourActive: true,
+      tourBeatIndex: runtimeState.beatIndex,
+      modeDRunning: false,
+      hoverPick: null,
+      selectedPick: null,
+    });
+
+    // Render Tour Banner BEFORE measuring viewport height for 3D camera fit
+    syncTourBanner();
+
+    if (isSigmaSpatial3DView(beat.viewId)) {
+      const shouldRefit =
+        prevView !== beat.viewId ||
+        prevScale !== beat.scale ||
+        (beat.viewId === 'representation' && prevStage !== state.representationStage) ||
+        (beat.viewId === 'steering' && prevSubtab !== state.steeringSubtab) ||
+        cameraPose === null;
+
+      let beatScene = runtimeState.lastScene;
+      if (
+        beat.viewId === 'macro' &&
+        tourSession !== null &&
+        beatScene !== null &&
+        beatScene.viewData.kind === 'macro' &&
+        beatScene.viewData.showXRayPrecisionTint !== macroShowXRayTint
+      ) {
+        beatScene = buildSigmaSpatialScene('macro', tourSession, {
+          branchId: activeTourBranch?.branchId,
+          focusLayerIndex: macroFocusLayerIndex,
+          ablateLayerIndex: macroAblateLayerIndex,
+          openingBeatMorph: macroOpeningBeatMorph,
+          showXRayPrecisionTint: macroShowXRayTint,
+        });
+      }
+      rebuild3DView(shouldRefit, false, beatScene);
+    } else {
+      renderActive2DView();
+    }
+  }
+
+  function restoreFreeExploreAfterTourExit(restored: SigmaFreeExploreRestoreState | null): void {
+    activeTourRuntime = null;
+    const transient = savedFreeExploreTransient;
+    savedFreeExploreTransient = null;
+
+    if (restored !== null) {
+      if (restored.macroFocusLayerIndex !== undefined) {
+        macroFocusLayerIndex = restored.macroFocusLayerIndex;
+      }
+      if (restored.macroAblateLayerIndex !== undefined) {
+        macroAblateLayerIndex = restored.macroAblateLayerIndex;
+      }
+      if (restored.macroOpeningBeatMorph !== undefined) {
+        macroOpeningBeatMorph = restored.macroOpeningBeatMorph;
+      }
+
+      const extra = (restored.extraUiState ?? {}) as Record<string, unknown>;
+      if (typeof extra.macroShowXRayTint === 'boolean') {
+        macroShowXRayTint = extra.macroShowXRayTint;
+      }
+      if (typeof extra.a06DragAmount === 'number') {
+        a06DragAmount = extra.a06DragAmount;
+      }
+      if (extra.representationSlotIndex === null) {
+        representationSlotIndex = undefined;
+      } else if (typeof extra.representationSlotIndex === 'number') {
+        representationSlotIndex = extra.representationSlotIndex;
+      }
+      if (
+        extra.steeringTimeGrid === 'G1_uniform_t' ||
+        extra.steeringTimeGrid === 'G2_uniform_gamma' ||
+        extra.steeringTimeGrid === 'G3_edm_sigma'
+      ) {
+        steeringTimeGrid = extra.steeringTimeGrid;
+      }
+      if (typeof extra.a45DragAmount === 'number') {
+        a45DragAmount = extra.a45DragAmount;
+      }
+      if (typeof extra.formationShowParadigmCompare === 'boolean') {
+        formationShowParadigmCompare = extra.formationShowParadigmCompare;
+      }
+      if (typeof extra.masksInspectedHead === 'number') {
+        masksInspectedHead = extra.masksInspectedHead;
+      }
+      if (extra.masksSelectedCell === null) {
+        masksSelectedCell = null;
+      } else if (
+        typeof extra.masksSelectedCell === 'object' &&
+        extra.masksSelectedCell !== null &&
+        typeof (extra.masksSelectedCell as { row?: unknown }).row === 'number' &&
+        typeof (extra.masksSelectedCell as { col?: unknown }).col === 'number'
+      ) {
+        masksSelectedCell = {
+          row: (extra.masksSelectedCell as { row: number }).row,
+          col: (extra.masksSelectedCell as { col: number }).col,
+        };
+      }
+      if (extra.specKvForcedScissorA === null || typeof extra.specKvForcedScissorA === 'number') {
+        specKvForcedScissorA = extra.specKvForcedScissorA;
+      }
+      if (typeof extra.modeDSelectedCandidateId === 'string') {
+        modeDSelectedCandidateId = extra.modeDSelectedCandidateId;
+      }
+      if (extra.modeDSelectedCandidateTokens === null) {
+        modeDSelectedCandidateTokens = null;
+      } else if (Array.isArray(extra.modeDSelectedCandidateTokens)) {
+        modeDSelectedCandidateTokens = extra.modeDSelectedCandidateTokens.filter(
+          (v): v is number => typeof v === 'number',
+        );
+      }
+      if (
+        extra.modeDRooflineMetric === 'bytes' ||
+        extra.modeDRooflineMetric === 'flops' ||
+        extra.modeDRooflineMetric === 'calls'
+      ) {
+        modeDRooflineMetric = extra.modeDRooflineMetric;
+      }
+      if (
+        extra.drawerSchedulePresetId === 'ms_susreg_3b' ||
+        extra.drawerSchedulePresetId === 'ms_susreg_8b' ||
+        extra.drawerSchedulePresetId === 'sigma_unreg_3b' ||
+        extra.drawerSchedulePresetId === 'hf_bug_a_fallback'
+      ) {
+        drawerSchedulePresetId = extra.drawerSchedulePresetId;
+      }
+    }
+
+    if (transient) {
+      cameraPose = transient.cameraPose ? cloneCameraPose(transient.cameraPose) : null;
+      lockedRepresentationBasis = transient.lockedRepresentationBasis;
+      steeringLastInversion = transient.steeringLastInversion;
+      modeDLastResult = transient.modeDLastResult;
+      modeDReplicateResult = transient.modeDReplicateResult;
+      modeDShuffleResult = transient.modeDShuffleResult;
+      modeDRankedCandidates = transient.modeDRankedCandidates;
+    }
+
+    const branch = session.getActiveBranch();
+    state = Object.freeze({
+      ...state,
+      activeView: restored?.activeView ?? state.activeView,
+      modelScale: restored?.modelScale ?? branch.modelScale,
+      mode: restored?.mode ?? branch.mode,
+      policy: restored?.policy ?? branch.policy,
+      activeBranchId: restored?.activeBranchId ?? branch.branchId,
+      representationStage: restored?.representationStage ?? state.representationStage,
+      representationBasisMode: restored?.representationBasisMode ?? state.representationBasisMode,
+      representationShowA11: restored?.representationShowA11 ?? state.representationShowA11,
+      representationA68Reg: restored?.representationA68Reg ?? state.representationA68Reg,
+      steeringSubtab: restored?.steeringSubtab ?? state.steeringSubtab,
+      steeringW: restored?.steeringW ?? state.steeringW,
+      steeringTau: restored?.steeringTau ?? state.steeringTau,
+      steeringSampler: restored?.steeringSampler ?? state.steeringSampler,
+      formationAxis: restored?.formationAxis ?? state.formationAxis,
+      commitStrideS: restored?.commitStrideS ?? state.commitStrideS,
+      formationSource: restored?.formationSource ?? state.formationSource,
+      masksKind: restored?.masksKind ?? state.masksKind,
+      masksLayerMode: restored?.masksLayerMode ?? state.masksLayerMode,
+      specKvBHistBytes: restored?.specKvBHistBytes ?? state.specKvBHistBytes,
+      modeDLCand: restored?.modeDLCand ?? state.modeDLCand,
+      modeDKappaFb: restored?.modeDKappaFb ?? state.modeDKappaFb,
+      modeDScale: restored?.modeDScale ?? state.modeDScale,
+      drawerOpen: restored?.drawerOpen ?? state.drawerOpen,
+      drawerTab: restored?.drawerTab ?? state.drawerTab,
+      tourActive: false,
+      tourBeatIndex: 0,
+      modeDRunning: false,
+      modeDRequestGenId: session.currentRequestGenId(),
+      hoverPick: transient?.hoverPick ?? null,
+      selectedPick: transient?.selectedPick ?? null,
+    });
+
+    // Hide Tour Banner BEFORE refreshing view so viewport height restores cleanly
+    syncTourBanner();
+    refreshActiveView(cameraPose === null);
+  }
+
   function applyTourBeatSnapshot(beat: SigmaTourBeatSnapshot): void {
     const patch = beat.statePatch ?? {};
     const prevView = state.activeView;
@@ -3273,6 +3836,8 @@ export function createSigmaSpatialApp(
       tourActive: true,
       tourBeatIndex: beat.beatIndex,
     });
+
+    syncTourBanner();
 
     if (isSigmaSpatial3DView(state.activeView)) {
       rebuild3DView(prevView !== state.activeView && !beat.cameraPose);
@@ -3285,11 +3850,31 @@ export function createSigmaSpatialApp(
   }
 
   function startTourInternal(beatIndex = 0): SigmaSpatialDebugSnapshot {
-    if (tourHook) {
-      const beat = tourHook.start(beatIndex);
+    if (destroyed) return getSnapshot();
+    if (isPlaying) {
+      isPlaying = false;
+      scheduler.setContinuousReason('playback', false);
+    }
+    if (state.modeDRunning) {
+      cancelModeDInternal(false);
+    }
+
+    if (customTourHook) {
+      const beat = customTourHook.start(beatIndex);
       applyTourBeatSnapshot(beat);
       return getSnapshot();
     }
+
+    if (state.tourActive && tourController.getState().active) {
+      const nextRuntime = tourController.goToBeat(beatIndex);
+      applyTourRuntimeState(nextRuntime);
+      return getSnapshot();
+    }
+
+    const freeExploreSnap = captureFullFreeExploreSnapshot();
+    savedFreeExploreTransient = captureFreeExploreTransient();
+    const runtimeState = tourController.start(freeExploreSnap, beatIndex);
+    applyTourRuntimeState(runtimeState);
     if (opts.onStartTour) {
       opts.onStartTour();
     }
@@ -3297,30 +3882,85 @@ export function createSigmaSpatialApp(
   }
 
   function goToTourBeatInternal(beatIndex: number): SigmaSpatialDebugSnapshot {
-    if (tourHook) {
-      const beat = tourHook.goToBeat(beatIndex);
+    if (destroyed) return getSnapshot();
+    if (customTourHook) {
+      const beat = customTourHook.goToBeat(beatIndex);
       applyTourBeatSnapshot(beat);
+      return getSnapshot();
     }
+    if (!state.tourActive || !tourController.getState().active) {
+      return startTourInternal(beatIndex);
+    }
+    const runtimeState = tourController.goToBeat(beatIndex);
+    applyTourRuntimeState(runtimeState);
+    return getSnapshot();
+  }
+
+  function nextTourBeatInternal(): SigmaSpatialDebugSnapshot {
+    if (destroyed || !state.tourActive) return getSnapshot();
+    if (customTourHook) {
+      applyTourBeatSnapshot(customTourHook.nextBeat());
+      return getSnapshot();
+    }
+    const runtimeState = tourController.nextBeat();
+    applyTourRuntimeState(runtimeState);
+    return getSnapshot();
+  }
+
+  function prevTourBeatInternal(): SigmaSpatialDebugSnapshot {
+    if (destroyed || !state.tourActive) return getSnapshot();
+    if (customTourHook) {
+      applyTourBeatSnapshot(customTourHook.prevBeat());
+      return getSnapshot();
+    }
+    const runtimeState = tourController.prevBeat();
+    applyTourRuntimeState(runtimeState);
+    return getSnapshot();
+  }
+
+  function goToTourActInternal(actId: SigmaTourActId): SigmaSpatialDebugSnapshot {
+    if (destroyed) return getSnapshot();
+    if (customTourHook) {
+      const act = SIGMA_TOUR_ACTS.find((a) => a.id === actId) ?? SIGMA_TOUR_ACTS[0]!;
+      applyTourBeatSnapshot(customTourHook.goToBeat(act.firstBeatIndex));
+      return getSnapshot();
+    }
+    if (!state.tourActive || !tourController.getState().active) {
+      const act = SIGMA_TOUR_ACTS.find((a) => a.id === actId) ?? SIGMA_TOUR_ACTS[0]!;
+      return startTourInternal(act.firstBeatIndex);
+    }
+    const runtimeState = tourController.goToAct(actId);
+    applyTourRuntimeState(runtimeState);
     return getSnapshot();
   }
 
   function exitTourInternal(): SigmaSpatialDebugSnapshot {
-    if (tourHook && tourHook.isActive()) {
-      tourHook.exit();
+    if (destroyed) return getSnapshot();
+    if (customTourHook && customTourHook.isActive()) {
+      customTourHook.exit();
+      activeTourRuntime = null;
+      state = Object.freeze({
+        ...state,
+        tourActive: false,
+        tourBeatIndex: 0,
+      });
+      syncTourBanner();
+      syncStateFromActiveBranch();
+      refreshActiveView(false);
+      return getSnapshot();
     }
-    state = Object.freeze({
-      ...state,
-      tourActive: false,
-      tourBeatIndex: 0,
-    });
-    syncStateFromActiveBranch();
-    refreshActiveView(false);
+    if (!state.tourActive && !tourController.getState().active) {
+      return getSnapshot();
+    }
+    const restored = tourController.exit();
+    restoreFreeExploreAfterTourExit(restored);
     return getSnapshot();
   }
 
   function registerGuidedTourController(hook: SigmaGuidedTourHook | null): void {
-    tourHook = hook;
+    customTourHook = hook;
     syncHeaderControlsInPlace();
+    syncTourBanner();
   }
 
   function registerDrawerPolishRenderer(
@@ -3426,7 +4066,7 @@ export function createSigmaSpatialApp(
       const picked = performRaycastPick(ev.clientX, ev.clientY);
       state = Object.freeze({ ...state, selectedPick: picked });
 
-      if (picked && state.activeView === 'macro') {
+      if (!state.tourActive && picked && state.activeView === 'macro') {
         const numLayers = session.getWeightsForScale(state.modelScale).config.numHiddenLayers;
         if (picked.role === 'layer_nl_cap') {
           macroAblateLayerIndex = macroAblateLayerIndex === numLayers ? null : numLayers;
@@ -3444,6 +4084,7 @@ export function createSigmaSpatialApp(
           return;
         }
       } else if (
+        !state.tourActive &&
         picked &&
         state.activeView === 'representation' &&
         state.representationStage === 'readout' &&
@@ -3522,23 +4163,40 @@ export function createSigmaSpatialApp(
     resetCameraInternal();
   };
   const onMacroAblateNLClick = (): void => {
+    if (state.tourActive) return;
     const numLayers = session.getWeightsForScale(state.modelScale).config.numHiddenLayers;
     macroAblateLayerIndex = macroAblateLayerIndex === numLayers ? null : numLayers;
     rebuild3DView(false);
   };
   const onMacroAblatePrevClick = (): void => {
+    if (state.tourActive) return;
     const numLayers = session.getWeightsForScale(state.modelScale).config.numHiddenLayers;
     const prev = Math.max(1, numLayers - 1);
     macroAblateLayerIndex = macroAblateLayerIndex === prev ? null : prev;
     rebuild3DView(false);
   };
+  const onMacroXRayClick = (): void => {
+    setXRayPrecisionTintInternal(!macroShowXRayTint);
+  };
+  const onTourPrevClick = (): void => {
+    prevTourBeatInternal();
+  };
+  const onTourNextClick = (): void => {
+    nextTourBeatInternal();
+  };
+  const onTourExitClick = (): void => {
+    exitTourInternal();
+  };
   const onReprA11Click = (): void => {
+    if (state.tourActive) return;
     setRepresentationA11Internal(!state.representationShowA11);
   };
   const onA06ResetClick = (): void => {
+    if (state.tourActive) return;
     applyA06DualPathDrag(0);
   };
   const onA68RegClick = (): void => {
+    if (state.tourActive) return;
     const nextReg: SigmaA68RegKind =
       state.representationA68Reg === 'ms_susreg'
         ? 'susreg'
@@ -3551,9 +4209,11 @@ export function createSigmaSpatialApp(
     }
   };
   const onA45ResetClick = (): void => {
+    if (state.tourActive) return;
     applyA45DoomedSlotDrag(0);
   };
   const onA44CompareClick = (): void => {
+    if (state.tourActive) return;
     formationShowParadigmCompare = !formationShowParadigmCompare;
     if (state.activeView === 'formation') {
       rebuild3DView(false);
@@ -3565,6 +4225,10 @@ export function createSigmaSpatialApp(
   resetCamBtn.addEventListener('click', onResetCamClick);
   btnMacroAblateNL.addEventListener('click', onMacroAblateNLClick);
   btnMacroAblatePrev.addEventListener('click', onMacroAblatePrevClick);
+  btnMacroXRay.addEventListener('click', onMacroXRayClick);
+  tourPrevBtn.addEventListener('click', onTourPrevClick);
+  tourNextBtn.addEventListener('click', onTourNextClick);
+  tourExitBtn.addEventListener('click', onTourExitClick);
   btnReprA11.addEventListener('click', onReprA11Click);
   btnA06Reset.addEventListener('click', onA06ResetClick);
   btnA68Reg.addEventListener('click', onA68RegClick);
@@ -3588,25 +4252,149 @@ export function createSigmaSpatialApp(
     }
   };
 
+  function isNodeInsideAncestor(node: unknown, ancestor: HTMLElement): boolean {
+    if (!node || typeof node !== 'object') return false;
+    if (node === ancestor) return true;
+    if (typeof ancestor.contains === 'function') {
+      try {
+        if (ancestor.contains(node as Node)) return true;
+      } catch {
+        // Fallback for mock DOM harnesses
+      }
+    }
+    let cur =
+      (node as { parentElement?: unknown; parentNode?: unknown }).parentElement ??
+      (node as { parentNode?: unknown }).parentNode ??
+      null;
+    let guard = 0;
+    while (cur && guard < 64) {
+      if (cur === ancestor) return true;
+      cur =
+        (cur as { parentElement?: unknown; parentNode?: unknown }).parentElement ??
+        (cur as { parentNode?: unknown }).parentNode ??
+        null;
+      guard += 1;
+    }
+    return false;
+  }
+
+  function resolveEscapeFocusElement(target: EventTarget | null): HTMLElement | null {
+    const activeEl =
+      typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    if (
+      target &&
+      typeof target === 'object' &&
+      typeof (target as unknown as { tagName?: unknown }).tagName === 'string'
+    ) {
+      const tag = ((target as unknown as { tagName: string }).tagName || '').toUpperCase();
+      if (tag !== 'BODY' && tag !== 'HTML') {
+        return target as unknown as HTMLElement;
+      }
+    }
+    if (activeEl && typeof activeEl.tagName === 'string') {
+      const tag = activeEl.tagName.toUpperCase();
+      if (tag !== 'BODY' && tag !== 'HTML') {
+        return activeEl;
+      }
+    }
+    return null;
+  }
+
+  function isTourEscapeControlFocused(target: EventTarget | null): boolean {
+    if (state.drawerOpen || state.selectedPick !== null) {
+      return true;
+    }
+    const focusedEl = resolveEscapeFocusElement(target);
+    if (!focusedEl) return false;
+    if (isNodeInsideAncestor(focusedEl, tourBanner) || focusedEl === tourBtn) {
+      return false;
+    }
+    if (isEditableShortcutTarget(focusedEl as Parameters<typeof isEditableShortcutTarget>[0])) {
+      return true;
+    }
+    const tag = (focusedEl.tagName ?? '').toUpperCase();
+    const role = typeof focusedEl.getAttribute === 'function' ? focusedEl.getAttribute('role') : null;
+    const isInteractiveTag =
+      tag === 'BUTTON' ||
+      tag === 'A' ||
+      tag === 'INPUT' ||
+      tag === 'SELECT' ||
+      tag === 'TEXTAREA' ||
+      role === 'button' ||
+      role === 'tab' ||
+      role === 'slider' ||
+      role === 'dialog';
+    if (!isInteractiveTag) return false;
+    return (
+      isNodeInsideAncestor(focusedEl, controlsBar) ||
+      isNodeInsideAncestor(focusedEl, stageInteractiveStrip) ||
+      isNodeInsideAncestor(focusedEl, view3Rail) ||
+      isNodeInsideAncestor(focusedEl, dockHost) ||
+      isNodeInsideAncestor(focusedEl, drawerHandle.root) ||
+      isNodeInsideAncestor(focusedEl, stage2dHost)
+    );
+  }
+
   const onWindowKeydown = (ev: KeyboardEvent): void => {
     if (destroyed || ev.ctrlKey || ev.metaKey || ev.altKey) return;
-    if (
-      isEditableShortcutTarget(ev.target as Parameters<typeof isEditableShortcutTarget>[0]) ||
-      shouldDeferActivationKey(ev.key, ev.target)
-    ) {
-      return;
-    }
 
     if (ev.key === 'Escape') {
-      if (state.tourActive && tourHook?.handleEscape?.()) {
-        return;
+      if (state.tourActive) {
+        const controlFocused = isTourEscapeControlFocused(ev.target);
+        if (customTourHook) {
+          if (customTourHook.handleEscape?.()) {
+            if (state.drawerOpen) {
+              openDrawerInternal(false);
+            } else if (state.selectedPick !== null) {
+              state = Object.freeze({ ...state, selectedPick: null });
+              updateOverlayOnly();
+            } else {
+              const el = resolveEscapeFocusElement(ev.target);
+              if (el && typeof el.blur === 'function') el.blur();
+            }
+            return;
+          }
+          if (state.drawerOpen) {
+            openDrawerInternal(false);
+            return;
+          }
+          if (state.selectedPick !== null) {
+            state = Object.freeze({ ...state, selectedPick: null });
+            updateOverlayOnly();
+            return;
+          }
+          exitTourInternal();
+          return;
+        }
+
+        if (controlFocused) {
+          const action = tourController.handleEscapeKey(true);
+          if (action === 'deferred') {
+            ev.preventDefault();
+            if (state.drawerOpen) {
+              openDrawerInternal(false);
+            } else if (state.selectedPick !== null) {
+              state = Object.freeze({ ...state, selectedPick: null });
+              updateOverlayOnly();
+            } else {
+              const el = resolveEscapeFocusElement(ev.target);
+              if (el && typeof el.blur === 'function') el.blur();
+            }
+            return;
+          }
+        } else {
+          const restoreSnap = tourController.getState().freeExploreSnapshot;
+          const action = tourController.handleEscapeKey(false);
+          if (action === 'exited') {
+            ev.preventDefault();
+            restoreFreeExploreAfterTourExit(restoreSnap);
+            return;
+          }
+        }
       }
+
       if (state.drawerOpen) {
         openDrawerInternal(false);
-        return;
-      }
-      if (state.tourActive) {
-        exitTourInternal();
         return;
       }
       if (state.selectedPick !== null) {
@@ -3616,20 +4404,28 @@ export function createSigmaSpatialApp(
       return;
     }
 
-    if (state.tourActive && tourHook) {
+    if (
+      isEditableShortcutTarget(ev.target as Parameters<typeof isEditableShortcutTarget>[0]) ||
+      shouldDeferActivationKey(ev.key, ev.target)
+    ) {
+      return;
+    }
+
+    if (state.tourActive) {
       if (ev.key === 'ArrowRight') {
         ev.preventDefault();
-        applyTourBeatSnapshot(tourHook.nextBeat());
+        nextTourBeatInternal();
         return;
       }
       if (ev.key === 'ArrowLeft') {
         ev.preventDefault();
-        applyTourBeatSnapshot(tourHook.prevBeat());
+        prevTourBeatInternal();
         return;
       }
     }
 
     if (ev.key >= '1' && ev.key <= '7') {
+      if (state.tourActive) return;
       const idx = Number.parseInt(ev.key, 10) - 1;
       const desc = SIGMA_VIEW_DESCRIPTORS[idx];
       if (desc) {
@@ -3659,12 +4455,19 @@ export function createSigmaSpatialApp(
   // 4.15 Complete `window.__sigmaSpatialDebug` E2E & Telemetry Contract
   // --------------------------------------------------------------------------
   function getSnapshot(): SigmaSpatialDebugSnapshot {
-    const branch = session.getActiveBranch();
+    const activeSession = getActiveSession();
+    const branch = activeSession.getActiveBranch();
+    const activeCoord =
+      state.tourActive && activeTourRuntime?.activeCoord
+        ? activeTourRuntime.activeCoord
+        : branch.lastCoord;
     const is3D = isSigmaSpatial3DView(state.activeView);
     const atlasByteLength =
       is3D && currentScene3D !== null ? currentScene3D.atlas.data.byteLength : 0;
     const atlasStats = atlasTracker.getStats();
-    const memAudit = session.auditMemory(currentScene3D ? [currentScene3D.atlas.data] : undefined);
+    const memAudit = activeSession.auditMemory(
+      currentScene3D ? [currentScene3D.atlas.data] : undefined,
+    );
     const overlayStats = spatialOverlay.getStats();
 
     return Object.freeze({
@@ -3679,13 +4482,13 @@ export function createSigmaSpatialApp(
       atlasSkipCount: atlasStats.skipCount,
       memoryTotalBytes: memAudit.totalBytes,
       memoryWithin12MiB: memAudit.within12MiBCeiling,
-      branchCount: session.listBranches().length,
-      modeDRequestGenId: session.currentRequestGenId(),
+      branchCount: activeSession.listBranches().length,
+      modeDRequestGenId: activeSession.currentRequestGenId(),
       modeDRunning: state.modeDRunning,
       drawerOpen: state.drawerOpen,
       tourActive: state.tourActive,
       tourBeatIndex: state.tourBeatIndex,
-      coord: branch.lastCoord,
+      coord: activeCoord,
       atlasKey: is3D && currentScene3D !== null ? currentScene3D.atlasContentKey : null,
       overlayCellNumNodes: overlayStats.renderedCellNumNodes,
       drawerTab: state.drawerTab,
@@ -3754,6 +4557,11 @@ export function createSigmaSpatialApp(
   function destroy(): void {
     if (destroyed) return;
     destroyed = true;
+    if (tourController.getState().active) {
+      tourController.exit();
+    }
+    activeTourRuntime = null;
+    savedFreeExploreTransient = null;
     session.cancelActiveRequests();
     scheduler.dispose();
     destroyView3SidePanels();
@@ -3764,6 +4572,9 @@ export function createSigmaSpatialApp(
     for (let i = 0; i < rangeHandlesToCleanup.length; i += 1) {
       rangeHandlesToCleanup[i]!.destroy();
     }
+    for (let i = 0; i < tourActRemovers.length; i += 1) {
+      tourActRemovers[i]!();
+    }
     viewTablist.removeEventListener('keydown', onViewTablistKeydown);
     view3DiskHost.removeEventListener('pointerdown', onView3DiskPointerDown);
     drawerToggleBtn.removeEventListener('click', onDrawerToggleClick);
@@ -3771,6 +4582,10 @@ export function createSigmaSpatialApp(
     resetCamBtn.removeEventListener('click', onResetCamClick);
     btnMacroAblateNL.removeEventListener('click', onMacroAblateNLClick);
     btnMacroAblatePrev.removeEventListener('click', onMacroAblatePrevClick);
+    btnMacroXRay.removeEventListener('click', onMacroXRayClick);
+    tourPrevBtn.removeEventListener('click', onTourPrevClick);
+    tourNextBtn.removeEventListener('click', onTourNextClick);
+    tourExitBtn.removeEventListener('click', onTourExitClick);
     btnReprA11.removeEventListener('click', onReprA11Click);
     btnA06Reset.removeEventListener('click', onA06ResetClick);
     btnA68Reg.removeEventListener('click', onA68RegClick);

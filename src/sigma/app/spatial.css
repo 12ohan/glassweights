@@ -1473,12 +1473,13 @@ select {
 .sigma-drawer-tab {
   appearance: none;
   flex: 1 1 0;
-  padding: 5px 6px;
+  min-width: 0;
+  padding: 5px 4px;
   border-radius: 6px;
   border: 1px solid var(--sigma-border);
   background: var(--sigma-surface-muted);
   color: var(--sigma-ink-muted);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 650;
   cursor: pointer;
   white-space: nowrap;
@@ -2504,6 +2505,398 @@ select {
 }
 
 /* ============================================================================
+ * 6B. TAB 5: TIER-2 LATE-WAVE DRAWER POLISH (`drawerPolish.ts`, `C-7` UNLOCKED)
+ *     Visually distinct editorial violet zone — strictly separated from Lawful Probes
+ *     (teal), Crimson Fault Lab (crimson), and Read-Only Training (slate)!
+ * ============================================================================ */
+
+.sigma-research-drawer[data-zone='late_wave_polish'] {
+  border-left: 3px solid var(--sigma-violet);
+}
+
+.sigma-research-drawer[data-zone='late_wave_polish'] .sigma-drawer-header {
+  background: var(--sigma-violet-soft);
+  border-bottom-color: var(--sigma-violet-border);
+}
+
+.sigma-research-drawer[data-zone='late_wave_polish'] .sigma-drawer-zone-badge {
+  background: #ffffff;
+  border-color: var(--sigma-violet);
+  color: var(--sigma-violet);
+}
+
+.sigma-drawer-tab[data-zone='late_wave_polish'] {
+  color: var(--sigma-violet);
+}
+
+.sigma-drawer-tab[data-zone='late_wave_polish'].is-active {
+  background: var(--sigma-violet-soft);
+  border-color: var(--sigma-violet);
+  color: var(--sigma-violet);
+}
+
+.sigma-polish-panel,
+.sigma-polish-stack,
+.sigma-drawer-panel--polish [data-testid='sigma-polish-stack'] {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.sigma-polish-banner,
+.sigma-drawer-panel--polish [data-testid='sigma-polish-banner'] {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--sigma-violet-soft);
+  border: 1px solid var(--sigma-violet-border);
+  border-left: 4px solid var(--sigma-violet);
+}
+
+.sigma-drawer-panel--polish [data-testid='sigma-polish-banner'] .sigma-lawful-pill {
+  color: var(--sigma-violet);
+}
+
+.sigma-drawer-panel--polish [data-testid='sigma-polish-banner'] .sigma-lawful-sub {
+  color: #4c3378;
+}
+
+.sigma-polish-card,
+.sigma-drawer-panel--polish [data-polish-item] {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px;
+  border-radius: 9px;
+  background: var(--sigma-surface);
+  border: 1px solid var(--sigma-border);
+  border-top: 2px solid var(--sigma-violet-border);
+  box-shadow: var(--sigma-shadow-xs);
+  min-width: 0;
+}
+
+.sigma-polish-card-head,
+.sigma-drawer-panel--polish [data-polish-item] .sigma-drawer-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sigma-polish-grid,
+.sigma-drawer-panel--polish [data-polish-item] .sigma-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.sigma-drawer-panel--polish [data-polish-item] .sigma-kv-v {
+  overflow-wrap: anywhere;
+}
+
+.sigma-polish-svg,
+.sigma-drawer-panel--polish [data-polish-item] .sigma-drawer-spark-svg {
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  display: block;
+  border: 1px solid var(--sigma-border);
+  border-radius: 6px;
+  background: #fafbfd;
+}
+
+.sigma-polish-toggle,
+.sigma-drawer-panel--polish [data-testid='sigma-polish-a61-toggle'] {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.sigma-drawer-panel--polish [data-polish-item] .sigma-drawer-table {
+  font-size: 9.5px;
+}
+
+.sigma-drawer-panel--polish [data-polish-item] .sigma-drawer-table th,
+.sigma-drawer-panel--polish [data-polish-item] .sigma-drawer-table td {
+  padding: 4px 5px;
+}
+
+/* ============================================================================
+ * 6C. COMPACT BOTTOM-ABOVE-DOCK `A-76` 20-BEAT GUIDED TOUR BANNER
+ *     Lives in flex flow directly above `.sigma-dock-host` — ZERO overlap with
+ *     3D canvas, telemetry card, View 3 rail, Native-2D stage, or Drawer!
+ * ============================================================================ */
+
+.sigma-tour-banner {
+  flex: 0 0 auto;
+  position: relative;
+  z-index: 26;
+  background: var(--sigma-surface-strong);
+  border-top: 1px solid var(--sigma-cobalt-border);
+  box-shadow: 0 -4px 16px rgba(15, 23, 42, 0.07);
+}
+
+.sigma-tour-progress {
+  width: 100%;
+  height: 2.5px;
+  background: var(--sigma-bg-subtle);
+  overflow: hidden;
+}
+
+.sigma-tour-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--sigma-cobalt), var(--sigma-teal));
+  transition: width 160ms ease;
+}
+
+.sigma-tour-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 12px 7px;
+}
+
+.sigma-tour-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sigma-tour-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.sigma-tour-beat-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: var(--sigma-cobalt);
+  color: #ffffff;
+  font-family: var(--sigma-font-mono);
+  font-size: 10px;
+  font-weight: 750;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.sigma-tour-act-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--sigma-cobalt);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sigma-tour-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--sigma-bg-subtle);
+  border: 1px solid var(--sigma-border);
+  overflow-x: auto;
+  scrollbar-width: none;
+  flex-shrink: 1;
+  min-width: 0;
+}
+
+.sigma-tour-acts::-webkit-scrollbar {
+  display: none;
+}
+
+.sigma-tour-act-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--sigma-ink-muted);
+  font-family: var(--sigma-font-mono);
+  font-size: 9.5px;
+  font-weight: 650;
+  line-height: 1.1;
+  padding: 3px 6px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.sigma-tour-act-btn:hover {
+  color: var(--sigma-ink);
+  background: rgba(255, 255, 255, 0.78);
+}
+
+.sigma-tour-act-btn.is-active {
+  background: var(--sigma-surface);
+  border-color: var(--sigma-cobalt-border);
+  color: var(--sigma-cobalt);
+  box-shadow: var(--sigma-shadow-xs);
+}
+
+.sigma-tour-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.sigma-tour-nav-btn {
+  appearance: none;
+  border: 1px solid var(--sigma-border-strong);
+  background: var(--sigma-surface);
+  color: var(--sigma-ink);
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1.1;
+  padding: 4px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.sigma-tour-nav-btn:hover:not(:disabled) {
+  background: var(--sigma-bg-subtle);
+  border-color: #94a3b8;
+}
+
+.sigma-tour-nav-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.sigma-tour-nav-btn--primary {
+  background: var(--sigma-cobalt);
+  border-color: var(--sigma-cobalt);
+  color: #ffffff;
+}
+
+.sigma-tour-nav-btn--primary:hover:not(:disabled) {
+  background: #234b6d;
+  border-color: #234b6d;
+}
+
+.sigma-tour-nav-btn--exit {
+  background: var(--sigma-oxide-soft);
+  border-color: var(--sigma-oxide-border);
+  color: var(--sigma-oxide);
+}
+
+.sigma-tour-nav-btn--exit:hover:not(:disabled) {
+  background: var(--sigma-oxide);
+  border-color: var(--sigma-oxide);
+  color: #ffffff;
+}
+
+.sigma-tour-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+}
+
+.sigma-tour-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.sigma-tour-headline {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.sigma-tour-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 750;
+  line-height: 1.25;
+  color: var(--sigma-ink);
+}
+
+.sigma-tour-focus-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1.5px 6px;
+  border-radius: 4px;
+  background: var(--sigma-teal-soft);
+  border: 1px solid var(--sigma-teal-border);
+  font-family: var(--sigma-font-mono);
+  font-size: 8.5px;
+  font-weight: 700;
+  color: var(--sigma-teal);
+  white-space: nowrap;
+}
+
+.sigma-tour-narration {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.36;
+  color: var(--sigma-ink-muted);
+}
+
+.sigma-tour-takeaway {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 9px;
+  border-radius: 7px;
+  background: var(--sigma-cobalt-soft);
+  border: 1px solid var(--sigma-cobalt-border);
+  border-left: 3px solid var(--sigma-cobalt);
+  min-width: 0;
+}
+
+.sigma-tour-takeaway-label {
+  font-family: var(--sigma-font-mono);
+  font-size: 8.5px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--sigma-cobalt);
+}
+
+.sigma-tour-takeaway-text {
+  margin: 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.34;
+  color: var(--sigma-ink);
+}
+
+.sigma-tour-handoff-chip {
+  margin-top: 2px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--sigma-emerald-soft);
+  border: 1px solid var(--sigma-emerald-border);
+  font-family: var(--sigma-font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  color: var(--sigma-emerald);
+  overflow-wrap: anywhere;
+}
+
+.sigma-app-shell.is-tour-active .sigma-view-tab:not(.is-active) {
+  opacity: 0.68;
+}
+
+/* ============================================================================
  * 7. RESPONSIVE BREAKPOINTS (1280x800, 1024x800, 390x844)
  * ============================================================================ */
 
@@ -2570,6 +2963,36 @@ select {
     font-size: 10px;
     padding: 3.5px 5.5px;
   }
+  .sigma-tour-inner {
+    padding: 5px 10px 6px;
+    gap: 4px;
+  }
+  .sigma-tour-act-title {
+    max-width: 190px;
+    font-size: 10.5px;
+  }
+  .sigma-tour-act-btn {
+    font-size: 9px;
+    padding: 2.5px 5px;
+  }
+  .sigma-tour-nav-btn {
+    font-size: 10px;
+    padding: 3.5px 7px;
+  }
+  .sigma-tour-title {
+    font-size: 11.5px;
+  }
+  .sigma-tour-narration {
+    font-size: 10.5px;
+    line-height: 1.32;
+  }
+  .sigma-tour-takeaway {
+    padding: 4px 8px;
+  }
+  .sigma-tour-takeaway-text {
+    font-size: 10px;
+    line-height: 1.3;
+  }
 }
 
 @media (max-width: 1080px) {
@@ -2581,6 +3004,13 @@ select {
   }
   .sigma-slider {
     width: 64px;
+  }
+  .sigma-tour-body {
+    grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+    gap: 8px;
+  }
+  .sigma-tour-focus-badge {
+    display: none;
   }
 }
 
@@ -2619,6 +3049,18 @@ select {
     bottom: 8px;
     max-width: calc(100% - 16px);
     overflow-x: auto;
+  }
+  .sigma-tour-header {
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .sigma-tour-acts {
+    order: 3;
+    width: 100%;
+  }
+  .sigma-tour-body {
+    grid-template-columns: 1fr;
+    gap: 5px;
   }
   .sigma-timeline-dock {
     padding: 4px 8px;

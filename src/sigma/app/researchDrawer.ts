@@ -97,6 +97,10 @@ import type {
   SigmaSchedulePresetId,
 } from '../types';
 import {
+  renderTier2DrawerPolish,
+  type SigmaTier2DrawerPolishHandle,
+} from './drawerPolish';
+import {
   SIGMA_DRAWER_TABS,
   type SigmaDrawerPolishContext,
   type SigmaDrawerPolishPlugin,
@@ -466,7 +470,10 @@ export function createSigmaResearchDrawer(
   panelTraining.dataset.zone = 'readonly_training';
   panelTraining.hidden = true;
 
-  const panelPolish = makeEl('section', 'sigma-drawer-panel sigma-drawer-panel--polish');
+  const panelPolish = makeEl(
+    'section',
+    'sigma-drawer-panel sigma-drawer-panel--polish sigma-polish-panel',
+  );
   panelPolish.id = 'sigma-drawer-panel-polish';
   panelPolish.setAttribute('role', 'tabpanel');
   panelPolish.setAttribute('aria-labelledby', 'sigma-drawer-tab-polish');
@@ -489,6 +496,7 @@ export function createSigmaResearchDrawer(
     options?.polishPlugin ?? options?.polishRenderer,
   );
   let polishMounted = false;
+  let builtinPolishHandle: SigmaTier2DrawerPolishHandle | null = null;
 
   // Local interactive states (in-place controls — never destroyed on state update)
   let localSchedulePresetId: SigmaSchedulePresetId = 'ms_susreg_3b';
@@ -1850,14 +1858,23 @@ export function createSigmaResearchDrawer(
       renderA71StripInPlace(a71AcceptedCount);
     }
   };
+  const onA71Change = (): void => {
+    isDraggingA71 = false;
+    onA71Input();
+  };
+  const onA71Blur = (): void => {
+    isDraggingA71 = false;
+  };
   a71Slider.addEventListener('pointerdown', onA71PointerDown);
   a71Slider.addEventListener('input', onA71Input);
+  a71Slider.addEventListener('change', onA71Change);
+  a71Slider.addEventListener('blur', onA71Blur);
 
   // --------------------------------------------------------------------------
   // 7. TAB SELECTION, `SIGMA6` POLISH PLUGIN LIFECYCLE & A11Y KEYBOARD SUPPORT
   // --------------------------------------------------------------------------
   function syncPolishTabAvailability(state: SigmaResearchDrawerStateEx | null): boolean {
-    const unlocked = Boolean(polishPlugin !== null && state?.polishUnlocked === true);
+    const unlocked = Boolean(state?.polishUnlocked === true);
     const polishBtn = tabButtonById.get('polish');
     if (polishBtn) {
       polishBtn.hidden = !unlocked;
@@ -1883,7 +1900,9 @@ export function createSigmaResearchDrawer(
     const desc = tabDescriptorById.get(effectiveTab) ?? SIGMA_DRAWER_TABS[0]!;
     root.dataset.zone = desc.zone;
     root.dataset.activeTab = effectiveTab;
-    zoneBadgeEl.textContent = sanitizeUiText(desc.badge);
+    const badgeLabel =
+      effectiveTab === 'polish' && polishAvailable ? 'TIER-2 POLISH · C-7 UNLOCKED' : desc.badge;
+    zoneBadgeEl.textContent = sanitizeUiText(badgeLabel);
     zoneBadgeEl.dataset.zone = desc.zone;
 
     const activeIdx = SIGMA_DRAWER_TABS.findIndex((t) => t.id === effectiveTab);
@@ -1926,14 +1945,29 @@ export function createSigmaResearchDrawer(
           (options?.session ? options.session.auditBranchInvariants() : null);
         renderInvariantStrip(liveReport, 'Healthy Branch');
       }
-    } else if (effectiveTab === 'polish' && polishPlugin && polishAvailable) {
+    } else if (effectiveTab === 'polish' && polishAvailable) {
       const ctx = buildPolishContext(state);
-      if (!polishMounted) {
-        panelPolish.innerHTML = '';
-        polishPlugin.mount(panelPolish, ctx);
-        polishMounted = true;
+      if (polishPlugin) {
+        if (builtinPolishHandle) {
+          builtinPolishHandle.destroy();
+          builtinPolishHandle = null;
+        }
+        if (!polishMounted) {
+          panelPolish.innerHTML = '';
+          polishPlugin.mount(panelPolish, ctx);
+          polishMounted = true;
+        } else {
+          polishPlugin.update(ctx);
+        }
       } else {
-        polishPlugin.update(ctx);
+        const polishCallbacks = {
+          onToggleXRayPrecisionTint: callbacks.onToggleXRayPrecisionTint,
+        };
+        if (!builtinPolishHandle) {
+          builtinPolishHandle = renderTier2DrawerPolish(panelPolish, ctx, polishCallbacks);
+        } else {
+          builtinPolishHandle.update(ctx, polishCallbacks);
+        }
       }
     }
   }
@@ -2033,6 +2067,10 @@ export function createSigmaResearchDrawer(
 
   function registerPolishPlugin(plugin: SigmaDrawerPolishPlugin): void {
     if (destroyed) return;
+    if (builtinPolishHandle) {
+      builtinPolishHandle.destroy();
+      builtinPolishHandle = null;
+    }
     if (polishPlugin && polishMounted) {
       polishPlugin.destroy();
       polishMounted = false;
@@ -2062,6 +2100,10 @@ export function createSigmaResearchDrawer(
   function destroy(): void {
     if (destroyed) return;
     destroyed = true;
+    if (builtinPolishHandle) {
+      builtinPolishHandle.destroy();
+      builtinPolishHandle = null;
+    }
     if (polishPlugin && polishMounted) {
       polishPlugin.destroy();
       polishMounted = false;
@@ -2070,6 +2112,8 @@ export function createSigmaResearchDrawer(
     closeBtn.removeEventListener('click', onCloseClick);
     a71Slider.removeEventListener('pointerdown', onA71PointerDown);
     a71Slider.removeEventListener('input', onA71Input);
+    a71Slider.removeEventListener('change', onA71Change);
+    a71Slider.removeEventListener('blur', onA71Blur);
     for (let i = 0; i < tabClickRemovers.length; i += 1) {
       tabClickRemovers[i]!();
     }

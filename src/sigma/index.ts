@@ -35,6 +35,8 @@
  *   - Stateful headless `SigmaSession`, bounded `<= 3` CoW CRN branching, mid-session
  *     immutability guards, 6 Crimson Fault Lab boundary breakers + Healthy Oracle,
  *     6-way `assertSpecInvariants()` & exact `<= 12 MiB` RAM auditor (`session`)
+ *   - Headless `A-76` 5-Act, 20-Beat Guided Tour contracts, isolated session controller,
+ *     and 20-beat walkthrough verification runner (`story/{types,guidedTour,walkthrough}`)
  *
  * Strictly zero DOM, WebGL, Node built-ins, ambient RNG, or sibling-app imports.
  */
@@ -56,3 +58,10 @@ export * from './modeD';
 export * from './fixtures';
 export * from './archReadouts';
 export * from './session';
+export * from './story/types';
+export * from './story/guidedTour';
+export {
+  auditAllSigmaTourCopy,
+  auditSigmaTourBeatStrings,
+  runSigmaWalkthroughVerification,
+} from './story/walkthrough';
