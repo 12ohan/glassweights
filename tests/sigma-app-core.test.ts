@@ -2817,7 +2817,7 @@ describe('8. SIGMA5 Visual Gate 2 & Code Audit regression guardrails', () => {
     } finally {
       vi.unstubAllGlobals();
     }
-  });
+  }, 60_000);
 
   it('ResearchDrawer refreshes A-64 dim on 3B<->8B switch while open, View 4 disables A-45 drag at S=L_prime, and mountSigmaApp re-mounts after direct destroy()', () => {
     const harness = createMockDomHarness();

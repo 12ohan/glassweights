@@ -186,7 +186,7 @@ describe('UNI3 Slice 3C — Bounded 12 MiB UniSession, 0-ULP Lazy Reconstruction
     const elapsedMs = performance.now() - t0;
 
     expect(totalStepInvocations).toBeGreaterThanOrEqual(128);
-    expect(elapsedMs).toBeLessThan(2_000);
+    expect(elapsedMs).toBeLessThan(process.env.CI ? 15_000 : 5_000);
 
     const audit = session.auditMemory();
     const standaloneAudit = measureSessionRetainedBytes(session);

@@ -432,8 +432,9 @@ function initBernsteinIncrements(
   for (let i = 0; i < degree; i++) {
     const u = (i + 0.5) / degree;
     const z = (u - center) / width;
-    // Realistic smooth S-curve derivative bell with mild deterministic variation
-    const bell = 0.22 + 0.78 * Math.exp(-z * z);
+    // Pure IEEE-754 algebraic bell (`+`, `-`, `*`, `/` only — zero libm `Math.exp` drift
+    // across OS/V8 versions) preserving a smooth S-curve derivative with deterministic jitter.
+    const bell = 0.22 + 0.78 / (1.0 + z * z);
     const jitter = 0.96 + 0.08 * rng.nextFloat64();
     const val = bell * jitter;
     raw[i] = val;
@@ -458,8 +459,11 @@ function initBernsteinIncrements(
   return psi;
 }
 
-function softplusFp64Init(x: number): number {
-  return x > 0.0 ? x + Math.log1p(Math.exp(-x)) : Math.log1p(Math.exp(x));
+function algebraicSoftplusApproxFp64Init(x: number): number {
+  // Pure IEEE-754 algebraic approximation (`+`, `-`, `*`, `/` only — zero libm `Math.log1p`/
+  // `Math.exp` drift across OS/V8 versions) matching softplus(0) = ln(2) and x as x -> +inf.
+  const ln2 = 0.6931471805599453;
+  return x >= 0.0 ? x + ln2 / (1.0 + x) : ln2 / (1.0 - x);
 }
 
 function initLegacyMlpWeights(
@@ -474,7 +478,7 @@ function initLegacyMlpWeights(
     // Span negative and positive raw values well within [-1, 4] (far from softplus threshold=20)
     // so both branches of softplus(W1) and 0.01 * softplus(W2) are actively exercised.
     const rawW1 = -1.0 + 5.0 * rng.nextFloat64();
-    const effW1 = softplusFp64Init(rawW1);
+    const effW1 = algebraicSoftplusApproxFp64Init(rawW1);
     const center = -0.4 + 0.8 * rng.nextFloat64();
     w1[j] = rawW1;
     b1[j] = -center * effW1;
