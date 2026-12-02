@@ -310,86 +310,87 @@ function ensureCharts2DStyles(): void {
 .sigma-c2d-view {
   box-sizing: border-box;
   width: 100%;
-  height: 100%;
-  overflow-y: auto;
-  overflow-x: hidden;
+  min-height: 100%;
   background: var(--sigma-bg, ${C2D_PALETTE.bg});
   color: var(--sigma-ink, ${C2D_PALETTE.ink});
   font-family: var(--sigma-font-sans, ${FONT_SANS});
-  padding: 14px 18px 24px;
+  padding: 8px 14px 12px;
 }
 .sigma-c2d-view *, .sigma-c2d-compact * {
   box-sizing: border-box;
 }
 .sigma-c2d-shell {
-  max-width: 1380px;
+  max-width: 1412px;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 8px;
 }
 .sigma-c2d-header {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: baseline;
   justify-content: space-between;
-  gap: 8px 12px;
-  padding: 10px 14px;
+  gap: 4px 12px;
+  padding: 6px 12px;
   background: var(--sigma-surface-strong, rgba(255, 255, 255, 0.94));
   border: 1px solid var(--sigma-border, ${C2D_PALETTE.border});
-  border-radius: 10px;
+  border-radius: 9px;
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
 }
 .sigma-c2d-title-group {
   display: flex;
-  flex-direction: column;
-  gap: 3px;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  width: 100%;
+  gap: 3px 12px;
   min-width: 0;
 }
 .sigma-c2d-title {
   margin: 0;
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 700;
   letter-spacing: -0.01em;
   color: ${C2D_PALETTE.ink};
 }
 .sigma-c2d-subtitle {
-  font-size: 11.5px;
+  font-size: 11px;
   color: ${C2D_PALETTE.inkMuted};
-  line-height: 1.35;
+  line-height: 1.3;
 }
 .sigma-c2d-plaque-paper-only {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 8px 14px;
-  border-radius: 9px;
+  gap: 4px 10px;
+  padding: 5px 12px;
+  border-radius: 8px;
   background: ${C2D_PALETTE.crimsonSoft};
   border: 1px solid #FCA5A5;
   border-left: 4px solid ${C2D_PALETTE.crimson};
   color: ${C2D_PALETTE.crimson};
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 700;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.025em;
 }
 .sigma-c2d-plaque-note {
   font-weight: 500;
   letter-spacing: 0;
   color: #7F1D1D;
-  font-size: 11px;
+  font-size: 10.5px;
 }
 .sigma-c2d-grid-2 {
   display: grid;
-  grid-template-columns: minmax(0, 1.22fr) minmax(350px, 0.78fr);
-  gap: 12px;
+  grid-template-columns: minmax(0, 1.14fr) minmax(410px, 0.86fr);
+  gap: 10px;
   align-items: start;
 }
 .sigma-c2d-grid-eq {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 12px;
+  gap: 10px;
   align-items: start;
 }
 @media (max-width: 960px) {
@@ -400,14 +401,14 @@ function ensureCharts2DStyles(): void {
 .sigma-c2d-col {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 9px;
   min-width: 0;
 }
 .sigma-c2d-card {
   background: ${C2D_PALETTE.surface};
   border: 1px solid ${C2D_PALETTE.border};
   border-radius: 10px;
-  padding: 12px 14px;
+  padding: 9px 12px;
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.035);
   min-width: 0;
 }
@@ -416,27 +417,27 @@ function ensureCharts2DStyles(): void {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 6px 10px;
-  margin-bottom: 8px;
+  gap: 4px 8px;
+  margin-bottom: 6px;
 }
 .sigma-c2d-card-title {
   margin: 0;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 700;
   color: ${C2D_PALETTE.ink};
   letter-spacing: -0.005em;
 }
 .sigma-c2d-card-sub {
-  font-size: 11px;
+  font-size: 10.5px;
   color: ${C2D_PALETTE.inkMuted};
-  line-height: 1.38;
-  margin: 0 0 8px;
+  line-height: 1.32;
+  margin: 0 0 6px;
 }
 .sigma-c2d-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
 }
 .sigma-c2d-seg {
   display: inline-flex;
@@ -454,10 +455,10 @@ function ensureCharts2DStyles(): void {
   background: transparent;
   color: ${C2D_PALETTE.inkMuted};
   font-family: ${FONT_SANS};
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
   line-height: 1.1;
-  padding: 5px 8px;
+  padding: 4px 7px;
   border-radius: 5px;
   cursor: pointer;
   white-space: nowrap;
@@ -479,13 +480,18 @@ function ensureCharts2DStyles(): void {
   background: #FFFFFF;
   color: ${C2D_PALETTE.ink};
   font-family: ${FONT_SANS};
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
   line-height: 1.1;
-  padding: 6px 10px;
+  padding: 5px 9px;
   border-radius: 6px;
   cursor: pointer;
   white-space: nowrap;
+}
+.sigma-c2d-btn-action--sm {
+  font-size: 10px;
+  padding: 3.5px 6px;
+  border-radius: 5px;
 }
 .sigma-c2d-btn-action:hover {
   border-color: ${C2D_PALETTE.cobalt};
@@ -514,17 +520,19 @@ function ensureCharts2DStyles(): void {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 7px;
+  padding: 2px 6px;
   border-radius: 5px;
   font-family: ${FONT_MONO};
-  font-size: 10px;
+  font-size: 9.8px;
   font-weight: 650;
-  line-height: 1.3;
-  letter-spacing: 0.015em;
+  line-height: 1.28;
+  letter-spacing: 0.012em;
   border: 1px solid ${C2D_PALETTE.borderStrong};
   background: ${C2D_PALETTE.surfaceMuted};
   color: ${C2D_PALETTE.ink};
-  white-space: nowrap;
+  white-space: normal;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .sigma-c2d-badge[data-tone='cobalt'] {
   background: ${C2D_PALETTE.cobaltSoft};
@@ -563,11 +571,11 @@ function ensureCharts2DStyles(): void {
 }
 .sigma-c2d-kv-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
-  gap: 6px;
+  grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+  gap: 5px;
 }
 .sigma-c2d-kpi {
-  padding: 6px 8px;
+  padding: 5px 7px;
   border-radius: 7px;
   background: ${C2D_PALETTE.surfaceMuted};
   border: 1px solid ${C2D_PALETTE.border};
@@ -577,10 +585,10 @@ function ensureCharts2DStyles(): void {
   min-width: 0;
 }
 .sigma-c2d-kpi-label {
-  font-size: 9.5px;
+  font-size: 9.2px;
   font-weight: 600;
   text-transform: uppercase;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.025em;
   color: ${C2D_PALETTE.inkSubtle};
   white-space: nowrap;
   overflow: hidden;
@@ -588,7 +596,7 @@ function ensureCharts2DStyles(): void {
 }
 .sigma-c2d-kpi-val {
   font-family: ${FONT_MONO};
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 700;
   color: ${C2D_PALETTE.ink};
   white-space: nowrap;
@@ -602,41 +610,57 @@ function ensureCharts2DStyles(): void {
   user-select: none;
   -webkit-user-select: none;
 }
+.sigma-c2d-speckv-svg {
+  max-height: 306px;
+  width: auto;
+  max-width: 100%;
+  margin: 0 auto;
+}
 .sigma-c2d-svg-wrap {
   border: 1px solid ${C2D_PALETTE.border};
   border-radius: 8px;
   background: #FAFBFD;
-  padding: 6px;
+  padding: 4px;
   overflow: hidden;
+}
+.sigma-c2d-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
 }
 .sigma-c2d-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 11px;
+  font-size: 10.5px;
 }
 .sigma-c2d-table th {
   text-align: left;
-  font-size: 9.5px;
+  font-size: 9px;
   font-weight: 700;
   text-transform: uppercase;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.025em;
   color: ${C2D_PALETTE.inkSubtle};
-  padding: 5px 6px;
+  padding: 4px 5px;
   border-bottom: 1px solid ${C2D_PALETTE.borderStrong};
   white-space: nowrap;
 }
 .sigma-c2d-table td {
-  padding: 5px 6px;
+  padding: 4px 5px;
   border-bottom: 1px solid ${C2D_PALETTE.border};
   color: ${C2D_PALETTE.ink};
   vertical-align: middle;
+}
+.sigma-c2d-table--compact th,
+.sigma-c2d-table--compact td {
+  padding: 3.5px 4.5px;
+  font-size: 10px;
 }
 .sigma-c2d-mono {
   font-family: ${FONT_MONO};
 }
 .sigma-c2d-progress-track {
   width: 100%;
-  height: 9px;
+  height: 7px;
   border-radius: 999px;
   background: ${C2D_PALETTE.surfaceSubtle};
   border: 1px solid ${C2D_PALETTE.border};
@@ -649,10 +673,10 @@ function ensureCharts2DStyles(): void {
   transition: width 80ms linear;
 }
 .sigma-c2d-callout {
-  padding: 7px 10px;
+  padding: 5px 8px;
   border-radius: 7px;
-  font-size: 11px;
-  line-height: 1.38;
+  font-size: 10.5px;
+  line-height: 1.32;
   border: 1px solid ${C2D_PALETTE.border};
   background: ${C2D_PALETTE.surfaceMuted};
   color: ${C2D_PALETTE.inkMuted};
@@ -879,6 +903,7 @@ export interface SigmaModeDRooflinesCallbacks {
   readonly onSelectCandidateLen?: (lCand: SigmaModeDCandidateLen) => void;
   readonly onSelectKappaFb?: (kappaFb: SigmaModeDKappaFb) => void;
   readonly onSelectScaleMode?: (scaleMode: SigmaModeDScaleMode) => void;
+  readonly onSelectRooflineMetric?: (metric: 'bytes' | 'flops' | 'calls') => void;
   readonly onSelectCandidate?: (candidateId: string, tokenIds: readonly number[]) => void;
   readonly onRunCandidateRanker?: () => void;
   readonly onDrilldownToSphere?: (candidateId: string, drawIndex?: number) => void;
@@ -1255,20 +1280,6 @@ function resolveReadOnlyModeCRound(
 // ============================================================================
 // 4. VIEW 5 — MASKS & STRIDE (`renderMasksStrideView2D`)
 // ============================================================================
-
-const ALL_MASK_KINDS: readonly {
-  readonly id: SigmaMaskKind;
-  readonly short: string;
-  readonly desc: string;
-}[] = Object.freeze([
-  { id: 'M1', short: 'M1', desc: 'Causal AR / Verify' },
-  { id: 'M2', short: 'M2', desc: 'Unguided Diffusion' },
-  { id: 'M3', short: 'M3', desc: 'Packed CFG (1x Prefix)' },
-  { id: 'M3_alt', short: 'M3-alt', desc: 'Dual-Prefix (+L\'*T)' },
-  { id: 'M4', short: 'M4', desc: 'Fused Commit + Denoise' },
-  { id: 'M5', short: 'M5', desc: 'Mode D Single-Block' },
-  { id: 'M_III_A', short: 'M_III_A', desc: 'Mode C Fused Bonus+Draft' },
-]);
 
 function getPrunableCleanRows(mask: SigmaMaskMatrix): number[] {
   // At Layer N_L:
@@ -1773,13 +1784,13 @@ function buildCommitStrideRibbonSvg(model: SigmaMasksStrideModel): string {
   const maxPos = (numWindows - 1) * S + L;
 
   const svgW = 540;
-  const svgH = 204;
-  const padL = 74;
-  const padR = 20;
+  const svgH = 184;
+  const padL = 70;
+  const padR = 16;
   const usableW = svgW - padL - padR;
   const slotW = usableW / Math.max(maxPos, L);
-  const rowH = 34;
-  const topY = 34;
+  const rowH = 30;
+  const topY = 30;
 
   const parts: string[] = [];
   parts.push(
@@ -1790,7 +1801,7 @@ function buildCommitStrideRibbonSvg(model: SigmaMasksStrideModel): string {
 
   // Position ruler header
   parts.push(
-    `<text x="${padL}" y="14" font-family="${FONT_MONO}" font-size="9.5" font-weight="700" fill="${C2D_PALETTE.inkMuted}">${escapeHtml(
+    `<text x="${padL}" y="13" font-family="${FONT_MONO}" font-size="9" font-weight="700" fill="${C2D_PALETTE.inkMuted}">${escapeHtml(
       `Global Token Offset Axis (Non-Aligned Window Offsets = (K_win - 1) * S = ${model.windowOffsets.join(', ')})`,
     )}</text>`,
   );
@@ -1798,24 +1809,24 @@ function buildCommitStrideRibbonSvg(model: SigmaMasksStrideModel): string {
     const px = padL + p * slotW + slotW / 2;
     if (maxPos <= 20 || p % 2 === 0 || p === maxPos - 1) {
       parts.push(
-        `<text x="${px}" y="27" text-anchor="middle" font-family="${FONT_MONO}" font-size="8.5" fill="${C2D_PALETTE.inkSubtle}">${p}</text>`,
+        `<text x="${px}" y="25" text-anchor="middle" font-family="${FONT_MONO}" font-size="8.2" fill="${C2D_PALETTE.inkSubtle}">${p}</text>`,
       );
     }
   }
 
   for (let w = 0; w < numWindows; w++) {
     const offset = w * S;
-    const wy = topY + w * (rowH + 14);
+    const wy = topY + w * (rowH + 12);
     const xStart = padL + offset * slotW;
 
     // Row label
     parts.push(
-      `<text x="${padL - 8}" y="${wy + rowH / 2 - 4}" text-anchor="end" font-family="${FONT_MONO}" font-size="9.5" font-weight="700" fill="${C2D_PALETTE.ink}">${escapeHtml(
+      `<text x="${padL - 8}" y="${wy + rowH / 2 - 4}" text-anchor="end" font-family="${FONT_MONO}" font-size="9.2" font-weight="700" fill="${C2D_PALETTE.ink}">${escapeHtml(
         `Win ${w + 1}`,
       )}</text>`,
     );
     parts.push(
-      `<text x="${padL - 8}" y="${wy + rowH / 2 + 8}" text-anchor="end" font-family="${FONT_MONO}" font-size="8.5" fill="${C2D_PALETTE.inkSubtle}">${escapeHtml(
+      `<text x="${padL - 8}" y="${wy + rowH / 2 + 7}" text-anchor="end" font-family="${FONT_MONO}" font-size="8.2" fill="${C2D_PALETTE.inkSubtle}">${escapeHtml(
         `+${offset}`,
       )}</text>`,
     );
@@ -1836,10 +1847,10 @@ function buildCommitStrideRibbonSvg(model: SigmaMasksStrideModel): string {
       const dash = isCommitted ? '' : ' stroke-dasharray="3 2"';
 
       parts.push(
-        `<rect x="${sx + 1}" y="${wy}" width="${Math.max(8, slotW - 2)}" height="${rowH - 8}" rx="4" fill="${fill}" stroke="${stroke}" stroke-width="1.2"${dash}/>`,
+        `<rect x="${sx + 1}" y="${wy}" width="${Math.max(8, slotW - 2)}" height="${rowH - 6}" rx="4" fill="${fill}" stroke="${stroke}" stroke-width="1.2"${dash}/>`,
       );
       parts.push(
-        `<text x="${sx + slotW / 2}" y="${wy + (rowH - 8) / 2}" text-anchor="middle" dominant-baseline="middle" font-family="${FONT_MONO}" font-size="8.5" font-weight="700" fill="${stroke}">${escapeHtml(
+        `<text x="${sx + slotW / 2}" y="${wy + (rowH - 6) / 2}" text-anchor="middle" dominant-baseline="middle" font-family="${FONT_MONO}" font-size="8.3" font-weight="700" fill="${stroke}">${escapeHtml(
           isCommitted ? `C${i}` : `D${i}`,
         )}</text>`,
       );
@@ -1849,33 +1860,33 @@ function buildCommitStrideRibbonSvg(model: SigmaMasksStrideModel): string {
     if (S < L) {
       const gx = xStart + S * slotW;
       parts.push(
-        `<line x1="${gx}" y1="${wy - 3}" x2="${gx}" y2="${wy + rowH - 5}" stroke="${C2D_PALETTE.crimson}" stroke-width="1.8"/>`,
+        `<line x1="${gx}" y1="${wy - 3}" x2="${gx}" y2="${wy + rowH - 3}" stroke="${C2D_PALETTE.crimson}" stroke-width="1.8"/>`,
       );
       // Bidirectional lookahead influence arc from sacrificial slot back into committed prefix
       const lookX = xStart + (S + Math.min(1, L - S - 1) + 0.5) * slotW;
       const commitX = xStart + Math.max(0.5, S - 0.5) * slotW;
-      const arcY = wy + rowH - 7;
+      const arcY = wy + rowH - 5;
       parts.push(
-        `<path d="M ${lookX} ${arcY} Q ${(lookX + commitX) / 2} ${arcY + 11} ${commitX} ${arcY}" fill="none" stroke="${C2D_PALETTE.ochre}" stroke-width="1.2" stroke-dasharray="2 2"/>`,
+        `<path d="M ${lookX} ${arcY} Q ${(lookX + commitX) / 2} ${arcY + 9} ${commitX} ${arcY}" fill="none" stroke="${C2D_PALETTE.ochre}" stroke-width="1.2" stroke-dasharray="2 2"/>`,
       );
     }
   }
 
   // Footer legend
-  const legY = svgH - 12;
+  const legY = svgH - 11;
   parts.push(
-    `<rect x="${padL}" y="${legY - 6}" width="10" height="10" rx="2" fill="${C2D_PALETTE.emeraldSoft}" stroke="${C2D_PALETTE.emerald}" stroke-width="1.2"/>`,
+    `<rect x="${padL}" y="${legY - 5}" width="9" height="9" rx="2" fill="${C2D_PALETTE.emeraldSoft}" stroke="${C2D_PALETTE.emerald}" stroke-width="1.2"/>`,
   );
   parts.push(
-    `<text x="${padL + 15}" y="${legY}" dominant-baseline="middle" font-family="${FONT_MONO}" font-size="9" fill="${C2D_PALETTE.emerald}">${escapeHtml(
+    `<text x="${padL + 14}" y="${legY}" dominant-baseline="middle" font-family="${FONT_MONO}" font-size="8.8" fill="${C2D_PALETTE.emerald}">${escapeHtml(
       `Committed 0..${S - 1} (${S} -> KV)`,
     )}</text>`,
   );
   parts.push(
-    `<rect x="${padL + 175}" y="${legY - 6}" width="10" height="10" rx="2" fill="${C2D_PALETTE.oxideSoft}" stroke="${C2D_PALETTE.oxide}" stroke-width="1.2" stroke-dasharray="3 2"/>`,
+    `<rect x="${padL + 172}" y="${legY - 5}" width="9" height="9" rx="2" fill="${C2D_PALETTE.oxideSoft}" stroke="${C2D_PALETTE.oxide}" stroke-width="1.2" stroke-dasharray="3 2"/>`,
   );
   parts.push(
-    `<text x="${padL + 190}" y="${legY}" dominant-baseline="middle" font-family="${FONT_MONO}" font-size="9" fill="${C2D_PALETTE.oxide}">${escapeHtml(
+    `<text x="${padL + 186}" y="${legY}" dominant-baseline="middle" font-family="${FONT_MONO}" font-size="8.8" fill="${C2D_PALETTE.oxide}">${escapeHtml(
       `Sacrificial Lookahead ${S < L ? `${S}..${L - 1}` : 'none'} (${L - S} discard & re-noise)`,
     )}</text>`,
   );
@@ -1917,28 +1928,6 @@ export function buildMasksStrideMarkup(model: SigmaMasksStrideModel): string {
   const deadPct = fmtPct(model.layerNlDeadDense.percent, 2);
   const deadFrac = `${model.layerNlDeadDense.numerator}/${model.layerNlDeadDense.denominator}`;
 
-  const maskButtons = ALL_MASK_KINDS.map(
-    (item) =>
-      `<button type="button" class="sigma-c2d-btn${model.maskKind === item.id ? ' is-active' : ''}" data-action="select-mask" data-mask="${escapeHtml(
-        item.id,
-      )}" title="${escapeHtml(item.desc)}">${escapeHtml(item.short)}</button>`,
-  ).join('');
-
-  const layerButtons = (
-    [
-      { id: 'focus', label: 'Focus L*' },
-      { id: 'layer_nl_pruned', label: 'Layer-N_L Pruned' },
-      { id: 'layer_nl_eager', label: 'Layer-N_L HF Eager' },
-    ] as const
-  )
-    .map(
-      (item) =>
-        `<button type="button" class="sigma-c2d-btn${model.layerMode === item.id ? ' is-active' : ''}" data-action="select-layer-mode" data-layer-mode="${item.id}">${escapeHtml(
-          item.label,
-        )}</button>`,
-    )
-    .join('');
-
   const headButtons = Array.from({ length: model.numQueryHeads }, (_, h) => {
     const active = h === model.headIndex ? ' is-active' : '';
     return `<button type="button" class="sigma-c2d-btn${active}" data-action="select-head" data-head="${h}">h${h}</button>`;
@@ -1971,13 +1960,9 @@ export function buildMasksStrideMarkup(model: SigmaMasksStrideModel): string {
     <header class="sigma-c2d-header">
       <div class="sigma-c2d-title-group">
         <h2 class="sigma-c2d-title">View 5 · Masks &amp; Stride — Dual-Stream Mask Atlas &amp; Commit Lifecycle</h2>
-        <div class="sigma-c2d-subtitle">Native-2D SVG Instrument · WebGL2 Idle · Config ${escapeHtml(
+        <div class="sigma-c2d-subtitle">Native-2D SVG · WebGL2 Idle · Config ${escapeHtml(
           model.configId,
-        )} (${model.scale.toUpperCase()}, ${model.numLayers}L) · Live Branch KV T=${model.liveBranchPrefixLen} (Grid T=${model.cachedPrefixLen})</div>
-      </div>
-      <div class="sigma-c2d-row">
-        <div class="sigma-c2d-seg" role="group" aria-label="Dual-stream attention mask selector">${maskButtons}</div>
-        <div class="sigma-c2d-seg" role="group" aria-label="Layer-N_L blackout mode">${layerButtons}</div>
+        )} (${model.scale.toUpperCase()}, ${model.numLayers}L) · Live KV T=${model.liveBranchPrefixLen} (Grid T=${model.cachedPrefixLen})</div>
       </div>
     </header>
 
@@ -2306,12 +2291,12 @@ function buildSpecKvTransactionSvg(model: SigmaSpecKvModel): string {
   const evicted = scissor.evictedLen;
   const isLazy = schedule !== 'hf_eager';
 
-  const svgW = 860;
-  const svgH = 408;
+  const svgW = 980;
+  const svgH = 318;
   const parts: string[] = [];
 
   parts.push(
-    `<svg class="sigma-c2d-svg" data-testid="sigma-speckv-svg" viewBox="0 0 ${svgW} ${svgH}" role="img" aria-label="${escapeHtml(
+    `<svg class="sigma-c2d-svg sigma-c2d-speckv-svg" data-testid="sigma-speckv-svg" viewBox="0 0 ${svgW} ${svgH}" role="img" aria-label="${escapeHtml(
       `Mode C draft-and-verify transaction inspector with accepted count a=${a}, evicted=${evicted}, bonus=${scissor.bonusTokenText}`,
     )}">`,
   );
@@ -2330,75 +2315,75 @@ function buildSpecKvTransactionSvg(model: SigmaSpecKvModel): string {
 
   // ---- BAND A: Windowed 24-Entry Persistent KV Tail Rail + 17-bit Discrete Return Valve + Ochre Pending Bonus Shuttle ----
   parts.push(
-    `<rect x="12" y="10" width="836" height="84" rx="8" fill="#FFFFFF" stroke="${C2D_PALETTE.borderStrong}" stroke-width="1"/>`,
+    `<rect x="12" y="6" width="956" height="70" rx="7" fill="#FFFFFF" stroke="${C2D_PALETTE.borderStrong}" stroke-width="1"/>`,
   );
   parts.push(
-    `<text x="22" y="25" font-family="${FONT_MONO}" font-size="9.5" font-weight="700" fill="${C2D_PALETTE.cobalt}">${escapeHtml(
+    `<text x="20" y="19" font-family="${FONT_MONO}" font-size="9.2" font-weight="700" fill="${C2D_PALETTE.cobalt}">${escapeHtml(
       `A-48 · Windowed Persistent Clean KV Tail Rail (${kvTailRail.length}/${KV_TAIL_RAIL_MAX_ENTRIES} slots · T_hist=${round.tHist}, T_curr=${round.tCurr})`,
     )}</text>`,
   );
 
-  // Draw up to 12 most recent KV tail rail entries cleanly inside left 480px
+  // Draw up to 12 most recent KV tail rail entries cleanly inside left 540px
   const visibleRail = kvTailRail.slice(-12);
-  const railX0 = 22;
-  const railSlotW = 38;
+  const railX0 = 20;
+  const railSlotW = 42;
   for (let i = 0; i < visibleRail.length; i++) {
     const entry = visibleRail[i];
     const x = railX0 + i * (railSlotW + 3);
     const fill = entry.materialized ? C2D_PALETTE.cobaltSoft : C2D_PALETTE.ochreSoft;
     const stroke = entry.materialized ? C2D_PALETTE.cobalt : C2D_PALETTE.ochre;
     parts.push(
-      `<rect x="${x}" y="34" width="${railSlotW}" height="48" rx="4" fill="${fill}" stroke="${stroke}" stroke-width="1"/>`,
+      `<rect x="${x}" y="26" width="${railSlotW}" height="43" rx="4" fill="${fill}" stroke="${stroke}" stroke-width="1"/>`,
     );
     parts.push(
-      `<text x="${x + railSlotW / 2}" y="45" text-anchor="middle" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.inkSubtle}">#${entry.slotIndex}</text>`,
+      `<text x="${x + railSlotW / 2}" y="36" text-anchor="middle" font-family="${FONT_MONO}" font-size="7.8" fill="${C2D_PALETTE.inkSubtle}">#${entry.slotIndex}</text>`,
     );
     parts.push(
-      `<text x="${x + railSlotW / 2}" y="58" text-anchor="middle" font-family="${FONT_MONO}" font-size="8.5" font-weight="700" fill="${stroke}">${escapeHtml(
+      `<text x="${x + railSlotW / 2}" y="49" text-anchor="middle" font-family="${FONT_MONO}" font-size="8.4" font-weight="700" fill="${stroke}">${escapeHtml(
         entry.tokenText.slice(0, 6),
       )}</text>`,
     );
     parts.push(
-      `<text x="${x + railSlotW / 2}" y="72" text-anchor="middle" font-family="${FONT_MONO}" font-size="7.5" fill="${C2D_PALETTE.inkMuted}">id:${entry.tokenId}</text>`,
+      `<text x="${x + railSlotW / 2}" y="61" text-anchor="middle" font-family="${FONT_MONO}" font-size="7.4" fill="${C2D_PALETTE.inkMuted}">id:${entry.tokenId}</text>`,
     );
   }
 
   // 17-bit Discrete Return Valve Gate (Stream 2 -> Stream 1)
-  const valveX = 526;
+  const valveX = 574;
   parts.push(
-    `<rect x="${valveX}" y="32" width="122" height="52" rx="6" fill="${C2D_PALETTE.tealSoft}" stroke="${C2D_PALETTE.teal}" stroke-width="1.4" stroke-dasharray="4 2"/>`,
+    `<rect x="${valveX}" y="25" width="144" height="44" rx="6" fill="${C2D_PALETTE.tealSoft}" stroke="${C2D_PALETTE.teal}" stroke-width="1.4" stroke-dasharray="4 2"/>`,
   );
   parts.push(
-    `<text x="${valveX + 61}" y="46" text-anchor="middle" font-family="${FONT_MONO}" font-size="8.5" font-weight="700" fill="${C2D_PALETTE.teal}">17-BIT RETURN VALVE</text>`,
+    `<text x="${valveX + 72}" y="37" text-anchor="middle" font-family="${FONT_MONO}" font-size="8.5" font-weight="700" fill="${C2D_PALETTE.teal}">17-BIT RETURN VALVE</text>`,
   );
   parts.push(
-    `<text x="${valveX + 61}" y="59" text-anchor="middle" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.ink}">Stream 2 -&gt; Stream 1</text>`,
+    `<text x="${valveX + 72}" y="49" text-anchor="middle" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.ink}">Stream 2 -&gt; Stream 1</text>`,
   );
   parts.push(
-    `<text x="${valveX + 61}" y="73" text-anchor="middle" font-family="${FONT_MONO}" font-size="7.5" fill="${C2D_PALETTE.inkMuted}">Discrete IDs Only (0 KV)</text>`,
+    `<text x="${valveX + 72}" y="61" text-anchor="middle" font-family="${FONT_MONO}" font-size="7.5" fill="${C2D_PALETTE.inkMuted}">Discrete IDs Only (0 KV)</text>`,
   );
 
   // Ochre Pending Bonus Shuttle (Lazy k_pend=1 vs HF Eager k_pend=0)
-  const shuttleX = 660;
+  const shuttleX = 730;
   const shuttleToneFill = isLazy ? C2D_PALETTE.ochreSoft : C2D_PALETTE.crimsonSoft;
   const shuttleToneStroke = isLazy ? C2D_PALETTE.ochre : C2D_PALETTE.crimson;
   parts.push(
-    `<rect x="${shuttleX}" y="32" width="176" height="52" rx="6" fill="${shuttleToneFill}" stroke="${shuttleToneStroke}" stroke-width="1.6"/>`,
+    `<rect x="${shuttleX}" y="25" width="228" height="44" rx="6" fill="${shuttleToneFill}" stroke="${shuttleToneStroke}" stroke-width="1.6"/>`,
   );
   parts.push(
-    `<text x="${shuttleX + 88}" y="46" text-anchor="middle" font-family="${FONT_MONO}" font-size="8.5" font-weight="700" fill="${shuttleToneStroke}">${escapeHtml(
+    `<text x="${shuttleX + 114}" y="37" text-anchor="middle" font-family="${FONT_MONO}" font-size="8.5" font-weight="700" fill="${shuttleToneStroke}">${escapeHtml(
       isLazy
         ? `PENDING BONUS SHUTTLE (k_pend=1)`
         : `HF EAGER COMMIT (k_pend=0)`,
     )}</text>`,
   );
   parts.push(
-    `<text x="${shuttleX + 88}" y="60" text-anchor="middle" font-family="${FONT_MONO}" font-size="8.5" font-weight="700" fill="${C2D_PALETTE.ink}">${escapeHtml(
+    `<text x="${shuttleX + 114}" y="49" text-anchor="middle" font-family="${FONT_MONO}" font-size="8.5" font-weight="700" fill="${C2D_PALETTE.ink}">${escapeHtml(
       `y_bonus = "${scissor.bonusTokenText}" (id:${scissor.bonusTokenId})`,
     )}</text>`,
   );
   parts.push(
-    `<text x="${shuttleX + 88}" y="74" text-anchor="middle" font-family="${FONT_MONO}" font-size="7.5" fill="${C2D_PALETTE.inkMuted}">${escapeHtml(
+    `<text x="${shuttleX + 114}" y="61" text-anchor="middle" font-family="${FONT_MONO}" font-size="7.5" fill="${C2D_PALETTE.inkMuted}">${escapeHtml(
       schedule === 'III-A'
         ? 'III-A: Fused Row 0 next round (2 calls)'
         : schedule === 'III-B'
@@ -2408,28 +2393,28 @@ function buildSpecKvTransactionSvg(model: SigmaSpecKvModel): string {
   );
 
   // ---- BAND B: Draft-and-Verify Tracks + Diagonal +1 Causal Prediction Arcs + a=0 Wire + A-54 Scissor ----
-  const trackLeft = 104;
-  const usableTrackW = svgW - trackLeft - 48;
-  const slotStep = Math.min(78, usableTrackW / Math.max(2, L + 1));
-  const boxW = Math.max(40, slotStep - 14);
-  const boxH = 42;
-  const draftY = 128;
-  const verifyY = 228;
+  const trackLeft = 116;
+  const usableTrackW = svgW - trackLeft - 24;
+  const slotStep = Math.min(92, usableTrackW / Math.max(2, L + 1));
+  const boxW = Math.max(46, slotStep - 14);
+  const boxH = 38;
+  const draftY = 104;
+  const verifyY = 184;
 
   // Track labels
   parts.push(
-    `<text x="16" y="${draftY + 14}" font-family="${FONT_MONO}" font-size="9.5" font-weight="700" fill="${C2D_PALETTE.oxide}">Pass 1 Draft</text>`,
+    `<text x="16" y="${draftY + 13}" font-family="${FONT_MONO}" font-size="9.5" font-weight="700" fill="${C2D_PALETTE.oxide}">Pass 1 Draft</text>`,
   );
   parts.push(
-    `<text x="16" y="${draftY + 28}" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.inkSubtle}">${escapeHtml(
+    `<text x="16" y="${draftY + 26}" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.inkSubtle}">${escapeHtml(
       model.drafterMode === 'paper_lora' ? 'Q,V LoRA + draft' : 'HF Zero-LoRA',
     )}</text>`,
   );
   parts.push(
-    `<text x="16" y="${verifyY + 14}" font-family="${FONT_MONO}" font-size="9.5" font-weight="700" fill="${C2D_PALETTE.cobalt}">Pass 2 M1</text>`,
+    `<text x="16" y="${verifyY + 13}" font-family="${FONT_MONO}" font-size="9.5" font-weight="700" fill="${C2D_PALETTE.cobalt}">Pass 2 M1</text>`,
   );
   parts.push(
-    `<text x="16" y="${verifyY + 28}" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.inkSubtle}">ar_head (LoRA OFF)</text>`,
+    `<text x="16" y="${verifyY + 26}" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.inkSubtle}">ar_head (LoRA OFF)</text>`,
   );
 
   // Row 0 (y_bonus / last prefix token) box on Pass 2 track at slot column -1 (x = trackLeft)
@@ -2438,15 +2423,15 @@ function buildSpecKvTransactionSvg(model: SigmaSpecKvModel): string {
     `<rect x="${row0X}" y="${verifyY}" width="${boxW}" height="${boxH}" rx="6" fill="${C2D_PALETTE.ochreSoft}" stroke="${C2D_PALETTE.ochre}" stroke-width="1.6"/>`,
   );
   parts.push(
-    `<text x="${row0X + boxW / 2}" y="${verifyY + 14}" text-anchor="middle" font-family="${FONT_MONO}" font-size="8.5" font-weight="700" fill="#9A5F12">Row 0</text>`,
+    `<text x="${row0X + boxW / 2}" y="${verifyY + 12}" text-anchor="middle" font-family="${FONT_MONO}" font-size="8.5" font-weight="700" fill="#9A5F12">Row 0</text>`,
   );
   parts.push(
-    `<text x="${row0X + boxW / 2}" y="${verifyY + 27}" text-anchor="middle" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.ink}">${escapeHtml(
+    `<text x="${row0X + boxW / 2}" y="${verifyY + 24}" text-anchor="middle" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.ink}">${escapeHtml(
       `v*0:${model.verifyTokenTexts[0].slice(0, 6)}`,
     )}</text>`,
   );
   parts.push(
-    `<text x="${row0X + boxW / 2}" y="${verifyY + 37}" text-anchor="middle" font-family="${FONT_MONO}" font-size="7" fill="${C2D_PALETTE.teal}">N_L LIVE</text>`,
+    `<text x="${row0X + boxW / 2}" y="${verifyY + 34}" text-anchor="middle" font-family="${FONT_MONO}" font-size="7" fill="${C2D_PALETTE.teal}">N_L LIVE</text>`,
   );
 
   // Draw L' draft slots (top) and L' verify slots (bottom), offset by +1 column from Row 0
@@ -2473,17 +2458,17 @@ function buildSpecKvTransactionSvg(model: SigmaSpecKvModel): string {
       `<rect x="${x}" y="${draftY}" width="${boxW}" height="${boxH}" rx="6" fill="${dFill}" stroke="${dStroke}" stroke-width="1.5"${dDash}/>`,
     );
     parts.push(
-      `<text x="${x + boxW / 2}" y="${draftY + 13}" text-anchor="middle" font-family="${FONT_MONO}" font-size="8.5" font-weight="700" fill="${dStroke}">d${j} · ${escapeHtml(
+      `<text x="${x + boxW / 2}" y="${draftY + 11}" text-anchor="middle" font-family="${FONT_MONO}" font-size="8.4" font-weight="700" fill="${dStroke}">d${j} · ${escapeHtml(
         isRetained ? 'KEEP' : isFirstMismatch ? 'CUT' : 'EVICT',
       )}</text>`,
     );
     parts.push(
-      `<text x="${x + boxW / 2}" y="${draftY + 26}" text-anchor="middle" font-family="${FONT_MONO}" font-size="8.5" font-weight="700" fill="${C2D_PALETTE.ink}">${escapeHtml(
+      `<text x="${x + boxW / 2}" y="${draftY + 23}" text-anchor="middle" font-family="${FONT_MONO}" font-size="8.4" font-weight="700" fill="${C2D_PALETTE.ink}">${escapeHtml(
         model.draftTokenTexts[j].slice(0, 7),
       )}</text>`,
     );
     parts.push(
-      `<text x="${x + boxW / 2}" y="${draftY + 37}" text-anchor="middle" font-family="${FONT_MONO}" font-size="7.5" fill="${C2D_PALETTE.inkSubtle}">id:${round.draftTokenIds[j]}</text>`,
+      `<text x="${x + boxW / 2}" y="${draftY + 34}" text-anchor="middle" font-family="${FONT_MONO}" font-size="7.3" fill="${C2D_PALETTE.inkSubtle}">id:${round.draftTokenIds[j]}</text>`,
     );
 
     // Bottom Pass-2 Verify Box (predicts v*_{j+1})
@@ -2493,15 +2478,15 @@ function buildSpecKvTransactionSvg(model: SigmaSpecKvModel): string {
       `<rect x="${x}" y="${verifyY}" width="${boxW}" height="${boxH}" rx="6" fill="${vFill}" stroke="${vStroke}" stroke-width="1.2"/>`,
     );
     parts.push(
-      `<text x="${x + boxW / 2}" y="${verifyY + 14}" text-anchor="middle" font-family="${FONT_MONO}" font-size="8" font-weight="700" fill="${vStroke}">Ver ${j}</text>`,
+      `<text x="${x + boxW / 2}" y="${verifyY + 12}" text-anchor="middle" font-family="${FONT_MONO}" font-size="8" font-weight="700" fill="${vStroke}">Ver ${j}</text>`,
     );
     parts.push(
-      `<text x="${x + boxW / 2}" y="${verifyY + 27}" text-anchor="middle" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.ink}">${escapeHtml(
+      `<text x="${x + boxW / 2}" y="${verifyY + 24}" text-anchor="middle" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.ink}">${escapeHtml(
         `v*${j + 1}:${model.verifyTokenTexts[j + 1].slice(0, 5)}`,
       )}</text>`,
     );
     parts.push(
-      `<text x="${x + boxW / 2}" y="${verifyY + 37}" text-anchor="middle" font-family="${FONT_MONO}" font-size="7" fill="${C2D_PALETTE.inkSubtle}">${escapeHtml(
+      `<text x="${x + boxW / 2}" y="${verifyY + 34}" text-anchor="middle" font-family="${FONT_MONO}" font-size="7" fill="${C2D_PALETTE.inkSubtle}">${escapeHtml(
         isRetained ? 'KV +1' : 'KV evict',
       )}</text>`,
     );
@@ -2513,7 +2498,7 @@ function buildSpecKvTransactionSvg(model: SigmaSpecKvModel): string {
     const arcColor = isRetained ? C2D_PALETTE.emerald : C2D_PALETTE.cobalt;
     const arcOpacity = isRetained ? '0.88' : '0.45';
     parts.push(
-      `<path d="M ${srcX} ${verifyY} C ${srcX} ${verifyY - 34}, ${arcMidX} ${draftY + boxH + 34}, ${dstX} ${draftY + boxH + 2}" fill="none" stroke="${arcColor}" stroke-width="${
+      `<path d="M ${srcX} ${verifyY} C ${srcX} ${verifyY - 22}, ${arcMidX} ${draftY + boxH + 22}, ${dstX} ${draftY + boxH + 2}" fill="none" stroke="${arcColor}" stroke-width="${
         isRetained ? 1.8 : 1.2
       }" stroke-opacity="${arcOpacity}" marker-end="url(#${
         isRetained ? 'sigma-arr-emerald' : 'sigma-arr-cobalt'
@@ -2521,13 +2506,13 @@ function buildSpecKvTransactionSvg(model: SigmaSpecKvModel): string {
     );
   }
 
-  // Explicit a = 0 Bonus-Origin Wire + unobstructed routing corridor (y = 276..316)
-  const bonusBoxX = 632;
-  const bonusBoxY = 326;
-  const bonusBoxW = 212;
-  const bonusBoxH = 62;
-  const wireLaneActiveY = 294;
-  const wireLaneFallbackY = 310;
+  // Explicit a = 0 Bonus-Origin Wire + unobstructed routing corridor (y = 224..254)
+  const bonusBoxX = 720;
+  const bonusBoxY = 258;
+  const bonusBoxW = 248;
+  const bonusBoxH = 52;
+  const wireLaneActiveY = 238;
+  const wireLaneFallbackY = 250;
 
   // Wire from Row 0 (when a = 0) or Verify (a - 1) (when a >= 1) along clean corridor -> Bonus Box top edge
   const wireSrcX = trackLeft + a * slotStep + boxW / 2;
@@ -2545,7 +2530,7 @@ function buildSpecKvTransactionSvg(model: SigmaSpecKvModel): string {
   // Subtle labeled ghost of the a = 0 wire inside the open corridor when a > 0
   if (a > 0) {
     const r0WireX = row0X + boxW / 2;
-    const fallbackEntryX = bonusBoxX + 36;
+    const fallbackEntryX = bonusBoxX + 40;
     parts.push(
       `<path d="M ${fmtFixed(r0WireX, 1)} ${wireSrcY} L ${fmtFixed(r0WireX, 1)} ${wireLaneFallbackY} L ${fmtFixed(
         fallbackEntryX,
@@ -2566,17 +2551,17 @@ function buildSpecKvTransactionSvg(model: SigmaSpecKvModel): string {
     `<rect x="${bonusBoxX}" y="${bonusBoxY}" width="${bonusBoxW}" height="${bonusBoxH}" rx="7" fill="${C2D_PALETTE.ochreSoft}" stroke="${C2D_PALETTE.ochre}" stroke-width="1.6"/>`,
   );
   parts.push(
-    `<text x="${bonusBoxX + bonusBoxW / 2}" y="${bonusBoxY + 17}" text-anchor="middle" font-family="${FONT_MONO}" font-size="8.8" font-weight="700" fill="#9A5F12">${escapeHtml(
+    `<text x="${bonusBoxX + bonusBoxW / 2}" y="${bonusBoxY + 15}" text-anchor="middle" font-family="${FONT_MONO}" font-size="8.6" font-weight="700" fill="#9A5F12">${escapeHtml(
       a === 0 ? 'a = 0 BONUS-ORIGIN WIRE ACTIVE' : `BONUS FROM VERIFY ROW ${a - 1}`,
     )}</text>`,
   );
   parts.push(
-    `<text x="${bonusBoxX + bonusBoxW / 2}" y="${bonusBoxY + 34}" text-anchor="middle" font-family="${FONT_MONO}" font-size="9" font-weight="700" fill="${C2D_PALETTE.ink}">${escapeHtml(
+    `<text x="${bonusBoxX + bonusBoxW / 2}" y="${bonusBoxY + 30}" text-anchor="middle" font-family="${FONT_MONO}" font-size="9" font-weight="700" fill="${C2D_PALETTE.ink}">${escapeHtml(
       `y_bonus = v*_${a} ("${scissor.bonusTokenText}")`,
     )}</text>`,
   );
   parts.push(
-    `<text x="${bonusBoxX + bonusBoxW / 2}" y="${bonusBoxY + 50}" text-anchor="middle" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.inkMuted}">${escapeHtml(
+    `<text x="${bonusBoxX + bonusBoxW / 2}" y="${bonusBoxY + 44}" text-anchor="middle" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.inkMuted}">${escapeHtml(
       `p = ${fmtFixed(scissor.bonusTokenProb, 3)} · AL = ${a} · mu = ${a + 1}`,
     )}</text>`,
   );
@@ -2585,19 +2570,19 @@ function buildSpecKvTransactionSvg(model: SigmaSpecKvModel): string {
   const scissorX = trackLeft + (a + 1) * slotStep - (slotStep - boxW) / 2;
   const pillX = clamp(scissorX, 54, svgW - 54);
   parts.push(
-    `<g class="sigma-c2d-scissor-handle" data-role="scissor-handle" data-scissor-track-left="${trackLeft}" data-scissor-slot-step="${fmtFixed(
+    `<g class="sigma-c2d-scissor-handle" data-role="scissor-handle" data-scissor-svg-w="${svgW}" data-scissor-track-left="${trackLeft}" data-scissor-slot-step="${fmtFixed(
       slotStep,
       2,
     )}" data-scissor-box-w="${fmtFixed(boxW, 2)}" data-scissor-lprime="${L}">`,
   );
   parts.push(
-    `<line x1="${fmtFixed(scissorX, 1)}" y1="106" x2="${fmtFixed(scissorX, 1)}" y2="${verifyY + boxH + 8}" stroke="${C2D_PALETTE.crimson}" stroke-width="2.2" stroke-dasharray="5 3"/>`,
+    `<line x1="${fmtFixed(scissorX, 1)}" y1="88" x2="${fmtFixed(scissorX, 1)}" y2="${verifyY + boxH + 6}" stroke="${C2D_PALETTE.crimson}" stroke-width="2.2" stroke-dasharray="5 3"/>`,
   );
   parts.push(
-    `<rect x="${fmtFixed(pillX - 44, 1)}" y="100" width="88" height="20" rx="10" fill="${C2D_PALETTE.crimson}" stroke="#FFFFFF" stroke-width="1.5"/>`,
+    `<rect x="${fmtFixed(pillX - 44, 1)}" y="81" width="88" height="18" rx="9" fill="${C2D_PALETTE.crimson}" stroke="#FFFFFF" stroke-width="1.5"/>`,
   );
   parts.push(
-    `<text x="${fmtFixed(pillX, 1)}" y="110" text-anchor="middle" dominant-baseline="middle" font-family="${FONT_MONO}" font-size="9" font-weight="700" fill="#FFFFFF">${escapeHtml(
+    `<text x="${fmtFixed(pillX, 1)}" y="90" text-anchor="middle" dominant-baseline="middle" font-family="${FONT_MONO}" font-size="8.8" font-weight="700" fill="#FFFFFF">${escapeHtml(
       `SCISSOR a=${a}`,
     )}</text>`,
   );
@@ -2605,20 +2590,20 @@ function buildSpecKvTransactionSvg(model: SigmaSpecKvModel): string {
 
   // Retention / Eviction summary badge on bottom-left of SVG (completely separated from wire lane)
   parts.push(
-    `<rect x="16" y="${bonusBoxY}" width="600" height="${bonusBoxH}" rx="7" fill="${C2D_PALETTE.surfaceMuted}" stroke="${C2D_PALETTE.borderStrong}" stroke-width="1"/>`,
+    `<rect x="12" y="${bonusBoxY}" width="696" height="${bonusBoxH}" rx="7" fill="${C2D_PALETTE.surfaceMuted}" stroke="${C2D_PALETTE.borderStrong}" stroke-width="1"/>`,
   );
   parts.push(
-    `<text x="28" y="${bonusBoxY + 19}" font-family="${FONT_MONO}" font-size="9.5" font-weight="700" fill="${C2D_PALETTE.emerald}">${escapeHtml(
+    `<text x="24" y="${bonusBoxY + 15}" font-family="${FONT_MONO}" font-size="9.2" font-weight="700" fill="${C2D_PALETTE.emerald}">${escapeHtml(
       `KV Retained: +${a} accepted draft slots (NEVER +(a+1) = +${a + 1}!)`,
     )}</text>`,
   );
   parts.push(
-    `<text x="28" y="${bonusBoxY + 37}" font-family="${FONT_MONO}" font-size="9" font-weight="700" fill="${C2D_PALETTE.crimson}">${escapeHtml(
+    `<text x="24" y="${bonusBoxY + 31}" font-family="${FONT_MONO}" font-size="8.8" font-weight="700" fill="${C2D_PALETTE.crimson}">${escapeHtml(
       `KV Evicted: L' - a = ${L} - ${a} = ${evicted} trailing draft slots · Emitted = a + 1 = ${a + 1} tokens`,
     )}</text>`,
   );
   parts.push(
-    `<text x="28" y="${bonusBoxY + 53}" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.inkSubtle}">${escapeHtml(
+    `<text x="24" y="${bonusBoxY + 45}" font-family="${FONT_MONO}" font-size="7.9" fill="${C2D_PALETTE.inkSubtle}">${escapeHtml(
       `Drag red SCISSOR handle or click any cut a=0..${L} below (< 1 ms over cached Pass-2 logits · natural greedy a_nat=${scissor.naturalAcceptedLen})`,
     )}</text>`,
   );
@@ -2631,35 +2616,6 @@ export function buildSpecKvMarkup(model: SigmaSpecKvModel): string {
   const { round, scissor, pairParity, kvMetricsAt4096, bHistBytes } = model;
   const L = round.blockSize;
   const a = scissor.acceptedLen;
-
-  const scheduleBtns = (
-    [
-      { id: 'III-A', label: 'III-A (2 Calls · Lazy k_pend=1)' },
-      { id: 'III-B', label: 'III-B (3 Calls · Lazy k_pend=1)' },
-      { id: 'hf_eager', label: 'HF Eager (3 Calls · k_pend=0)' },
-    ] as const
-  )
-    .map(
-      (item) =>
-        `<button type="button" class="sigma-c2d-btn${model.schedule === item.id ? ' is-active' : ''}" data-action="select-schedule" data-schedule="${item.id}">${escapeHtml(
-          item.label,
-        )}</button>`,
-    )
-    .join('');
-
-  const drafterBtns = (
-    [
-      { id: 'paper_lora', label: 'Paper Q,V LoRA + W_out,2^draft' },
-      { id: 'hf_zero_lora', label: 'HF Zero-LoRA (diffusion_head)' },
-    ] as const
-  )
-    .map(
-      (item) =>
-        `<button type="button" class="sigma-c2d-btn${model.drafterMode === item.id ? ' is-active' : ''}" data-action="select-drafter" data-drafter="${item.id}">${escapeHtml(
-          item.label,
-        )}</button>`,
-    )
-    .join('');
 
   const scissorBtns = Array.from({ length: L + 1 }, (_, k) => {
     const active = k === a ? ' is-active' : '';
@@ -2684,13 +2640,9 @@ export function buildSpecKvMarkup(model: SigmaSpecKvModel): string {
     <header class="sigma-c2d-header">
       <div class="sigma-c2d-title-group">
         <h2 class="sigma-c2d-title">View 6 · Spec &amp; KV — Mode C Draft-and-Verify Transaction Inspector</h2>
-        <div class="sigma-c2d-subtitle">Native-2D SVG Instrument · WebGL2 Idle · Config ${escapeHtml(
+        <div class="sigma-c2d-subtitle">Native-2D SVG · WebGL2 Idle · Config ${escapeHtml(
           model.configId,
         )} (${model.scale.toUpperCase()}) · ${escapeHtml(round.divergence.badge)}</div>
-      </div>
-      <div class="sigma-c2d-row">
-        <div class="sigma-c2d-seg" role="group" aria-label="Mode C schedule selector">${scheduleBtns}</div>
-        <div class="sigma-c2d-seg" role="group" aria-label="Mode C drafter selector">${drafterBtns}</div>
       </div>
     </header>
 
@@ -2724,24 +2676,24 @@ export function buildSpecKvMarkup(model: SigmaSpecKvModel): string {
         </div>
         <div class="sigma-c2d-kv-grid">
           <div class="sigma-c2d-kpi">
-            <span class="sigma-c2d-kpi-label">Active Rows (2L' + 1)</span>
-            <span class="sigma-c2d-kpi-val">${fmtInt(pairParity.activeRows)} rows (III-A === III-B)</span>
+            <span class="sigma-c2d-kpi-label">Active Rows</span>
+            <span class="sigma-c2d-kpi-val">${fmtInt(pairParity.activeRows)} (2L'+1)</span>
           </div>
           <div class="sigma-c2d-kpi">
-            <span class="sigma-c2d-kpi-label">Exact Attention Pairs</span>
+            <span class="sigma-c2d-kpi-label">Exact Pairs</span>
             <span class="sigma-c2d-kpi-val">${fmtInt(pairParity.closedFormPairs)} pairs</span>
           </div>
           <div class="sigma-c2d-kpi">
             <span class="sigma-c2d-kpi-label">III-A (2 Calls)</span>
-            <span class="sigma-c2d-kpi-val">${fmtInt(pairParity.iiiACall1Pairs)} + ${fmtInt(
+            <span class="sigma-c2d-kpi-val">${fmtInt(pairParity.iiiACall1Pairs)}+${fmtInt(
               pairParity.iiiACall2Pairs,
-            )} = ${fmtInt(pairParity.iiiATotalPairs)}</span>
+            )}=${fmtInt(pairParity.iiiATotalPairs)}</span>
           </div>
           <div class="sigma-c2d-kpi">
             <span class="sigma-c2d-kpi-label">III-B (3 Calls)</span>
-            <span class="sigma-c2d-kpi-val">${fmtInt(pairParity.iiiBCall0Pairs)} + ${fmtInt(
+            <span class="sigma-c2d-kpi-val">${fmtInt(pairParity.iiiBCall0Pairs)}+${fmtInt(
               pairParity.iiiBCall1Pairs,
-            )} + ${fmtInt(pairParity.iiiBCall2Pairs)} = ${fmtInt(pairParity.iiiBTotalPairs)}</span>
+            )}+${fmtInt(pairParity.iiiBCall2Pairs)}=${fmtInt(pairParity.iiiBTotalPairs)}</span>
           </div>
         </div>
         <div class="sigma-c2d-callout" data-tone="ochre" style="margin-top:8px;">
@@ -2777,26 +2729,26 @@ export function buildSpecKvMarkup(model: SigmaSpecKvModel): string {
         </div>
         <div class="sigma-c2d-kv-grid">
           <div class="sigma-c2d-kpi">
-            <span class="sigma-c2d-kpi-label">Prod KV/Latent Elems</span>
+            <span class="sigma-c2d-kpi-label">Prod KV/Latent</span>
             <span class="sigma-c2d-kpi-val">${fmtInt(
               kvMetricsAt4096.prodPerTokenElementRatio,
-            )}x (${model.scale === '3b' ? '3B: 3,328x' : '8B: 4,352x'})</span>
+            )}x (${model.scale.toUpperCase()})</span>
           </div>
           <div class="sigma-c2d-kpi">
-            <span class="sigma-c2d-kpi-label">Mini KV/Latent Elems</span>
+            <span class="sigma-c2d-kpi-label">Mini Ratio</span>
             <span class="sigma-c2d-kpi-val">${fmtInt(kvMetricsAt4096.miniPerTokenElementRatio)}x (${escapeHtml(
               model.configId,
             )})</span>
           </div>
           <div class="sigma-c2d-kpi">
-            <span class="sigma-c2d-kpi-label">KV Bytes (T=4,096, ${bHistBytes}B)</span>
+            <span class="sigma-c2d-kpi-label">KV (T=4k, ${bHistBytes}B)</span>
             <span class="sigma-c2d-kpi-val">${fmtBytesSafe(kvMetricsAt4096.prodPersistentKvBytes)}</span>
           </div>
           <div class="sigma-c2d-kpi">
-            <span class="sigma-c2d-kpi-label">Transient Latent (L'=32)</span>
+            <span class="sigma-c2d-kpi-label">Latent (L'=32)</span>
             <span class="sigma-c2d-kpi-val">${fmtBytesSafe(
               kvMetricsAt4096.transientLatentFp32Bytes,
-            )} (FP32) / ${fmtBytesSafe(kvMetricsAt4096.transientLatentFp64Bytes)} (FP64)</span>
+            )} / ${fmtBytesSafe(kvMetricsAt4096.transientLatentFp64Bytes)}</span>
           </div>
         </div>
         <div style="margin-top:10px; display:flex; flex-direction:column; gap:6px;">
@@ -2859,10 +2811,11 @@ export function renderSpecKvView2D(
     if (!svg || !handle) return null;
     const rect = svg.getBoundingClientRect();
     if (rect.width <= 0) return null;
-    const svgX = ((clientX - rect.left) / rect.width) * 860;
-    const trackLeft = Number(handle.getAttribute('data-scissor-track-left') ?? '104');
-    const slotStep = Number(handle.getAttribute('data-scissor-slot-step') ?? '78');
-    const boxW = Number(handle.getAttribute('data-scissor-box-w') ?? '64');
+    const svgW = Number(handle.getAttribute('data-scissor-svg-w') ?? '980');
+    const svgX = ((clientX - rect.left) / rect.width) * svgW;
+    const trackLeft = Number(handle.getAttribute('data-scissor-track-left') ?? '116');
+    const slotStep = Number(handle.getAttribute('data-scissor-slot-step') ?? '92');
+    const boxW = Number(handle.getAttribute('data-scissor-box-w') ?? '78');
     const L = Number(handle.getAttribute('data-scissor-lprime') ?? '8');
     const offset = (slotStep - boxW) / 2;
     const rawA = Math.round((svgX + offset - trackLeft) / slotStep - 1);
@@ -3098,11 +3051,11 @@ export function buildModeDRooflinesModel(
 
 function buildModeDSnrPrimeSparklineSvg(model: SigmaModeDRooflinesModel): string {
   const svgW = 240;
-  const svgH = 52;
+  const svgH = 44;
   const padL = 8;
   const padR = 8;
-  const padT = 8;
-  const padB = 14;
+  const padT = 6;
+  const padB = 13;
   const w = svgW - padL - padR;
   const h = svgH - padT - padB;
 
@@ -3126,7 +3079,7 @@ function buildModeDSnrPrimeSparklineSvg(model: SigmaModeDRooflinesModel): string
   return `<svg class="sigma-c2d-svg" viewBox="0 0 ${svgW} ${svgH}" role="img" aria-label="Mode-D exclusive d/dt SNR prime profile">
     <rect x="0" y="0" width="${svgW}" height="${svgH}" rx="5" fill="${C2D_PALETTE.surfaceMuted}"/>
     <polyline points="${pts}" fill="none" stroke="${C2D_PALETTE.violet}" stroke-width="2" stroke-linejoin="round"/>
-    <text x="${padL}" y="${svgH - 3}" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.violet}">${escapeHtml(
+    <text x="${padL}" y="${svgH - 3}" font-family="${FONT_MONO}" font-size="7.8" fill="${C2D_PALETTE.violet}">${escapeHtml(
       `d/dt SNR'(0.5) = ${fmtSci(model.snrPrimeMid, 2)} < 0`,
     )}</text>
   </svg>`;
@@ -3134,14 +3087,14 @@ function buildModeDSnrPrimeSparklineSvg(model: SigmaModeDRooflinesModel): string
 
 function buildModeDDualDensitySvg(model: SigmaModeDRooflinesModel): string {
   const res = model.result;
-  const svgW = 580;
-  const svgH = 266;
-  const padL = 52;
-  const padR = 16;
-  const topY = 24;
-  const barAreaH = 104;
-  const deltaTopY = 160;
-  const deltaH = 74;
+  const svgW = 640;
+  const svgH = 202;
+  const padL = 48;
+  const padR = 14;
+  const topY = 20;
+  const barAreaH = 74;
+  const deltaTopY = 128;
+  const deltaH = 54;
   const usableW = svgW - padL - padR;
 
   const parts: string[] = [];
@@ -3300,11 +3253,11 @@ function buildModeDDualDensitySvg(model: SigmaModeDRooflinesModel): string {
 function buildRooflineSweepSvg(model: SigmaModeDRooflinesModel): string {
   const { rooflineSweep, rooflineMetric, scaleMode } = model;
   const svgW = 580;
-  const svgH = 248;
-  const padL = 64;
-  const padR = 20;
-  const padT = 32;
-  const padB = 42;
+  const svgH = 188;
+  const padL = 58;
+  const padR = 16;
+  const padT = 22;
+  const padB = 38;
   const plotW = svgW - padL - padR;
   const plotH = svgH - padT - padB;
 
@@ -3392,7 +3345,7 @@ function buildRooflineSweepSvg(model: SigmaModeDRooflinesModel): string {
       `<line x1="${fmtFixed(tx, 1)}" y1="${padT}" x2="${fmtFixed(tx, 1)}" y2="${padT + plotH}" stroke="${C2D_PALETTE.surfaceSubtle}" stroke-width="1"/>`,
     );
     parts.push(
-      `<text x="${fmtFixed(tx, 1)}" y="${padT + plotH + 14}" text-anchor="middle" font-family="${FONT_MONO}" font-size="8.5" fill="${C2D_PALETTE.inkSubtle}">${fmtInt(
+      `<text x="${fmtFixed(tx, 1)}" y="${padT + plotH + 11}" text-anchor="middle" font-family="${FONT_MONO}" font-size="8.3" fill="${C2D_PALETTE.inkSubtle}">${fmtInt(
         xTicks[i],
       )}</text>`,
     );
@@ -3480,36 +3433,6 @@ export function buildModeDRooflinesMarkup(model: SigmaModeDRooflinesModel): stri
       ? 100
       : 0;
 
-  const lCandBtns = ([8, 16, 32] as const)
-    .map(
-      (len) =>
-        `<button type="button" class="sigma-c2d-btn${model.lCand === len ? ' is-active' : ''}" data-action="select-lcand" data-lcand="${len}">L_cand=${len}</button>`,
-    )
-    .join('');
-
-  const kappaBtns = ([2, 1] as const)
-    .map(
-      (kf) =>
-        `<button type="button" class="sigma-c2d-btn${model.kappaFb === kf ? ' is-active' : ''}" data-action="select-kappafb" data-kappafb="${kf}">kappa_fb=${kf} (${
-          kf === 2 ? '264' : '128'
-        } pE)</button>`,
-    )
-    .join('');
-
-  const scaleBtns = (
-    [
-      { id: 'mini', label: 'Mini (T <= 512)' },
-      { id: 'prod_65k', label: 'Prod 65k Spec-Scale Mirror' },
-    ] as const
-  )
-    .map(
-      (s) =>
-        `<button type="button" class="sigma-c2d-btn${model.scaleMode === s.id ? ' is-active' : ''}" data-action="select-moded-scale" data-scale-mode="${s.id}">${escapeHtml(
-          s.label,
-        )}</button>`,
-    )
-    .join('');
-
   const metricBtns = (
     [
       { id: 'bytes', label: 'HBM Bytes/sym' },
@@ -3535,26 +3458,25 @@ export function buildModeDRooflinesMarkup(model: SigmaModeDRooflinesModel): stri
   const pctRec = res ? clamp((lRecVal / denomSum) * 100, 1, 100 - pctPrior) : 0;
   const pctDiff = res ? Math.max(0, 100 - pctPrior - pctRec) : 0;
 
-  // Candidate ranker rows (`A-59` + `A-60` click-to-sphere button)
+  // Candidate ranker rows (`A-59` + `A-60` click-to-sphere button; 5 compact columns: # merged into Candidate)
   const rankRowsHtml = model.rankedCandidates
     ? model.rankedCandidates
         .map(
           (cand) => `<tr>
-            <td class="sigma-c2d-mono"><strong>#${cand.rank}</strong></td>
             <td>
-              <div style="font-weight:600;">${escapeHtml(cand.label)}</div>
-              <div class="sigma-c2d-mono" style="font-size:9.5px; color:${C2D_PALETTE.inkSubtle};">${escapeHtml(
-                cand.text.slice(0, 34),
+              <div style="font-weight:600;"><span class="sigma-c2d-mono">#${cand.rank}</span> ${escapeHtml(cand.label)}</div>
+              <div class="sigma-c2d-mono" style="font-size:9px; color:${C2D_PALETTE.inkSubtle};">${escapeHtml(
+                cand.text.slice(0, 26),
               )}</div>
             </td>
-            <td class="sigma-c2d-mono">${cand.tokenLength} tok / ${cand.charLength} ch${
+            <td class="sigma-c2d-mono">${cand.tokenLength}t / ${cand.charLength}c${
               cand.candidateLenDiffersFromBlockSize
-                ? ` <span class="sigma-c2d-badge" data-tone="violet">L_cand != L'</span>`
+                ? ` <span class="sigma-c2d-badge" data-tone="violet">!=L'</span>`
                 : ''
             }</td>
             <td class="sigma-c2d-mono">${fmtFixed(cand.nelboPerChar, 4)}</td>
             <td class="sigma-c2d-mono">${fmtFixed(cand.causalNllPerChar, 4)}</td>
-            <td><button type="button" class="sigma-c2d-btn-action" data-action="drilldown-sphere" data-candidate-id="${escapeHtml(
+            <td><button type="button" class="sigma-c2d-btn-action sigma-c2d-btn-action--sm" data-action="drilldown-sphere" data-candidate-id="${escapeHtml(
               cand.id,
             )}">16D Sphere -&gt;</button></td>
           </tr>`,
@@ -3565,15 +3487,14 @@ export function buildModeDRooflinesMarkup(model: SigmaModeDRooflinesModel): stri
           const differs = cand.tokenIds.length !== model.blockSize;
           const isSel = cand.id === model.selectedCandidateId;
           return `<tr${isSel ? ` style="background:${C2D_PALETTE.cobaltSoft};"` : ''}>
-            <td class="sigma-c2d-mono">${idx + 1}</td>
             <td>
-              <div style="font-weight:600;">${escapeHtml(cand.label)}</div>
-              <div class="sigma-c2d-mono" style="font-size:9.5px; color:${C2D_PALETTE.inkSubtle};">${escapeHtml(
-                cand.text.slice(0, 34),
+              <div style="font-weight:600;"><span class="sigma-c2d-mono">#${idx + 1}</span> ${escapeHtml(cand.label)}</div>
+              <div class="sigma-c2d-mono" style="font-size:9px; color:${C2D_PALETTE.inkSubtle};">${escapeHtml(
+                cand.text.slice(0, 26),
               )}</div>
             </td>
-            <td class="sigma-c2d-mono">${cand.tokenIds.length} tok / ${cand.charLength} ch${
-              differs ? ` <span class="sigma-c2d-badge" data-tone="violet">L_cand != L'</span>` : ''
+            <td class="sigma-c2d-mono">${cand.tokenIds.length}t / ${cand.charLength}c${
+              differs ? ` <span class="sigma-c2d-badge" data-tone="violet">!=L'</span>` : ''
             }</td>
             <td class="sigma-c2d-mono">${
               isSel && res ? fmtFixed(res.nelbo / cand.charLength, 4) : 'pending'
@@ -3582,11 +3503,11 @@ export function buildModeDRooflinesMarkup(model: SigmaModeDRooflinesModel): stri
               isSel && res ? fmtFixed(res.causalNll / cand.charLength, 4) : 'pending'
             }</td>
             <td>
-              <div class="sigma-c2d-row">
-                <button type="button" class="sigma-c2d-btn-action" data-action="select-candidate" data-candidate-id="${escapeHtml(
+              <div class="sigma-c2d-row" style="gap:4px;">
+                <button type="button" class="sigma-c2d-btn-action sigma-c2d-btn-action--sm" data-action="select-candidate" data-candidate-id="${escapeHtml(
                   cand.id,
                 )}">Use</button>
-                <button type="button" class="sigma-c2d-btn-action" data-action="drilldown-sphere" data-candidate-id="${escapeHtml(
+                <button type="button" class="sigma-c2d-btn-action sigma-c2d-btn-action--sm" data-action="drilldown-sphere" data-candidate-id="${escapeHtml(
                   cand.id,
                 )}">16D Sphere -&gt;</button>
               </div>
@@ -3644,14 +3565,9 @@ export function buildModeDRooflinesMarkup(model: SigmaModeDRooflinesModel): stri
     <header class="sigma-c2d-header">
       <div class="sigma-c2d-title-group">
         <h2 class="sigma-c2d-title">View 7 · Mode D &amp; Rooflines — FP64 NELBO Calorimeter &amp; 5-Mode Comparator</h2>
-        <div class="sigma-c2d-subtitle">Native-2D SVG Instrument · WebGL2 Idle · Config ${escapeHtml(
+        <div class="sigma-c2d-subtitle">Native-2D SVG · WebGL2 Idle · Config ${escapeHtml(
           model.configId,
         )} (${model.scale.toUpperCase()}) · genId=#${model.requestGenId}</div>
-      </div>
-      <div class="sigma-c2d-row">
-        <div class="sigma-c2d-seg" role="group" aria-label="Mode D candidate length">${lCandBtns}</div>
-        <div class="sigma-c2d-seg" role="group" aria-label="Mode D self-conditioning passes">${kappaBtns}</div>
-        <div class="sigma-c2d-seg" role="group" aria-label="Roofline scale selector">${scaleBtns}</div>
       </div>
     </header>
 
@@ -3666,7 +3582,7 @@ export function buildModeDRooflinesMarkup(model: SigmaModeDRooflinesModel): stri
             </div>
           </div>
 
-          <div class="sigma-c2d-row" style="margin-bottom:8px;">
+          <div class="sigma-c2d-row" style="margin-bottom:6px;">
             <button type="button" class="sigma-c2d-btn-action is-primary" data-action="run-moded" data-testid="sigma-moded-run-btn"${
               model.running ? ' disabled' : ''
             }>${escapeHtml(res ? 'Re-run Cooperative NELBO' : 'Run Cooperative NELBO')}</button>
@@ -3681,8 +3597,8 @@ export function buildModeDRooflinesMarkup(model: SigmaModeDRooflinesModel): stri
             }>4x Replicate SE</button>
           </div>
 
-          <div style="margin-bottom:8px;">
-            <div style="display:flex; justify-content:space-between; font-size:10.5px; margin-bottom:4px;">
+          <div style="margin-bottom:6px;">
+            <div style="display:flex; justify-content:space-between; font-size:10px; margin-bottom:3px;">
               <span class="sigma-c2d-mono">${escapeHtml(
                 model.running && prog
                   ? `Running (${prog.phase}) · Diff ${prog.completedDiffDraws}/${prog.totalDiffDraws} · Rec ${prog.completedRecDraws}/${prog.totalRecDraws} · maxSlice=${fmtFixed(
@@ -3705,32 +3621,32 @@ export function buildModeDRooflinesMarkup(model: SigmaModeDRooflinesModel): stri
 
           <div class="sigma-c2d-kv-grid">
             <div class="sigma-c2d-kpi">
-              <span class="sigma-c2d-kpi-label">Instant L_prior (FP64)</span>
+              <span class="sigma-c2d-kpi-label">L_prior (FP64)</span>
               <span class="sigma-c2d-kpi-val">${fmtFixed(lPriorVal, 5)} nats</span>
             </div>
             <div class="sigma-c2d-kpi">
-              <span class="sigma-c2d-kpi-label">L_rec (K_rec=8, finite gamma_0)</span>
+              <span class="sigma-c2d-kpi-label">L_rec (K=8, g_0)</span>
               <span class="sigma-c2d-kpi-val">${res ? `${fmtFixed(lRecVal, 4)} nats` : 'pending'}</span>
             </div>
             <div class="sigma-c2d-kpi">
-              <span class="sigma-c2d-kpi-label">L_diff (K_diff=128)</span>
+              <span class="sigma-c2d-kpi-label">L_diff (K=128)</span>
               <span class="sigma-c2d-kpi-val">${res ? `${fmtFixed(lDiffVal, 4)} nats` : 'pending'}</span>
             </div>
             <div class="sigma-c2d-kpi">
-              <span class="sigma-c2d-kpi-label">Total L_var (NELBO)</span>
+              <span class="sigma-c2d-kpi-label">Total L_var</span>
               <span class="sigma-c2d-kpi-val">${res ? `${fmtFixed(nelboTotal, 4)} nats` : 'pending'}</span>
             </div>
           </div>
 
-          <div style="margin-top:8px;">
-            <div style="display:flex; height:12px; border-radius:6px; overflow:hidden; border:1px solid ${C2D_PALETTE.border}; background:${C2D_PALETTE.surfaceSubtle};">
+          <div style="margin-top:6px;">
+            <div style="display:flex; height:9px; border-radius:5px; overflow:hidden; border:1px solid ${C2D_PALETTE.border}; background:${C2D_PALETTE.surfaceSubtle};">
               <div style="width:${fmtFixed(pctPrior, 1)}%; background:${C2D_PALETTE.cobalt};" title="L_prior"></div>
               <div style="width:${fmtFixed(pctRec, 1)}%; background:${C2D_PALETTE.ochre};" title="L_rec"></div>
               <div style="width:${fmtFixed(pctDiff, 1)}%; background:${C2D_PALETTE.oxide};" title="L_diff"></div>
             </div>
           </div>
 
-          <div class="sigma-c2d-grid-eq" style="margin-top:8px;">
+          <div class="sigma-c2d-grid-eq" style="margin-top:6px;">
             <div>
               <div class="sigma-c2d-callout" data-tone="ochre">
                 <strong>Endpoint (Guard #2):</strong> ${escapeHtml(SIGMA_MODE_D_ENDPOINT_LABEL)} — gamma_0 = ${fmtFixed(
@@ -3741,23 +3657,23 @@ export function buildModeDRooflinesMarkup(model: SigmaModeDRooflinesModel): stri
                   3,
                 )}) = ${fmtSci(model.deltaVarGamma1, 2)}).
               </div>
-              <div class="sigma-c2d-row" style="margin-top:6px;">
-                <span class="sigma-c2d-badge" data-tone="ochre">${escapeHtml(
-                  `Welford SE: ${
-                    res ? fmtFixed(res.welfordSeIidApprox, 4) : 'pending'
-                  } (${SIGMA_MODE_D_WELFORD_BADGE})`,
-                )}</span>
-                ${shuffleHtml}
-                ${repHtml}
-              </div>
             </div>
             <div>
               ${buildModeDSnrPrimeSparklineSvg(model)}
-              <div class="sigma-c2d-row" style="margin-top:5px;">
+              <div class="sigma-c2d-row" style="margin-top:4px;">
                 <span class="sigma-c2d-badge" data-tone="${model.kappaFb === 2 ? 'cobalt' : 'neutral'}">kappa_fb=2: ${model.contractionCountK2} pE / ${model.forwardPassCountK2} passes</span>
                 <span class="sigma-c2d-badge" data-tone="${model.kappaFb === 1 ? 'cobalt' : 'neutral'}">kappa_fb=1: ${model.contractionCountK1} pE / ${model.forwardPassCountK1} passes</span>
               </div>
             </div>
+          </div>
+          <div class="sigma-c2d-row" style="margin-top:6px;">
+            <span class="sigma-c2d-badge" data-tone="ochre">${escapeHtml(
+              `Welford SE: ${
+                res ? fmtFixed(res.welfordSeIidApprox, 4) : 'pending'
+              } (${SIGMA_MODE_D_WELFORD_BADGE})`,
+            )}</span>
+            ${shuffleHtml}
+            ${repHtml}
           </div>
         </section>
 
@@ -3776,20 +3692,21 @@ export function buildModeDRooflinesMarkup(model: SigmaModeDRooflinesModel): stri
             <h3 class="sigma-c2d-card-title">A-59 · Multi-Candidate L_cand != L' Ranker &amp; A-60 Sphere Drilldown</h3>
             <button type="button" class="sigma-c2d-btn-action" data-action="run-ranker">Rank Candidates</button>
           </div>
-          <p class="sigma-c2d-card-sub">Scores arbitrary single-block M5 lengths (L_cand != L'=${model.blockSize}, zero L'-chunking) normalized by character length; click 16D Sphere to inspect in View 2 Stage 3/3.</p>
-          <table class="sigma-c2d-table">
-            <thead>
-              <tr>
-                <th>#</th>
-                <th>Candidate</th>
-                <th>Length</th>
-                <th>NELBO/ch</th>
-                <th>AR/ch</th>
-                <th>A-60</th>
-              </tr>
-            </thead>
-            <tbody>${rankRowsHtml}</tbody>
-          </table>
+          <p class="sigma-c2d-card-sub">Scores arbitrary single-block M5 lengths (L_cand != L'=${model.blockSize}, zero L'-chunking) normalized by char length; click 16D Sphere for View 2 Stage 3/3.</p>
+          <div class="sigma-c2d-table-wrap">
+            <table class="sigma-c2d-table sigma-c2d-table--compact">
+              <thead>
+                <tr>
+                  <th>Candidate</th>
+                  <th>Len</th>
+                  <th>NELBO/ch</th>
+                  <th>AR/ch</th>
+                  <th>A-60</th>
+                </tr>
+              </thead>
+              <tbody>${rankRowsHtml}</tbody>
+            </table>
+          </div>
         </section>
 
         <section class="sigma-c2d-card">
@@ -3803,12 +3720,12 @@ export function buildModeDRooflinesMarkup(model: SigmaModeDRooflinesModel): stri
               )}</span>
             </div>
           </div>
-          <div class="sigma-c2d-row" style="justify-content:space-between; margin-bottom:7px;">
+          <div class="sigma-c2d-row" style="justify-content:space-between; margin-bottom:5px;">
             <div class="sigma-c2d-seg" role="group" aria-label="Roofline linear metric">${metricBtns}</div>
             <span class="sigma-c2d-badge" data-tone="cobalt">Mode B = Strict FLOP Floor Across All T</span>
           </div>
           <div class="sigma-c2d-svg-wrap">${buildRooflineSweepSvg(model)}</div>
-          <div class="sigma-c2d-callout" style="margin-top:8px;">
+          <div class="sigma-c2d-callout" style="margin-top:6px;">
             <strong>Prod Crossovers (T &lt;= 65,536):</strong>
             3B T_cross = <strong>${fmtInt(model.prod3bCrossovers.tCross)}</strong>, 2*T_cross = <strong>${fmtInt(
               model.prod3bCrossovers.twoTCross,
@@ -3817,17 +3734,19 @@ export function buildModeDRooflinesMarkup(model: SigmaModeDRooflinesModel): stri
               model.prod8bCrossovers.twoTCross,
             )}</strong>. Mode B is ALWAYS strict FLOPs/symbol lower floor; Mode A' &amp; Mode C win batch-1 HBM Calls/Bytes.
           </div>
-          <table class="sigma-c2d-table" style="margin-top:8px;">
-            <thead>
-              <tr>
-                <th>Mode (at T=${fmtInt(model.rooflineSnapshot.T)})</th>
-                <th>Calls/sym</th>
-                <th>FLOPs/sym</th>
-                <th>Bytes/sym</th>
-              </tr>
-            </thead>
-            <tbody>${fiveModeRows}</tbody>
-          </table>
+          <div class="sigma-c2d-table-wrap" style="margin-top:6px;">
+            <table class="sigma-c2d-table sigma-c2d-table--compact">
+              <thead>
+                <tr>
+                  <th>Mode (at T=${fmtInt(model.rooflineSnapshot.T)})</th>
+                  <th>Calls/sym</th>
+                  <th>FLOPs/sym</th>
+                  <th>Bytes/sym</th>
+                </tr>
+              </thead>
+              <tbody>${fiveModeRows}</tbody>
+            </table>
+          </div>
         </section>
       </div>
     </div>
@@ -3914,6 +3833,7 @@ export function renderModeDRooflinesView2D(
       if (m === 'bytes' || m === 'flops' || m === 'calls') {
         currentMetric = m;
         rerenderLocal();
+        callbacks.onSelectRooflineMetric?.(m);
       }
     } else if (action === 'select-candidate') {
       const cid = btn.getAttribute('data-candidate-id');
@@ -4058,11 +3978,132 @@ function buildSteeringDiskGeometryMetrics(model: SigmaSteeringDisk2DModel): {
   const maxExtent = Math.max(1.25, rSec * 1.15, Math.hypot(hX, hY) * 1.12, uTip * 1.15, vTip * 1.15);
   const maxRadius = clamp(maxExtent, 1.35, model.rClip * 1.15);
   const svgW = 310;
-  const svgH = 248;
+  const svgH = 184;
   const cx = svgW / 2;
-  const cy = svgH / 2 + 4;
+  const cy = svgH / 2 + 2;
   const pxPerUnit = Math.min(svgW * 0.41, svgH * 0.41) / maxRadius;
   return { svgW, svgH, cx, cy, pxPerUnit, maxRadius };
+}
+
+interface DiskLabelBox {
+  x: number;
+  y: number;
+  readonly hw: number;
+  readonly hh: number;
+  readonly text: string;
+  readonly fill: string;
+}
+
+interface DiskObstacleBox {
+  readonly x0: number;
+  readonly y0: number;
+  readonly x1: number;
+  readonly y1: number;
+}
+
+function diskBoxOverlapArea(
+  cx: number,
+  cy: number,
+  hw: number,
+  hh: number,
+  obs: DiskObstacleBox,
+  pad: number,
+): number {
+  const ox = Math.min(cx + hw + pad, obs.x1) - Math.max(cx - hw - pad, obs.x0);
+  if (ox <= 0) return 0;
+  const oy = Math.min(cy + hh + pad, obs.y1) - Math.max(cy - hh - pad, obs.y0);
+  return oy > 0 ? ox * oy : 0;
+}
+
+function resolveSteeringDiskLabels(
+  specs: readonly {
+    readonly text: string;
+    readonly fill: string;
+    readonly candidates: readonly (readonly [number, number])[];
+  }[],
+  obstacles: readonly DiskObstacleBox[],
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number,
+): readonly DiskLabelBox[] {
+  const placed: DiskLabelBox[] = [];
+  const pad = 3;
+
+  for (let i = 0; i < specs.length; i += 1) {
+    const spec = specs[i]!;
+    const hw = Math.max(11, spec.text.length * 2.85 + 3);
+    const hh = 6.5;
+
+    let bestX = clamp(spec.candidates[0]?.[0] ?? (minX + maxX) * 0.5, minX + hw, maxX - hw);
+    let bestY = clamp(spec.candidates[0]?.[1] ?? (minY + maxY) * 0.5, minY + hh, maxY - hh);
+    let bestPenalty = Number.POSITIVE_INFINITY;
+
+    for (let c = 0; c < spec.candidates.length; c += 1) {
+      const rawX = spec.candidates[c]![0];
+      const rawY = spec.candidates[c]![1];
+      const cx = clamp(rawX, minX + hw, maxX - hw);
+      const cy = clamp(rawY, minY + hh, maxY - hh);
+      const clampShift = Math.hypot(cx - rawX, cy - rawY);
+
+      let overlap = 0;
+      for (let o = 0; o < obstacles.length; o += 1) {
+        overlap += diskBoxOverlapArea(cx, cy, hw, hh, obstacles[o]!, pad);
+      }
+      for (let p = 0; p < placed.length; p += 1) {
+        const pl = placed[p]!;
+        const box: DiskObstacleBox = {
+          x0: pl.x - pl.hw,
+          y0: pl.y - pl.hh,
+          x1: pl.x + pl.hw,
+          y1: pl.y + pl.hh,
+        };
+        overlap += diskBoxOverlapArea(cx, cy, hw, hh, box, pad);
+      }
+
+      const penalty = overlap * 100 + clampShift * 2.5 + c * 0.6;
+      if (penalty < bestPenalty) {
+        bestPenalty = penalty;
+        bestX = cx;
+        bestY = cy;
+      }
+      if (overlap === 0 && clampShift < 1) {
+        break;
+      }
+    }
+
+    placed.push({ x: bestX, y: bestY, hw, hh, text: spec.text, fill: spec.fill });
+  }
+
+  // Final pairwise AABB separation pass guarantees zero residual label overlap.
+  for (let iter = 0; iter < 10; iter += 1) {
+    let moved = false;
+    for (let a = 0; a < placed.length; a += 1) {
+      for (let b = a + 1; b < placed.length; b += 1) {
+        const la = placed[a]!;
+        const lb = placed[b]!;
+        const ox = la.hw + lb.hw + pad - Math.abs(la.x - lb.x);
+        const oy = la.hh + lb.hh + pad - Math.abs(la.y - lb.y);
+        if (ox > 0 && oy > 0) {
+          moved = true;
+          if (oy <= ox) {
+            const dir = la.y <= lb.y ? -1 : 1;
+            const push = oy * 0.52 + 0.5;
+            la.y = clamp(la.y + dir * push, minY + la.hh, maxY - la.hh);
+            lb.y = clamp(lb.y - dir * push, minY + lb.hh, maxY - lb.hh);
+          } else {
+            const dir = la.x <= lb.x ? -1 : 1;
+            const push = ox * 0.52 + 0.5;
+            la.x = clamp(la.x + dir * push, minX + la.hw, maxX - la.hw);
+            lb.x = clamp(lb.x - dir * push, minX + lb.hw, maxX - lb.hw);
+          }
+        }
+      }
+    }
+    if (!moved) break;
+  }
+
+  return placed;
 }
 
 export function buildSteeringDisk2DMarkup(model: SigmaSteeringDisk2DModel): string {
@@ -4139,6 +4180,17 @@ export function buildSteeringDisk2DMarkup(model: SigmaSteeringDisk2DModel): stri
     )}" fill="${C2D_PALETTE.emerald}" fill-opacity="0.09" stroke="${C2D_PALETTE.emerald}" stroke-width="1.5" stroke-dasharray="5 3"/>`,
   );
 
+  const exPx = toSx(eX);
+  const eyPx = toSy(eY);
+  const labelSpecs: {
+    readonly text: string;
+    readonly fill: string;
+    readonly candidates: readonly (readonly [number, number])[];
+  }[] = [];
+  const obstacles: DiskObstacleBox[] = [
+    { x0: exPx - 7.5, y0: eyPx - 7.5, x1: exPx + 7.5, y1: eyPx + 7.5 },
+  ];
+
   if (canInvert2D) {
     // Unbounded mathematical cone wedge (clipped to R_clip shell)
     const uNorm = Math.max(1e-9, Math.hypot(u1, u2));
@@ -4155,7 +4207,7 @@ export function buildSteeringDisk2DMarkup(model: SigmaSteeringDisk2DModel): stri
     const farMidY = eY + (midDirY / midDirN) * farScale * 1.4;
 
     const conePoly = [
-      `${fmtFixed(toSx(eX), 1)},${fmtFixed(toSy(eY), 1)}`,
+      `${fmtFixed(exPx, 1)},${fmtFixed(eyPx, 1)}`,
       `${fmtFixed(toSx(farUX), 1)},${fmtFixed(toSy(farUY), 1)}`,
       `${fmtFixed(toSx(farMidX), 1)},${fmtFixed(toSy(farMidY), 1)}`,
       `${fmtFixed(toSx(farVX), 1)},${fmtFixed(toSy(farVY), 1)}`,
@@ -4193,43 +4245,23 @@ export function buildSteeringDisk2DMarkup(model: SigmaSteeringDisk2DModel): stri
     const vEndY = toSy(eY + (v2 / vNorm) * vDispLen);
 
     svgParts.push(
-      `<line x1="${fmtFixed(toSx(eX), 1)}" y1="${fmtFixed(toSy(eY), 1)}" x2="${fmtFixed(
+      `<line x1="${fmtFixed(exPx, 1)}" y1="${fmtFixed(eyPx, 1)}" x2="${fmtFixed(
         uEndX,
         1,
       )}" y2="${fmtFixed(uEndY, 1)}" stroke="${C2D_PALETTE.violet}" stroke-width="1.8" marker-end="url(#sigma-a16-arr-u)"/>`,
     );
     svgParts.push(
-      `<line x1="${fmtFixed(toSx(eX), 1)}" y1="${fmtFixed(toSy(eY), 1)}" x2="${fmtFixed(
+      `<line x1="${fmtFixed(exPx, 1)}" y1="${fmtFixed(eyPx, 1)}" x2="${fmtFixed(
         vEndX,
         1,
       )}" y2="${fmtFixed(vEndY, 1)}" stroke="${C2D_PALETTE.ochre}" stroke-width="1.8" marker-end="url(#sigma-a16-arr-v)"/>`,
-    );
-    const uLabelX = clamp(uEndX + 6, 14, svgW - 44);
-    let uLabelY = clamp(uEndY - 5, 16, svgH - 22);
-    const vLabelX = clamp(vEndX + 6, 14, svgW - 44);
-    let vLabelY = clamp(vEndY + 11, 16, svgH - 18);
-    if (Math.hypot(uLabelX - vLabelX, uLabelY - vLabelY) < 18) {
-      uLabelY = clamp(uLabelY - 9, 14, svgH - 26);
-      vLabelY = clamp(vLabelY + 9, 22, svgH - 14);
-    }
-    svgParts.push(
-      `<text x="${fmtFixed(uLabelX, 1)}" y="${fmtFixed(
-        uLabelY,
-        1,
-      )}" font-family="${FONT_MONO}" font-size="9" font-weight="700" fill="${C2D_PALETTE.violet}">u (CFG)</text>`,
-    );
-    svgParts.push(
-      `<text x="${fmtFixed(vLabelX, 1)}" y="${fmtFixed(
-        vLabelY,
-        1,
-      )}" font-family="${FONT_MONO}" font-size="9" font-weight="700" fill="#9A5F12">v (ST)</text>`,
     );
 
     // Steering line e_c -> e_hat and draggable handle
     const hxPx = clamp(toSx(curHatX), 10, svgW - 10);
     const hyPx = clamp(toSy(curHatY), 10, svgH - 10);
     svgParts.push(
-      `<line x1="${fmtFixed(toSx(eX), 1)}" y1="${fmtFixed(toSy(eY), 1)}" x2="${fmtFixed(
+      `<line x1="${fmtFixed(exPx, 1)}" y1="${fmtFixed(eyPx, 1)}" x2="${fmtFixed(
         hxPx,
         1,
       )}" y2="${fmtFixed(hyPx, 1)}" stroke="${C2D_PALETTE.oxide}" stroke-width="1.7" stroke-dasharray="3 2"/>`,
@@ -4240,11 +4272,113 @@ export function buildSteeringDisk2DMarkup(model: SigmaSteeringDisk2DModel): stri
         1,
       )}" r="6.5" fill="${C2D_PALETTE.oxide}" stroke="#FFFFFF" stroke-width="2" data-role="steering-handle"/>`,
     );
-    svgParts.push(
-      `<text x="${fmtFixed(clamp(hxPx + 9, 12, svgW - 56), 1)}" y="${fmtFixed(
-        clamp(hyPx - 7, 16, svgH - 12),
-        1,
-      )}" font-family="${FONT_MONO}" font-size="9" font-weight="700" fill="${C2D_PALETTE.oxide}">e_hat</text>`,
+    obstacles.push({ x0: hxPx - 9.5, y0: hyPx - 9.5, x1: hxPx + 9.5, y1: hyPx + 9.5 });
+
+    // Screen-space unit ray directions & exterior perpendicular normals (strictly outside cone wedge)
+    const duX = uEndX - exPx;
+    const duY = uEndY - eyPx;
+    const duLen = Math.max(1e-6, Math.hypot(duX, duY));
+    const uDirX = duX / duLen;
+    const uDirY = duY / duLen;
+
+    const dvX = vEndX - exPx;
+    const dvY = vEndY - eyPx;
+    const dvLen = Math.max(1e-6, Math.hypot(dvX, dvY));
+    const vDirX = dvX / dvLen;
+    const vDirY = dvY / dvLen;
+
+    // Exterior normal for ray u (points away from ray v)
+    let uPerpX = -uDirY;
+    let uPerpY = uDirX;
+    if (uPerpX * vDirX + uPerpY * vDirY > 0) {
+      uPerpX = -uPerpX;
+      uPerpY = -uPerpY;
+    }
+
+    // Exterior normal for ray v (points away from ray u)
+    let vPerpX = -vDirY;
+    let vPerpY = vDirX;
+    if (vPerpX * uDirX + vPerpY * uDirY > 0) {
+      vPerpX = -vPerpX;
+      vPerpY = -vPerpY;
+    }
+
+    // Opposite cone bisector for e_c
+    const biX = uDirX + vDirX;
+    const biY = uDirY + vDirY;
+    const biLen = Math.hypot(biX, biY);
+    const awayX = biLen > 1e-4 ? -biX / biLen : -0.707;
+    const awayY = biLen > 1e-4 ? -biY / biLen : 0.707;
+
+    // Radial outward direction for e_hat (with >= 16px clearance from red handle)
+    const hdx = hxPx - exPx;
+    const hdy = hyPx - eyPx;
+    const hLen = Math.hypot(hdx, hdy);
+    const radX = hLen > 3 ? hdx / hLen : -awayX;
+    const radY = hLen > 3 ? hdy / hLen : -awayY;
+
+    const rot = (vx: number, vy: number, deg: number): readonly [number, number] => {
+      const a = (deg * Math.PI) / 180;
+      const c = Math.cos(a);
+      const s = Math.sin(a);
+      return [vx * c - vy * s, vx * s + vy * c];
+    };
+
+    const eHatHw = Math.max(11, 'e_hat'.length * 2.85 + 3);
+    const eHatHh = 6.5;
+    const eHatCandidates: (readonly [number, number])[] = [];
+    for (const gap of [15, 22, 30]) {
+      for (const deg of [0, -35, 35, -70, 70, -110, 110, 180]) {
+        const [rx, ry] = rot(radX, radY, deg);
+        const dist = gap + Math.abs(rx) * eHatHw + Math.abs(ry) * eHatHh;
+        eHatCandidates.push([hxPx + rx * dist, hyPx + ry * dist]);
+      }
+    }
+
+    const uMidX = exPx + duX * 0.78;
+    const uMidY = eyPx + duY * 0.78;
+    const vMidX = exPx + dvX * 0.78;
+    const vMidY = eyPx + dvY * 0.78;
+
+    labelSpecs.push(
+      {
+        text: 'e_c',
+        fill: C2D_PALETTE.emerald,
+        candidates: [
+          [exPx + awayX * 16, eyPx + awayY * 16],
+          [exPx - 18, eyPx + 14],
+          [exPx - 18, eyPx - 14],
+          [exPx + awayX * 22, eyPx + awayY * 22],
+          [exPx + 18, eyPx + 15],
+        ],
+      },
+      {
+        text: 'e_hat',
+        fill: C2D_PALETTE.oxide,
+        candidates: eHatCandidates,
+      },
+      {
+        text: 'u (CFG)',
+        fill: C2D_PALETTE.violet,
+        candidates: [
+          [uEndX + uPerpX * 15 + uDirX * 4, uEndY + uPerpY * 15 + uDirY * 4],
+          [uMidX + uPerpX * 16, uMidY + uPerpY * 16],
+          [uEndX + uPerpX * 22, uEndY + uPerpY * 22],
+          [uEndX + uDirX * 24 + uPerpX * 10, uEndY + uDirY * 24 + uPerpY * 10],
+          [uEndX - uPerpX * 16, uEndY - uPerpY * 16],
+        ],
+      },
+      {
+        text: 'v (ST)',
+        fill: '#9A5F12',
+        candidates: [
+          [vEndX + vPerpX * 15 + vDirX * 4, vEndY + vPerpY * 15 + vDirY * 4],
+          [vMidX + vPerpX * 16, vMidY + vPerpY * 16],
+          [vEndX + vPerpX * 22, vEndY + vPerpY * 22],
+          [vEndX + vDirX * 24 + vPerpX * 10, vEndY + vDirY * 24 + vPerpY * 10],
+          [vEndX - vPerpX * 16, vEndY - vPerpY * 16],
+        ],
+      },
     );
   } else if (rank === 1) {
     // Guard #5 clean 1D Line Fallback along active basis q1 (2D inverse drag disabled!)
@@ -4259,32 +4393,63 @@ export function buildSteeringDisk2DMarkup(model: SigmaSteeringDisk2DModel): stri
       `<circle cx="${fmtFixed(hxPx, 1)}" cy="${fmtFixed(cy, 1)}" r="5.5" fill="${C2D_PALETTE.oxide}" stroke="#FFFFFF" stroke-width="1.8"/>`,
     );
     svgParts.push(
-      `<text x="${cx}" y="24" text-anchor="middle" font-family="${FONT_MONO}" font-size="9" font-weight="700" fill="${C2D_PALETTE.crimson}">1D Line Fallback · 2D Inverse (w, tau) Drag Disabled</text>`,
+      `<text x="${cx}" y="20" text-anchor="middle" font-family="${FONT_MONO}" font-size="8.8" font-weight="700" fill="${C2D_PALETTE.crimson}">1D Line Fallback · 2D Inverse (w, tau) Drag Disabled</text>`,
     );
+    labelSpecs.push({
+      text: 'e_c',
+      fill: C2D_PALETTE.emerald,
+      candidates: [
+        [exPx - 16, eyPx + 15],
+        [exPx + 16, eyPx + 15],
+      ],
+    });
   } else {
     // Rank 0 fixed-point readout at e_c
     svgParts.push(
-      `<circle cx="${fmtFixed(toSx(eX), 1)}" cy="${fmtFixed(toSy(eY), 1)}" r="10" fill="none" stroke="${C2D_PALETTE.crimson}" stroke-width="1.6" stroke-dasharray="3 2"/>`,
+      `<circle cx="${fmtFixed(exPx, 1)}" cy="${fmtFixed(eyPx, 1)}" r="10" fill="none" stroke="${C2D_PALETTE.crimson}" stroke-width="1.6" stroke-dasharray="3 2"/>`,
     );
     svgParts.push(
-      `<text x="${cx}" y="24" text-anchor="middle" font-family="${FONT_MONO}" font-size="9" font-weight="700" fill="${C2D_PALETTE.crimson}">Rank 0 Fixed Point at e_c · Drag Disabled</text>`,
+      `<text x="${cx}" y="20" text-anchor="middle" font-family="${FONT_MONO}" font-size="8.8" font-weight="700" fill="${C2D_PALETTE.crimson}">Rank 0 Fixed Point at e_c · Drag Disabled</text>`,
     );
+    labelSpecs.push({
+      text: 'e_c',
+      fill: C2D_PALETTE.emerald,
+      candidates: [
+        [exPx - 18, eyPx + 16],
+        [exPx + 18, eyPx + 16],
+      ],
+    });
   }
 
   // Root anchor e_c (always rendered cleanly)
   svgParts.push(
-    `<circle cx="${fmtFixed(toSx(eX), 1)}" cy="${fmtFixed(toSy(eY), 1)}" r="5" fill="${C2D_PALETTE.emerald}" stroke="#FFFFFF" stroke-width="1.6"/>`,
+    `<circle cx="${fmtFixed(exPx, 1)}" cy="${fmtFixed(eyPx, 1)}" r="5" fill="${C2D_PALETTE.emerald}" stroke="#FFFFFF" stroke-width="1.6"/>`,
   );
-  svgParts.push(
-    `<text x="${fmtFixed(clamp(toSx(eX) - 18, 12, svgW - 28), 1)}" y="${fmtFixed(
-      clamp(toSy(eY) + 14, 16, svgH - 22),
-      1,
-    )}" font-family="${FONT_MONO}" font-size="9" font-weight="700" fill="${C2D_PALETTE.emerald}">e_c</text>`,
+
+  // Render all resolved non-overlapping labels (`e_c`, `e_hat`, `u (CFG)`, `v (ST)`) on top with clean white halo
+  const resolvedLabels = resolveSteeringDiskLabels(
+    labelSpecs,
+    obstacles,
+    8,
+    11,
+    svgW - 8,
+    svgH - 20,
   );
+  for (let i = 0; i < resolvedLabels.length; i += 1) {
+    const lb = resolvedLabels[i]!;
+    svgParts.push(
+      `<text x="${fmtFixed(lb.x, 1)}" y="${fmtFixed(
+        lb.y,
+        1,
+      )}" text-anchor="middle" dominant-baseline="central" font-family="${FONT_MONO}" font-size="9" font-weight="700" fill="${lb.fill}" paint-order="stroke" stroke="#FFFFFF" stroke-width="2.6" stroke-linejoin="round">${escapeHtml(
+        lb.text,
+      )}</text>`,
+    );
+  }
 
   // Corner radius caption
   svgParts.push(
-    `<text x="10" y="${svgH - 8}" font-family="${FONT_MONO}" font-size="8.5" fill="${C2D_PALETTE.inkSubtle}">${escapeHtml(
+    `<text x="10" y="${svgH - 6}" font-family="${FONT_MONO}" font-size="8.3" fill="${C2D_PALETTE.inkSubtle}">${escapeHtml(
       `r_sec = ${fmtFixed(rSec, 3)} (d_perp=${fmtFixed(dPerp, 3)}) · R_clip=${fmtFixed(rClip, 1)}`,
     )}</text>`,
   );
@@ -4293,14 +4458,14 @@ export function buildSteeringDisk2DMarkup(model: SigmaSteeringDisk2DModel): stri
 
   const rankTone = canInvert2D ? 'emerald' : rank === 1 ? 'ochre' : 'crimson';
   const ballBadge = model.escapesUnitBall
-    ? `<span class="sigma-c2d-badge" data-tone="oxide">||e_hat|| = ${fmtFixed(
+    ? `<span class="sigma-c2d-badge" data-tone="oxide">||e_hat||=${fmtFixed(
         model.normEHat,
         3,
-      )} (Escapes B^16)</span>`
-    : `<span class="sigma-c2d-badge" data-tone="emerald">||e_hat|| = ${fmtFixed(
+      )} (&gt;B^16)</span>`
+    : `<span class="sigma-c2d-badge" data-tone="emerald">||e_hat||=${fmtFixed(
         model.normEHat,
         3,
-      )} (Inside B^16)</span>`;
+      )} (in B^16)</span>`;
 
   return `<section class="sigma-c2d-compact" data-surface="steering_coplanar_disk" data-testid="sigma-a16-disk-panel">
   <div class="sigma-c2d-compact-head">
@@ -4309,15 +4474,14 @@ export function buildSteeringDisk2DMarkup(model: SigmaSteeringDisk2DModel): stri
       model.rankBadge,
     )}</span>
   </div>
-  <div class="sigma-c2d-svg-wrap" style="padding:4px;">${svgParts.join('')}</div>
-  <div class="sigma-c2d-row" style="justify-content:space-between;">
+  <div class="sigma-c2d-svg-wrap" style="padding:3px;">${svgParts.join('')}</div>
+  <div class="sigma-c2d-row" style="justify-content:space-between; gap:4px;">
     ${ballBadge}
     <span class="sigma-c2d-badge" data-tone="neutral">w=${fmtFixed(w, 2)} · tau=${fmtFixed(tau, 2)}</span>
   </div>
   <div class="sigma-c2d-compact-foot">
-    <span>lambda_u=${fmtFixed(model.lambdaU, 2)}</span>
-    <span>lambda_v=${fmtFixed(model.lambdaV, 2)}</span>
-    <span>Unbounded cone (clipped) vs. UI box</span>
+    <span>lambda_u=${fmtFixed(model.lambdaU, 2)} · lambda_v=${fmtFixed(model.lambdaV, 2)}</span>
+    <span>Cone (clipped) vs. UI box</span>
   </div>
   ${
     model.fallbackNotice
@@ -4337,28 +4501,37 @@ export function renderView3SteeringDisk2D(
   callbacks: SigmaSteeringDisk2DCallbacks = {},
 ): SigmaCharts2DRenderHandle {
   ensureCharts2DStyles();
-  const model = buildSteeringDisk2DModel(ctx);
-  const markup = buildSteeringDisk2DMarkup(model);
+  let currentModel = buildSteeringDisk2DModel(ctx);
+  let markup = buildSteeringDisk2DMarkup(currentModel);
   container.innerHTML = markup;
 
   let dragging = false;
 
   const invertAtClientPoint = (clientX: number, clientY: number): void => {
-    if (!model.canInvert2D) return;
+    if (!currentModel.canInvert2D) return;
     const svg = container.querySelector<SVGSVGElement>('[data-testid="sigma-a16-disk-svg"]');
     if (!svg) return;
     const rect = svg.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
 
-    const geom = buildSteeringDiskGeometryMetrics(model);
+    const geom = buildSteeringDiskGeometryMetrics(currentModel);
     const sx = ((clientX - rect.left) / rect.width) * geom.svgW;
     const sy = ((clientY - rect.top) / rect.height) * geom.svgH;
     const x2D = (sx - geom.cx) / geom.pxPerUnit;
     const y2D = (geom.cy - sy) / geom.pxPerUnit;
 
-    const inv = invertSteeringPoint2D(model.disk, [x2D, y2D], model.wMax, model.tauMin);
+    const inv = invertSteeringPoint2D(currentModel.disk, [x2D, y2D], currentModel.wMax, currentModel.tauMin);
     if (!inv.valid) {
       callbacks.onBoundaryClampNotice?.(inv.reason);
+      currentModel = buildSteeringDisk2DModel({
+        ...ctx,
+        guidanceScale: currentModel.w,
+        scoreTemp: currentModel.tau,
+        cone: undefined,
+        lastInversion: inv,
+      });
+      markup = buildSteeringDisk2DMarkup(currentModel);
+      container.innerHTML = markup;
       return;
     }
 
@@ -4369,6 +4542,15 @@ export function renderView3SteeringDisk2D(
         : inv.clampedToUiBounds
           ? 'Clamped to bounded UI slider box'
           : null;
+    currentModel = buildSteeringDisk2DModel({
+      ...ctx,
+      guidanceScale: inv.guidanceScale,
+      scoreTemp: inv.scoreTemp,
+      cone: undefined,
+      lastInversion: inv,
+    });
+    markup = buildSteeringDisk2DMarkup(currentModel);
+    container.innerHTML = markup;
     callbacks.onBoundaryClampNotice?.(clampMsg);
     callbacks.onSteeringDrag?.(inv.guidanceScale, inv.scoreTemp, inv);
   };
@@ -4388,7 +4570,7 @@ export function renderView3SteeringDisk2D(
   };
 
   const onPointerDown = (ev: PointerEvent): void => {
-    if (!model.canInvert2D) return;
+    if (!currentModel.canInvert2D) return;
     const target = ev.target as Element | null;
     if (!target?.closest('[data-testid="sigma-a16-disk-svg"]')) return;
     ev.preventDefault();
@@ -4543,10 +4725,10 @@ export function buildUnitPowerQuadrant2DMarkup(
 
   // ---- Part 1: Unit-Power Quadrant SVG (`alpha(t)^2 + sigma(t)^2 = 1`) ----
   const qW = 310;
-  const qH = 178;
-  const ox = 40;
-  const oy = 148;
-  const R = 114;
+  const qH = 144;
+  const ox = 36;
+  const oy = 122;
+  const R = 94;
 
   const toX = (a: number): number => ox + clamp(a, 0, 1) * R;
   const toY = (s: number): number => oy - clamp(s, 0, 1) * R;
@@ -4565,7 +4747,7 @@ export function buildUnitPowerQuadrant2DMarkup(
   const gridDots = Array.from(activeGrid.gammas, (g) => {
     const sig = sigmaFromGammaFp64(g);
     const alp = Math.sqrt(Math.max(0, 1 - sig * sig));
-    return `<circle cx="${fmtFixed(toX(alp), 1)}" cy="${fmtFixed(toY(sig), 1)}" r="2.8" fill="${C2D_PALETTE.cobalt}" stroke="#FFFFFF" stroke-width="0.9"/>`;
+    return `<circle cx="${fmtFixed(toX(alp), 1)}" cy="${fmtFixed(toY(sig), 1)}" r="2.6" fill="${C2D_PALETTE.cobalt}" stroke="#FFFFFF" stroke-width="0.9"/>`;
   }).join('');
 
   const curX = toX(model.currentPoint.alpha);
@@ -4577,52 +4759,52 @@ export function buildUnitPowerQuadrant2DMarkup(
     <!-- Subtle reference unit circle arc -->
     <path d="M ${ox} ${oy - R} A ${R} ${R} 0 0 1 ${ox + R} ${oy}" fill="none" stroke="${C2D_PALETTE.grid}" stroke-width="1.2" stroke-dasharray="3 3"/>
     <!-- Axes -->
-    <line x1="${ox}" y1="${oy}" x2="${ox + R + 12}" y2="${oy}" stroke="${C2D_PALETTE.ink}" stroke-width="1.2"/>
-    <line x1="${ox}" y1="${oy}" x2="${ox}" y2="${oy - R - 12}" stroke="${C2D_PALETTE.ink}" stroke-width="1.2"/>
-    <text x="${ox + R + 16}" y="${oy}" dominant-baseline="middle" font-family="${FONT_MONO}" font-size="9" font-weight="700" fill="${C2D_PALETTE.ink}">alpha(t)</text>
-    <text x="${ox}" y="${oy - R - 18}" text-anchor="middle" font-family="${FONT_MONO}" font-size="9" font-weight="700" fill="${C2D_PALETTE.ink}">sigma(t)</text>
-    <text x="${ox - 5}" y="${oy + 12}" text-anchor="end" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.inkSubtle}">0</text>
-    <text x="${ox + R}" y="${oy + 13}" text-anchor="middle" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.inkSubtle}">1.0</text>
-    <text x="${ox - 6}" y="${oy - R}" text-anchor="end" dominant-baseline="middle" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.inkSubtle}">1.0</text>
+    <line x1="${ox}" y1="${oy}" x2="${ox + R + 10}" y2="${oy}" stroke="${C2D_PALETTE.ink}" stroke-width="1.2"/>
+    <line x1="${ox}" y1="${oy}" x2="${ox}" y2="${oy - R - 10}" stroke="${C2D_PALETTE.ink}" stroke-width="1.2"/>
+    <text x="${ox + R + 13}" y="${oy}" dominant-baseline="middle" font-family="${FONT_MONO}" font-size="8.5" font-weight="700" fill="${C2D_PALETTE.ink}">alpha(t)</text>
+    <text x="${ox}" y="${oy - R - 16}" text-anchor="middle" font-family="${FONT_MONO}" font-size="8.5" font-weight="700" fill="${C2D_PALETTE.ink}">sigma(t)</text>
+    <text x="${ox - 5}" y="${oy + 11}" text-anchor="end" font-family="${FONT_MONO}" font-size="7.8" fill="${C2D_PALETTE.inkSubtle}">0</text>
+    <text x="${ox + R}" y="${oy + 12}" text-anchor="middle" font-family="${FONT_MONO}" font-size="7.8" fill="${C2D_PALETTE.inkSubtle}">1.0</text>
+    <text x="${ox - 6}" y="${oy - R}" text-anchor="end" dominant-baseline="middle" font-family="${FONT_MONO}" font-size="7.8" fill="${C2D_PALETTE.inkSubtle}">1.0</text>
 
     <!-- Exact P_B=32 De Casteljau active schedule sub-arc -->
-    <polyline points="${arcPts}" fill="none" stroke="${C2D_PALETTE.cobalt}" stroke-width="2.6" stroke-linecap="round"/>
+    <polyline points="${arcPts}" fill="none" stroke="${C2D_PALETTE.cobalt}" stroke-width="2.5" stroke-linecap="round"/>
     ${gridDots}
 
     <!-- Active reverse step chord gamma_t -> gamma_s -->
-    <line x1="${fmtFixed(curX, 1)}" y1="${fmtFixed(curY, 1)}" x2="${fmtFixed(nxtX, 1)}" y2="${fmtFixed(nxtY, 1)}" stroke="${C2D_PALETTE.oxide}" stroke-width="1.8" stroke-dasharray="3 2"/>
-    <circle cx="${fmtFixed(curX, 1)}" cy="${fmtFixed(curY, 1)}" r="4.8" fill="${C2D_PALETTE.oxide}" stroke="#FFFFFF" stroke-width="1.4"/>
-    <circle cx="${fmtFixed(nxtX, 1)}" cy="${fmtFixed(nxtY, 1)}" r="4.8" fill="${C2D_PALETTE.emerald}" stroke="#FFFFFF" stroke-width="1.4"/>
+    <line x1="${fmtFixed(curX, 1)}" y1="${fmtFixed(curY, 1)}" x2="${fmtFixed(nxtX, 1)}" y2="${fmtFixed(nxtY, 1)}" stroke="${C2D_PALETTE.oxide}" stroke-width="1.7" stroke-dasharray="3 2"/>
+    <circle cx="${fmtFixed(curX, 1)}" cy="${fmtFixed(curY, 1)}" r="4.4" fill="${C2D_PALETTE.oxide}" stroke="#FFFFFF" stroke-width="1.3"/>
+    <circle cx="${fmtFixed(nxtX, 1)}" cy="${fmtFixed(nxtY, 1)}" r="4.4" fill="${C2D_PALETTE.emerald}" stroke="#FFFFFF" stroke-width="1.3"/>
 
     <!-- Right-side compact annotations (strictly outside circle, zero overlap) -->
-    <rect x="172" y="14" width="132" height="122" rx="6" fill="${C2D_PALETTE.surfaceMuted}" stroke="${C2D_PALETTE.border}"/>
-    <text x="180" y="30" font-family="${FONT_MONO}" font-size="8.5" font-weight="700" fill="${C2D_PALETTE.cobalt}">alpha^2 + sigma^2 = 1</text>
-    <text x="180" y="44" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.inkMuted}">P_B = 32 De Casteljau</text>
-    <text x="180" y="59" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.oxide}">${escapeHtml(
+    <rect x="166" y="7" width="138" height="106" rx="6" fill="${C2D_PALETTE.surfaceMuted}" stroke="${C2D_PALETTE.border}"/>
+    <text x="173" y="20" font-family="${FONT_MONO}" font-size="8.3" font-weight="700" fill="${C2D_PALETTE.cobalt}">alpha^2 + sigma^2 = 1</text>
+    <text x="173" y="32" font-family="${FONT_MONO}" font-size="7.8" fill="${C2D_PALETTE.inkMuted}">P_B = 32 De Casteljau</text>
+    <text x="173" y="45" font-family="${FONT_MONO}" font-size="7.8" fill="${C2D_PALETTE.oxide}">${escapeHtml(
       `t: gamma=${fmtFixed(gammaT, 2)}`,
     )}</text>
-    <text x="180" y="72" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.emerald}">${escapeHtml(
+    <text x="173" y="57" font-family="${FONT_MONO}" font-size="7.8" fill="${C2D_PALETTE.emerald}">${escapeHtml(
       `s: gamma=${fmtFixed(gammaS, 2)}`,
     )}</text>
-    <text x="180" y="87" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.ink}">${escapeHtml(
+    <text x="173" y="70" font-family="${FONT_MONO}" font-size="7.8" fill="${C2D_PALETTE.ink}">${escapeHtml(
       `U1 flip: tau < ${fmtFixed(u1SignFlip.thresholdTau, 3)}`,
     )}</text>
-    <text x="180" y="100" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.ink}">${escapeHtml(
+    <text x="173" y="82" font-family="${FONT_MONO}" font-size="7.8" fill="${C2D_PALETTE.ink}">${escapeHtml(
       `U2 flip: tau < ${fmtFixed(u2SignFlip.thresholdTau, 3)}`,
     )}</text>
-    <text x="180" y="116" font-family="${FONT_MONO}" font-size="8" font-weight="700" fill="${
+    <text x="173" y="95" font-family="${FONT_MONO}" font-size="7.8" font-weight="700" fill="${
       activeSignFlip.isSignFlipped ? C2D_PALETTE.crimson : C2D_PALETTE.teal
     }">${escapeHtml(
       `c_z = ${fmtSigned(activeSignFlip.coeffZ, 3)} (tau=${fmtFixed(model.scoreTemp, 2)})`,
     )}</text>
-    <text x="180" y="129" font-family="${FONT_MONO}" font-size="7.5" fill="${C2D_PALETTE.inkSubtle}">${escapeHtml(
+    <text x="173" y="107" font-family="${FONT_MONO}" font-size="7.3" fill="${C2D_PALETTE.inkSubtle}">${escapeHtml(
       `max |a^2+s^2-1| = ${fmtSci(model.maxUnitPowerError, 1)}`,
     )}</text>
   </svg>`;
 
   // ---- Part 2: G1 / G2 / G3 Shape-Independence Ruler SVG ----
   const rW = 310;
-  const rH = 98;
+  const rH = 78;
   const rx0 = 56;
   const rx1 = 298;
   const rSpan = Math.max(1e-6, gamma1 - gamma0);
@@ -4636,9 +4818,9 @@ export function buildUnitPowerQuadrant2DMarkup(
     readonly grid: SigmaTimeGrid;
     readonly y: number;
   }[] = [
-    { id: 'G1_uniform_t', label: 'G1 Unif t', tag: 'SHAPE-DEP', color: C2D_PALETTE.oxide, grid: model.gridG1, y: 20 },
-    { id: 'G2_uniform_gamma', label: 'G2 Unif g', tag: 'INDEP', color: C2D_PALETTE.cobalt, grid: model.gridG2, y: 48 },
-    { id: 'G3_edm_sigma', label: 'G3 EDM-7', tag: 'INDEP', color: C2D_PALETTE.teal, grid: model.gridG3, y: 76 },
+    { id: 'G1_uniform_t', label: 'G1 Unif t', tag: 'SHAPE-DEP', color: C2D_PALETTE.oxide, grid: model.gridG1, y: 15 },
+    { id: 'G2_uniform_gamma', label: 'G2 Unif g', tag: 'INDEP', color: C2D_PALETTE.cobalt, grid: model.gridG2, y: 37 },
+    { id: 'G3_edm_sigma', label: 'G3 EDM-7', tag: 'INDEP', color: C2D_PALETTE.teal, grid: model.gridG3, y: 59 },
   ];
 
   const stepX0 = mapG(gammaS);
@@ -4649,20 +4831,20 @@ export function buildUnitPowerQuadrant2DMarkup(
       const isActive = st.id === model.timeGridKind;
       const ticks = Array.from(st.grid.gammas, (g) => {
         const tx = mapG(g);
-        return `<line x1="${fmtFixed(tx, 1)}" y1="${st.y - 6}" x2="${fmtFixed(tx, 1)}" y2="${st.y + 6}" stroke="${st.color}" stroke-width="${
+        return `<line x1="${fmtFixed(tx, 1)}" y1="${st.y - 5}" x2="${fmtFixed(tx, 1)}" y2="${st.y + 5}" stroke="${st.color}" stroke-width="${
           isActive ? 2.1 : 1.4
         }"/>`;
       }).join('');
       return `<g data-action="select-time-grid" data-grid="${st.id}" style="cursor:pointer;">
-        <rect x="2" y="${st.y - 11}" width="${rW - 4}" height="22" rx="4" fill="${
+        <rect x="2" y="${st.y - 9}" width="${rW - 4}" height="18" rx="4" fill="${
           isActive ? C2D_PALETTE.cobaltSoft : 'transparent'
         }" stroke="${isActive ? '#B8CFE3' : 'transparent'}"/>
-        <text x="6" y="${st.y}" dominant-baseline="middle" font-family="${FONT_MONO}" font-size="8.5" font-weight="700" fill="${st.color}">${escapeHtml(
+        <text x="6" y="${st.y}" dominant-baseline="middle" font-family="${FONT_MONO}" font-size="8.3" font-weight="700" fill="${st.color}">${escapeHtml(
           st.label,
         )}</text>
         <line x1="${rx0}" y1="${st.y}" x2="${rx1}" y2="${st.y}" stroke="${C2D_PALETTE.borderStrong}" stroke-width="1.3"/>
         ${ticks}
-        <text x="${rx1}" y="${st.y - 8}" text-anchor="end" font-family="${FONT_MONO}" font-size="7" font-weight="700" fill="${st.color}">${escapeHtml(
+        <text x="${rx1}" y="${st.y - 6.5}" text-anchor="end" font-family="${FONT_MONO}" font-size="6.8" font-weight="700" fill="${st.color}">${escapeHtml(
           st.tag,
         )}</text>
       </g>`;
@@ -4670,15 +4852,15 @@ export function buildUnitPowerQuadrant2DMarkup(
     .join('');
 
   const rulerSvg = `<svg class="sigma-c2d-svg" data-testid="sigma-a37-ruler-svg" viewBox="0 0 ${rW} ${rH}" role="img" aria-label="G1, G2, and G3 schedule shape-independence ruler">
-    <rect x="${fmtFixed(Math.min(stepX0, stepX1), 1)}" y="8" width="${fmtFixed(
+    <rect x="${fmtFixed(Math.min(stepX0, stepX1), 1)}" y="5" width="${fmtFixed(
       Math.max(2, Math.abs(stepX1 - stepX0)),
       1,
-    )}" height="78" fill="${C2D_PALETTE.ochre}" fill-opacity="0.16"/>
+    )}" height="62" fill="${C2D_PALETTE.ochre}" fill-opacity="0.16"/>
     ${rulerRows}
-    <text x="${rx0}" y="94" font-family="${FONT_MONO}" font-size="7.5" fill="${C2D_PALETTE.inkSubtle}">${escapeHtml(
+    <text x="${rx0}" y="75" font-family="${FONT_MONO}" font-size="7.3" fill="${C2D_PALETTE.inkSubtle}">${escapeHtml(
       `gamma_0=${fmtFixed(gamma0, 2)}`,
     )}</text>
-    <text x="${rx1}" y="94" text-anchor="end" font-family="${FONT_MONO}" font-size="7.5" fill="${C2D_PALETTE.inkSubtle}">${escapeHtml(
+    <text x="${rx1}" y="75" text-anchor="end" font-family="${FONT_MONO}" font-size="7.3" fill="${C2D_PALETTE.inkSubtle}">${escapeHtml(
       `gamma_1=${fmtFixed(gamma1, 2)}`,
     )}</text>
   </svg>`;
@@ -4705,8 +4887,8 @@ export function buildUnitPowerQuadrant2DMarkup(
       pillText,
     )}</span>
   </div>
-  <div class="sigma-c2d-svg-wrap" style="padding:4px;">${quadSvg}</div>
-  <div class="sigma-c2d-svg-wrap" style="padding:4px;">${rulerSvg}</div>
+  <div class="sigma-c2d-svg-wrap" style="padding:3px;">${quadSvg}</div>
+  <div class="sigma-c2d-svg-wrap" style="padding:3px;">${rulerSvg}</div>
   <div class="sigma-c2d-compact-foot">
     <span>G2 &amp; G3 strictly shape-independent of P_B=32</span>
     <span>U1: tau &lt; kappa · U2: tau &lt; eta</span>

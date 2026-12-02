@@ -1152,6 +1152,8 @@ export function createSigmaSpatialOverlay(
     grids: readonly ActiveSheetCellGrid[] | undefined,
     snapshot: CameraSnapshot,
     enabled: boolean,
+    avoidRects: readonly OverlayRect[],
+    placedObstacleRects: readonly OverlayRect[],
     minX: number,
     minY: number,
     maxX: number,
@@ -1169,6 +1171,37 @@ export function createSigmaSpatialOverlay(
 
     let usedCells = 0;
     let usedHeaders = 0;
+    const placedHeaderRects: OverlayRect[] = [];
+
+    const tryPlaceAxisHeader = (rawLabel: string, projX: number, projY: number): boolean => {
+      if (usedHeaders >= axisHeaderPool.length) return false;
+      const safeLabel = sanitizeSigmaOverlayText(rawLabel);
+      const estW = Math.max(20, Math.ceil(safeLabel.length * 5.6 + 10));
+      const estH = 16;
+      const x0 = Math.round(projX - estW * 0.5);
+      const y0 = Math.round(projY - estH * 0.5);
+      const rect: OverlayRect = { x0, y0, x1: x0 + estW, y1: y0 + estH };
+
+      if (!rectWithinBounds(rect, minX, minY, maxX, maxY)) return false;
+
+      for (let a = 0; a < avoidRects.length; a += 1) {
+        if (rectsOverlap(rect, avoidRects[a]!, 2)) return false;
+      }
+      for (let p = 0; p < placedObstacleRects.length; p += 1) {
+        if (rectsOverlap(rect, placedObstacleRects[p]!, 2)) return false;
+      }
+      for (let h = 0; h < placedHeaderRects.length; h += 1) {
+        if (rectsOverlap(rect, placedHeaderRects[h]!, 2)) return false;
+      }
+
+      const node = axisHeaderPool[usedHeaders]!;
+      node.textContent = safeLabel;
+      node.style.transform = `translate3d(${Math.round(projX)}px, ${Math.round(projY)}px, 0px) translate(-50%, -50%)`;
+      node.hidden = false;
+      placedHeaderRects.push(rect);
+      usedHeaders += 1;
+      return true;
+    };
 
     for (let gIdx = 0; gIdx < grids.length; gIdx += 1) {
       const grid = grids[gIdx]!;
@@ -1237,11 +1270,7 @@ export function createSigmaSpatialOverlay(
             if (!proj.visible || proj.x < minX || proj.x > maxX || proj.y < minY || proj.y > maxY) {
               continue;
             }
-            const node = axisHeaderPool[usedHeaders]!;
-            node.textContent = sanitizeSigmaOverlayText(grid.colLabels[c]!);
-            node.style.transform = `translate3d(${Math.round(proj.x)}px, ${Math.round(proj.y)}px, 0px) translate(-50%, -50%)`;
-            node.hidden = false;
-            usedHeaders += 1;
+            tryPlaceAxisHeader(grid.colLabels[c]!, proj.x, proj.y);
           }
         }
         if (!grid.suppressRowHeaders && grid.rowLabels) {
@@ -1255,11 +1284,7 @@ export function createSigmaSpatialOverlay(
             if (!proj.visible || proj.x < minX || proj.x > maxX || proj.y < minY || proj.y > maxY) {
               continue;
             }
-            const node = axisHeaderPool[usedHeaders]!;
-            node.textContent = sanitizeSigmaOverlayText(grid.rowLabels[r]!);
-            node.style.transform = `translate3d(${Math.round(proj.x)}px, ${Math.round(proj.y)}px, 0px) translate(-50%, -50%)`;
-            node.hidden = false;
-            usedHeaders += 1;
+            tryPlaceAxisHeader(grid.rowLabels[r]!, proj.x, proj.y);
           }
         }
       }
@@ -1478,6 +1503,8 @@ export function createSigmaSpatialOverlay(
       scene.activeCellGrids,
       snapshot,
       input.showCellNumbers !== false,
+      avoidRects,
+      placedLandmarkRects,
       minX,
       minY,
       maxX,

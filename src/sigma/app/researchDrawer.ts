@@ -121,7 +121,12 @@ export interface SigmaResearchDrawerStateEx extends SigmaResearchDrawerState {
   readonly activeScene?: SigmaSpatialScene | null;
 }
 
-export interface SigmaResearchDrawerCallbacksEx extends SigmaResearchDrawerCallbacks {
+export interface SigmaResearchDrawerCallbacksEx
+  extends Omit<SigmaResearchDrawerCallbacks, 'onRunFaultBreaker'> {
+  readonly onRunFaultBreaker: (
+    faultId: SigmaFaultBreakerId,
+    comparison?: SigmaFaultComparisonResult,
+  ) => void;
   /** Optional `C-4` Schedule Endpoint Preset selector callback. */
   readonly onSelectSchedulePreset?: (presetId: SigmaSchedulePresetId) => void;
   /** Optional `C-2` Paper-Optimal vs. Shipped HF quick preset toggle callback. */
@@ -236,7 +241,9 @@ function policiesEqual(a: SigmaExecutionPolicy, b: SigmaExecutionPolicy): boolea
     a.terminalMapBypass === b.terminalMapBypass &&
     a.modeCSchedule === b.modeCSchedule &&
     a.modeCDrafter === b.modeCDrafter &&
-    a.dmdVariant === b.dmdVariant
+    a.dmdVariant === b.dmdVariant &&
+    Boolean(a.disableOutputPrior) === Boolean(b.disableOutputPrior) &&
+    a.dmdSelfCondFlag === b.dmdSelfCondFlag
   );
 }
 
@@ -1499,7 +1506,7 @@ export function createSigmaResearchDrawer(
       localFaultComparison = sess.runFaultBreakerComparison(spec.id);
       renderFaultComparison(localFaultComparison);
       renderInvariantStrip(localFaultComparison.invariantReport, 'Fault Clone');
-      callbacks.onRunFaultBreaker(spec.id);
+      callbacks.onRunFaultBreaker(spec.id, localFaultComparison);
     });
     foot.appendChild(runBtn);
 
@@ -1806,13 +1813,13 @@ export function createSigmaResearchDrawer(
     for (let idx = 0; idx < a71SlotEls.length; idx += 1) {
       const slotOneBased = idx + 1;
       const cell = a71SlotEls[idx]!;
-      let role: 'accepted' | 'mismatch' | 'tail';
+      let role: 'accepted' | 'first_reject' | 'masked_tail';
       if (slotOneBased <= evalWin.acceptedCount) {
         role = 'accepted';
       } else if (slotOneBased === evalWin.supervisedCount) {
-        role = 'mismatch';
+        role = 'first_reject';
       } else {
-        role = 'tail';
+        role = 'masked_tail';
       }
       cell.dataset.role = role;
     }
@@ -1952,9 +1959,11 @@ export function createSigmaResearchDrawer(
   closeBtn.addEventListener('click', onCloseClick);
 
   // Global Escape closes drawer cleanly & restores focus via `src/shared/a11y.ts`
+  // (yields precedence to Guided Tour Escape hook while a tour is active).
   const onDocumentKeydown = (ev: KeyboardEvent): void => {
     if (destroyed || !isOpen) return;
     if (ev.key === 'Escape') {
+      if (lastState?.appState.tourActive) return;
       ev.preventDefault();
       ev.stopPropagation();
       syncOpenState(false);

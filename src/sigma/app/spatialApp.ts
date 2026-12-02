@@ -120,6 +120,7 @@ import type {
   SigmaProjectionBasis3D,
   SigmaSamplerKind,
   SigmaSchedulePresetId,
+  SigmaSteeringInversionResult,
   SigmaTimeGridKind,
   SigmaTrajectorySource,
 } from '../types';
@@ -144,6 +145,7 @@ import {
 } from './spatialOverlay';
 import {
   buildTimelineDockStateFromSession,
+  computeBranchMaxStep,
   createSigmaTimelineDock,
   type SigmaTimelineDockHandleEx,
 } from './timelineDock';
@@ -802,6 +804,7 @@ export function createSigmaSpatialApp(
   let lockedRepresentationBasis: SigmaProjectionBasis3D | null = null;
   let steeringTimeGrid: SigmaTimeGridKind = 'G2_uniform_gamma';
   let isDraggingSteeringDisk = false;
+  let steeringLastInversion: SigmaSteeringInversionResult | null = null;
   let a45DragAmount = 0;
   let formationShowParadigmCompare = false;
 
@@ -1111,6 +1114,7 @@ export function createSigmaSpatialApp(
       { id: 'M3_alt', label: 'M3-alt' },
       { id: 'M4', label: 'M4' },
       { id: 'M5', label: 'M5' },
+      { id: 'M_III_A', label: 'M_III_A' },
     ],
     'sigma-ctrl-mask',
     (kind) => setMasksKindInternal(kind),
@@ -1147,7 +1151,8 @@ export function createSigmaSpatialApp(
     'Schedule',
     [
       { id: 'III-A', label: 'III-A (Lazy)' },
-      { id: 'III-B', label: 'III-B / HF' },
+      { id: 'III-B', label: 'III-B (Lazy)' },
+      { id: 'hf_eager', label: 'HF Eager (k=0)' },
     ],
     'sigma-ctrl-spec-sched',
     (sch) => setSpecScheduleInternal(sch),
@@ -1599,8 +1604,8 @@ export function createSigmaSpatialApp(
         drawerActiveProbe = probeId;
         syncDrawer();
       },
-      onRunFaultBreaker(faultId) {
-        const comp = session.runFaultBreakerComparison(faultId);
+      onRunFaultBreaker(faultId, comparison) {
+        const comp = comparison ?? session.runFaultBreakerComparison(faultId);
         drawerActiveFaultId = faultId;
         drawerFaultComparison = comp;
         syncDrawer();
@@ -1823,11 +1828,21 @@ export function createSigmaSpatialApp(
     if (!skipDiskWhileDragging) {
       const diskCtx = extractSteeringDisk2DContext(currentScene3D);
       if (diskCtx) {
-        activeView3DiskHandle = renderView3SteeringDisk2D(view3DiskHost, diskCtx, {
-          onSteeringDrag(nextW, nextTau) {
-            setSteeringParamsInternal(nextW, nextTau, true);
+        activeView3DiskHandle = renderView3SteeringDisk2D(
+          view3DiskHost,
+          { ...diskCtx, lastInversion: steeringLastInversion },
+          {
+            onSteeringDrag(nextW, nextTau, inv) {
+              steeringLastInversion = inv;
+              setSteeringParamsInternal(nextW, nextTau, true);
+            },
+            onBoundaryClampNotice(notice) {
+              if (notice === null) {
+                steeringLastInversion = null;
+              }
+            },
           },
-        });
+        );
       }
     }
 
@@ -2088,6 +2103,7 @@ export function createSigmaSpatialApp(
             void runModeDAsyncInternal({
               lCand: state.modeDLCand,
               kappaFb: state.modeDKappaFb,
+              candidateTokenIds: modeDSelectedCandidateTokens ?? undefined,
               numReplicates: replicates ?? 4,
             });
           },
@@ -2102,6 +2118,9 @@ export function createSigmaSpatialApp(
           },
           onSelectScaleMode(scaleMode) {
             setModeDScaleInternal(scaleMode);
+          },
+          onSelectRooflineMetric(metric) {
+            modeDRooflineMetric = metric;
           },
           onSelectCandidate(candId, tokenIds) {
             cancelModeDInternal(false);
@@ -2346,51 +2365,63 @@ export function createSigmaSpatialApp(
     });
     if (state.activeView === 'mode_d') renderActive2DView();
 
-    const rankRes = await rankModeDCandidatesCooperative(
-      candidates,
-      {
-        weights,
-        kvCache: branch.kvCache.materializedLen > 0 ? branch.kvCache : null,
-        promptTokenIds: branch.kvCache.materializedLen > 0 ? undefined : branch.promptTokenIds,
-        kappaFb: state.modeDKappaFb,
-        policy: branch.policy,
-        seed: branch.crnSeed,
-        sliceBudgetMs: 8,
-        cancellation: token,
-        requestGenId: myGenId,
-      },
-      (p) => {
-        if (destroyed || token.isCancelled() || myGenId !== session.currentRequestGenId()) return;
-        modeDProgress = p;
-        updateModeDProgressDomInPlace(p);
-      },
-    );
+    try {
+      const rankRes = await rankModeDCandidatesCooperative(
+        candidates,
+        {
+          weights,
+          kvCache: branch.kvCache.materializedLen > 0 ? branch.kvCache : null,
+          promptTokenIds: branch.kvCache.materializedLen > 0 ? undefined : branch.promptTokenIds,
+          kappaFb: state.modeDKappaFb,
+          policy: branch.policy,
+          seed: branch.crnSeed,
+          sliceBudgetMs: 8,
+          cancellation: token,
+          requestGenId: myGenId,
+        },
+        (p) => {
+          if (destroyed || token.isCancelled() || myGenId !== session.currentRequestGenId()) return;
+          modeDProgress = p;
+          updateModeDProgressDomInPlace(p);
+        },
+      );
 
-    if (
-      destroyed ||
-      rankRes.cancelled ||
-      token.isCancelled() ||
-      myGenId !== session.currentRequestGenId()
-    ) {
+      if (
+        destroyed ||
+        rankRes.cancelled ||
+        token.isCancelled() ||
+        myGenId !== session.currentRequestGenId()
+      ) {
+        if (state.modeDRequestGenId === myGenId) {
+          modeDProgress = null;
+          state = Object.freeze({ ...state, modeDRunning: false });
+          if (state.activeView === 'mode_d') renderActive2DView();
+        }
+        return;
+      }
+
+      modeDRankedCandidates = rankRes.candidates;
+      modeDProgress = null;
+      state = Object.freeze({
+        ...state,
+        modeDRunning: false,
+        modeDRequestGenId: myGenId,
+      });
+      if (state.activeView === 'mode_d') {
+        renderActive2DView();
+      } else {
+        syncDock();
+      }
+    } catch {
       if (state.modeDRequestGenId === myGenId) {
         modeDProgress = null;
         state = Object.freeze({ ...state, modeDRunning: false });
-        if (state.activeView === 'mode_d') renderActive2DView();
+        if (state.activeView === 'mode_d') {
+          renderActive2DView();
+        } else {
+          syncDock();
+        }
       }
-      return;
-    }
-
-    modeDRankedCandidates = rankRes.candidates;
-    modeDProgress = null;
-    state = Object.freeze({
-      ...state,
-      modeDRunning: false,
-      modeDRequestGenId: myGenId,
-    });
-    if (state.activeView === 'mode_d') {
-      renderActive2DView();
-    } else {
-      syncDock();
     }
   }
 
@@ -2770,6 +2801,9 @@ export function createSigmaSpatialApp(
   ): SigmaSpatialDebugSnapshot {
     const safeW = clamp(w, 1.0, 4.0);
     const safeTau = clamp(tau, 0.25, 1.0);
+    if (!skipDiskWhileDragging) {
+      steeringLastInversion = null;
+    }
     state = Object.freeze({
       ...state,
       steeringW: safeW,
@@ -2961,15 +2995,51 @@ export function createSigmaSpatialApp(
 
   function scrubStepInternal(stepIdx: number): void {
     const active = session.getActiveBranch();
-    const trace = active.lastModeATrace;
-    const maxIdx = trace && trace.steps.length > 0 ? trace.steps.length - 1 : Math.max(0, active.stepIndex);
+    const maxIdx = computeBranchMaxStep(active);
     const clamped = Math.max(0, Math.min(maxIdx, Math.trunc(stepIdx)));
     active.stepIndex = clamped;
-    if (trace && trace.steps[clamped]) {
+
+    if (active.mode === 'A' || active.mode === 'A_prime') {
+      const trace = active.lastModeATrace;
+      if (trace && trace.steps[clamped]) {
+        active.lastCoord = Object.freeze({
+          ...active.lastCoord,
+          stepIndex: clamped,
+          gamma: trace.steps[clamped]!.gamma,
+        });
+      } else {
+        active.lastCoord = Object.freeze({
+          ...active.lastCoord,
+          stepIndex: clamped,
+        });
+      }
+    } else if (active.mode === 'B') {
+      const traceB = active.lastModeBTrace;
+      const stepSnap = traceB?.steps[clamped];
+      if (stepSnap) {
+        active.lastCoord = Object.freeze({
+          ...stepSnap.coord,
+          stepIndex: clamped,
+        });
+      } else {
+        active.lastCoord = Object.freeze({
+          ...active.lastCoord,
+          stepIndex: clamped,
+        });
+      }
+    } else if (active.mode === 'D') {
+      const modeDRes = active.lastModeDResult;
+      const drawIdx = clamped > 0 ? clamped - 1 : 0;
+      const draw = modeDRes?.diffDraws[drawIdx];
       active.lastCoord = Object.freeze({
         ...active.lastCoord,
         stepIndex: clamped,
-        gamma: trace.steps[clamped]!.gamma,
+        ...(draw ? { gamma: draw.gamma } : {}),
+      });
+    } else {
+      active.lastCoord = Object.freeze({
+        ...active.lastCoord,
+        stepIndex: clamped,
       });
     }
     refreshActiveView(false);

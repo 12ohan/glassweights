@@ -52,7 +52,12 @@ import {
   resolveModelHref,
   type ModelEntryMeta,
 } from '../src/shared/modelRegistry';
-import { collectCharts2DTextAudit } from '../src/sigma/app/charts2d';
+import {
+  buildSteeringDisk2DMarkup,
+  buildSteeringDisk2DModel,
+  collectCharts2DTextAudit,
+  extractSteeringDisk2DContext,
+} from '../src/sigma/app/charts2d';
 import { createSigmaResearchDrawer } from '../src/sigma/app/researchDrawer';
 import {
   buildSigmaSwitcherEntries,
@@ -2278,6 +2283,213 @@ describe('7. Core app-shell component invariants (spatialOverlay, timelineDock, 
 
       app.destroy();
       expect(debug.rafActive).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('guarantees non-overlapping 4-way SVG labels in View 3 A-16 disk and screen-space axis-header overlap rejection in View 4', () => {
+    const session = createSampleSession();
+
+    // 1. View 3 A-16 disk 4-way label non-overlap across multiple (w, tau) configurations
+    for (const cfg of [
+      { w: 2.0, tau: 0.75 },
+      { w: 1.15, tau: 0.95 },
+      { w: 3.5, tau: 0.35 },
+    ]) {
+      const steeringScene = buildSigmaSpatialScene('steering', session, {
+        subtab: 'cfg',
+        w: cfg.w,
+        tau: cfg.tau,
+      });
+      const ctx = extractSteeringDisk2DContext(steeringScene);
+      expect(ctx).not.toBeNull();
+      const markup = buildSteeringDisk2DMarkup(buildSteeringDisk2DModel(ctx!));
+      const boxes: { text: string; x0: number; y0: number; x1: number; y1: number }[] = [];
+      for (const m of markup.matchAll(
+        /<text x="([0-9.-]+)" y="([0-9.-]+)" text-anchor="middle" dominant-baseline="central"[^>]*>(e_c|e_hat|u \(CFG\)|v \(ST\))<\/text>/g,
+      )) {
+        const cx = Number(m[1]);
+        const cy = Number(m[2]);
+        const text = m[3]!;
+        const hw = Math.max(11, text.length * 2.85 + 3);
+        const hh = 6.5;
+        boxes.push({ text, x0: cx - hw, y0: cy - hh, x1: cx + hw, y1: cy + hh });
+      }
+      expect(boxes.map((b) => b.text).sort()).toEqual(['e_c', 'e_hat', 'u (CFG)', 'v (ST)']);
+      for (let i = 0; i < boxes.length; i += 1) {
+        for (let j = i + 1; j < boxes.length; j += 1) {
+          const a = boxes[i]!;
+          const b = boxes[j]!;
+          const ox = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0);
+          const oy = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
+          expect(
+            ox > 0 && oy > 0,
+            `Overlap between "${a.text}" and "${b.text}" at w=${cfg.w}, tau=${cfg.tau}`,
+          ).toBe(false);
+        }
+      }
+    }
+
+    // 2. View 4 formationScene suppresses redundant floor colHeaders & collapsed delta rowHeaders,
+    //    and spatialOverlay rejects overlapping axis header pills in screen space.
+    const formationScene = buildSigmaSpatialScene('formation', session);
+    expect(formationScene.activeCellGrids?.length).toBeGreaterThanOrEqual(2);
+    expect(formationScene.activeCellGrids![0]!.suppressColHeaders).toBe(true);
+    expect(formationScene.activeCellGrids![1]!.suppressRowHeaders).toBe(true);
+
+    const harness = createMockDomHarness();
+    harness.stubGlobalDocument();
+    harness.stubGlobalWindow();
+    try {
+      const host = harness.makeNode('div');
+      const overlay = createSigmaSpatialOverlay(host as unknown as HTMLElement, {
+        showTelemetryCard: false,
+      });
+      const metrics = makeViewportMetrics(0, 0, 1440, 900, 1, 0, 0);
+      const pose = fitOpBoundsCamera(formationScene.cameraPreset.bounds, metrics, {
+        azimuthDeg: formationScene.cameraPreset.azimuthDeg,
+        elevationDeg: formationScene.cameraPreset.elevationDeg,
+      });
+      const snapshot = buildCameraSnapshot(pose, formationScene.bounds, metrics);
+      overlay.update({ scene: formationScene, snapshot });
+
+      const visibleHeaders = host
+        .querySelectorAll('.sigma-ov-axis-hdr')
+        .filter((n) => !n.hidden);
+      const headerRects = visibleHeaders.map((n) => {
+        const match = (n.style.transform ?? '').match(/translate3d\(([0-9.-]+)px,\s*([0-9.-]+)px/);
+        const cx = Number(match?.[1] ?? 0);
+        const cy = Number(match?.[2] ?? 0);
+        const w = Math.max(20, Math.ceil(n.textContent.length * 5.6 + 10));
+        const h = 16;
+        return { text: n.textContent, x0: cx - w / 2, y0: cy - h / 2, x1: cx + w / 2, y1: cy + h / 2 };
+      });
+      expect(headerRects.length).toBeGreaterThan(0);
+      for (let i = 0; i < headerRects.length; i += 1) {
+        for (let j = i + 1; j < headerRects.length; j += 1) {
+          const a = headerRects[i]!;
+          const b = headerRects[j]!;
+          const ox = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0);
+          const oy = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
+          expect(
+            ox > 0 && oy > 0,
+            `Overlapping 3D axis headers "${a.text}" and "${b.text}"`,
+          ).toBe(false);
+        }
+      }
+      overlay.dispose();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('aligns A-71 slot dataset.role with spatial.css (accepted | first_reject | masked_tail), syncs 3-way View 6 schedule, and scrubs/steps Modes B & D', async () => {
+    const harness = createMockDomHarness();
+    harness.stubGlobalDocument();
+    harness.stubGlobalWindow();
+
+    try {
+      // 1. A-71 dataset.role matches spatial.css selectors strictly
+      const drawerHost = harness.makeNode('div');
+      const session = createSampleSession();
+      const activeBranch = session.getActiveBranch();
+      const drawer = createSigmaResearchDrawer(
+        drawerHost as unknown as HTMLElement,
+        {
+          onToggleOpen: () => {},
+          onSelectTab: () => {},
+          onFilterLedgerGroup: () => {},
+          onSelectLawfulProbe: () => {},
+          onRunFaultBreaker: () => {},
+          onClearFaultComparison: () => {},
+        },
+        { session },
+      );
+      drawer.update({
+        open: true,
+        activeTab: 'training_cards',
+        ledgerGroupFilter: 'all',
+        activeLawfulProbe: 'precision_stratigraphy',
+        activeFaultId: null,
+        lastInvariantReport: null,
+        polishUnlocked: false,
+        appState: createDefaultSigmaAppState(activeBranch.branchId),
+        coord: activeBranch.lastCoord,
+      });
+      const a71Cells = drawerHost.querySelectorAll('.sigma-a71-slot-cell');
+      expect(a71Cells).toHaveLength(32);
+      const roles = a71Cells.map((c) => c.dataset.role);
+      expect(roles.every((r) => r === 'accepted' || r === 'first_reject' || r === 'masked_tail')).toBe(
+        true,
+      );
+      expect(roles.filter((r) => r === 'first_reject')).toHaveLength(1);
+      expect(roles.filter((r) => r === 'masked_tail').length).toBeGreaterThan(0);
+      drawer.destroy();
+
+      // 2. View 6 3-way schedule control ('III-A' | 'III-B' | 'hf_eager') & Mode B/D Timeline Dock step scrub
+      const appHost = harness.makeNode('div');
+      const app = createSigmaSpatialApp(appHost as unknown as HTMLElement, {
+        baseUrl: '/',
+        initialView: 'spec_kv',
+      });
+      const debug = app.getDebugHandle();
+      const hfBtn = harness.findByTestId(appHost, 'sigma-ctrl-spec-sched-hf_eager')!;
+      const iiiBBtn = harness.findByTestId(appHost, 'sigma-ctrl-spec-sched-III-B')!;
+      const iiiABtn = harness.findByTestId(appHost, 'sigma-ctrl-spec-sched-III-A')!;
+      expect(iiiABtn).not.toBeNull();
+      expect(iiiBBtn).not.toBeNull();
+      expect(hfBtn).not.toBeNull();
+      expect(iiiABtn.parentElement!.children).toHaveLength(3);
+      expect(iiiABtn.attributes['aria-pressed']).toBe('true');
+
+      hfBtn.click();
+      expect(app.getSession().getActiveBranch().policy.modeCSchedule).toBe('hf_eager');
+      expect(hfBtn.attributes['aria-pressed']).toBe('true');
+      expect(iiiBBtn.attributes['aria-pressed']).toBe('false');
+
+      iiiBBtn.click();
+      expect(app.getSession().getActiveBranch().policy.modeCSchedule).toBe('III-B');
+      expect(iiiBBtn.attributes['aria-pressed']).toBe('true');
+
+      // Activate C-2 Shipped HF preset in Drawer -> top-bar schedule syncs to hf_eager (never both false)
+      debug.openDrawer(true, 'ledger');
+      harness.findByTestId(appHost, 'sigma-drawer-policy-hf')!.click();
+      expect(app.getSession().getActiveBranch().policy.modeCSchedule).toBe('hf_eager');
+      expect(hfBtn.attributes['aria-pressed']).toBe('true');
+      expect(iiiBBtn.attributes['aria-pressed']).toBe('false');
+      expect(iiiABtn.attributes['aria-pressed']).toBe('false');
+      debug.openDrawer(false);
+
+      // 3. Mode B Timeline Dock scrub + step-forward (zero wedge)
+      debug.setMode('B');
+      app.getSession().stepModeB();
+      app.getSession().stepModeB();
+      const stepFwdBtn = harness.findByTestId(appHost, 'sigma-dock-step-forward')!;
+      const stepBackBtn = harness.findByTestId(appHost, 'sigma-dock-step-back')!;
+      const modeBMax = buildTimelineDockStateFromSession(app.getSession()).maxStepIndex;
+      expect(modeBMax).toBeGreaterThanOrEqual(2);
+      stepBackBtn.click();
+      const afterBackB = app.getSession().getActiveBranch().stepIndex;
+      stepFwdBtn.click();
+      expect(app.getSession().getActiveBranch().stepIndex).toBe(afterBackB + 1);
+
+      // 4. Mode D Timeline Dock scrub + step-forward (zero wedge across diffDraws 1..K_diff)
+      debug.setView('mode_d');
+      const modeDOutcome = await debug.runModeDAsync({ lCand: 8, kappaFb: 1, sliceBudgetMs: 16 });
+      expect(modeDOutcome.cancelled).toBe(false);
+      const branchD = app.getSession().getActiveBranch();
+      const dockD = buildTimelineDockStateFromSession(app.getSession());
+      expect(branchD.mode).toBe('D');
+      expect(dockD.maxStepIndex).toBe(branchD.lastModeDResult!.diffDraws.length);
+      expect(dockD.maxStepIndex).toBeGreaterThan(branchD.stepIndex);
+
+      const beforeStepD = branchD.stepIndex;
+      stepFwdBtn.click();
+      expect(app.getSession().getActiveBranch().stepIndex).toBe(beforeStepD + 1);
+      expect(app.getSession().getActiveBranch().lastCoord.stepIndex).toBe(beforeStepD + 1);
+
+      app.destroy();
     } finally {
       vi.unstubAllGlobals();
     }

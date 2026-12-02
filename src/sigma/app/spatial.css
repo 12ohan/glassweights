@@ -636,8 +636,8 @@ select {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 8px 10px;
+  gap: 6px;
+  padding: 6px 9px;
   background: var(--sigma-surface-muted);
   border-left: 1px solid var(--sigma-border);
   overflow-y: auto;
@@ -648,7 +648,7 @@ select {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 5px 8px;
+  padding: 4px 7px;
   border-radius: 8px;
   background: var(--sigma-surface);
   border: 1px solid var(--sigma-border);
@@ -660,11 +660,32 @@ select {
 
 .sigma-view3-rail .sigma-c2d-badge {
   white-space: normal;
-  line-height: 1.25;
+  line-height: 1.22;
+  font-size: 9.5px;
+  padding: 1.5px 5.5px;
 }
 
 .sigma-view3-rail .sigma-c2d-compact {
-  padding: 8px 9px;
+  padding: 6px 8px;
+  gap: 5px;
+}
+
+.sigma-view3-rail .sigma-c2d-callout {
+  padding: 4px 7px;
+  font-size: 10px;
+  line-height: 1.28;
+}
+
+.sigma-view3-rail .sigma-c2d-compact-foot {
+  font-size: 9.5px;
+  gap: 2px 8px;
+}
+
+.sigma-view3-rail .sigma-c2d-disk-svg {
+  max-height: 175px;
+  width: auto;
+  max-width: 100%;
+  margin: 0 auto;
 }
 
 /* Native-2D Stage (Views 5-7, WebGL2 Idle) */
@@ -674,11 +695,11 @@ select {
   overflow-y: auto;
   overflow-x: hidden;
   background: var(--sigma-bg);
-  padding: 12px 16px 20px;
+  padding: 0;
 }
 
 .sigma-app-shell.has-drawer-open .sigma-2d-stage {
-  padding-right: 420px;
+  padding-right: 404px;
 }
 
 /* ============================================================================

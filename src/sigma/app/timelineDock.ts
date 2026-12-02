@@ -130,7 +130,7 @@ function computeBranchKPend(branch: SigmaBranchState): 0 | 1 {
   return 0;
 }
 
-function computeBranchMaxStep(branch: SigmaBranchState): number {
+export function computeBranchMaxStep(branch: SigmaBranchState): number {
   if (branch.mode === 'A' || branch.mode === 'A_prime') {
     const stepsLen = branch.lastModeATrace?.steps.length ?? 0;
     return Math.max(branch.stepIndex, stepsLen > 0 ? stepsLen - 1 : 0);
