@@ -1,12 +1,13 @@
 # Third-Party Notices & Attribution
 
-This document records the verified provenance, licenses, and applicable obligations for upstream projects, architectural references, and development tooling associated with all five interactive WebGL2 applications in this repository:
+This document records the verified provenance, licenses, and applicable obligations for upstream projects, architectural references, and development tooling associated with all six interactive WebGL2 applications in this repository:
 
 - **Nemotron 3 Nano 30B-A3B** (`/` · `v1.0.0`)
 - **Nemotron-Labs-TwoTower 30B-A3B** (`/twotower/` · `twotower-v1.0.0`)
 - **Nemotron-Labs-Diffusion-14B** (`/diffusion/` · `diffusion-v1.0.0`)
 - **Nemotron-Labs-Diffusion-Uni (NLD-Uni)** (`/uni/` · `uni-v1.0.0`)
 - **Nemotron-Labs-Dory1.0-4B (`Dory1.0-4B`)** (`/dory/` · `dory-v1.0.0`)
+- **NVIDIA Nemotron-Labs-Sigma (3B / 8B)** (`/sigma/` · `sigma-v1.0.0`)
 
 ---
 
@@ -20,14 +21,14 @@ This document records the verified provenance, licenses, and applicable obligati
   `Copyright (c) 2023-2026 Brendan Bycroft`
 - **Fork Contributions:**
   `Copyright (c) 2026 Rohan Master`
-- **Scope & Distinction:** This repository descends from `bbycroft/llm-viz` and adapts its interactive architectural walkthrough idiom and adaptive screen-space (`fwidth()`) cell-grid LOD principle (credited in `src/render/sheets.ts`). All Nemotron 3 Nano, Nemotron-Labs-TwoTower, Nemotron-Labs-Diffusion-14B, Nemotron-Labs-Diffusion-Uni, and Nemotron-Labs-Dory1.0-4B browser application modules (`src/`), unit/parity/E2E test suites (`tests/`), isolation gates (`scripts/verify_bundle_isolation.mjs`), and reference verification scripts (`scripts/reference/`) were newly authored; legacy `bbycroft/llm-viz` source files and `public/` assets were removed prior to `v1.0.0`.
+- **Scope & Distinction:** This repository descends from `bbycroft/llm-viz` and adapts its interactive architectural walkthrough idiom and adaptive screen-space (`fwidth()`) cell-grid LOD principle (credited in `src/render/sheets.ts`). All Nemotron 3 Nano, Nemotron-Labs-TwoTower, Nemotron-Labs-Diffusion-14B, Nemotron-Labs-Diffusion-Uni, Nemotron-Labs-Dory1.0-4B, and NVIDIA Nemotron-Labs-Sigma (3B / 8B) browser application modules (`src/`), unit/parity/E2E test suites (`tests/`), isolation gates (`scripts/verify_bundle_isolation.mjs`), and reference verification scripts (`scripts/reference/`) were newly authored; legacy `bbycroft/llm-viz` source files and `public/` assets were removed prior to `v1.0.0`.
 - **Applicable Obligation:** Retain the upstream MIT copyright notice and permission notice in [`LICENSE`](LICENSE) and in copies or substantial portions of the Software.
 
 ---
 
 ## 2. Referenced Architectural Equations & Pinned Public Metadata (Not Redistributed Artifacts)
 
-All five interactive explainers ground their layer topologies, tensor dimensions, memory formulas, and precision policies in publicly published research papers and Hugging Face model metadata. All mathematical forward passes are **clean-room first-principles implementations** — zero proprietary, AGPL, or upstream model source files are copied into this repository.
+All six interactive explainers ground their layer topologies, tensor dimensions, memory formulas, and precision policies in publicly published research papers and Hugging Face model metadata. All mathematical forward passes are **clean-room first-principles implementations** — zero proprietary, AGPL, or upstream model source files are copied into this repository.
 
 ### A. Nemotron 3 Nano 30B-A3B (`/` Entry)
 
@@ -79,11 +80,35 @@ All five interactive explainers ground their layer topologies, tensor dimensions
    - **nGPT (Normalized Transformer on the Hypersphere):** Ilya Loshchilov et al., *nGPT: Normalized Transformer with Representation Learning on the Hypersphere* ([`arXiv:2410.01131`](https://arxiv.org/abs/2410.01131)).
    - **ELR (Elastic Latent Recurrence) & NVFP4:** Ladhak et al., `arXiv:2610.12582`; NVIDIA NVFP4 training, `arXiv:2509.25149`.
 
+### F. NVIDIA Nemotron-Labs-Sigma (3B / 8B) (`/sigma/` Entry)
+
+Exact **3-tier license breakdown** across all upstream NVIDIA Nemotron-Labs-Sigma artifacts:
+
+| Tier | Covered Artifacts | Verified License | Clean-Room Implication |
+| --- | --- | --- | --- |
+| **(a) Model Weights** | All 14 Hugging Face checkpoints in [`nvidia/nemotron-labs-sigma`](https://huggingface.co/collections/nvidia/nemotron-labs-sigma) (`42` `.safetensors` shards) | **NVIDIA Nemotron Open Model License** (`nvidia-nemotron-open-model-license`) | Zero production weights downloaded or shipped (`0 B` fetched via HTTP `206 Range` JSON header reads); visualizer runs solely on deterministic synthetic `FullDepth-Narrow` miniature weights. |
+| **(b) `trust_remote_code` & External Ecosystem Code** | `modeling_nemotron_labs_sigma.py` (`941` lines, SHA-256 `cae41faefa34c4e6...`), `configuration_nemotron_labs_sigma.py` (`118` lines, SHA-256 `dd886017d73a2131...`); non-canonical Tier-3 ecosystem repos (Apache-2.0 / MIT / undeclared) | **NVIDIA Open Model License** (*"Licensed under the NVIDIA Open Model License; see the LICENSE section of the model card"* — **NOT Apache-2.0 or MIT**) | **100% clean-room original TypeScript (`src/sigma/`) & Python (`scripts/reference/generate_sigma_pytorch_fixtures.py`) implementation; zero NVIDIA, Hugging Face, or Tier-3 code copied.** |
+| **(c) Research Papers** | [`arXiv:2610.02665v2`](https://arxiv.org/abs/2610.02665) (*Large Language Continuous Diffusion Models*) & ancestor [`arXiv:2605.18530v3`](https://arxiv.org/abs/2605.18530) (*RePlaid*) | **CC BY 4.0** on arXiv metadata (note: `nvidiatechreport.cls` stamps `© 2026 NVIDIA. All rights reserved.` in the compiled PDF footer) | Mathematical equations and published metrics referenced cleanly; zero TeX source files or compiled PDF figures redistributed. |
+
+1. **(a) Pinned Public 14-Checkpoint HF Collection (`nvidia/nemotron-labs-sigma`, Weights License: NVIDIA Nemotron Open Model License):** Audited strictly via HTTP `206 Partial Content` JSON header reads across all `42` safetensors shards (`0 B` diff, **`0 B` weight bytes downloaded or shipped**):
+   - **`3B-2VD`** (`2` shards, `243` tensors, `3,834,051,618` params, `7,672,297,608 B` payload / `7,672,326,160 B` files): `nvidia/Nemotron-Labs-Sigma-3B` @ `7eff02e0b72dace46d9084430330c192bf5a4386`, `nvidia/Nemotron-Labs-Sigma-3B-instruct` @ `057a0843f4979c1f8ef0182b194dd1133e85b764`.
+   - **`8B-2VD`** (`4` shards, `315` tensors, `8,492,044,322` params, `16,988,283,016 B` payload / `16,988,320,200 B` files): `nvidia/Nemotron-Labs-Sigma-8B` @ `a9f90c4f4fe930d22d47756303237365b5d767f5`, `nvidia/Nemotron-Labs-Sigma-8B-instruct` @ `e5aab187fd3312cdaebe3335e29a757eb52470ba`.
+   - **`3B-3VD`** (`2` shards, `244` tensors, `4,236,704,802` params, `8,477,603,976 B` payload / `8,477,632,640 B` files): `nvidia/Nemotron-Labs-Sigma-distill-spec-3B` @ `9769b2d388000e0ff61736d26359074efbf0dc9d`, `distill-3B-nfe2` @ `8d46a9446b3c1b470c9c6e2807501af5a5eaff2a`, `distill-3B-nfe4` @ `02645ab05fb00d5e6bbfaec953fabfc2a6b572e6`, `distill-3B-nfe8` @ `d9b15e40951002682dadab206756125ed9348941`, `distill-3B-nfe16` @ `7c3fcfeda4494ec7055e151fa7678854f2ff5ab0`.
+   - **`8B-3VD`** (`4` shards, `316` tensors, `9,028,915,234` params, `18,062,024,840 B` payload / `18,062,062,120 B` files): `nvidia/Nemotron-Labs-Sigma-distill-spec-8B` @ `b4556e2faac8beb98270ae75470378433a0bc6b3`, `distill-8B-nfe2` @ `141681e7aa22d68d04ac8714f4869794f59820e7`, `distill-8B-nfe4` @ `695772582b6594effa7b9ac7ca4aae5ee67d010c`, `distill-8B-nfe8` @ `9d056a141d1012cc31d58c26ac8ea8bfd1605b5b`, `distill-8B-nfe16` @ `08df30fa5e48cfdfe62e3f64687b5e0e71dd84bd`.
+2. **(b) `trust_remote_code` & Tier-3 Ecosystem Cross-Checks (100% Clean-Room Implementation — Zero Code Copied):**
+   - Official `modeling_nemotron_labs_sigma.py` and `configuration_nemotron_labs_sigma.py` (byte-identical across all 14 checkpoints) are licensed under the **NVIDIA Open Model License** (not Apache-2.0 or MIT).
+   - Non-canonical Tier-3 ecosystem references inspected strictly for external bug/serving corroboration (zero code copied): `guan404ming/vllm-denoisers` (`f4104abdf486`, Apache-2.0), `onnxruntime/mobius` PR `#837` (`71df748983b4`, MIT), `zekiworks/analysis` (`89d58f39ac14`, MIT), `donvito/notebooks` PR `#77` (`258d61109694`, undeclared), and `buffett0323/learning-dllms` (`0e28934dd58c`, undeclared).
+   - Every module in `src/sigma/` and `scripts/reference/{export_sigma_params.mjs,generate_sigma_pytorch_fixtures.py}` is **100% clean-room original TypeScript and Python** authored from first-principles mathematical specifications.
+3. **(c) Research Papers & Methodological Lineage:**
+   - **Primary Paper:** Zhihan Yang, Wei Guo, Jean-Marie Lemercier, Simon Welker, Mohammad Mahdi Kamani et al. (NVIDIA, Cornell University, Georgia Tech), *Large Language Continuous Diffusion Models*, [`arXiv:2610.02665v2`](https://arxiv.org/abs/2610.02665) — **CC BY 4.0** on arXiv metadata (noting `nvidiatechreport.cls` stamps `© 2026 NVIDIA. All rights reserved.` in the compiled PDF footer).
+   - **Direct Ancestor:** *RePlaid*, [`arXiv:2605.18530v3`](https://arxiv.org/abs/2605.18530) — **CC BY 4.0** on arXiv metadata.
+   - **Foundational Methods:** Plaid (Gulrajani & Hashimoto 2023), VDM (Kingma et al. 2021), DeepSeek-V3 YaRN RoPE, and Llama-4 query temperature scaling.
+
 > **No NVIDIA Model Artifacts Redistributed**
 >
-> **NO NVIDIA model weights, checkpoints, safetensors shards, GGUF binaries, LoRA adapters, `pca_tree.pt` binaries, tokenizers, vocabulary files, upstream `modeling_*.py` / `dory.py` / `dory.cpp` source files, private research datasets, or OpenMDW-1.1 / NVIDIA Open Model License artifacts are redistributed in this repository or in any built `dist/` bundle.**
+> **NO NVIDIA model weights, checkpoints, safetensors shards, GGUF binaries, LoRA adapters, `pca_tree.pt` binaries, tokenizers, vocabulary files, upstream `modeling_*.py` / `configuration_*.py` / `dory.py` / `dory.cpp` source files, private research datasets, or OpenMDW-1.1 / NVIDIA Open Model License / NVIDIA Nemotron Open Model License artifacts are redistributed in this repository or in any built `dist/` bundle.**
 >
-> All five browser simulators and offline PyTorch parity generators are clean-room implementations driven solely by deterministic synthetic miniature Float32/Float64 weights (**Nano:** `d = 8`, `V_mini = 32`, `299,192` Float32s; **TwoTower:** `d = 8`, `V_mini = 34`, `600,120` Float32s; **Diffusion:** `d = 8`, `V_mini = 36`, `271,304` Float32s [`229,064` backbone + `42,240` LoRA]; **NLD-Uni:** `d = 8`, `V_txt = 64` [`+17 <LOC_0..16>` bins], `V_vq = 256` [`D = 8` synthetic ball-tree], `766` tensors = `191,235` Float32s + `3,068 B` tree; **Dory1.0-4B:** `72` physical sublayers, `507` tensors = `93,248` Float32s [`372,992 B` = `0.356 MiB`], `d = 8`, `d_ff = 24`, `8Q / 2KV`, `d_h = 8`, `V = 64`, `seed = 0xD0411004`, generated via deterministic seeded PRNGs) while presenting pinned production architectural metadata.
+> All six browser simulators and offline PyTorch parity generators are clean-room implementations driven solely by deterministic synthetic miniature Float32/Float64 weights (**Nano:** `d = 8`, `V_mini = 32`, `299,192` Float32s; **TwoTower:** `d = 8`, `V_mini = 34`, `600,120` Float32s; **Diffusion:** `d = 8`, `V_mini = 36`, `271,304` Float32s [`229,064` backbone + `42,240` LoRA]; **NLD-Uni:** `d = 8`, `V_txt = 64` [`+17 <LOC_0..16>` bins], `V_vq = 256` [`D = 8` synthetic ball-tree], `766` tensors = `191,235` Float32s + `3,068 B` tree; **Dory1.0-4B:** `72` physical sublayers, `507` tensors = `93,248` Float32s [`372,992 B` = `0.356 MiB`], `d = 8`, `d_ff = 24`, `8Q / 2KV`, `d_h = 8`, `V = 64`, `seed = 0xD0411004`; **Sigma (3B / 8B):** co-resident `FullDepth-Narrow` miniature — `C1` `26L` `d = 24`, `d_ff = 72`, `354` tensors = `927,360 B`, `seed = 0x5164a3b1`, and `C2` `34L` `d = 32`, `d_ff = 112`, `458` tensors = `2,048,544 B`, `seed = 0x5164a8b2`; shared `8Q / 2KV`, `d_h = 4`, `d_e = 16`, `d_sin = 64`, `V = 256`, `L' = 8`, `P_B = 32`, generated via deterministic seeded PRNGs) while presenting pinned production architectural metadata.
 
 **Trademark Notice:** NVIDIA and Nemotron are trademarks or registered trademarks of NVIDIA Corporation. This project is an independent educational visualization and is not affiliated with, sponsored by, or endorsed by NVIDIA Corporation.
 
@@ -91,9 +116,9 @@ All five interactive explainers ground their layer topologies, tensor dimensions
 
 ## 3. Development-Only Offline Parity, Build & Test Tooling
 
-### Browser Runtime Bundles (`dist/`, `dist/twotower/`, `dist/diffusion/`, `dist/uni/` & `dist/dory/`)
+### Browser Runtime Bundles (`dist/`, `dist/twotower/`, `dist/diffusion/`, `dist/uni/`, `dist/dory/` & `dist/sigma/`)
 
-All five compiled browser applications have **zero third-party runtime dependencies** (`dependencies` is omitted/empty in `package.json`; all `73/73` non-root entries in `package-lock.json` are `dev: true`). All WebGL2 rendering, math simulation, layout, timeline/sampler/tour logic, and SVG/DOM charting run exclusively from first-party TypeScript and CSS modules.
+All six compiled browser applications have **zero third-party runtime dependencies** (`dependencies` is omitted/empty in `package.json`; all `73/73` non-root entries in `package-lock.json` are `dev: true`). All WebGL2 rendering, math simulation, layout, timeline/sampler/tour logic, and SVG/DOM charting run exclusively from first-party TypeScript and CSS modules.
 
 ### Offline PyTorch Reference Parity Tooling (`scripts/reference/`)
 
@@ -101,7 +126,7 @@ Used strictly offline by developers to regenerate and cross-check the checked-in
 
 | Package | Pinned Version | License | Usage |
 | --- | --- | --- | --- |
-| PyTorch (`torch`) | `2.15.0` | BSD-3-Clause | Offline clean-room reference execution in `scripts/reference/generate_pytorch_parity_fixtures.py` (Nano), `scripts/reference/generate_twotower_pytorch_fixtures.py` (TwoTower Categories 1–8), `scripts/reference/generate_diffusion_pytorch_fixtures.py` & `scripts/reference/generate_diffusion_trajectory_fixtures.py` (Diffusion Categories 1–11), `scripts/reference/generate_uni_{backbone,multimodal,diffusion}_pytorch_fixtures.py` (NLD-Uni), and `scripts/reference/generate_dory_pytorch_fixtures.py` & `scripts/reference/generate_dory_spec_fixtures.py` (Dory1.0-4B backbone, upstream differential variants & 6-layer Contract A self-speculative parity) (`requirements-ref.txt`, PEP 723 metadata) |
+| PyTorch (`torch`) | `2.15.0` | BSD-3-Clause | Offline clean-room reference execution in `scripts/reference/generate_pytorch_parity_fixtures.py` (Nano), `scripts/reference/generate_twotower_pytorch_fixtures.py` (TwoTower Categories 1–8), `scripts/reference/generate_diffusion_pytorch_fixtures.py` & `scripts/reference/generate_diffusion_trajectory_fixtures.py` (Diffusion Categories 1–11), `scripts/reference/generate_uni_{backbone,multimodal,diffusion}_pytorch_fixtures.py` (NLD-Uni), `scripts/reference/generate_dory_pytorch_fixtures.py` & `scripts/reference/generate_dory_spec_fixtures.py` (Dory1.0-4B backbone, upstream differential variants & 6-layer Contract A self-speculative parity), and `scripts/reference/generate_sigma_pytorch_fixtures.py` (Sigma 3B/8B 15-category continuous block-diffusion, Mode C self-speculation, Mode D FP64 NELBO & isolated micro-fixture parity) (`requirements-ref.txt`, PEP 723 metadata) |
 
 ### Direct npm `devDependencies` (Exact `package.json` Pins — Build, Type-Check & Test Only)
 
@@ -109,7 +134,7 @@ Installed only during local development and CI (`.npmrc` sets `save-exact=true`)
 
 | Package | Exact Pinned Version (`package.json`) | License | Usage |
 | --- | --- | --- | --- |
-| `@playwright/test` | `1.65.1` | Apache-2.0 | Headless Chromium WebGL2 E2E smoke suite (`tests/e2e/smoke.spec.ts`, `tests/e2e/twotower-smoke.spec.ts`, `tests/e2e/diffusion-smoke.spec.ts`, `tests/e2e/uni-smoke.spec.ts`, `tests/e2e/dory-smoke.spec.ts`, `tests/e2e/navigation.spec.ts`); downloads Chromium binary strictly for test execution |
+| `@playwright/test` | `1.65.1` | Apache-2.0 | Headless Chromium WebGL2 E2E smoke suite (`tests/e2e/smoke.spec.ts`, `tests/e2e/twotower-smoke.spec.ts`, `tests/e2e/diffusion-smoke.spec.ts`, `tests/e2e/uni-smoke.spec.ts`, `tests/e2e/dory-smoke.spec.ts`, `tests/e2e/sigma-smoke.spec.ts`, `tests/e2e/navigation.spec.ts`); downloads Chromium binary strictly for test execution |
 | `@types/node` | `22.20.5` | MIT | Node.js type definitions for build, isolation-gate, and test tooling |
 | `typescript` | `5.9.3` | Apache-2.0 | Static type checker (`tsc --noEmit`) and ECMAScript AST parser inside `scripts/verify_bundle_isolation.mjs` |
 | `vite` | `8.3.8` | MIT | Dev server, SSR module loader for offline parameter export, Topology A multi-entry static production bundler |
