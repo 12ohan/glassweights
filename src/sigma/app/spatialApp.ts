@@ -127,6 +127,7 @@ import type {
 import {
   extractSteeringDisk2DContext,
   extractUnitPowerQuadrant2DContext,
+  formatModeDProgressStatusText,
   renderMasksStrideView2D,
   renderModeDRooflinesView2D,
   renderSpecKvView2D,
@@ -802,6 +803,7 @@ export function createSigmaSpatialApp(
 
   let a06DragAmount = 0;
   let lockedRepresentationBasis: SigmaProjectionBasis3D | null = null;
+  let representationSlotIndex: number | undefined = undefined;
   let steeringTimeGrid: SigmaTimeGridKind = 'G2_uniform_gamma';
   let isDraggingSteeringDisk = false;
   let steeringLastInversion: SigmaSteeringInversionResult | null = null;
@@ -820,7 +822,6 @@ export function createSigmaSpatialApp(
   let modeDSelectedCandidateId = 'cand_active';
   let modeDSelectedCandidateTokens: readonly number[] | null = null;
   let modeDRooflineMetric: 'bytes' | 'flops' | 'calls' = 'bytes';
-  let lastModeDProgressPaintMs = 0;
 
   let drawerLedgerFilter: SigmaLedgerGroup | 'all' = 'all';
   let drawerActiveProbe: SigmaLawfulProbeId = 'precision_stratigraphy';
@@ -1764,6 +1765,7 @@ export function createSigmaSpatialApp(
         return buildSigmaSpatialScene('representation', session, {
           stage: state.representationStage,
           basisMode: state.representationBasisMode,
+          ...(representationSlotIndex !== undefined ? { slotIndex: representationSlotIndex } : {}),
           ...(hasDrag && lockedRepresentationBasis !== null
             ? { lockedBasis: lockedRepresentationBasis }
             : {}),
@@ -1786,7 +1788,8 @@ export function createSigmaSpatialApp(
         });
       case 'formation': {
         const cfg = session.getWeightsForScale(branch.modelScale).config;
-        const hasDrag = Math.abs(a45DragAmount) > 1e-4;
+        const hasDoomedSlots = state.commitStrideS < cfg.blockSize;
+        const hasDrag = hasDoomedSlots && Math.abs(a45DragAmount) > 1e-4;
         const doomedSlot = Math.min(cfg.blockSize - 1, Math.max(0, state.commitStrideS));
         const dragDeltaZ = hasDrag
           ? buildDeterministicLatentPerturbation(a45DragAmount * 0.75, null)
@@ -2067,6 +2070,7 @@ export function createSigmaSpatialApp(
               drafterMode: state.policy.modeCDrafter,
             });
             specKvForcedScissorA = null;
+            clearModeDCachedUiResults();
             renderActive2DView();
             syncDock();
             syncDrawer();
@@ -2081,7 +2085,7 @@ export function createSigmaSpatialApp(
           session,
           state,
           progress: modeDProgress,
-          result: modeDLastResult ?? branch.lastModeDResult ?? null,
+          result: resolveActiveModeDResultForBranch(branch),
           replicateResult: modeDReplicateResult,
           shuffleResult: modeDShuffleResult,
           rankedCandidates: modeDRankedCandidates,
@@ -2126,11 +2130,32 @@ export function createSigmaSpatialApp(
             cancelModeDInternal(false);
             modeDSelectedCandidateId = candId;
             modeDSelectedCandidateTokens = [...tokenIds];
+            clearModeDCachedUiResults();
+            if (state.activeView === 'mode_d') {
+              renderActive2DView();
+            }
           },
           onRunCandidateRanker() {
             void runModeDRankerAsyncInternal();
           },
-          onDrilldownToSphere(_candId, _drawIndex) {
+          onDrilldownToSphere(candId, drawIndex) {
+            const candList = buildModeDRankCandidateInputs(state.modeDLCand);
+            const candIdx = candList.findIndex((c) => c.id === candId);
+            if (candIdx >= 0) {
+              const matched = candList[candIdx]!;
+              if (matched.id !== undefined && modeDSelectedCandidateId !== matched.id) {
+                modeDSelectedCandidateId = matched.id;
+                modeDSelectedCandidateTokens = Array.from(matched.tokenIds);
+                clearModeDCachedUiResults();
+              }
+            }
+            const blockSize = session.getWeightsForScale(state.modelScale).config.blockSize;
+            representationSlotIndex =
+              drawIndex !== undefined && Number.isFinite(drawIndex) && drawIndex > 0
+                ? Math.trunc(drawIndex) % blockSize
+                : candIdx >= 0
+                  ? candIdx % blockSize
+                  : 0;
             setRepresentationStageInternal('geometry');
           },
         },
@@ -2146,8 +2171,56 @@ export function createSigmaSpatialApp(
   // --------------------------------------------------------------------------
   // 4.9 Cooperative Mode D Async Runner & Monotonic `requestGenId` Cancellation
   // --------------------------------------------------------------------------
+  function clearModeDCachedUiResults(): void {
+    modeDLastResult = null;
+    modeDReplicateResult = null;
+    modeDShuffleResult = null;
+    modeDRankedCandidates = null;
+  }
+
+  function getExpectedActiveModeDCandidateTokens(): readonly number[] {
+    if (modeDSelectedCandidateTokens !== null) {
+      return modeDSelectedCandidateTokens;
+    }
+    return buildModeDCandidateTokens(state.modeDLCand);
+  }
+
+  function isModeDResultValidForActiveSelection(
+    res: SigmaModeDResultEx | null | undefined,
+    branch: SigmaBranchState,
+  ): res is SigmaModeDResultEx {
+    if (!res || res.cancelled) return false;
+    if (res.scale !== branch.modelScale) return false;
+    if (res.kappaFb !== state.modeDKappaFb) return false;
+    if (res.outputPriorEnabled !== !branch.policy.disableOutputPrior) return false;
+    const expectedTokens = getExpectedActiveModeDCandidateTokens();
+    if (res.candidateTokenIds.length !== expectedTokens.length) return false;
+    for (let i = 0; i < expectedTokens.length; i += 1) {
+      if (res.candidateTokenIds[i] !== expectedTokens[i]) return false;
+    }
+    const activePromptLen =
+      branch.kvCache.materializedLen > 0
+        ? branch.kvCache.materializedLen
+        : branch.promptTokenIds.length;
+    if (res.promptLen !== activePromptLen) return false;
+    return true;
+  }
+
+  function resolveActiveModeDResultForBranch(branch: SigmaBranchState): SigmaModeDResultEx | null {
+    if (isModeDResultValidForActiveSelection(modeDLastResult, branch)) {
+      return modeDLastResult;
+    }
+    if (isModeDResultValidForActiveSelection(branch.lastModeDResult, branch)) {
+      return branch.lastModeDResult;
+    }
+    return null;
+  }
+
   function cancelModeDInternal(rerenderView7: boolean): number {
     const wasRunning = state.modeDRunning;
+    const hasStaleCancelBtn =
+      state.activeView === 'mode_d' &&
+      stage2dHost.querySelector('[data-testid="sigma-moded-cancel-btn"]') !== null;
     const nextGenId = session.cancelActiveRequests();
     modeDProgress = null;
     state = Object.freeze({
@@ -2155,7 +2228,7 @@ export function createSigmaSpatialApp(
       modeDRunning: false,
       modeDRequestGenId: nextGenId,
     });
-    if (rerenderView7 && state.activeView === 'mode_d' && wasRunning) {
+    if (rerenderView7 && state.activeView === 'mode_d' && (wasRunning || hasStaleCancelBtn)) {
       renderActive2DView();
     } else if (wasRunning) {
       syncDock();
@@ -2164,15 +2237,19 @@ export function createSigmaSpatialApp(
   }
 
   function updateModeDProgressDomInPlace(progress: SigmaModeDProgress): void {
-    const pct = Math.max(0, Math.min(100, Math.round(progress.fraction * 100)));
+    if (state.activeView !== 'mode_d') return;
+    const pct = Math.max(2, Math.min(100, Math.round(progress.fraction * 100)));
     const fill = stage2dHost.querySelector<HTMLElement>('.sigma-c2d-progress-fill');
     if (fill) {
       fill.style.width = `${pct}%`;
     }
-    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    if (now - lastModeDProgressPaintMs >= 80 && state.activeView === 'mode_d') {
-      lastModeDProgressPaintMs = now;
-      renderActive2DView();
+    const pctEl = stage2dHost.querySelector<HTMLElement>('[data-role="moded-progress-pct"]');
+    if (pctEl) {
+      pctEl.textContent = `${pct}%`;
+    }
+    const statusEl = stage2dHost.querySelector<HTMLElement>('[data-role="moded-progress-status"]');
+    if (statusEl) {
+      statusEl.textContent = formatModeDProgressStatusText(progress);
     }
   }
 
@@ -2184,8 +2261,21 @@ export function createSigmaSpatialApp(
     const token = session.createCancellationToken();
     const myGenId = token.requestGenId;
 
+    const candidateTokenIds =
+      request?.candidateTokenIds !== undefined
+        ? Int32Array.from(request.candidateTokenIds)
+        : request?.lCand !== undefined && request.lCand !== state.modeDLCand
+          ? Int32Array.from(buildModeDCandidateTokens(lCand))
+          : modeDSelectedCandidateTokens !== null
+            ? Int32Array.from(modeDSelectedCandidateTokens)
+            : Int32Array.from(buildModeDCandidateTokens(lCand));
+
+    if (request?.candidateTokenIds === undefined && request?.lCand !== undefined && request.lCand !== state.modeDLCand) {
+      modeDSelectedCandidateId = 'cand_active';
+    }
+    modeDSelectedCandidateTokens = Array.from(candidateTokenIds);
+    modeDShuffleResult = null;
     modeDProgress = null;
-    lastModeDProgressPaintMs = 0;
     state = Object.freeze({
       ...state,
       modeDLCand: lCand,
@@ -2200,13 +2290,6 @@ export function createSigmaSpatialApp(
       syncHeaderControlsInPlace();
       syncDock();
     }
-
-    const candidateTokenIds =
-      request?.candidateTokenIds !== undefined
-        ? Int32Array.from(request.candidateTokenIds)
-        : modeDSelectedCandidateTokens !== null && modeDSelectedCandidateTokens.length === lCand
-          ? Int32Array.from(modeDSelectedCandidateTokens)
-          : Int32Array.from(buildModeDCandidateTokens(lCand));
 
     const sliceBudgetMs = request?.sliceBudgetMs ?? 8;
 
@@ -2555,8 +2638,14 @@ export function createSigmaSpatialApp(
     }
 
     if (showFormation) {
-      ctrlA45Drag.syncValue(a45DragAmount, formatSigmaFixed(a45DragAmount, 2), state.tourActive);
-      btnA45Reset.hidden = Math.abs(a45DragAmount) <= 1e-4;
+      const blockSize = session.getWeightsForScale(state.modelScale).config.blockSize;
+      const noDoomedSlots = state.commitStrideS >= blockSize;
+      ctrlA45Drag.syncValue(
+        noDoomedSlots ? 0 : a45DragAmount,
+        noDoomedSlots ? "S=L' (none)" : formatSigmaFixed(a45DragAmount, 2),
+        state.tourActive || noDoomedSlots,
+      );
+      btnA45Reset.hidden = noDoomedSlots || Math.abs(a45DragAmount) <= 1e-4;
       btnA44Compare.classList.toggle('is-active', formationShowParadigmCompare);
       btnA44Compare.setAttribute('aria-pressed', formationShowParadigmCompare ? 'true' : 'false');
     }
@@ -2660,12 +2749,11 @@ export function createSigmaSpatialApp(
       macroFocusLayerIndex = scale === '8b' ? 17 : 13;
       macroAblateLayerIndex = null;
       lockedRepresentationBasis = null;
+      representationSlotIndex = undefined;
       a06DragAmount = 0;
       a45DragAmount = 0;
       specKvForcedScissorA = null;
-      modeDLastResult = null;
-      modeDReplicateResult = null;
-      modeDRankedCandidates = null;
+      clearModeDCachedUiResults();
       syncStateFromActiveBranch();
       refreshActiveView(state.activeView === 'macro');
     } else {
@@ -2691,6 +2779,7 @@ export function createSigmaSpatialApp(
       if (mode !== 'D') {
         stepBranchOnceForMode(nextBranch, state);
       }
+      clearModeDCachedUiResults();
       syncStateFromActiveBranch();
       refreshActiveView(false);
     }
@@ -2700,6 +2789,7 @@ export function createSigmaSpatialApp(
   function applyPolicySwitchInternal(policyPatch: Partial<SigmaExecutionPolicy>): void {
     cancelModeDInternal(false);
     session.requestConfigSwitch({ policy: policyPatch }, 'deterministic_replay');
+    clearModeDCachedUiResults();
     syncStateFromActiveBranch();
     refreshActiveView(false);
   }
@@ -2713,6 +2803,7 @@ export function createSigmaSpatialApp(
     if (state.policy.disableOutputPrior === disableOutputPrior) return;
     cancelModeDInternal(false);
     session.requestConfigSwitch({ disableOutputPrior }, 'deterministic_replay');
+    clearModeDCachedUiResults();
     syncStateFromActiveBranch();
     refreshActiveView(false);
   }
@@ -2844,6 +2935,10 @@ export function createSigmaSpatialApp(
   function setCommitStrideInternal(strideS: number): SigmaSpatialDebugSnapshot {
     const clamped = Math.max(1, Math.min(8, Math.trunc(strideS)));
     if (state.commitStrideS === clamped) return getSnapshot();
+    const blockSize = session.getWeightsForScale(state.modelScale).config.blockSize;
+    if (clamped >= blockSize) {
+      a45DragAmount = 0;
+    }
     state = Object.freeze({ ...state, commitStrideS: clamped });
     if (state.activeView === 'formation') {
       rebuild3DView(false);
@@ -2898,6 +2993,7 @@ export function createSigmaSpatialApp(
     cancelModeDInternal(false);
     session.requestConfigSwitch({ modeCSchedule: schedule }, 'deterministic_replay');
     specKvForcedScissorA = null;
+    clearModeDCachedUiResults();
     syncStateFromActiveBranch();
     if (state.activeView === 'spec_kv') {
       renderActive2DView();
@@ -2913,6 +3009,7 @@ export function createSigmaSpatialApp(
     cancelModeDInternal(false);
     session.requestConfigSwitch({ modeCDrafter: drafter }, 'deterministic_replay');
     specKvForcedScissorA = null;
+    clearModeDCachedUiResults();
     syncStateFromActiveBranch();
     if (state.activeView === 'spec_kv') {
       renderActive2DView();
@@ -2928,6 +3025,7 @@ export function createSigmaSpatialApp(
     cancelModeDInternal(false);
     modeDSelectedCandidateId = 'cand_active';
     modeDSelectedCandidateTokens = buildModeDCandidateTokens(lCand);
+    clearModeDCachedUiResults();
     state = Object.freeze({ ...state, modeDLCand: lCand });
     if (state.activeView === 'mode_d') {
       renderActive2DView();
@@ -2939,6 +3037,7 @@ export function createSigmaSpatialApp(
   function setModeDKappaFbInternal(kappaFb: SigmaModeDKappaFb): void {
     if (kappaFb !== 1 && kappaFb !== 2) return;
     cancelModeDInternal(false);
+    clearModeDCachedUiResults();
     state = Object.freeze({ ...state, modeDKappaFb: kappaFb });
     if (state.activeView === 'mode_d') {
       renderActive2DView();
@@ -3065,6 +3164,7 @@ export function createSigmaSpatialApp(
       return;
     }
     stepBranchOnceForMode(active, state);
+    clearModeDCachedUiResults();
     syncStateFromActiveBranch();
     refreshActiveView(false);
   }
@@ -3098,9 +3198,11 @@ export function createSigmaSpatialApp(
     cancelModeDInternal(false);
     session.setActiveBranch(branchId);
     lockedRepresentationBasis = null;
+    representationSlotIndex = undefined;
     a06DragAmount = 0;
     a45DragAmount = 0;
     specKvForcedScissorA = null;
+    clearModeDCachedUiResults();
     syncStateFromActiveBranch();
     refreshActiveView(state.activeView === 'macro');
   }
@@ -3109,6 +3211,7 @@ export function createSigmaSpatialApp(
     if (state.tourActive) return;
     cancelModeDInternal(false);
     session.evictBranch(branchId);
+    clearModeDCachedUiResults();
     syncStateFromActiveBranch();
     refreshActiveView(false);
   }
@@ -3129,10 +3232,9 @@ export function createSigmaSpatialApp(
     a06DragAmount = 0;
     a45DragAmount = 0;
     lockedRepresentationBasis = null;
+    representationSlotIndex = undefined;
     specKvForcedScissorA = null;
-    modeDLastResult = null;
-    modeDReplicateResult = null;
-    modeDRankedCandidates = null;
+    clearModeDCachedUiResults();
     syncStateFromActiveBranch();
     refreshActiveView(true);
   }
@@ -3153,6 +3255,7 @@ export function createSigmaSpatialApp(
     if (resolution === 'cow_fork' || resolution === 'clean_reset') {
       stepBranchOnceForMode(nextBranch, state);
     }
+    clearModeDCachedUiResults();
     syncStateFromActiveBranch();
     refreshActiveView(false);
   }

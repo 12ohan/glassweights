@@ -91,6 +91,7 @@ import {
 } from '../modeD';
 import { createSigmaPrng, deriveSigmaSeed } from '../prng';
 import {
+  alphaFromGammaFp64,
   buildTimeGrid,
   checkSignFlip,
   computeDeltaVarFp64,
@@ -590,9 +591,9 @@ function ensureCharts2DStyles(): void {
   text-transform: uppercase;
   letter-spacing: 0.025em;
   color: ${C2D_PALETTE.inkSubtle};
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  line-height: 1.2;
+  overflow-wrap: break-word;
 }
 .sigma-c2d-kpi-val {
   font-family: ${FONT_MONO};
@@ -1623,12 +1624,17 @@ function buildMaskAtlasSvg(model: SigmaMasksStrideModel): string {
     )}</text>`,
   );
 
-  // Column index ticks
+  // Column index ticks (skip penultimate even index in each section to avoid crowding against last tick)
   for (let c = 0; c < K; c++) {
     const cx = padLeft + c * cellSize + cellSize / 2;
     const isCached = c < T;
     const kRole = mask.keyRoles[c];
-    const showTick = K <= 20 || c === 0 || c === T - 1 || c === T || c === K - 1 || c % 2 === 0;
+    const secIdx = isCached ? c : c - T;
+    const secLen = isCached ? T : Q;
+    const isLastInSec = secIdx === secLen - 1;
+    const isPenultimateInSec = secIdx === secLen - 2 && secLen > 2;
+    const showTick =
+      K <= 20 || secIdx === 0 || isLastInSec || (secIdx % 2 === 0 && !isPenultimateInSec);
     if (showTick) {
       const label = isCached ? `${c}` : `${kRole}${c - T}`;
       parts.push(
@@ -2292,7 +2298,7 @@ function buildSpecKvTransactionSvg(model: SigmaSpecKvModel): string {
   const isLazy = schedule !== 'hf_eager';
 
   const svgW = 980;
-  const svgH = 318;
+  const svgH = 322;
   const parts: string[] = [];
 
   parts.push(
@@ -2417,6 +2423,9 @@ function buildSpecKvTransactionSvg(model: SigmaSpecKvModel): string {
     `<text x="16" y="${verifyY + 26}" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.inkSubtle}">ar_head (LoRA OFF)</text>`,
   );
 
+  const formatVerifyTokenPreview = (raw: string): string =>
+    raw.length > 6 ? `${raw.slice(0, 6)}..` : raw;
+
   // Row 0 (y_bonus / last prefix token) box on Pass 2 track at slot column -1 (x = trackLeft)
   const row0X = trackLeft;
   parts.push(
@@ -2427,7 +2436,7 @@ function buildSpecKvTransactionSvg(model: SigmaSpecKvModel): string {
   );
   parts.push(
     `<text x="${row0X + boxW / 2}" y="${verifyY + 24}" text-anchor="middle" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.ink}">${escapeHtml(
-      `v*0:${model.verifyTokenTexts[0].slice(0, 6)}`,
+      `v*0:${formatVerifyTokenPreview(model.verifyTokenTexts[0])}`,
     )}</text>`,
   );
   parts.push(
@@ -2482,7 +2491,7 @@ function buildSpecKvTransactionSvg(model: SigmaSpecKvModel): string {
     );
     parts.push(
       `<text x="${x + boxW / 2}" y="${verifyY + 24}" text-anchor="middle" font-family="${FONT_MONO}" font-size="8" fill="${C2D_PALETTE.ink}">${escapeHtml(
-        `v*${j + 1}:${model.verifyTokenTexts[j + 1].slice(0, 5)}`,
+        `v*${j + 1}:${formatVerifyTokenPreview(model.verifyTokenTexts[j + 1])}`,
       )}</text>`,
     );
     parts.push(
@@ -2506,13 +2515,13 @@ function buildSpecKvTransactionSvg(model: SigmaSpecKvModel): string {
     );
   }
 
-  // Explicit a = 0 Bonus-Origin Wire + unobstructed routing corridor (y = 224..254)
+  // Explicit a = 0 Bonus-Origin Wire + unobstructed routing corridor strictly below verifyY + boxH (222)
   const bonusBoxX = 720;
-  const bonusBoxY = 258;
+  const bonusBoxY = 262;
   const bonusBoxW = 248;
   const bonusBoxH = 52;
-  const wireLaneActiveY = 238;
-  const wireLaneFallbackY = 250;
+  const wireLaneActiveY = a === 0 ? 242 : 234;
+  const wireLaneFallbackY = 252;
 
   // Wire from Row 0 (when a = 0) or Verify (a - 1) (when a >= 1) along clean corridor -> Bonus Box top edge
   const wireSrcX = trackLeft + a * slotStep + boxW / 2;
@@ -2542,7 +2551,7 @@ function buildSpecKvTransactionSvg(model: SigmaSpecKvModel): string {
     );
   } else {
     parts.push(
-      `<text x="${fmtFixed(wireSrcX + 10, 1)}" y="${wireLaneActiveY - 4}" font-family="${FONT_MONO}" font-size="8.5" font-weight="700" fill="#9A5F12">a = 0 bonus-origin wire active (Row 0 -&gt; v*_0 advances +1 token!)</text>`,
+      `<text x="${fmtFixed(wireSrcX + 10, 1)}" y="${wireLaneActiveY - 5}" font-family="${FONT_MONO}" font-size="8.5" font-weight="700" fill="#9A5F12">a = 0 bonus-origin wire active (Row 0 -&gt; v*_0 advances +1 token!)</text>`,
     );
   }
 
@@ -2567,6 +2576,7 @@ function buildSpecKvTransactionSvg(model: SigmaSpecKvModel): string {
   );
 
   // ---- A-54 Interactive Draggable Mismatch Scissor Line (`a in 0..L'`) ----
+  // Terminates strictly at `verifyY + boxH` (222) so it never crosses the bonus-origin wire corridor below.
   const scissorX = trackLeft + (a + 1) * slotStep - (slotStep - boxW) / 2;
   const pillX = clamp(scissorX, 54, svgW - 54);
   parts.push(
@@ -2576,7 +2586,7 @@ function buildSpecKvTransactionSvg(model: SigmaSpecKvModel): string {
     )}" data-scissor-box-w="${fmtFixed(boxW, 2)}" data-scissor-lprime="${L}">`,
   );
   parts.push(
-    `<line x1="${fmtFixed(scissorX, 1)}" y1="88" x2="${fmtFixed(scissorX, 1)}" y2="${verifyY + boxH + 6}" stroke="${C2D_PALETTE.crimson}" stroke-width="2.2" stroke-dasharray="5 3"/>`,
+    `<line x1="${fmtFixed(scissorX, 1)}" y1="88" x2="${fmtFixed(scissorX, 1)}" y2="${verifyY + boxH}" stroke="${C2D_PALETTE.crimson}" stroke-width="2.2" stroke-dasharray="5 3"/>`,
   );
   parts.push(
     `<rect x="${fmtFixed(pillX - 44, 1)}" y="81" width="88" height="18" rx="9" fill="${C2D_PALETTE.crimson}" stroke="#FFFFFF" stroke-width="1.5"/>`,
@@ -2939,6 +2949,36 @@ function buildDefaultModeDCandidates(lCand: SigmaModeDCandidateLen): readonly Si
   );
 }
 
+function tokenIdsEqual(
+  a: Int32Array | readonly number[],
+  b: Int32Array | readonly number[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function formatCandidatePreviewText(text: string, maxChars = 26): string {
+  if (text.length <= maxChars) return text;
+  const raw = text.slice(0, maxChars);
+  const lastSpace = raw.lastIndexOf(' ');
+  const cut = lastSpace >= maxChars - 10 ? raw.slice(0, lastSpace) : raw.trimEnd();
+  return `${cut}...`;
+}
+
+export function formatModeDProgressStatusText(prog: SigmaModeDProgress): string {
+  const repPrefix =
+    prog.numReplicates > 1 ? `Rep ${prog.replicateIndex + 1}/${prog.numReplicates} · ` : '';
+  return safeUiText(
+    `Running (${repPrefix}${prog.phase}) · Diff ${prog.completedDiffDraws}/${prog.totalDiffDraws} · Rec ${prog.completedRecDraws}/${prog.totalRecDraws} · maxSlice=${fmtFixed(
+      prog.maxSliceMs,
+      2,
+    )} ms`,
+  );
+}
+
 export function buildModeDRooflinesModel(
   ctx: SigmaModeDRooflinesContext,
 ): SigmaModeDRooflinesModel {
@@ -2954,10 +2994,19 @@ export function buildModeDRooflinesModel(
   const bHistBytes: SigmaKvHistBytes = state.specKvBHistBytes;
   const rooflineMetric = ctx.rooflineMetric ?? 'bytes';
 
+  const candidates = buildDefaultModeDCandidates(lCand);
+  const selectedCandidateId = ctx.selectedCandidateId ?? candidates[1].id;
+  const selectedCandidate =
+    candidates.find((c) => c.id === selectedCandidateId) ?? candidates[1];
+
   const [gamma0, gamma1] = weights.gammaBounds;
   const sigma0 = sigmaFromGammaFp64(gamma0);
   const deltaVarGamma1 = computeDeltaVarFp64(gamma1);
-  const instantLPrior = computePriorLossFp64(lCand, cfg.latentDim, gamma1);
+  const instantLPrior = computePriorLossFp64(
+    selectedCandidate.tokenIds.length,
+    cfg.latentDim,
+    gamma1,
+  );
 
   // Mode-D exclusive SNR'(t) beacon evaluated strictly with callerMode = 'D'!
   const snrPrimeCurve: { readonly t: number; readonly snrPrime: number }[] = [];
@@ -2978,9 +3027,34 @@ export function buildModeDRooflinesModel(
   const contractionCountK1 = kDiff; // 128
   const forwardPassCountK1 = kDiff + kRec; // 136
 
-  const result = ctx.result !== undefined ? ctx.result : branch.lastModeDResult ?? null;
-  const candidates = buildDefaultModeDCandidates(lCand);
-  const selectedCandidateId = ctx.selectedCandidateId ?? candidates[1].id;
+  const expectedOutputPrior = !branch.policy.disableOutputPrior;
+  const rawResult = ctx.result !== undefined ? ctx.result : branch.lastModeDResult ?? null;
+  let result: SigmaModeDResult | null = null;
+  if (
+    rawResult !== null &&
+    !rawResult.cancelled &&
+    rawResult.scale === scale &&
+    rawResult.kappaFb === kappaFb &&
+    (!('outputPriorEnabled' in rawResult) || rawResult.outputPriorEnabled === expectedOutputPrior)
+  ) {
+    const matchesSelected = tokenIdsEqual(rawResult.candidateTokenIds, selectedCandidate.tokenIds);
+    const matchesOtherPreset =
+      !matchesSelected &&
+      candidates.some((c) => tokenIdsEqual(rawResult.candidateTokenIds, c.tokenIds));
+    if (matchesSelected || (ctx.result !== undefined && !matchesOtherPreset)) {
+      result = rawResult;
+    }
+  }
+
+  const rawReplicate = ctx.replicateResult ?? null;
+  const replicateResult =
+    rawReplicate !== null &&
+    !rawReplicate.cancelled &&
+    rawReplicate.scale === scale &&
+    rawReplicate.kappaFb === kappaFb &&
+    rawReplicate.candidateLen === selectedCandidate.tokenIds.length
+      ? rawReplicate
+      : null;
 
   const regime: SigmaRooflineRegime = scaleMode === 'prod_65k' ? 'prod_65k' : 'mini';
   const rooflineSweep = buildRooflineSweep(scale, regime, {
@@ -3030,7 +3104,7 @@ export function buildModeDRooflinesModel(
     forwardPassCountK1,
     progress: ctx.progress ?? null,
     result,
-    replicateResult: ctx.replicateResult ?? null,
+    replicateResult,
     shuffleResult: ctx.shuffleResult ?? null,
     candidates,
     rankedCandidates: ctx.rankedCandidates ?? null,
@@ -3104,7 +3178,8 @@ function buildModeDDualDensitySvg(model: SigmaModeDRooflinesModel): string {
 
   if (!res) {
     // Clean pre-run state displaying exact closed-form L_prior / L_cand baseline
-    const L = model.lCand;
+    const activeCand = model.candidates.find((c) => c.id === model.selectedCandidateId);
+    const L = activeCand ? activeCand.tokenIds.length : model.lCand;
     const priorPerPos = model.instantLPrior / Math.max(1, L);
     parts.push(
       `<rect x="${padL}" y="${topY}" width="${usableW}" height="${barAreaH}" rx="6" fill="${C2D_PALETTE.surfaceMuted}" stroke="${C2D_PALETTE.border}"/>`,
@@ -3253,10 +3328,10 @@ function buildModeDDualDensitySvg(model: SigmaModeDRooflinesModel): string {
 function buildRooflineSweepSvg(model: SigmaModeDRooflinesModel): string {
   const { rooflineSweep, rooflineMetric, scaleMode } = model;
   const svgW = 580;
-  const svgH = 188;
+  const svgH = 204;
   const padL = 58;
   const padR = 16;
-  const padT = 22;
+  const padT = 40;
   const padB = 38;
   const plotW = svgW - padL - padR;
   const plotH = svgH - padT - padB;
@@ -3288,7 +3363,7 @@ function buildRooflineSweepSvg(model: SigmaModeDRooflinesModel): string {
       if (v > yMax) yMax = v;
     }
   }
-  yMax *= 1.08;
+  yMax *= 1.12;
   const maxT = Math.max(1, rooflineSweep.maxT);
 
   const mapX = (t: number): number => padL + (clamp(t, 0, maxT) / maxT) * plotW;
@@ -3309,7 +3384,7 @@ function buildRooflineSweepSvg(model: SigmaModeDRooflinesModel): string {
   );
 
   parts.push(
-    `<text x="${padL}" y="15" font-family="${FONT_MONO}" font-size="9.5" font-weight="700" fill="${C2D_PALETTE.ink}">${escapeHtml(
+    `<text x="${padL}" y="13" font-family="${FONT_MONO}" font-size="9.5" font-weight="700" fill="${C2D_PALETTE.ink}">${escapeHtml(
       yTitle,
     )}</text>`,
   );
@@ -3351,34 +3426,59 @@ function buildRooflineSweepSvg(model: SigmaModeDRooflinesModel): string {
     );
   }
 
-  // Vertical Crossover Pins: T_cross and 2 * T_cross
+  // Vertical Crossover Pin Lines (emitted strictly BEFORE decode-mode polylines)
   const tCrossX = mapX(rooflineSweep.tCrossFullDenseHead);
   const twoTCrossX = mapX(rooflineSweep.twoTCross);
-  if (rooflineSweep.tCrossFullDenseHead <= maxT) {
-    parts.push(
-      `<line x1="${fmtFixed(tCrossX, 1)}" y1="${padT}" x2="${fmtFixed(tCrossX, 1)}" y2="${padT + plotH}" stroke="${C2D_PALETTE.violet}" stroke-width="1.5" stroke-dasharray="4 3"/>`,
-    );
-    parts.push(
-      `<rect x="${fmtFixed(clamp(tCrossX - 42, padL, padL + plotW - 86), 1)}" y="${padT + 3}" width="84" height="15" rx="3" fill="${C2D_PALETTE.violetSoft}" stroke="#CBBDE3"/>`,
-    );
-    parts.push(
-      `<text x="${fmtFixed(clamp(tCrossX, padL + 42, padL + plotW - 44), 1)}" y="${padT + 10.5}" text-anchor="middle" dominant-baseline="middle" font-family="${FONT_MONO}" font-size="8" font-weight="700" fill="${C2D_PALETTE.violet}">${escapeHtml(
-        `T_cross=${fmtInt(rooflineSweep.tCrossFullDenseHeadCeil)}`,
-      )}</text>`,
-    );
+  const showTCross = rooflineSweep.tCrossFullDenseHead <= maxT;
+  const showTwoTCross = rooflineSweep.twoTCross <= maxT;
+  const tLabel = `T_cross=${fmtInt(rooflineSweep.tCrossFullDenseHeadCeil)}`;
+  const twoLabel = `2*T_cross=${fmtInt(rooflineSweep.twoTCrossCeil)}`;
+  const tPillW = Math.max(82, Math.ceil(tLabel.length * 5.3 + 12));
+  const twoPillW = Math.max(94, Math.ceil(twoLabel.length * 5.3 + 12));
+  const pillY = 20;
+  const pillH = 15;
+
+  let tPillX = clamp(tCrossX - tPillW / 2, padL, padL + plotW - tPillW);
+  let twoPillX = clamp(twoTCrossX - twoPillW / 2, padL, padL + plotW - twoPillW);
+  if (showTCross && showTwoTCross && tPillX + tPillW + 6 > twoPillX) {
+    const overlap = tPillX + tPillW + 6 - twoPillX;
+    const shiftRight = Math.min(overlap, padL + plotW - twoPillW - twoPillX);
+    twoPillX += shiftRight;
+    const remaining = overlap - shiftRight;
+    if (remaining > 0) {
+      tPillX = Math.max(padL, tPillX - remaining);
+    }
   }
-  if (rooflineSweep.twoTCross <= maxT) {
-    parts.push(
-      `<line x1="${fmtFixed(twoTCrossX, 1)}" y1="${padT}" x2="${fmtFixed(twoTCrossX, 1)}" y2="${padT + plotH}" stroke="${C2D_PALETTE.teal}" stroke-width="1.5" stroke-dasharray="4 3"/>`,
-    );
-    parts.push(
-      `<rect x="${fmtFixed(clamp(twoTCrossX - 48, padL, padL + plotW - 98), 1)}" y="${padT + 22}" width="96" height="15" rx="3" fill="${C2D_PALETTE.tealSoft}" stroke="#A5D8D3"/>`,
-    );
-    parts.push(
-      `<text x="${fmtFixed(clamp(twoTCrossX, padL + 48, padL + plotW - 50), 1)}" y="${padT + 29.5}" text-anchor="middle" dominant-baseline="middle" font-family="${FONT_MONO}" font-size="8" font-weight="700" fill="${C2D_PALETTE.teal}">${escapeHtml(
-        `2*T_cross=${fmtInt(rooflineSweep.twoTCrossCeil)}`,
-      )}</text>`,
-    );
+
+  if (showTCross) {
+    const anchorX = clamp(tCrossX, tPillX + 6, tPillX + tPillW - 6);
+    if (Math.abs(anchorX - tCrossX) > 0.5) {
+      parts.push(
+        `<line x1="${fmtFixed(anchorX, 1)}" y1="${pillY + pillH}" x2="${fmtFixed(tCrossX, 1)}" y2="${padT}" stroke="${C2D_PALETTE.violet}" stroke-width="1.2"/>`,
+      );
+      parts.push(
+        `<line x1="${fmtFixed(tCrossX, 1)}" y1="${padT}" x2="${fmtFixed(tCrossX, 1)}" y2="${padT + plotH}" stroke="${C2D_PALETTE.violet}" stroke-width="1.5" stroke-dasharray="4 3"/>`,
+      );
+    } else {
+      parts.push(
+        `<line x1="${fmtFixed(tCrossX, 1)}" y1="${pillY + pillH}" x2="${fmtFixed(tCrossX, 1)}" y2="${padT + plotH}" stroke="${C2D_PALETTE.violet}" stroke-width="1.5" stroke-dasharray="4 3"/>`,
+      );
+    }
+  }
+  if (showTwoTCross) {
+    const anchorX = clamp(twoTCrossX, twoPillX + 6, twoPillX + twoPillW - 6);
+    if (Math.abs(anchorX - twoTCrossX) > 0.5) {
+      parts.push(
+        `<line x1="${fmtFixed(anchorX, 1)}" y1="${pillY + pillH}" x2="${fmtFixed(twoTCrossX, 1)}" y2="${padT}" stroke="${C2D_PALETTE.teal}" stroke-width="1.2"/>`,
+      );
+      parts.push(
+        `<line x1="${fmtFixed(twoTCrossX, 1)}" y1="${padT}" x2="${fmtFixed(twoTCrossX, 1)}" y2="${padT + plotH}" stroke="${C2D_PALETTE.teal}" stroke-width="1.5" stroke-dasharray="4 3"/>`,
+      );
+    } else {
+      parts.push(
+        `<line x1="${fmtFixed(twoTCrossX, 1)}" y1="${pillY + pillH}" x2="${fmtFixed(twoTCrossX, 1)}" y2="${padT + plotH}" stroke="${C2D_PALETTE.teal}" stroke-width="1.5" stroke-dasharray="4 3"/>`,
+      );
+    }
   }
 
   // Strictly linear polylines for decode modes
@@ -3395,13 +3495,35 @@ function buildRooflineSweepSvg(model: SigmaModeDRooflinesModel): string {
     );
   }
 
-  // Axes borders & legend
+  // Axes borders
   parts.push(
     `<line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="${C2D_PALETTE.ink}" stroke-width="1.2"/>`,
   );
   parts.push(
     `<line x1="${padL}" y1="${padT + plotH}" x2="${padL + plotW}" y2="${padT + plotH}" stroke="${C2D_PALETTE.ink}" stroke-width="1.2"/>`,
   );
+
+  // Opaque Crossover Badge Pills in clean header band strictly ABOVE plot curves (emitted AFTER polylines)
+  if (showTCross) {
+    parts.push(
+      `<rect data-role="roofline-pin-tcross" x="${fmtFixed(tPillX, 1)}" y="${pillY}" width="${tPillW}" height="${pillH}" rx="3" fill="${C2D_PALETTE.violetSoft}" fill-opacity="1" stroke="#CBBDE3"/>`,
+    );
+    parts.push(
+      `<text x="${fmtFixed(tPillX + tPillW / 2, 1)}" y="${fmtFixed(pillY + pillH / 2, 1)}" text-anchor="middle" dominant-baseline="middle" font-family="${FONT_MONO}" font-size="8" font-weight="700" fill="${C2D_PALETTE.violet}">${escapeHtml(
+        tLabel,
+      )}</text>`,
+    );
+  }
+  if (showTwoTCross) {
+    parts.push(
+      `<rect data-role="roofline-pin-2tcross" x="${fmtFixed(twoPillX, 1)}" y="${pillY}" width="${twoPillW}" height="${pillH}" rx="3" fill="${C2D_PALETTE.tealSoft}" fill-opacity="1" stroke="#A5D8D3"/>`,
+    );
+    parts.push(
+      `<text x="${fmtFixed(twoPillX + twoPillW / 2, 1)}" y="${fmtFixed(pillY + pillH / 2, 1)}" text-anchor="middle" dominant-baseline="middle" font-family="${FONT_MONO}" font-size="8" font-weight="700" fill="${C2D_PALETTE.teal}">${escapeHtml(
+        twoLabel,
+      )}</text>`,
+    );
+  }
 
   const legY = svgH - 11;
   let legX = padL;
@@ -3466,7 +3588,7 @@ export function buildModeDRooflinesMarkup(model: SigmaModeDRooflinesModel): stri
             <td>
               <div style="font-weight:600;"><span class="sigma-c2d-mono">#${cand.rank}</span> ${escapeHtml(cand.label)}</div>
               <div class="sigma-c2d-mono" style="font-size:9px; color:${C2D_PALETTE.inkSubtle};">${escapeHtml(
-                cand.text.slice(0, 26),
+                formatCandidatePreviewText(cand.text, 26),
               )}</div>
             </td>
             <td class="sigma-c2d-mono">${cand.tokenLength}t / ${cand.charLength}c${
@@ -3486,21 +3608,27 @@ export function buildModeDRooflinesMarkup(model: SigmaModeDRooflinesModel): stri
         .map((cand, idx) => {
           const differs = cand.tokenIds.length !== model.blockSize;
           const isSel = cand.id === model.selectedCandidateId;
+          const matchesRes =
+            res !== null &&
+            !res.cancelled &&
+            res.scale === model.scale &&
+            res.kappaFb === model.kappaFb &&
+            tokenIdsEqual(res.candidateTokenIds, cand.tokenIds);
           return `<tr${isSel ? ` style="background:${C2D_PALETTE.cobaltSoft};"` : ''}>
             <td>
               <div style="font-weight:600;"><span class="sigma-c2d-mono">#${idx + 1}</span> ${escapeHtml(cand.label)}</div>
               <div class="sigma-c2d-mono" style="font-size:9px; color:${C2D_PALETTE.inkSubtle};">${escapeHtml(
-                cand.text.slice(0, 26),
+                formatCandidatePreviewText(cand.text, 26),
               )}</div>
             </td>
             <td class="sigma-c2d-mono">${cand.tokenIds.length}t / ${cand.charLength}c${
               differs ? ` <span class="sigma-c2d-badge" data-tone="violet">!=L'</span>` : ''
             }</td>
             <td class="sigma-c2d-mono">${
-              isSel && res ? fmtFixed(res.nelbo / cand.charLength, 4) : 'pending'
+              isSel && matchesRes ? fmtFixed(res.nelbo / cand.charLength, 4) : 'pending'
             }</td>
             <td class="sigma-c2d-mono">${
-              isSel && res ? fmtFixed(res.causalNll / cand.charLength, 4) : 'pending'
+              isSel && matchesRes ? fmtFixed(res.causalNll / cand.charLength, 4) : 'pending'
             }</td>
             <td>
               <div class="sigma-c2d-row" style="gap:4px;">
@@ -3599,23 +3727,22 @@ export function buildModeDRooflinesMarkup(model: SigmaModeDRooflinesModel): stri
 
           <div style="margin-bottom:6px;">
             <div style="display:flex; justify-content:space-between; font-size:10px; margin-bottom:3px;">
-              <span class="sigma-c2d-mono">${escapeHtml(
+              <span class="sigma-c2d-mono" data-role="moded-progress-status" data-testid="sigma-moded-progress-status">${escapeHtml(
                 model.running && prog
-                  ? `Running (${prog.phase}) · Diff ${prog.completedDiffDraws}/${prog.totalDiffDraws} · Rec ${prog.completedRecDraws}/${prog.totalRecDraws} · maxSlice=${fmtFixed(
-                      prog.maxSliceMs,
-                      2,
-                    )} ms`
-                  : res
-                    ? `Complete · L_var = ${fmtFixed(res.nelbo, 4)} nats (${fmtFixed(
-                        res.nelboPerToken,
-                        4,
-                      )} / tok) · maxSlice=${fmtFixed(res.maxSliceMs, 2)} ms`
-                    : `Ready · Instant closed-form L_prior = ${fmtFixed(model.instantLPrior, 5)} nats (FP64 non-negative)`,
+                  ? formatModeDProgressStatusText(prog)
+                  : model.running
+                    ? `Starting cooperative <= 8 ms/slice Mode D run (gen #${model.requestGenId})...`
+                    : res
+                      ? `Complete · L_var = ${fmtFixed(res.nelbo, 4)} nats (${fmtFixed(
+                          res.nelboPerToken,
+                          4,
+                        )} / tok) · maxSlice=${fmtFixed(res.maxSliceMs, 2)} ms`
+                      : `Ready · Instant closed-form L_prior = ${fmtFixed(model.instantLPrior, 5)} nats (FP64 non-negative)`,
               )}</span>
-              <span class="sigma-c2d-mono">${fmtFixed(progPct, 0)}%</span>
+              <span class="sigma-c2d-mono" data-role="moded-progress-pct" data-testid="sigma-moded-progress-pct">${fmtFixed(progPct, 0)}%</span>
             </div>
             <div class="sigma-c2d-progress-track">
-              <div class="sigma-c2d-progress-fill" style="width:${fmtFixed(progPct, 1)}%;"></div>
+              <div class="sigma-c2d-progress-fill" data-role="moded-progress-fill" style="width:${fmtFixed(progPct, 1)}%;"></div>
             </div>
           </div>
 
@@ -3690,7 +3817,9 @@ export function buildModeDRooflinesMarkup(model: SigmaModeDRooflinesModel): stri
         <section class="sigma-c2d-card">
           <div class="sigma-c2d-card-head">
             <h3 class="sigma-c2d-card-title">A-59 · Multi-Candidate L_cand != L' Ranker &amp; A-60 Sphere Drilldown</h3>
-            <button type="button" class="sigma-c2d-btn-action" data-action="run-ranker">Rank Candidates</button>
+            <button type="button" class="sigma-c2d-btn-action" data-action="run-ranker" data-testid="sigma-moded-rank-btn"${
+              model.running ? ' disabled' : ''
+            }>Rank Candidates</button>
           </div>
           <p class="sigma-c2d-card-sub">Scores arbitrary single-block M5 lengths (L_cand != L'=${model.blockSize}, zero L'-chunking) normalized by char length; click 16D Sphere for View 2 Stage 3/3.</p>
           <div class="sigma-c2d-table-wrap">
@@ -3760,9 +3889,11 @@ export function renderModeDRooflinesView2D(
   callbacks: SigmaModeDRooflinesCallbacks = {},
 ): SigmaCharts2DRenderHandle {
   ensureCharts2DStyles();
+  let isDisposed = false;
   let currentMetric: 'bytes' | 'flops' | 'calls' = ctx.rooflineMetric ?? 'bytes';
   let localShuffle: SigmaModeDDrawOrderInvarianceResult | null = ctx.shuffleResult ?? null;
   let localSelectedCandId: string | undefined = ctx.selectedCandidateId ?? undefined;
+  let localResultOverride: SigmaModeDResult | null | undefined = undefined;
 
   let model = buildModeDRooflinesModel({
     ...ctx,
@@ -3774,8 +3905,10 @@ export function renderModeDRooflinesView2D(
   container.innerHTML = markup;
 
   const rerenderLocal = (): void => {
+    if (isDisposed) return;
     model = buildModeDRooflinesModel({
       ...ctx,
+      ...(localResultOverride !== undefined ? { result: localResultOverride } : {}),
       rooflineMetric: currentMetric,
       shuffleResult: localShuffle,
       selectedCandidateId: localSelectedCandId,
@@ -3785,6 +3918,7 @@ export function renderModeDRooflinesView2D(
   };
 
   const onClick = (ev: MouseEvent): void => {
+    if (isDisposed) return;
     const target = ev.target as Element | null;
     const btn = target?.closest<HTMLElement>('[data-action]');
     if (!btn) return;
@@ -3804,14 +3938,14 @@ export function renderModeDRooflinesView2D(
       if (model.result && model.result.diffDraws.length > 0) {
         const vals = model.result.diffDraws.map((d) => d.integrand);
         localShuffle = verifyDrawOrderShuffleInvariance(vals, 0x5164d00d);
-        rerenderLocal();
         callbacks.onRunDrawOrderShuffle?.(localShuffle);
+        rerenderLocal();
       } else {
         // Synthetic deterministic positive integrands fallback check if clicked before running Mode D
         const probeVals = model.snrPrimeCurve.map((p) => Math.abs(p.snrPrime) * 0.5);
         localShuffle = verifyDrawOrderShuffleInvariance(probeVals, 0x5164d00d);
-        rerenderLocal();
         callbacks.onRunDrawOrderShuffle?.(localShuffle);
+        rerenderLocal();
       }
     } else if (action === 'select-lcand') {
       const len = Number(btn.getAttribute('data-lcand')) as SigmaModeDCandidateLen;
@@ -3832,16 +3966,19 @@ export function renderModeDRooflinesView2D(
       const m = btn.getAttribute('data-metric') as 'bytes' | 'flops' | 'calls' | null;
       if (m === 'bytes' || m === 'flops' || m === 'calls') {
         currentMetric = m;
-        rerenderLocal();
         callbacks.onSelectRooflineMetric?.(m);
+        rerenderLocal();
       }
     } else if (action === 'select-candidate') {
       const cid = btn.getAttribute('data-candidate-id');
       const cand = model.candidates.find((c) => c.id === cid);
       if (cand) {
         localSelectedCandId = cand.id;
-        rerenderLocal();
+        localShuffle = null;
+        localResultOverride = null;
+        // Let host cancel active Mode D and re-render with fresh ctx first; only fallback-rerender if host did not replace this view.
         callbacks.onSelectCandidate?.(cand.id, cand.tokenIds);
+        rerenderLocal();
       }
     } else if (action === 'run-ranker') {
       callbacks.onRunCandidateRanker?.();
@@ -3853,6 +3990,7 @@ export function renderModeDRooflinesView2D(
 
   container.addEventListener('click', onClick);
   const destroy = (): void => {
+    isDisposed = true;
     container.removeEventListener('click', onClick);
   };
   registerContainerCleanup(container, destroy);
@@ -4692,9 +4830,9 @@ export function buildUnitPowerQuadrant2DModel(
   const gridG3 = buildTimeGrid('G3_edm_sigma', steps, null, ctx.gammaBounds);
 
   const curSigma = sigmaFromGammaFp64(gammaT);
-  const curAlpha = Math.sqrt(Math.max(0, 1 - curSigma * curSigma));
+  const curAlpha = alphaFromGammaFp64(gammaT);
   const nextSigma = sigmaFromGammaFp64(gammaS);
-  const nextAlpha = Math.sqrt(Math.max(0, 1 - nextSigma * nextSigma));
+  const nextAlpha = alphaFromGammaFp64(gammaS);
 
   return Object.freeze({
     samplerKind: ctx.samplerKind,
@@ -4746,7 +4884,7 @@ export function buildUnitPowerQuadrant2DMarkup(
 
   const gridDots = Array.from(activeGrid.gammas, (g) => {
     const sig = sigmaFromGammaFp64(g);
-    const alp = Math.sqrt(Math.max(0, 1 - sig * sig));
+    const alp = alphaFromGammaFp64(g);
     return `<circle cx="${fmtFixed(toX(alp), 1)}" cy="${fmtFixed(toY(sig), 1)}" r="2.6" fill="${C2D_PALETTE.cobalt}" stroke="#FFFFFF" stroke-width="0.9"/>`;
   }).join('');
 
@@ -4806,7 +4944,7 @@ export function buildUnitPowerQuadrant2DMarkup(
   const rW = 310;
   const rH = 78;
   const rx0 = 56;
-  const rx1 = 298;
+  const rx1 = 246;
   const rSpan = Math.max(1e-6, gamma1 - gamma0);
   const mapG = (g: number): number => rx0 + ((clamp(g, gamma0, gamma1) - gamma0) / rSpan) * (rx1 - rx0);
 
@@ -4844,7 +4982,7 @@ export function buildUnitPowerQuadrant2DMarkup(
         )}</text>
         <line x1="${rx0}" y1="${st.y}" x2="${rx1}" y2="${st.y}" stroke="${C2D_PALETTE.borderStrong}" stroke-width="1.3"/>
         ${ticks}
-        <text x="${rx1}" y="${st.y - 6.5}" text-anchor="end" font-family="${FONT_MONO}" font-size="6.8" font-weight="700" fill="${st.color}">${escapeHtml(
+        <text data-role="ruler-dep-tag" x="${rW - 6}" y="${st.y}" text-anchor="end" dominant-baseline="middle" font-family="${FONT_MONO}" font-size="7" font-weight="700" fill="${st.color}">${escapeHtml(
           st.tag,
         )}</text>
       </g>`;

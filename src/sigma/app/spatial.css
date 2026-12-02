@@ -257,6 +257,12 @@ select {
   opacity: 0.72;
 }
 
+.sigma-view-tab-lbl {
+  font-weight: 600;
+  line-height: 1.1;
+  white-space: nowrap;
+}
+
 .sigma-view-tab-tag {
   font-family: var(--sigma-font-mono);
   font-size: 8.5px;
@@ -1907,12 +1913,24 @@ select {
   margin-bottom: 1px;
 }
 
+.sigma-ledger-side-txt {
+  display: block;
+  color: var(--sigma-ink);
+  overflow-wrap: break-word;
+}
+
 .sigma-ledger-foot {
   display: flex;
   justify-content: space-between;
+  gap: 8px;
   font-family: var(--sigma-font-mono);
   font-size: 9px;
   color: var(--sigma-ink-subtle);
+}
+
+.sigma-ledger-cite {
+  min-width: 0;
+  overflow-wrap: break-word;
 }
 
 /* Tab 2: Lawful Probes (Calm Slate / Teal — NOT Fault Lab) */
@@ -2248,6 +2266,33 @@ select {
   border: 1px solid var(--sigma-border-strong);
 }
 
+.sigma-invariant-summary-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-family: var(--sigma-font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  background: var(--sigma-bg-subtle);
+  border: 1px solid var(--sigma-border-strong);
+  color: var(--sigma-ink-muted);
+  white-space: nowrap;
+}
+
+.sigma-invariant-summary-badge[data-status='pass'] {
+  background: var(--sigma-emerald-soft);
+  border-color: var(--sigma-emerald-border);
+  color: var(--sigma-emerald);
+}
+
+.sigma-invariant-summary-badge[data-status='fail'] {
+  background: var(--sigma-crimson-soft);
+  border-color: var(--sigma-crimson-border);
+  color: var(--sigma-crimson);
+}
+
 .sigma-invariant-rows {
   display: flex;
   flex-direction: column;
@@ -2461,6 +2506,24 @@ select {
 /* ============================================================================
  * 7. RESPONSIVE BREAKPOINTS (1280x800, 1024x800, 390x844)
  * ============================================================================ */
+
+@media (min-width: 1081px) {
+  .sigma-app-shell.has-drawer-open:not([data-active-view='steering']) .sigma-stage-action-strip,
+  .sigma-app-shell.has-drawer-open:not([data-active-view='steering']) .sigma-camera-hint {
+    right: 416px;
+  }
+  .sigma-app-shell.has-drawer-open[data-active-view='steering'] .sigma-stage-action-strip,
+  .sigma-app-shell.has-drawer-open[data-active-view='steering'] .sigma-camera-hint {
+    right: 78px;
+  }
+}
+
+@media (min-width: 1081px) and (max-width: 1220px) {
+  .sigma-app-shell.has-drawer-open[data-active-view='steering'] .sigma-stage-action-strip,
+  .sigma-app-shell.has-drawer-open[data-active-view='steering'] .sigma-camera-hint {
+    right: 108px;
+  }
+}
 
 @media (max-width: 1220px) {
   .sigma-view3-rail {

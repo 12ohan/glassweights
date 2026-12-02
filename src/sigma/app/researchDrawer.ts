@@ -92,6 +92,7 @@ import type {
   SigmaExecutionPolicy,
   SigmaLedgerEntry,
   SigmaLedgerGroup,
+  SigmaModelScale,
   SigmaRepairMeanKind,
   SigmaSchedulePresetId,
 } from '../types';
@@ -542,13 +543,18 @@ export function createSigmaResearchDrawer(
   const c2StatusEl = makeEl('div', 'sigma-c2-diff-grid');
   c2Card.append(c2Header, c2BtnRow, c2StatusEl);
 
-  // C-4 Schedule Endpoint Preset selector
+  // C-4 Schedule Endpoint Preset Reference Inspector (read-only FP64 endpoints)
   const c4Card = makeEl('div', 'sigma-drawer-card sigma-c4-card');
   c4Card.dataset.testid = 'sigma-drawer-c4-schedule-card';
   const c4Header = makeEl('div', 'sigma-drawer-card-head');
   c4Header.append(
     makeEl('span', 'sigma-drawer-card-title', 'C-4 Schedule Endpoint Presets'),
-    makeEl('span', 'sigma-drawer-chip sigma-drawer-chip--canonical', 'FP64 BOUNDS'),
+    makeEl('span', 'sigma-drawer-chip sigma-drawer-chip--canonical', 'FP64 REF INSPECTOR'),
+  );
+  const c4Subtitle = makeEl(
+    'p',
+    'sigma-drawer-note',
+    'Read-only FP64 endpoint reference inspector (active branch retains its scale canonical gammaBounds).',
   );
   const c4BtnGrid = makeEl('div', 'sigma-c4-preset-grid');
   const c4Buttons = new Map<SigmaSchedulePresetId, HTMLButtonElement>();
@@ -578,7 +584,7 @@ export function createSigmaResearchDrawer(
   }
   const c4Readout = makeEl('div', 'sigma-c4-readout');
   c4Readout.dataset.testid = 'sigma-schedule-preset-readout';
-  c4Card.append(c4Header, c4BtnGrid, c4Readout);
+  c4Card.append(c4Header, c4Subtitle, c4BtnGrid, c4Readout);
 
   // S1-S30 Filter Bar + Persistent Search Input + List
   const ledgerControls = makeEl('div', 'sigma-ledger-controls');
@@ -808,6 +814,7 @@ export function createSigmaResearchDrawer(
   panelProbes.append(probesBanner, probeNav, probeContentHost);
 
   let renderedProbeId: SigmaLawfulProbeId | null = null;
+  let renderedProbeScale: SigmaModelScale | null = null;
 
   function renderPrecisionStratigraphy(hostEl: HTMLElement): void {
     const card = makeEl('div', 'sigma-drawer-card sigma-probe-card');
@@ -1414,8 +1421,12 @@ export function createSigmaResearchDrawer(
       btn.classList.toggle('is-active', active);
       btn.setAttribute('aria-pressed', active ? 'true' : 'false');
     }
-    if (!force && renderedProbeId === probeId) return;
+    const activeScale: SigmaModelScale = options?.session
+      ? options.session.getActiveBranch().modelScale
+      : lastState?.appState.modelScale ?? '3b';
+    if (!force && renderedProbeId === probeId && renderedProbeScale === activeScale) return;
     renderedProbeId = probeId;
+    renderedProbeScale = activeScale;
     probeContentHost.innerHTML = '';
 
     switch (probeId) {

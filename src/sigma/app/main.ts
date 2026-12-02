@@ -57,20 +57,34 @@ export function mountSigmaApp(
     '../'
   ).replace(/\/?$/, '/');
 
-  mountedApp = createSigmaSpatialApp(root, {
+  const rawApp = createSigmaSpatialApp(root, {
     ...options,
     baseUrl,
   });
 
+  const onBeforeUnload = (): void => {
+    mountedApp?.destroy();
+  };
+
+  const wrappedDestroy = (): void => {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+    }
+    rawApp.destroy();
+    if (mountedApp === wrappedApp) {
+      mountedApp = null;
+    }
+  };
+
+  const wrappedApp: SigmaSpatialAppHandleEx = {
+    ...rawApp,
+    destroy: wrappedDestroy,
+    dispose: wrappedDestroy,
+  };
+  mountedApp = wrappedApp;
+
   if (typeof window !== 'undefined') {
-    window.addEventListener(
-      'beforeunload',
-      () => {
-        mountedApp?.destroy();
-        mountedApp = null;
-      },
-      { once: true },
-    );
+    window.addEventListener('beforeunload', onBeforeUnload, { once: true });
   }
 
   return mountedApp;

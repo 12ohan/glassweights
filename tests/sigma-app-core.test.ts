@@ -53,11 +53,21 @@ import {
   type ModelEntryMeta,
 } from '../src/shared/modelRegistry';
 import {
+  buildMasksStrideMarkup,
+  buildMasksStrideModel,
+  buildModeDRooflinesMarkup,
+  buildModeDRooflinesModel,
+  buildSpecKvMarkup,
+  buildSpecKvModel,
   buildSteeringDisk2DMarkup,
   buildSteeringDisk2DModel,
+  buildUnitPowerQuadrant2DMarkup,
+  buildUnitPowerQuadrant2DModel,
   collectCharts2DTextAudit,
   extractSteeringDisk2DContext,
+  extractUnitPowerQuadrant2DContext,
 } from '../src/sigma/app/charts2d';
+import { mountSigmaApp } from '../src/sigma/app/main';
 import { createSigmaResearchDrawer } from '../src/sigma/app/researchDrawer';
 import {
   buildSigmaSwitcherEntries,
@@ -1683,6 +1693,7 @@ describe('6. Clean-room boundary isolation & static CSS class coverage guardrail
         'sigma-view-tablist-sep',
         'sigma-view-tab',
         'sigma-view-tab-num',
+        'sigma-view-tab-lbl',
         'sigma-view-tab-tag',
         'sigma-topbar-actions',
         'sigma-header-btn',
@@ -1814,7 +1825,9 @@ describe('6. Clean-room boundary isolation & static CSS class coverage guardrail
         'sigma-ledger-comp',
         'sigma-ledger-side',
         'sigma-ledger-side-lbl',
+        'sigma-ledger-side-txt',
         'sigma-ledger-foot',
+        'sigma-ledger-cite',
         'sigma-lawful-banner',
         'sigma-lawful-pill',
         'sigma-lawful-sub',
@@ -1856,6 +1869,7 @@ describe('6. Clean-room boundary isolation & static CSS class coverage guardrail
         'sigma-compare-col--fault',
         'sigma-compare-col-title',
         'sigma-invariant-card',
+        'sigma-invariant-summary-badge',
         'sigma-invariant-rows',
         'sigma-invariant-row',
         'sigma-invariant-row-top',
@@ -2490,6 +2504,392 @@ describe('7. Core app-shell component invariants (spatialOverlay, timelineDock, 
       expect(app.getSession().getActiveBranch().lastCoord.stepIndex).toBe(beforeStepD + 1);
 
       app.destroy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+// ============================================================================
+// 8. SIGMA5 VISUAL GATE 2 & CODE AUDIT REGRESSION GUARDRAILS
+// ============================================================================
+
+describe('8. SIGMA5 Visual Gate 2 & Code Audit regression guardrails', () => {
+  it('View 7 A-67 Roofline SVG emits dashed pin lines before polylines and opaque T_cross / 2*T_cross pills in a clear header band above curves across Mini & Prod 65k (3B & 8B)', () => {
+    for (const scale of ['3b', '8b'] as const) {
+      const session = createSigmaSession({ modelScale: scale, mode: 'D' });
+      const baseState = createDefaultSigmaAppState(session.activeBranchId);
+      for (const scaleMode of ['mini', 'prod_65k'] as const) {
+        for (const rooflineMetric of ['bytes', 'flops', 'calls'] as const) {
+          const model = buildModeDRooflinesModel({
+            session,
+            state: { ...baseState, modelScale: scale, modeDScale: scaleMode },
+            rooflineMetric,
+            result: null,
+          });
+          const markup = buildModeDRooflinesMarkup(model);
+          const svgMatch = markup.match(
+            /<svg[^>]*data-testid="sigma-roofline-svg"[\s\S]*?<\/svg>/,
+          );
+          expect(svgMatch, `Roofline SVG missing for ${scale}/${scaleMode}/${rooflineMetric}`).not.toBeNull();
+          const svg = svgMatch![0]!;
+
+          const firstPolyIdx = svg.indexOf('<polyline');
+          const lastPolyIdx = svg.lastIndexOf('<polyline');
+          const tCrossPillIdx = svg.indexOf('data-role="roofline-pin-tcross"');
+          const twoTCrossPillIdx = svg.indexOf('data-role="roofline-pin-2tcross"');
+          const firstPinLineIdx = svg.indexOf('stroke-dasharray="4 3"');
+
+          expect(firstPolyIdx).toBeGreaterThan(-1);
+          expect(firstPinLineIdx).toBeGreaterThan(-1);
+          expect(firstPinLineIdx).toBeLessThan(firstPolyIdx);
+          expect(tCrossPillIdx).toBeGreaterThan(lastPolyIdx);
+          expect(twoTCrossPillIdx).toBeGreaterThan(lastPolyIdx);
+
+          // Parse both pill boxes and confirm they sit strictly above plot top (`padT = 40`) with zero horizontal overlap
+          const pillRects: { role: string; x: number; y: number; w: number; h: number }[] = [];
+          for (const m of svg.matchAll(
+            /<rect data-role="(roofline-pin-2?tcross)" x="([0-9.-]+)" y="([0-9.-]+)" width="([0-9.-]+)" height="([0-9.-]+)"[^>]*fill-opacity="1"/g,
+          )) {
+            pillRects.push({
+              role: m[1]!,
+              x: Number(m[2]),
+              y: Number(m[3]),
+              w: Number(m[4]),
+              h: Number(m[5]),
+            });
+          }
+          expect(pillRects).toHaveLength(2);
+          for (const pr of pillRects) {
+            expect(pr.y + pr.h).toBeLessThanOrEqual(38);
+          }
+          const [p1, p2] = pillRects.sort((a, b) => a.x - b.x);
+          expect(p1!.x + p1!.w).toBeLessThan(p2!.x);
+
+          // Every decode-mode polyline vertex must lie strictly below the pill band (`y >= 40`)
+          for (const pm of svg.matchAll(/<polyline points="([^"]+)"/g)) {
+            for (const pair of pm[1]!.trim().split(/\s+/)) {
+              const [, yStr] = pair.split(',');
+              expect(Number(yStr)).toBeGreaterThanOrEqual(40);
+            }
+          }
+        }
+      }
+    }
+  });
+
+  it('View 6 Spec & KV SVG terminates scissor line at y2 <= 222 strictly above bonus-origin wire label across a=0..L_prime and shows 6-char verify previews', () => {
+    const session = createSampleSession();
+    const baseState = createDefaultSigmaAppState(session.activeBranchId);
+    for (const forcedScissorA of [0, 1, 4, 8]) {
+      const model = buildSpecKvModel({
+        session,
+        state: baseState,
+        forcedScissorA,
+      });
+      const markup = buildSpecKvMarkup(model);
+      const svgMatch = markup.match(/<svg[^>]*data-testid="sigma-speckv-svg"[\s\S]*?<\/svg>/);
+      expect(svgMatch).not.toBeNull();
+      const svg = svgMatch![0]!;
+
+      const scissorLineMatch = svg.match(
+        /data-role="scissor-handle"[^>]*><line x1="[0-9.-]+" y1="88" x2="[0-9.-]+" y2="([0-9.-]+)"/,
+      );
+      expect(scissorLineMatch).not.toBeNull();
+      const scissorY2 = Number(scissorLineMatch![1]);
+      expect(scissorY2).toBeLessThanOrEqual(222);
+
+      // Bonus-origin wire text baseline must sit cleanly below scissorY2 with >= 10px clearance above ascenders
+      const wireTextMatch = svg.match(
+        /<text x="[0-9.-]+" y="([0-9.-]+)"[^>]*>a\s*=\s*0 bonus-origin wire/,
+      );
+      expect(wireTextMatch).not.toBeNull();
+      const wireTextY = Number(wireTextMatch![1]);
+      expect(wireTextY - 10).toBeGreaterThan(scissorY2);
+
+      // Verify boxes should not hard-slice 6-char words down to 5 chars
+      expect(svg).not.toContain(':spher<');
+      expect(svg).not.toContain(':strea<');
+      expect(svg).not.toContain(':smoot<');
+    }
+  });
+
+  it('View 3 A-37 Ruler separates SHAPE-DEP/INDEP tags cleanly from ticks & borders, and View 5 wraps KPI labels without penultimate tick crowding', () => {
+    const session = createSampleSession();
+    const baseState = createDefaultSigmaAppState(session.activeBranchId);
+
+    // 1. View 3 A-37 Ruler geometry
+    const steeringScene = buildSigmaSpatialScene('steering', session, {
+      subtab: 'cfg',
+      w: 2.0,
+      tau: 0.75,
+    });
+    const quadCtx = extractUnitPowerQuadrant2DContext(session, baseState, steeringScene);
+    const quadMarkup = buildUnitPowerQuadrant2DMarkup(buildUnitPowerQuadrant2DModel(quadCtx));
+    const rulerMatch = quadMarkup.match(
+      /<svg[^>]*data-testid="sigma-a37-ruler-svg"[\s\S]*?<\/svg>/,
+    );
+    expect(rulerMatch).not.toBeNull();
+    const rulerSvg = rulerMatch![0]!;
+
+    // Horizontal axis tracks must stop at rx1 <= 246
+    const axisMatches = Array.from(
+      rulerSvg.matchAll(/<line x1="56" y1="([0-9.-]+)" x2="([0-9.-]+)" y2="[0-9.-]+"/g),
+    );
+    expect(axisMatches).toHaveLength(3);
+    for (const am of axisMatches) {
+      expect(Number(am[2])).toBeLessThanOrEqual(246);
+    }
+
+    // SHAPE-DEP / INDEP tags must sit in the right-hand column (`x >= 300`) centered vertically on row `st.y`
+    const tagMatches = Array.from(
+      rulerSvg.matchAll(
+        /<text data-role="ruler-dep-tag" x="([0-9.-]+)" y="([0-9.-]+)" text-anchor="end" dominant-baseline="middle"[^>]*>(SHAPE-DEP|INDEP)<\/text>/g,
+      ),
+    );
+    expect(tagMatches).toHaveLength(3);
+    for (let i = 0; i < tagMatches.length; i += 1) {
+      expect(Number(tagMatches[i]![1])).toBeGreaterThanOrEqual(300);
+      expect(Number(tagMatches[i]![2])).toBe(Number(axisMatches[i]![1]));
+    }
+
+    // 2. View 5 `.sigma-c2d-kpi-label` wraps cleanly without ellipsis clipping
+    const chartsSrc = readFileSync(resolve(SIGMA_APP_DIR, 'charts2d.ts'), 'utf8');
+    const kpiLabelBlock = chartsSrc.match(/\.sigma-c2d-kpi-label\s*\{([\s\S]*?)\n\}/);
+    expect(kpiLabelBlock).not.toBeNull();
+    expect(kpiLabelBlock![1]).toContain('white-space: normal');
+    expect(kpiLabelBlock![1]).not.toContain('text-overflow: ellipsis');
+
+    // 3. View 5 Mask Atlas (`M3`, T=10, Q=16, K=26) skips penultimate column ticks `8` and `U14` at y=48
+    const masksModel = buildMasksStrideModel({
+      session,
+      state: { ...baseState, masksKind: 'M3' },
+      cachedPrefixLen: 10,
+    });
+    const masksMarkup = buildMasksStrideMarkup(masksModel);
+    const atlasMatch = masksMarkup.match(
+      /<svg[^>]*data-testid="sigma-mask-atlas-svg"[\s\S]*?<\/svg>/,
+    );
+    expect(atlasMatch).not.toBeNull();
+    const atlasSvg = atlasMatch![0]!;
+    const colHeaderTicks = Array.from(
+      atlasSvg.matchAll(/<text x="[0-9.]+" y="48"[^>]*>([^<]+)<\/text>/g),
+      (m) => m[1]!,
+    );
+    expect(colHeaderTicks).toContain('6');
+    expect(colHeaderTicks).toContain('9');
+    expect(colHeaderTicks).not.toContain('8');
+    expect(colHeaderTicks).toContain('U12');
+    expect(colHeaderTicks).toContain('U15');
+    expect(colHeaderTicks).not.toContain('U14');
+  });
+
+  it('View 7 Mode D mid-run candidate switch never wedges UI, progress ticks avoid innerHTML churn, and stale results never leak across candidate/config/policy/branch switches', async () => {
+    const harness = createMockDomHarness();
+    harness.stubGlobalDocument();
+    harness.stubGlobalWindow();
+
+    try {
+      const host = harness.makeNode('div');
+      const app = createSigmaSpatialApp(host as unknown as HTMLElement, {
+        baseUrl: '/',
+        initialView: 'mode_d',
+      });
+      const debug = app.getDebugHandle();
+      const stage2dHost = harness.findByTestId(host, 'sigma-2d-stage')!;
+      expect(stage2dHost).not.toBeNull();
+
+      // Track innerHTML assignments on stage2dHost during an active cooperative Mode D run
+      let innerHtmlWrites = 0;
+      const origDesc = Object.getOwnPropertyDescriptor(stage2dHost, 'innerHTML')!;
+      Object.defineProperty(stage2dHost, 'innerHTML', {
+        configurable: true,
+        get: () => origDesc.get!.call(stage2dHost),
+        set: (v: string) => {
+          innerHtmlWrites += 1;
+          origDesc.set!.call(stage2dHost, v);
+        },
+      });
+
+      // 1. Start cooperative run with tiny sliceBudgetMs so multiple progress callbacks fire
+      innerHtmlWrites = 0;
+      const runPromise = debug.runModeDAsync({ lCand: 8, kappaFb: 1, sliceBudgetMs: 0.05 });
+      expect(app.getState().modeDRunning).toBe(true);
+      expect(innerHtmlWrites).toBe(1); // Only the initial run-start render!
+      expect(stage2dHost.innerHTML).toContain('data-testid="sigma-moded-cancel-btn"');
+      expect(stage2dHost.innerHTML).toMatch(/data-testid="sigma-moded-rank-btn"[^>]*disabled/);
+
+      // Wait briefly so cooperative progress callbacks execute while running
+      await new Promise((r) => setTimeout(r, 15));
+      if (app.getState().modeDRunning) {
+        // ZERO full innerHTML replacements during active progress ticks!
+        expect(innerHtmlWrites).toBe(1);
+
+        // Simulate clicking `Use` on Candidate A (`cand_short_6`) MID-RUN via delegated click event
+        const fakeBtn = harness.makeNode('button');
+        fakeBtn.setAttribute('data-action', 'select-candidate');
+        fakeBtn.setAttribute('data-candidate-id', 'cand_short_6');
+        stage2dHost.dispatchEvent('click', { target: fakeBtn });
+
+        // UI must immediately un-wedge: modeDRunning=false, Run enabled, Cancel gone!
+        expect(app.getState().modeDRunning).toBe(false);
+        expect(stage2dHost.innerHTML).not.toContain('data-testid="sigma-moded-cancel-btn"');
+        expect(stage2dHost.innerHTML).not.toMatch(/data-testid="sigma-moded-run-btn"[^>]*disabled/);
+        expect(stage2dHost.innerHTML).not.toMatch(/data-testid="sigma-moded-rank-btn"[^>]*disabled/);
+      }
+
+      const midRunOutcome = await runPromise;
+      expect(app.getState().modeDRunning).toBe(false);
+      expect(stage2dHost.innerHTML).not.toContain('data-testid="sigma-moded-cancel-btn"');
+      if (midRunOutcome.cancelled) {
+        expect(midRunOutcome.result).toBeNull();
+      }
+
+      // 2. Complete a full Mode D run on Candidate B (L_cand=8, kappa_fb=2, 3B)
+      const useCandB = harness.makeNode('button');
+      useCandB.setAttribute('data-action', 'select-candidate');
+      useCandB.setAttribute('data-candidate-id', 'cand_active');
+      stage2dHost.dispatchEvent('click', { target: useCandB });
+
+      innerHtmlWrites = 0;
+      const doneOutcome = await debug.runModeDAsync({ lCand: 8, kappaFb: 2, sliceBudgetMs: 8 });
+      expect(doneOutcome.cancelled).toBe(false);
+      expect(doneOutcome.result).not.toBeNull();
+      // Exactly 2 innerHTML renders across the ENTIRE run: start + completion (0 progress-tick rebuilds!)
+      expect(innerHtmlWrites).toBe(2);
+      expect(stage2dHost.innerHTML).toContain('Complete · L_var =');
+      expect(stage2dHost.innerHTML).not.toContain('Ready · Instant closed-form');
+
+      // 3. Switch to Candidate A (6 tok): stale Candidate B scores MUST NOT leak or divide by Candidate A's charLength!
+      const useCandA = harness.makeNode('button');
+      useCandA.setAttribute('data-action', 'select-candidate');
+      useCandA.setAttribute('data-candidate-id', 'cand_short_6');
+      stage2dHost.dispatchEvent('click', { target: useCandA });
+      expect(stage2dHost.innerHTML).toContain('Ready · Instant closed-form');
+      expect(stage2dHost.innerHTML).not.toContain('Complete · L_var =');
+
+      // 4. Re-populate Candidate B and test kappa_fb switch (2 -> 1) clears stale result
+      stage2dHost.dispatchEvent('click', { target: useCandB });
+      await debug.runModeDAsync({ lCand: 8, kappaFb: 2, sliceBudgetMs: 16 });
+      expect(stage2dHost.innerHTML).toContain('Complete · L_var =');
+      harness.findByTestId(host, 'sigma-ctrl-moded-kappa-1')!.click();
+      expect(stage2dHost.innerHTML).toContain('Ready · Instant closed-form');
+      expect(stage2dHost.innerHTML).not.toContain('Complete · L_var =');
+
+      // 5. Re-populate at kappa_fb=1, then switch L_cand (8 -> 16) -> clears stale result
+      await debug.runModeDAsync({ lCand: 8, kappaFb: 1, sliceBudgetMs: 16 });
+      expect(stage2dHost.innerHTML).toContain('Complete · L_var =');
+      harness.findByTestId(host, 'sigma-ctrl-moded-lcand-16')!.click();
+      expect(stage2dHost.innerHTML).toContain('Ready · Instant closed-form');
+
+      // 6. Re-populate + run Draw-Order Shuffle, then switch policy via Drawer C-2 preset & toggle disableOutputPrior:
+      //    cached shuffle badge clears, and stale modeDLastResult NEVER shadows the replayed outputPrior=OFF result!
+      harness.findByTestId(host, 'sigma-ctrl-moded-lcand-8')!.click();
+      const priorOnOut = await debug.runModeDAsync({ lCand: 8, kappaFb: 1, sliceBudgetMs: 16 });
+      expect(priorOnOut.result).not.toBeNull();
+      const nelboPriorOn = priorOnOut.result!.nelbo;
+      const shuffleBtn = harness.makeNode('button');
+      shuffleBtn.setAttribute('data-action', 'run-shuffle');
+      stage2dHost.dispatchEvent('click', { target: shuffleBtn });
+      expect(stage2dHost.innerHTML).toContain('Draw-Order Shuffle:');
+
+      debug.openDrawer(true, 'ledger');
+      harness.findByTestId(host, 'sigma-drawer-policy-hf')!.click();
+      debug.openDrawer(false);
+      expect(stage2dHost.innerHTML).not.toContain('Draw-Order Shuffle:');
+
+      // Toggle disableOutputPrior (ON -> OFF) -> stale prior-ON modeDLastResult must NOT shadow fresh prior-OFF replay!
+      harness.findByTestId(host, 'sigma-ctrl-prior-off')!.click();
+      const branchPriorOff = app.getSession().getActiveBranch();
+      expect(branchPriorOff.policy.disableOutputPrior).toBe(true);
+      expect(branchPriorOff.lastModeDResult?.outputPriorEnabled).toBe(false);
+      expect(branchPriorOff.lastModeDResult!.nelbo).not.toBeCloseTo(nelboPriorOn, 3);
+      expect(stage2dHost.innerHTML).toContain(branchPriorOff.lastModeDResult!.nelbo.toFixed(4));
+      expect(stage2dHost.innerHTML).not.toContain(nelboPriorOn.toFixed(4));
+
+      // 7. Switch scale to 8B (new 8B branch) -> 3B result MUST NOT shadow 8B branch
+      debug.setScale('8b', 'cow_fork');
+      expect(app.getState().modelScale).toBe('8b');
+      expect(stage2dHost.innerHTML).toContain('Ready · Instant closed-form');
+      expect(stage2dHost.innerHTML).not.toContain('Complete · L_var =');
+
+      app.destroy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('ResearchDrawer refreshes A-64 dim on 3B<->8B switch while open, View 4 disables A-45 drag at S=L_prime, and mountSigmaApp re-mounts after direct destroy()', () => {
+    const harness = createMockDomHarness();
+    harness.stubGlobalDocument();
+    harness.stubGlobalWindow();
+
+    try {
+      // 1. ResearchDrawer A-64 refreshes immediately on 3B -> 8B scale change while Tab 2 stays open on a64_u_repair
+      const drawerHost = harness.makeNode('div');
+      const session = createSigmaSession({ modelScale: '3b', mode: 'A' });
+      const drawer = createSigmaResearchDrawer(
+        drawerHost as unknown as HTMLElement,
+        {
+          onToggleOpen: () => {},
+          onSelectTab: () => {},
+          onFilterLedgerGroup: () => {},
+          onSelectLawfulProbe: () => {},
+          onRunFaultBreaker: () => {},
+          onClearFaultComparison: () => {},
+        },
+        { session },
+      );
+
+      const updateA64 = (): void => {
+        const b = session.getActiveBranch();
+        drawer.update({
+          open: true,
+          activeTab: 'lawful_probes',
+          ledgerGroupFilter: 'all',
+          activeLawfulProbe: 'a64_u_repair',
+          activeFaultId: null,
+          lastInvariantReport: null,
+          polishUnlocked: false,
+          appState: { ...createDefaultSigmaAppState(b.branchId), modelScale: b.modelScale },
+          coord: b.lastCoord,
+        });
+      };
+
+      updateA64();
+      const text3b = harness.collectAllTextAndLabels(drawerHost).join(' ');
+      expect(text3b).toContain('24');
+
+      session.requestConfigSwitch({ modelScale: '8b' }, 'cow_fork', { activate: true });
+      updateA64();
+      const text8b = harness.collectAllTextAndLabels(drawerHost).join(' ');
+      expect(text8b).toContain('32');
+      drawer.destroy();
+
+      // 2. View 4 disables A-45 drag slider when S === L' (8)
+      const appHost = harness.makeNode('div');
+      const app = createSigmaSpatialApp(appHost as unknown as HTMLElement, {
+        baseUrl: '/',
+        initialView: 'formation',
+      });
+      const a45Slider = harness.findByTestId(appHost, 'sigma-ctrl-a45-drag')!;
+      const a45Val = harness.findByTestId(appHost, 'sigma-ctrl-a45-drag-val')!;
+      expect(a45Slider.disabled).toBe(false);
+      app.getDebugHandle().setFormationStride(8);
+      expect(a45Slider.disabled).toBe(true);
+      expect(a45Val.textContent).toContain("S=L'");
+      app.destroy();
+
+      // 3. mountSigmaApp resets module singleton on direct handle.destroy() so re-mount succeeds
+      const mountHost1 = harness.makeNode('div');
+      const h1 = mountSigmaApp({ host: mountHost1 as unknown as HTMLElement, baseUrl: '/' });
+      expect(h1).not.toBeNull();
+      h1!.destroy();
+      const mountHost2 = harness.makeNode('div');
+      const h2 = mountSigmaApp({ host: mountHost2 as unknown as HTMLElement, baseUrl: '/' });
+      expect(h2).not.toBeNull();
+      expect(h2).not.toBe(h1);
+      h2!.destroy();
     } finally {
       vi.unstubAllGlobals();
     }
