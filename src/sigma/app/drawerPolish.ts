@@ -112,6 +112,8 @@ export const SIGMA_DRAWER_POLISH_ITEM_ORDER: readonly SigmaDrawerPolishItemId[] 
 
 export interface SigmaDrawerPolishCallbacks {
   readonly onToggleXRayPrecisionTint?: (enabled: boolean) => void;
+  /** Optional host-managed `A-61` X-Ray Precision Tint state (keeps off-Macro views synced). */
+  readonly xrayEnabled?: boolean;
 }
 
 export interface SigmaTier2DrawerPolishHandle {
@@ -1555,13 +1557,21 @@ export function computeA26A27ComputeTable(
   });
 }
 
-export function renderA26A27ComputeTableCard(data: SigmaA26A27ComputeTableResult): HTMLElement {
+export interface SigmaA26A27CardOptions {
+  readonly initialRegime?: 'mini' | 'prod';
+  readonly onRegimeChange?: (regime: 'mini' | 'prod') => void;
+}
+
+export function renderA26A27ComputeTableCard(
+  data: SigmaA26A27ComputeTableResult,
+  options?: SigmaA26A27CardOptions,
+): HTMLElement {
   const card = makeEl('article', 'sigma-drawer-card');
   card.dataset.polishItem = 'a26_a27_phase0_table';
   card.dataset.polishRank = '3';
   card.dataset.testid = 'sigma-polish-card-a26-a27';
 
-  let activeRegime: 'mini' | 'prod' = 'mini';
+  let activeRegime: 'mini' | 'prod' = options?.initialRegime === 'prod' ? 'prod' : 'mini';
 
   const head = makePolishCardHeader(
     3,
@@ -1637,13 +1647,19 @@ export function renderA26A27ComputeTableCard(data: SigmaA26A27ComputeTableResult
   };
 
   btnMini.addEventListener('click', () => {
-    if (activeRegime !== 'mini') renderTable('mini');
+    if (activeRegime !== 'mini') {
+      renderTable('mini');
+      options?.onRegimeChange?.('mini');
+    }
   });
   btnProd.addEventListener('click', () => {
-    if (activeRegime !== 'prod') renderTable('prod');
+    if (activeRegime !== 'prod') {
+      renderTable('prod');
+      options?.onRegimeChange?.('prod');
+    }
   });
 
-  renderTable('mini');
+  renderTable(activeRegime);
   return card;
 }
 
@@ -2856,6 +2872,7 @@ export interface SigmaA61XRayPrecisionLegend {
 export interface SigmaA61XRayToggleCardOptions {
   readonly enabled?: boolean;
   readonly activeView?: SigmaViewId;
+  readonly disabled?: boolean;
   readonly onToggleXRayPrecisionTint?: (enabled: boolean) => void;
 }
 
@@ -2917,19 +2934,28 @@ export function renderA61XRayToggleCard(
 ): HTMLElement {
   let enabled = false;
   let activeView: SigmaViewId | null = null;
+  let disabled = false;
   let onToggle: ((nextEnabled: boolean) => void) | undefined = callbacks?.onToggleXRayPrecisionTint;
 
   if (typeof input === 'boolean') {
     enabled = input;
   } else if (isPolishContext(input)) {
     activeView = input.state.activeView;
-    if (input.activeScene?.viewData.kind === 'macro') {
+    disabled = Boolean(input.state.tourActive);
+    const explicitXRay =
+      callbacks?.xrayEnabled ??
+      (input as SigmaDrawerPolishContext & { readonly macroShowXRayTint?: boolean })
+        .macroShowXRayTint;
+    if (explicitXRay !== undefined) {
+      enabled = Boolean(explicitXRay);
+    } else if (input.activeScene?.viewData.kind === 'macro') {
       enabled = input.activeScene.viewData.showXRayPrecisionTint;
     }
     onToggle = callbacks?.onToggleXRayPrecisionTint ?? input.onToggleXRayPrecisionTint;
   } else if (input) {
     enabled = Boolean(input.enabled);
     activeView = input.activeView ?? null;
+    disabled = Boolean(input.disabled);
     onToggle = callbacks?.onToggleXRayPrecisionTint ?? input.onToggleXRayPrecisionTint;
   }
 
@@ -2956,6 +2982,7 @@ export function renderA61XRayToggleCard(
     enabled ? 'X-Ray Precision Tint: ON' : 'X-Ray Precision Tint: OFF',
   );
   toggleBtn.type = 'button';
+  toggleBtn.disabled = disabled;
   toggleBtn.dataset.testid = 'sigma-polish-a61-toggle';
   toggleBtn.dataset.enabled = enabled ? 'true' : 'false';
   toggleBtn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
@@ -2979,6 +3006,7 @@ export function renderA61XRayToggleCard(
   };
 
   toggleBtn.addEventListener('click', () => {
+    if (disabled || toggleBtn.disabled) return;
     enabled = !enabled;
     syncToggleUi();
     onToggle?.(enabled);
@@ -3024,6 +3052,7 @@ interface ExtractedPolishInputs {
 function extractPolishInputsFromContext(
   ctx: SigmaDrawerPolishContext,
   cachedXRayEnabled: boolean,
+  explicitXRayEnabled?: boolean,
 ): ExtractedPolishInputs {
   const scale = ctx.state.modelScale;
   const scene = ctx.activeScene;
@@ -3105,9 +3134,17 @@ function extractPolishInputsFromContext(
     });
   }
 
-  // 8. A-61 X-Ray Precision Tint initial enabled state
+  // 8. A-61 X-Ray Precision Tint initial enabled state (respects host state off-Macro too!)
+  const ctxXRay = (ctx as SigmaDrawerPolishContext & { readonly macroShowXRayTint?: boolean })
+    .macroShowXRayTint;
+  const resolvedExplicitXRay =
+    explicitXRayEnabled !== undefined ? explicitXRayEnabled : ctxXRay;
   const xrayEnabled =
-    scene?.viewData.kind === 'macro' ? scene.viewData.showXRayPrecisionTint : cachedXRayEnabled;
+    resolvedExplicitXRay !== undefined
+      ? Boolean(resolvedExplicitXRay)
+      : scene?.viewData.kind === 'macro'
+        ? scene.viewData.showXRayPrecisionTint
+        : cachedXRayEnabled;
 
   return { a38, a35, a26, a55, a39, a22, a03, xrayEnabled };
 }
@@ -3124,10 +3161,17 @@ export function renderTier2DrawerPolish(
   ctx: SigmaDrawerPolishContext,
   callbacks?: SigmaDrawerPolishCallbacks,
 ): SigmaTier2DrawerPolishHandle {
+  const initialCtxXRay = (ctx as SigmaDrawerPolishContext & { readonly macroShowXRayTint?: boolean })
+    .macroShowXRayTint;
   let trackedXRayEnabled =
-    ctx.activeScene?.viewData.kind === 'macro'
-      ? ctx.activeScene.viewData.showXRayPrecisionTint
-      : false;
+    callbacks?.xrayEnabled !== undefined
+      ? Boolean(callbacks.xrayEnabled)
+      : initialCtxXRay !== undefined
+        ? Boolean(initialCtxXRay)
+        : ctx.activeScene?.viewData.kind === 'macro'
+          ? ctx.activeScene.viewData.showXRayPrecisionTint
+          : false;
+  let trackedA26Regime: 'mini' | 'prod' = 'mini';
 
   const root = makeEl('div', 'sigma-drawer-panel');
   root.dataset.testid = 'sigma-polish-stack';
@@ -3143,8 +3187,12 @@ export function renderTier2DrawerPolish(
       nextCallbacks?.onToggleXRayPrecisionTint ??
       callbacks?.onToggleXRayPrecisionTint ??
       nextCtx.onToggleXRayPrecisionTint;
+    const explicitXRay =
+      nextCallbacks?.xrayEnabled !== undefined
+        ? nextCallbacks.xrayEnabled
+        : callbacks?.xrayEnabled;
 
-    const inputs = extractPolishInputsFromContext(nextCtx, trackedXRayEnabled);
+    const inputs = extractPolishInputsFromContext(nextCtx, trackedXRayEnabled, explicitXRay);
     trackedXRayEnabled = inputs.xrayEnabled;
 
     const banner = makeEl('div', 'sigma-lawful-banner');
@@ -3163,7 +3211,12 @@ export function renderTier2DrawerPolish(
     root.append(
       renderA38SignFlipPlaneCard(inputs.a38),
       renderA35UShiftProbeCard(inputs.a35),
-      renderA26A27ComputeTableCard(inputs.a26),
+      renderA26A27ComputeTableCard(inputs.a26, {
+        initialRegime: trackedA26Regime,
+        onRegimeChange: (nextRegime) => {
+          trackedA26Regime = nextRegime;
+        },
+      }),
       renderA55PassConditionalAuditCard(inputs.a55),
       renderA39ResidualSignalGaugeCard(inputs.a39),
       renderA22Layer0ZeroInitCard(inputs.a22),
@@ -3172,6 +3225,7 @@ export function renderTier2DrawerPolish(
         {
           enabled: trackedXRayEnabled,
           activeView: nextCtx.state.activeView,
+          disabled: nextCtx.state.tourActive,
           onToggleXRayPrecisionTint: (enabled) => {
             trackedXRayEnabled = enabled;
             resolvedToggle?.(enabled);

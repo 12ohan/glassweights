@@ -134,7 +134,7 @@ export const SIGMA_GUIDED_TOUR_BEATS: readonly SigmaTourBeatSpec[] = Object.free
     title: 'Layer-0 FP32 -> BF16 Cast Weir (Zero AdaLN)',
     subtitle: 'z_var variance rescaling and sinusoidal gamma blending finish before Layer 1',
     narration:
-      'Unlike DiT backbones that inject per-layer AdaLN modulations across every block, Sigma concentrates all continuous-diffusion conditioning at Layer 0. Noisy 16D latents are variance-rescaled by z_var = sqrt(1 / (alpha^2 / d_e + sigma^2)), blended with unsteered self-conditioning e_fb and sinusoidal log-NSR gamma in FP32, and cast once across the Layer-0 FP32 -> BF16 Weir — leaving 0 AdaLN blocks in Layers 1..26.',
+      'Unlike DiT backbones that inject per-layer AdaLN modulations across every block, Sigma concentrates all continuous-diffusion conditioning at Layer 0. Noisy 16D latents are variance-rescaled as x_in = z_t / sqrt(z_var) with z_var = alpha^2 / d_e + sigma^2, blended with unsteered self-conditioning e_fb and sinusoidal log-NSR gamma in FP32, and cast once across the Layer-0 FP32 -> BF16 Weir — leaving 0 AdaLN blocks in Layers 1..26.',
     viewId: 'macro',
     scale: '3b',
     mode: 'A',
@@ -237,7 +237,7 @@ export const SIGMA_GUIDED_TOUR_BEATS: readonly SigmaTourBeatSpec[] = Object.free
     title: 'A-11 Scaling-Homogeneity Nonlinearity Curve',
     subtitle: 'Curved locus e_c(c) stays inside conv(S^15) while linear ray c * e_c(1) escapes',
     narration:
-      'Can the d -> V -> d_e readout ever be collapsed into a single d -> d_e linear matrix? Scaling the pre-readout hidden vector by c > 0 proves the answer is no: softmax(c * logits) @ E_tilde traces a curved, bounded path strictly inside the convex hull conv(S^15) toward the argmax anchor, diverging sharply from the unbounded linear ray c * e_c(1).',
+      'Can the d -> V -> d_e readout ever be collapsed into a single d -> d_e linear matrix? Scaling the pre-readout hidden vector by c > 0 proves the answer is no: softmax(c * l_head + l_prior) @ E_tilde traces a curved, bounded path strictly inside the convex hull conv(S^15) toward the argmax anchor, diverging sharply from the unbounded linear ray c * e_c(1).',
     viewId: 'representation',
     scale: '3b',
     mode: 'A',
@@ -371,7 +371,7 @@ export const SIGMA_GUIDED_TOUR_BEATS: readonly SigmaTourBeatSpec[] = Object.free
     title: 'A-14 Reachable Affine Steering Cone & A-16 2D Disk Inversion',
     subtitle: 'Cone rooted at e_c in B^16 clipped at R_clip = 2.5 with Guard #5 rank 2|1|0 solve',
     narration:
-      'Embedding-space CFG (w >= 1) and score temperature (tau in (0, 1]) combine as a 2-ray affine combination rooted at e_c in B^16: e_hat = e_c + (w - 1) u + (1/tau - 1) v, clipped cleanly at R_clip = 2.5. The paired A-16 2D coplanar section disk solves the exact Gram system to invert dragged targets back into (w, tau) under Guard #5\'s explicit rank 2 | 1 | 0 gate.',
+      'Embedding-space CFG (w >= 1) and score temperature (tau in (0, 1]) combine as a 2-ray affine combination rooted at e_c in B^16: e_hat = e_c + ((w - 1)/tau) u + (1/tau - 1) v (lambda_u = (w - 1)/tau, lambda_v = 1/tau - 1), clipped cleanly at R_clip = 2.5. The paired A-16 2D coplanar section disk solves the exact Gram system to invert dragged targets back into (w, tau) under Guard #5\'s explicit rank 2 | 1 | 0 gate.',
     viewId: 'steering',
     scale: '3b',
     mode: 'A',
@@ -424,7 +424,7 @@ export const SIGMA_GUIDED_TOUR_BEATS: readonly SigmaTourBeatSpec[] = Object.free
     title: 'Dual Sign-Flip Thresholds & A-37 Shape-Independence',
     subtitle: 'U1 flips at tau < kappa while U2 flips at tau < eta; G1/G2/G3 preserve alpha^2 + sigma^2 = 1',
     narration:
-      'Lowering score temperature to tau = 0.25 reveals why U1 DDPM and U2 DDIM do not share one stability cutoff: U1 reverses its z_t coefficient when tau < kappa, whereas U2 reverses when tau < eta. Meanwhile, A-37 demonstrates schedule shape-independence across G1, G2, and G3 time grids — all reparameterizations sit strictly on the variance-preserving unit-power circle alpha^2 + sigma^2 = 1.',
+      'Lowering score temperature to tau = 0.25 reveals why U1 DDPM and U2 DDIM do not share one stability cutoff: U1 reverses its z_t coefficient when tau < kappa, whereas U2 reverses when tau < eta. Meanwhile, A-37 demonstrates that G2 (uniform-gamma) and G3 (EDM rho) are shape-independent of the learned Bernstein schedule gamma_tilde_psi, whereas G1 evaluates through learned gamma(t_i) — and all three grids sit strictly on the variance-preserving unit-power circle alpha^2 + sigma^2 = 1.',
     viewId: 'steering',
     scale: '3b',
     mode: 'A',
@@ -500,7 +500,7 @@ export const SIGMA_GUIDED_TOUR_BEATS: readonly SigmaTourBeatSpec[] = Object.free
     title: 'Mode C III-A === III-B Parity & Pending Bonus Shuttle',
     subtitle: 'Lazy k_pend = 1 bonus shuttle versus HF eager k_pend = 0 with exact verified parity',
     narration:
-      'In Native-2D View 6 (Spec & KV), Mode C uses Stream 2 as a self-speculative multi-token drafter verified by Stream 1\'s exact causal head. Paper schedules III-A (single fused verification call) and III-B (two-call split) yield bit-exact verified tokens and pair counts while shuttling the bonus token lazily (k_pend = 1) into the next round — unlike HF\'s eager k_pend = 0 materialization.',
+      'In Native-2D View 6 (Spec & KV), Mode C uses Stream 2 as a self-speculative multi-token drafter verified by Stream 1\'s exact causal head. Paper schedules III-A (2 calls: fused 1+L_prime bonus+draft plus causal L_prime verify) and III-B (3 decoupled calls: bonus, draft, verify) yield bit-exact verified tokens and pair counts while shuttling the bonus token lazily (k_pend = 1) into the next round — unlike HF\'s eager k_pend = 0 materialization.',
     viewId: 'spec_kv',
     scale: '3b',
     mode: 'C',
@@ -522,9 +522,9 @@ export const SIGMA_GUIDED_TOUR_BEATS: readonly SigmaTourBeatSpec[] = Object.free
     actNumber: 4,
     actTitle: ACT4_TITLE,
     title: 'A-54 Mismatch Scissor (+a / L_prime - a) & KV Ratio',
-    subtitle: 'Retains strictly +a KV entries (NEVER +(a+1)) with a=0 bonus-origin wire & 3,328x/4,352x KV ratio',
+    subtitle: 'Retains strictly +a KV entries (NEVER +(a+1)) with a=0 bonus-origin wire & 3,328x/4,352x KV-to-latent ratio',
     narration:
-      'Dragging the A-54 Mismatch Scissor to a = 0 highlights Mode C\'s ironclad KV rule: after verifying L_prime drafts, Sigma retains strictly +a accepted draft KV entries and evicts L_prime - a trailing slots — NEVER +(a+1) — routing the a = 0 bonus token directly from Row 0\'s live logits. Meanwhile, the byte-ratio bar shows persistent O(T) KV dominating transient O(L_prime) scratch by 3,328x (3B) / 4,352x (8B).',
+      'Dragging the A-54 Mismatch Scissor to a = 0 highlights Mode C\'s ironclad KV rule: after verifying L_prime drafts, Sigma retains strictly +a accepted draft KV entries and evicts L_prime - a trailing slots — NEVER +(a+1) — routing the a = 0 bonus token directly from Row 0\'s live logits. Meanwhile, the KV telemetry bar reports the exact per-token KV-to-latent element ratio 2 * N_L * d_kv / d_e = 3,328x (3B) / 4,352x (8B) alongside the b_hist-parameterized byte ratio comparing persistent O(T) KV against transient O(L_prime) continuous scratch.',
     viewId: 'spec_kv',
     scale: '3b',
     mode: 'C',
@@ -536,7 +536,7 @@ export const SIGMA_GUIDED_TOUR_BEATS: readonly SigmaTourBeatSpec[] = Object.free
     }),
     focusBadge: 'A-54 SCISSOR +a / L_PRIME-a · 3,328x / 4,352x KV',
     keyTakeaway:
-      'Mode C retains strictly +a KV slots (NEVER +(a+1)), wires a = 0 bonus emission from Row 0, and operates under a 3,328x (3B) / 4,352x (8B) persistent-to-scratch KV ratio.',
+      'Mode C retains strictly +a KV slots (NEVER +(a+1)), wires a = 0 bonus emission from Row 0, and reports the 3,328x (3B) / 4,352x (8B) per-token KV-to-latent element ratio alongside the b_hist-parameterized persistent-vs-scratch byte ratio.',
     coordHint: '3B C1 · View 6 [2D] Spec & KV · A-54 Scissor a=0 · O(T) vs O(L_prime) KV',
   }),
 

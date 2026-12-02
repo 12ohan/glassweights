@@ -74,6 +74,7 @@ import {
   formatSigmaSigned,
 } from '../scene/provenance';
 import {
+  assertSpecInvariants,
   createSigmaSession,
   SIGMA_FAULT_BREAKER_LIST,
   type SigmaFaultBreakerId,
@@ -124,6 +125,8 @@ export interface SigmaResearchDrawerStateEx extends SigmaResearchDrawerState {
   readonly activeFaultComparison?: SigmaFaultComparisonResult | null;
   /** Optional active 3D scene passed into `SIGMA6` Tier-2 Polish plugin context. */
   readonly activeScene?: SigmaSpatialScene | null;
+  /** Optional host-managed `A-61` View 1 X-Ray Precision Tint flag (keeps off-Macro Polish in sync). */
+  readonly macroShowXRayTint?: boolean;
 }
 
 export interface SigmaResearchDrawerCallbacksEx
@@ -149,6 +152,8 @@ export type SigmaDrawerPolishRendererFn = (
 export interface SigmaResearchDrawerOptions {
   /** Live `SigmaSession` used for isolated Fault Lab comparisons, `A-64` weights & live invariants. */
   readonly session?: SigmaSession;
+  /** Dynamic active-session resolver (e.g., returns isolated tour session during an active Guided Tour). */
+  readonly getSession?: () => SigmaSession;
   /** Optional external trigger element whose `aria-expanded` stays synced with drawer open state. */
   readonly triggerElement?: HTMLElement | null;
   /** Optional `SIGMA6` Tier-2 Late-Wave Polish plugin (hidden/disabled if omitted). */
@@ -161,6 +166,7 @@ export interface SigmaResearchDrawerOptions {
 
 export interface SigmaResearchDrawerHandleEx extends SigmaResearchDrawerHandle {
   update(state: SigmaResearchDrawerStateEx): void;
+  registerPolishPlugin(plugin: SigmaDrawerPolishPlugin | null): void;
   /** Measure current drawer footprint when open (`null` when collapsed/hidden) for overlay avoidance. */
   getBoundingRect(hostOriginX?: number, hostOriginY?: number): OverlayRect | null;
 }
@@ -517,8 +523,13 @@ export function createSigmaResearchDrawer(
   let localFaultComparison: SigmaFaultComparisonResult | null = null;
   let fallbackSession: SigmaSession | null = null;
 
+  function resolveConfiguredSession(): SigmaSession | undefined {
+    return options?.getSession?.() ?? options?.session;
+  }
+
   function resolveSession(): SigmaSession {
-    if (options?.session) return options.session;
+    const configured = resolveConfiguredSession();
+    if (configured) return configured;
     if (!fallbackSession) {
       fallbackSession = createSigmaSession({
         modelScale: lastState?.appState.modelScale ?? '3b',
@@ -631,10 +642,12 @@ export function createSigmaResearchDrawer(
 
   panelLedger.append(c2Card, c4Card, ledgerControls, ledgerListEl);
 
-  function renderPolicyCard(policy: SigmaExecutionPolicy): void {
+  function renderPolicyCard(policy: SigmaExecutionPolicy, tourActive = false): void {
     const activePreset = detectExecutionPreset(policy);
+    btnPolicyPaper.disabled = tourActive;
     btnPolicyPaper.classList.toggle('is-active', activePreset === 'paper_optimal');
     btnPolicyPaper.setAttribute('aria-pressed', activePreset === 'paper_optimal' ? 'true' : 'false');
+    btnPolicyHf.disabled = tourActive;
     btnPolicyHf.classList.toggle('is-active', activePreset === 'hf_shipped');
     btnPolicyHf.setAttribute('aria-pressed', activePreset === 'hf_shipped' ? 'true' : 'false');
 
@@ -661,11 +674,11 @@ export function createSigmaResearchDrawer(
   }
 
   btnPolicyPaper.addEventListener('click', () => {
-    if (destroyed) return;
+    if (destroyed || lastState?.appState.tourActive) return;
     callbacks.onSelectExecutionPreset?.('paper_optimal', SIGMA_DEFAULT_POLICY_PAPER_OPTIMAL);
   });
   btnPolicyHf.addEventListener('click', () => {
-    if (destroyed) return;
+    if (destroyed || lastState?.appState.tourActive) return;
     callbacks.onSelectExecutionPreset?.('hf_shipped', SIGMA_POLICY_HF_SHIPPED);
   });
 
@@ -1066,8 +1079,9 @@ export function createSigmaResearchDrawer(
   }
 
   function computeA64Probe(): SigmaA64URepairProbeResult {
-    const weights = options?.session
-      ? options.session.getActiveWeights()
+    const configured = resolveConfiguredSession();
+    const weights = configured
+      ? configured.getActiveWeights()
       : lastState?.appState.modelScale === '8b'
         ? getDefaultCoResidentSigmaWeights().c2
         : getDefaultCoResidentSigmaWeights().c1;
@@ -1078,8 +1092,9 @@ export function createSigmaResearchDrawer(
   }
 
   function renderA64URepair(hostEl: HTMLElement): void {
-    const expectedDim = options?.session
-      ? options.session.getActiveWeights().config.hiddenSize
+    const configured = resolveConfiguredSession();
+    const expectedDim = configured
+      ? configured.getActiveWeights().config.hiddenSize
       : lastState?.appState.modelScale === '8b'
         ? 32
         : 24;
@@ -1429,8 +1444,9 @@ export function createSigmaResearchDrawer(
       btn.classList.toggle('is-active', active);
       btn.setAttribute('aria-pressed', active ? 'true' : 'false');
     }
-    const activeScale: SigmaModelScale = options?.session
-      ? options.session.getActiveBranch().modelScale
+    const configured = resolveConfiguredSession();
+    const activeScale: SigmaModelScale = configured
+      ? configured.getActiveBranch().modelScale
       : lastState?.appState.modelScale ?? '3b';
     if (!force && renderedProbeId === probeId && renderedProbeScale === activeScale) return;
     renderedProbeId = probeId;
@@ -1520,7 +1536,7 @@ export function createSigmaResearchDrawer(
     runBtn.dataset.faultId = spec.id;
     runBtn.dataset.testid = `sigma-fault-run-${spec.id}`;
     runBtn.addEventListener('click', () => {
-      if (destroyed) return;
+      if (destroyed || lastState?.appState.tourActive || lastState?.appState.modeDRunning) return;
       const sess = resolveSession();
       localFaultComparison = sess.runFaultBreakerComparison(spec.id);
       renderFaultComparison(localFaultComparison);
@@ -1883,13 +1899,28 @@ export function createSigmaResearchDrawer(
     return unlocked;
   }
 
-  function buildPolishContext(state: SigmaResearchDrawerStateEx): SigmaDrawerPolishContext {
+  function buildPolishContext(
+    state: SigmaResearchDrawerStateEx,
+  ): SigmaDrawerPolishContext & { readonly macroShowXRayTint?: boolean } {
     return {
       state: state.appState,
       coord: state.coord,
       activeScene: state.activeScene ?? options?.getActiveScene?.() ?? null,
       onToggleXRayPrecisionTint: callbacks.onToggleXRayPrecisionTint,
+      ...(state.macroShowXRayTint !== undefined
+        ? { macroShowXRayTint: state.macroShowXRayTint }
+        : {}),
     };
+  }
+
+  function syncTourLockedDrawerControls(state: SigmaResearchDrawerStateEx): void {
+    const tourActive = state.appState.tourActive;
+    btnPolicyPaper.disabled = tourActive;
+    btnPolicyHf.disabled = tourActive;
+    const disableFaultRuns = state.appState.modeDRunning || tourActive;
+    for (const btn of faultRunBtns.values()) {
+      btn.disabled = disableFaultRuns;
+    }
   }
 
   function syncActiveTabUI(requestedTab: SigmaDrawerTabId, state: SigmaResearchDrawerStateEx): void {
@@ -1919,17 +1950,20 @@ export function createSigmaResearchDrawer(
     panelPolish.hidden = effectiveTab !== 'polish';
 
     if (effectiveTab === 'ledger') {
-      renderPolicyCard(state.appState.policy);
+      renderPolicyCard(state.appState.policy, state.appState.tourActive);
       renderSchedulePresetCard();
       renderLedgerList(state.ledgerGroupFilter);
     } else if (effectiveTab === 'lawful_probes') {
       renderActiveLawfulProbe(state.activeLawfulProbe, false);
     } else if (effectiveTab === 'fault_lab') {
+      const tourActive = state.appState.tourActive;
+      const disableFaultRuns = state.appState.modeDRunning || tourActive;
       for (const btn of faultRunBtns.values()) {
-        btn.disabled = state.appState.modeDRunning;
+        btn.disabled = disableFaultRuns;
       }
-      const comp =
-        state.activeFaultComparison !== undefined
+      const comp = tourActive
+        ? null
+        : state.activeFaultComparison !== undefined
           ? state.activeFaultComparison
           : state.activeFaultId !== null
             ? localFaultComparison?.faultId === state.activeFaultId
@@ -1940,10 +1974,21 @@ export function createSigmaResearchDrawer(
       if (comp) {
         renderInvariantStrip(comp.invariantReport, 'Fault Clone');
       } else {
+        const configuredSession = resolveConfiguredSession();
         const liveReport =
           state.lastInvariantReport ??
-          (options?.session ? options.session.auditBranchInvariants() : null);
-        renderInvariantStrip(liveReport, 'Healthy Branch');
+          (configuredSession
+            ? tourActive
+              ? assertSpecInvariants(
+                  configuredSession.getActiveBranch(),
+                  configuredSession.getActiveWeights(),
+                )
+              : configuredSession.auditBranchInvariants()
+            : null);
+        renderInvariantStrip(
+          liveReport,
+          tourActive ? 'Tour Branch (Read-Only)' : 'Healthy Branch',
+        );
       }
     } else if (effectiveTab === 'polish' && polishAvailable) {
       const ctx = buildPolishContext(state);
@@ -1962,6 +2007,9 @@ export function createSigmaResearchDrawer(
       } else {
         const polishCallbacks = {
           onToggleXRayPrecisionTint: callbacks.onToggleXRayPrecisionTint,
+          ...(state.macroShowXRayTint !== undefined
+            ? { xrayEnabled: state.macroShowXRayTint }
+            : {}),
         };
         if (!builtinPolishHandle) {
           builtinPolishHandle = renderTier2DrawerPolish(panelPolish, ctx, polishCallbacks);
@@ -2058,6 +2106,7 @@ export function createSigmaResearchDrawer(
       localSchedulePresetId = state.activeSchedulePresetId;
     }
     syncOpenState(state.open);
+    syncTourLockedDrawerControls(state);
     // Keep tab availability synchronized even when closed; render active tab content when open
     syncPolishTabAvailability(state);
     if (state.open) {
@@ -2065,7 +2114,7 @@ export function createSigmaResearchDrawer(
     }
   }
 
-  function registerPolishPlugin(plugin: SigmaDrawerPolishPlugin): void {
+  function registerPolishPlugin(plugin: SigmaDrawerPolishPlugin | null): void {
     if (destroyed) return;
     if (builtinPolishHandle) {
       builtinPolishHandle.destroy();
@@ -2079,7 +2128,7 @@ export function createSigmaResearchDrawer(
     panelPolish.innerHTML = '';
     if (lastState) {
       syncPolishTabAvailability(lastState);
-      if (lastState.open && lastState.activeTab === 'polish') {
+      if (lastState.open && lastState.activeTab === 'polish' && plugin !== null) {
         syncActiveTabUI('polish', lastState);
       }
     }

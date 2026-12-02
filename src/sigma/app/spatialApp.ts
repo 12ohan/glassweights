@@ -623,7 +623,10 @@ function makeSegmentedControl<T extends string>(
     btn.type = 'button';
     btn.dataset.testid = `${testIdPrefix}-${ch.id}`;
     btn.setAttribute('aria-pressed', 'false');
-    btn.addEventListener('click', () => onSelect(ch.id));
+    btn.addEventListener('click', () => {
+      if (btn.disabled) return;
+      onSelect(ch.id);
+    });
     buttons.set(ch.id, btn);
     seg.appendChild(btn);
   }
@@ -677,6 +680,7 @@ function makeInPlaceRangeControl(
     dragging = false;
   };
   const onInputEvent = (): void => {
+    if (input.disabled) return;
     const parsed = Number.parseFloat(input.value);
     if (Number.isFinite(parsed)) {
       onInput(parsed);
@@ -1744,17 +1748,20 @@ export function createSigmaSpatialApp(
         syncDrawer();
       },
       onRunFaultBreaker(faultId, comparison) {
-        const comp = comparison ?? session.runFaultBreakerComparison(faultId);
+        if (state.tourActive) return;
+        const comp = comparison ?? getActiveSession().runFaultBreakerComparison(faultId);
         drawerActiveFaultId = faultId;
         drawerFaultComparison = comp;
         syncDrawer();
       },
       onClearFaultComparison() {
+        if (state.tourActive) return;
         drawerActiveFaultId = null;
         drawerFaultComparison = null;
         syncDrawer();
       },
       onSelectExecutionPreset(_preset, policy) {
+        if (state.tourActive) return;
         applyPolicySwitchInternal(policy);
       },
       onSelectSchedulePreset(presetId) {
@@ -1762,11 +1769,12 @@ export function createSigmaSpatialApp(
         syncDrawer();
       },
       onToggleXRayPrecisionTint(enabled) {
+        if (state.tourActive) return;
         setXRayPrecisionTintInternal(Boolean(enabled));
       },
     },
     {
-      session,
+      getSession: () => getActiveSession(),
       triggerElement: drawerToggleBtn,
       polishPlugin: opts.polishPlugin,
       getActiveScene: () => currentScene3D,
@@ -2859,6 +2867,7 @@ export function createSigmaSpatialApp(
       btnMacroAblatePrev.textContent = sanitizeUiText(
         prevAblated ? `L${numLayers - 1} Ablated (Corrupted)` : `Test L${numLayers - 1}`,
       );
+      btnMacroXRay.disabled = state.tourActive;
       btnMacroXRay.classList.toggle('is-active', macroShowXRayTint);
       btnMacroXRay.setAttribute('aria-pressed', macroShowXRayTint ? 'true' : 'false');
       btnMacroXRay.textContent = sanitizeUiText(
@@ -2929,18 +2938,20 @@ export function createSigmaSpatialApp(
       activeTab: state.drawerTab,
       ledgerGroupFilter: drawerLedgerFilter,
       activeLawfulProbe: drawerActiveProbe,
-      activeFaultId: drawerActiveFaultId,
+      activeFaultId: state.tourActive ? null : drawerActiveFaultId,
       lastInvariantReport: branch.lastInvariantReport ?? null,
       polishUnlocked: drawerPolishUnlocked,
       appState: state,
       coord: activeCoord,
       activeSchedulePresetId: drawerSchedulePresetId,
-      activeFaultComparison: drawerFaultComparison,
+      activeFaultComparison: state.tourActive ? null : drawerFaultComparison,
       activeScene: currentScene3D,
+      macroShowXRayTint,
     });
   }
 
   function setXRayPrecisionTintInternal(enabled: boolean): void {
+    if (state.tourActive) return;
     const next = Boolean(enabled);
     if (macroShowXRayTint === next) return;
     macroShowXRayTint = next;
@@ -3059,6 +3070,7 @@ export function createSigmaSpatialApp(
   }
 
   function applyPolicySwitchInternal(policyPatch: Partial<SigmaExecutionPolicy>): void {
+    if (state.tourActive) return;
     cancelModeDInternal(false);
     session.requestConfigSwitch({ policy: policyPatch }, 'deterministic_replay');
     clearModeDCachedUiResults();
@@ -3067,11 +3079,13 @@ export function createSigmaSpatialApp(
   }
 
   function setPruneLayerNLInternal(pruned: boolean): void {
+    if (state.tourActive) return;
     if (state.policy.pruneLayerNL === pruned) return;
     applyPolicySwitchInternal({ pruneLayerNL: pruned });
   }
 
   function setDisableOutputPriorInternal(disableOutputPrior: boolean): void {
+    if (state.tourActive) return;
     if (state.policy.disableOutputPrior === disableOutputPrior) return;
     cancelModeDInternal(false);
     session.requestConfigSwitch({ disableOutputPrior }, 'deterministic_replay');
@@ -3261,6 +3275,7 @@ export function createSigmaSpatialApp(
   }
 
   function setSpecScheduleInternal(schedule: SigmaModeCSchedule): void {
+    if (state.tourActive) return;
     if (state.policy.modeCSchedule === schedule) return;
     cancelModeDInternal(false);
     session.requestConfigSwitch({ modeCSchedule: schedule }, 'deterministic_replay');
@@ -3277,6 +3292,7 @@ export function createSigmaSpatialApp(
   }
 
   function setSpecDrafterInternal(drafter: SigmaModeCDrafterMode): void {
+    if (state.tourActive) return;
     if (state.policy.modeCDrafter === drafter) return;
     cancelModeDInternal(false);
     session.requestConfigSwitch({ modeCDrafter: drafter }, 'deterministic_replay');
@@ -3359,12 +3375,14 @@ export function createSigmaSpatialApp(
   // 4.12 3-Clock Timeline & CoW Branch Operations
   // --------------------------------------------------------------------------
   function scrubWindowInternal(winIdx: number): void {
+    if (state.tourActive) return;
     const active = session.getActiveBranch();
     active.windowIndex = Math.max(0, Math.trunc(winIdx));
     refreshActiveView(false);
   }
 
   function scrubStepInternal(stepIdx: number): void {
+    if (state.tourActive) return;
     const active = session.getActiveBranch();
     const maxIdx = computeBranchMaxStep(active);
     const clamped = Math.max(0, Math.min(maxIdx, Math.trunc(stepIdx)));
@@ -3417,6 +3435,7 @@ export function createSigmaSpatialApp(
   }
 
   function stepBackInternal(): void {
+    if (state.tourActive) return;
     const active = session.getActiveBranch();
     if (active.stepIndex > 0) {
       scrubStepInternal(active.stepIndex - 1);
@@ -3512,6 +3531,7 @@ export function createSigmaSpatialApp(
   }
 
   function resolvePendingMidSessionSwitch(resolution: SigmaConfigSwitchResolution): void {
+    if (state.tourActive) return;
     const change = pendingMidSessionSwitch;
     pendingMidSessionSwitch = null;
     midSessionGuardNotice = null;
@@ -3597,9 +3617,9 @@ export function createSigmaSpatialApp(
         (beat.scale === '8b' ? 17 : DEFAULT_SIGMA_MACRO_SCENE_OPTIONS.focusLayerIndex);
       macroAblateLayerIndex =
         beatOpts.ablateLayerIndex !== undefined ? beatOpts.ablateLayerIndex : null;
-      if (beatOpts.showXRayPrecisionTint !== undefined) {
-        macroShowXRayTint = beatOpts.showXRayPrecisionTint;
-      }
+      macroShowXRayTint = Boolean(
+        beatOpts.showXRayPrecisionTint ?? DEFAULT_SIGMA_MACRO_SCENE_OPTIONS.showXRayPrecisionTint,
+      );
     } else if (beat.viewId === 'representation') {
       representationSlotIndex = beatOpts.slotIndex;
       lockedRepresentationBasis = null;
@@ -3936,8 +3956,13 @@ export function createSigmaSpatialApp(
 
   function exitTourInternal(): SigmaSpatialDebugSnapshot {
     if (destroyed) return getSnapshot();
-    if (customTourHook && customTourHook.isActive()) {
-      customTourHook.exit();
+    if (customTourHook) {
+      if (!state.tourActive && !customTourHook.isActive()) {
+        return getSnapshot();
+      }
+      if (customTourHook.isActive()) {
+        customTourHook.exit();
+      }
       activeTourRuntime = null;
       state = Object.freeze({
         ...state,
@@ -3972,6 +3997,7 @@ export function createSigmaSpatialApp(
       drawerHandle.registerPolishPlugin(normalized);
     } else {
       drawerPolishUnlocked = false;
+      drawerHandle.registerPolishPlugin(null);
     }
     syncDrawer();
   }
@@ -4176,6 +4202,7 @@ export function createSigmaSpatialApp(
     rebuild3DView(false);
   };
   const onMacroXRayClick = (): void => {
+    if (state.tourActive) return;
     setXRayPrecisionTintInternal(!macroShowXRayTint);
   };
   const onTourPrevClick = (): void => {
@@ -4342,27 +4369,28 @@ export function createSigmaSpatialApp(
       if (state.tourActive) {
         const controlFocused = isTourEscapeControlFocused(ev.target);
         if (customTourHook) {
-          if (customTourHook.handleEscape?.()) {
-            if (state.drawerOpen) {
-              openDrawerInternal(false);
-            } else if (state.selectedPick !== null) {
-              state = Object.freeze({ ...state, selectedPick: null });
-              updateOverlayOnly();
-            } else {
-              const el = resolveEscapeFocusElement(ev.target);
-              if (el && typeof el.blur === 'function') el.blur();
-            }
-            return;
-          }
           if (state.drawerOpen) {
+            ev.preventDefault();
             openDrawerInternal(false);
             return;
           }
           if (state.selectedPick !== null) {
+            ev.preventDefault();
             state = Object.freeze({ ...state, selectedPick: null });
             updateOverlayOnly();
             return;
           }
+          if (controlFocused) {
+            ev.preventDefault();
+            const el = resolveEscapeFocusElement(ev.target);
+            if (el && typeof el.blur === 'function') el.blur();
+            return;
+          }
+          if (customTourHook.handleEscape?.()) {
+            ev.preventDefault();
+            return;
+          }
+          ev.preventDefault();
           exitTourInternal();
           return;
         }

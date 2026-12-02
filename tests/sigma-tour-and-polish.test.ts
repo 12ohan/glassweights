@@ -393,6 +393,7 @@ interface BranchBinarySnapshot {
   readonly stepIndex: number;
   readonly crnSeed: number;
   readonly lastCoordJson: string;
+  readonly lastInvariantReportJson: string | null;
   readonly kvMaterializedLen: number;
   readonly kvCommittedLen: number;
   readonly kvTokenIdsBytes: Uint8Array;
@@ -431,6 +432,9 @@ function captureSessionBinarySnapshot(session: SigmaSession): SessionBinarySnaps
       stepIndex: branch.stepIndex,
       crnSeed: branch.crnSeed,
       lastCoordJson: JSON.stringify(branch.lastCoord),
+      lastInvariantReportJson: branch.lastInvariantReport
+        ? JSON.stringify(branch.lastInvariantReport)
+        : null,
       kvMaterializedLen: branch.kvCache.materializedLen,
       kvCommittedLen: branch.kvCache.committedLen,
       kvTokenIdsBytes: copyTypedArrayBytes(branch.kvCache.tokenIds),
@@ -475,6 +479,7 @@ function assertSessionSnapshotsByteIdentical(
     expect(post.stepIndex).toBe(pre.stepIndex);
     expect(post.crnSeed).toBe(pre.crnSeed);
     expect(post.lastCoordJson).toBe(pre.lastCoordJson);
+    expect(post.lastInvariantReportJson).toBe(pre.lastInvariantReportJson);
     expect(post.kvMaterializedLen).toBe(pre.kvMaterializedLen);
     expect(post.kvCommittedLen).toBe(pre.kvCommittedLen);
     expect(Buffer.compare(post.kvTokenIdsBytes, pre.kvTokenIdsBytes)).toBe(0);
@@ -1482,6 +1487,217 @@ describe('1. A-76 20-Beat Guided Tour (5 Acts, 3D/2D Traversal, V4->V7 Handoff &
       vi.unstubAllGlobals();
     }
   });
+
+  it('enforces strict Free-Explore SigmaSession isolation when Research Drawer controls (C-2 Policy, Fault Lab, Polish A-61) are opened or clicked during an active Guided Tour', () => {
+    const harness = createMockDomHarness();
+    harness.stubGlobalDocument();
+    harness.stubGlobalWindow();
+
+    try {
+      const host = harness.makeNode('div');
+      const app = createSigmaSpatialApp(host as unknown as HTMLElement, {
+        baseUrl: '/',
+        initialView: 'macro',
+        initialScale: '3b',
+        initialMode: 'A',
+      });
+      const debug = app.getDebugHandle();
+      const freeSession = app.getSession();
+
+      // Ensure active Free-Explore branch starts with an unpopulated lastInvariantReport so any
+      // accidental auditBranchInvariants() call during the tour is caught immediately.
+      const preBranch = freeSession.getActiveBranch();
+      preBranch.lastInvariantReport = undefined;
+      const preSessionBinary = captureSessionBinarySnapshot(freeSession);
+      const prePolicyJson = JSON.stringify(app.getState().policy);
+
+      // Start Guided Tour (Beat 1)
+      debug.startTour(0);
+      expect(app.getState().tourActive).toBe(true);
+      expect(app.getState().tourBeatIndex).toBe(0);
+
+      // 1. Open Ledger tab during tour: C-2 Execution Behavior Preset buttons MUST be disabled & guarded
+      debug.openDrawer(true, 'ledger');
+      const btnPolicyPaper = harness.findByTestId(host, 'sigma-drawer-policy-paper')!;
+      const btnPolicyHf = harness.findByTestId(host, 'sigma-drawer-policy-hf')!;
+      expect(btnPolicyPaper.disabled).toBe(true);
+      expect(btnPolicyHf.disabled).toBe(true);
+
+      // Even synthetic click dispatch bypassing .disabled MUST NOT mutate Free-Explore session or tour state
+      btnPolicyHf.dispatchEvent('click');
+      btnPolicyPaper.dispatchEvent('click');
+      expect(app.getState().tourActive).toBe(true);
+      expect(app.getState().tourBeatIndex).toBe(0);
+      assertSessionSnapshotsByteIdentical(preSessionBinary, captureSessionBinarySnapshot(freeSession));
+
+      // 2. Open Fault Lab tab during tour: all 6 Fault Run buttons MUST be disabled & guarded,
+      //    AND opening Fault Lab must NOT mutate Free-Explore branch.lastInvariantReport!
+      debug.openDrawer(true, 'fault_lab');
+      const faultList = harness.findByTestId(host, 'sigma-fault-breaker-list')!;
+      const faultRunButtons = faultList.querySelectorAll('.sigma-fault-run-btn');
+      expect(faultRunButtons).toHaveLength(6);
+      for (const btn of faultRunButtons) {
+        expect(btn.disabled).toBe(true);
+        btn.dispatchEvent('click');
+      }
+      expect(freeSession.getActiveBranch().lastInvariantReport).toBeUndefined();
+      assertSessionSnapshotsByteIdentical(preSessionBinary, captureSessionBinarySnapshot(freeSession));
+
+      // 3. Open Polish tab during tour: A-61 X-Ray toggle MUST be disabled & guarded
+      debug.openDrawer(true, 'polish');
+      const a61Toggle = harness.findByTestId(host, 'sigma-polish-a61-toggle')!;
+      expect(a61Toggle.disabled).toBe(true);
+      a61Toggle.dispatchEvent('click');
+      const btnMacroXRay = harness.findByTestId(host, 'sigma-macro-xray-btn')!;
+      expect(btnMacroXRay.disabled).toBe(true);
+      btnMacroXRay.dispatchEvent('click');
+
+      // 4. Exit tour and verify Free-Explore session & policy remain 100% byte-identical
+      debug.exitTour();
+      expect(app.getState().tourActive).toBe(false);
+      expect(JSON.stringify(app.getState().policy)).toBe(prePolicyJson);
+      expect(freeSession.getActiveBranch().lastInvariantReport).toBeUndefined();
+      assertSessionSnapshotsByteIdentical(preSessionBinary, captureSessionBinarySnapshot(freeSession));
+
+      // 5. Standalone createSigmaResearchDrawer with options.session also stays non-mutating when tourActive=true
+      const standaloneHost = harness.makeNode('div');
+      const presetSpy = vi.fn();
+      const faultSpy = vi.fn();
+      const drawer = createSigmaResearchDrawer(
+        standaloneHost as unknown as HTMLElement,
+        {
+          onToggleOpen: () => {},
+          onSelectTab: () => {},
+          onFilterLedgerGroup: () => {},
+          onSelectLawfulProbe: () => {},
+          onRunFaultBreaker: faultSpy,
+          onClearFaultComparison: () => {},
+          onSelectExecutionPreset: presetSpy,
+        },
+        { session: freeSession },
+      );
+      const tourAppState: SigmaAppState = Object.freeze({
+        ...createDefaultSigmaAppState(preBranch.branchId),
+        tourActive: true,
+        drawerOpen: true,
+        drawerTab: 'fault_lab',
+      });
+      drawer.update({
+        open: true,
+        activeTab: 'fault_lab',
+        ledgerGroupFilter: 'all',
+        activeLawfulProbe: 'precision_stratigraphy',
+        activeFaultId: null,
+        lastInvariantReport: null,
+        polishUnlocked: true,
+        appState: tourAppState,
+        coord: preBranch.lastCoord,
+      });
+      expect(freeSession.getActiveBranch().lastInvariantReport).toBeUndefined();
+      const standalonePolicyHf = harness.findByTestId(standaloneHost, 'sigma-drawer-policy-hf')!;
+      expect(standalonePolicyHf.disabled).toBe(true);
+      standalonePolicyHf.dispatchEvent('click');
+      expect(presetSpy).not.toHaveBeenCalled();
+      const standaloneFaultBtns = harness
+        .findByTestId(standaloneHost, 'sigma-fault-breaker-list')!
+        .querySelectorAll('.sigma-fault-run-btn');
+      for (const btn of standaloneFaultBtns) {
+        expect(btn.disabled).toBe(true);
+        btn.dispatchEvent('click');
+      }
+      expect(faultSpy).not.toHaveBeenCalled();
+      assertSessionSnapshotsByteIdentical(preSessionBinary, captureSessionBinarySnapshot(freeSession));
+
+      drawer.destroy();
+      app.destroy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('verifies canonical A-76 beat narration mathematical formulas match SIGMA0_ARCHITECTURE_AUDIT.md and live views (Beats 2, 6, 11, 13, 16, 17)', () => {
+    const beat2 = SIGMA_GUIDED_TOUR_BEATS[1]!;
+    expect(beat2.narration).toContain('x_in = z_t / sqrt(z_var)');
+    expect(beat2.narration).toContain('z_var = alpha^2 / d_e + sigma^2');
+    expect(beat2.narration).not.toContain('z_var = sqrt(1 /');
+
+    const beat6 = SIGMA_GUIDED_TOUR_BEATS[5]!;
+    expect(beat6.narration).toContain('softmax(c * l_head + l_prior) @ E_tilde');
+
+    // Beat 11 formula must include the /tau denominator on lambda_u = (w - 1)/tau, matching live A-16 disk!
+    const beat11 = SIGMA_GUIDED_TOUR_BEATS[10]!;
+    expect(beat11.narration).toContain('e_hat = e_c + ((w - 1)/tau) u + (1/tau - 1) v');
+    expect(beat11.narration).toContain('lambda_u = (w - 1)/tau');
+    const tourCtrl = createSigmaGuidedTour({ sceneDispatcher: buildSigmaSpatialScene });
+    const beat11State = tourCtrl.start(undefined, 10);
+    expect(beat11State.lastScene?.viewData.kind).toBe('steering');
+    if (beat11State.lastScene?.viewData.kind === 'steering') {
+      const expectedLambdaU = (2.5 - 1.0) / 0.7;
+      expect(beat11State.lastScene.viewData.cone.lambdaU).toBeCloseTo(expectedLambdaU, 10);
+      expect(beat11State.lastScene.viewData.cone.lambdaU.toFixed(2)).toBe('2.14');
+    }
+    tourCtrl.exit();
+
+    // Beat 13 accurately distinguishes G2/G3 shape-independence from G1 learned gamma(t_i)
+    const beat13 = SIGMA_GUIDED_TOUR_BEATS[12]!;
+    expect(beat13.narration).toContain('G2');
+    expect(beat13.narration).toContain('G3');
+    expect(beat13.narration).toContain('gamma_tilde_psi');
+    expect(beat13.narration).toContain('G1 evaluates through learned gamma(t_i)');
+
+    // Beat 16 accurately states III-A (2 calls) vs III-B (3 decoupled calls)
+    const beat16 = SIGMA_GUIDED_TOUR_BEATS[15]!;
+    expect(beat16.narration).toContain('III-A (2 calls');
+    expect(beat16.narration).toContain('III-B (3 decoupled calls');
+
+    // Beat 17 explicitly distinguishes 2 * N_L * d_kv / d_e element ratio (3,328x / 4,352x) from b_hist byte ratio
+    const beat17 = SIGMA_GUIDED_TOUR_BEATS[16]!;
+    expect(beat17.narration).toContain('per-token KV-to-latent element ratio');
+    expect(beat17.narration).toContain('2 * N_L * d_kv / d_e = 3,328x (3B) / 4,352x (8B)');
+    expect(beat17.narration).toContain('b_hist-parameterized byte ratio');
+    expect(beat17.narration).not.toContain('byte-ratio bar shows persistent O(T) KV dominating');
+  });
+
+  it('prevents Escape desync on an injected custom SigmaGuidedTourHook when drawer is open', () => {
+    const harness = createMockDomHarness();
+    harness.stubGlobalDocument();
+    const { dispatchKeydown } = harness.stubGlobalWindow();
+
+    try {
+      const host = harness.makeNode('div');
+      const customController = createSigmaGuidedTour({ sceneDispatcher: buildSigmaSpatialScene });
+      // Intentionally omit isControlFocused so the hook itself does not know about app drawer state
+      const customHook = adaptSigmaGuidedTourToAppHook(customController);
+      const app = createSigmaSpatialApp(host as unknown as HTMLElement, {
+        baseUrl: '/',
+        initialView: 'macro',
+        tourHook: customHook,
+      });
+      const debug = app.getDebugHandle();
+
+      debug.startTour(0);
+      expect(app.getState().tourActive).toBe(true);
+      expect(customController.getState().active).toBe(true);
+
+      debug.openDrawer(true, 'ledger');
+      expect(app.getState().drawerOpen).toBe(true);
+
+      // First Escape MUST close drawer while keeping BOTH app tourActive AND custom controller active!
+      dispatchKeydown('Escape');
+      expect(app.getState().drawerOpen).toBe(false);
+      expect(app.getState().tourActive).toBe(true);
+      expect(customController.getState().active).toBe(true);
+
+      // Second Escape exits BOTH custom controller AND app tour cleanly
+      dispatchKeydown('Escape');
+      expect(app.getState().tourActive).toBe(false);
+      expect(customController.getState().active).toBe(false);
+
+      app.destroy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 // ============================================================================
@@ -1982,6 +2198,75 @@ describe('2. All 8 Tier-2 Late-Wave Drawer Polish Instruments (C-7 Unlocked)', (
       if (tintedMacro?.viewData.kind === 'macro') {
         expect(tintedMacro.viewData.showXRayPrecisionTint).toBe(true);
       }
+
+      // Verify A-26/27 Mini/Prod toggle persists across unrelated Polish handle.update() calls
+      const persistHost = harness.makeNode('div');
+      const persistHandle = renderTier2DrawerPolish(persistHost as unknown as HTMLElement, ctx);
+      const persistProdBtn = harness.findByTestId(persistHost, 'sigma-polish-a26-regime-prod')!;
+      persistProdBtn.click();
+      expect(persistProdBtn.attributes['aria-pressed']).toBe('true');
+      persistHandle.update(ctx);
+      const afterUpdateProdBtn = harness.findByTestId(persistHost, 'sigma-polish-a26-regime-prod')!;
+      expect(afterUpdateProdBtn.attributes['aria-pressed']).toBe('true');
+      persistHandle.destroy();
+
+      // Verify A-61 off-Macro sync (toggling btnMacroXRay ON before ever opening Polish, then opening Polish on View 2)
+      // and clean tour isolation (Beats 1-4 reset X-Ray to false and restore Free-Explore true on exit)
+      const syncHost = harness.makeNode('div');
+      const syncApp = createSigmaSpatialApp(syncHost as unknown as HTMLElement, {
+        baseUrl: '/',
+        initialView: 'macro',
+      });
+      const syncDebug = syncApp.getDebugHandle();
+      const btnMacroXRay = harness.findByTestId(syncHost, 'sigma-macro-xray-btn')!;
+      btnMacroXRay.click();
+      expect(btnMacroXRay.attributes['aria-pressed']).toBe('true');
+
+      // Switch off Macro to View 2 BEFORE ever opening Polish
+      syncDebug.setView('representation');
+      syncDebug.openDrawer(true, 'polish');
+      const offMacroA61 = harness.findByTestId(syncHost, 'sigma-polish-a61-toggle')!;
+      expect(offMacroA61.dataset.enabled).toBe('true');
+      expect(offMacroA61.attributes['aria-pressed']).toBe('true');
+
+      // Single click turns it OFF cleanly (then turn back ON to verify tour isolation & restore)
+      offMacroA61.click();
+      expect(harness.findByTestId(syncHost, 'sigma-polish-a61-toggle')!.dataset.enabled).toBe('false');
+      harness.findByTestId(syncHost, 'sigma-polish-a61-toggle')!.click();
+      expect(harness.findByTestId(syncHost, 'sigma-polish-a61-toggle')!.dataset.enabled).toBe('true');
+
+      // Start Guided Tour: Beat 1 Macro must NOT inherit Free-Explore X-Ray ON, and exit restores it!
+      syncDebug.startTour(0);
+      const tourBeat1Scene = syncDebug.getActiveScene();
+      expect(tourBeat1Scene?.viewData.kind).toBe('macro');
+      if (tourBeat1Scene?.viewData.kind === 'macro') {
+        expect(tourBeat1Scene.viewData.showXRayPrecisionTint).toBe(false);
+      }
+      expect(harness.findByTestId(syncHost, 'sigma-macro-xray-btn')!.disabled).toBe(true);
+      syncDebug.exitTour();
+      syncDebug.setView('macro');
+      const restoredMacroScene = syncDebug.getActiveScene();
+      expect(restoredMacroScene?.viewData.kind).toBe('macro');
+      if (restoredMacroScene?.viewData.kind === 'macro') {
+        expect(restoredMacroScene.viewData.showXRayPrecisionTint).toBe(true);
+      }
+
+      // Verify registerDrawerPolishRenderer(null) destroys a previously registered custom polishPlugin
+      const destroySpy = vi.fn();
+      syncApp.registerDrawerPolishRenderer({
+        unlockedInMilestone: 'SIGMA6',
+        itemIds: SIGMA_DRAWER_POLISH_ITEM_ORDER,
+        mount(h) {
+          h.textContent = 'custom-polish';
+        },
+        update() {},
+        destroy: destroySpy,
+      });
+      syncDebug.openDrawer(true, 'polish');
+      syncApp.registerDrawerPolishRenderer(null);
+      expect(destroySpy).toHaveBeenCalledTimes(1);
+
+      syncApp.destroy();
       app.destroy();
     } finally {
       vi.unstubAllGlobals();
