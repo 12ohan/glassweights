@@ -47,6 +47,12 @@ const ALL_FORBIDDEN_APP_MARKERS = [
   'steered_feedback_leak',
   'post_expectation_unit_norm',
   'ANALYTIC REFERENCE DENOISER',
+  '__tt209mSpatialDebug',
+  'tt209m-glassweights-spec-v1',
+  'tt209m-glassweights-traces-v1',
+  'tt209m-webgl-canvas',
+  'e2a_single_needle_idx0_seed9999',
+  'scout_arm1_rope_wsd',
 ] as const;
 
 type Listener = (ev: unknown) => void;
@@ -159,6 +165,7 @@ describe('Shared Multi-Model Top-Bar Switcher Contract', () => {
       'uni',
       'dory',
       'sigma',
+      'tt209m',
     ]);
 
     expect(MODEL_REGISTRY.map((e) => resolveModelHref('/', e))).toEqual([
@@ -168,6 +175,7 @@ describe('Shared Multi-Model Top-Bar Switcher Contract', () => {
       '/uni/',
       '/dory/',
       '/sigma/',
+      '/tt209m/',
     ]);
     expect(MODEL_REGISTRY.map((e) => resolveModelHref('/glassweights/', e))).toEqual([
       '/glassweights/',
@@ -176,6 +184,7 @@ describe('Shared Multi-Model Top-Bar Switcher Contract', () => {
       '/glassweights/uni/',
       '/glassweights/dory/',
       '/glassweights/sigma/',
+      '/glassweights/tt209m/',
     ]);
     expect(MODEL_REGISTRY.map((e) => resolveModelHref('/glassweights', e))).toEqual([
       '/glassweights/',
@@ -184,6 +193,7 @@ describe('Shared Multi-Model Top-Bar Switcher Contract', () => {
       '/glassweights/uni/',
       '/glassweights/dory/',
       '/glassweights/sigma/',
+      '/glassweights/tt209m/',
     ]);
   });
 
@@ -199,7 +209,7 @@ describe('Shared Multi-Model Top-Bar Switcher Contract', () => {
         expect(src, `${rel} must not contain forbidden marker "${marker}"`).not.toContain(marker);
       }
       expect(src).not.toMatch(
-        /from\s+['"][^'"]*(?:twotower|diffusion|uni|dory|sigma|ui\/controls|ui\/overlay)/,
+        /from\s+['"][^'"]*(?:twotower|diffusion|uni|dory|sigma|tt209m|ui\/controls|ui\/overlay)/,
       );
     }
   });
@@ -243,6 +253,7 @@ describe('Shared Multi-Model Top-Bar Switcher Contract', () => {
         '/glassweights/uni/',
         '/glassweights/dory/',
         '/glassweights/sigma/',
+        '/glassweights/tt209m/',
       ]);
       expect(handle.links[2]!.getAttribute('aria-current')).toBe('page');
       expect(handle.links[0]!.getAttribute('aria-current')).toBeNull();

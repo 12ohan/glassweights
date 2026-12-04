@@ -8,7 +8,7 @@
  * zero forbidden model-internal markers.
  */
 
-export type ModelEntryId = 'nano' | 'twotower' | 'diffusion' | 'uni' | 'dory' | 'sigma';
+export type ModelEntryId = 'nano' | 'twotower' | 'diffusion' | 'uni' | 'dory' | 'sigma' | 'tt209m';
 
 export interface ModelEntryMeta {
   readonly id: ModelEntryId;
@@ -67,6 +67,14 @@ export const MODEL_REGISTRY: readonly ModelEntryMeta[] = Object.freeze([
     subtitle: '26L/34L Dual-Stream · Continuous Diffusion + AR',
     pathSuffix: 'sigma/',
     testId: 'nav-to-sigma' as const,
+  }),
+  Object.freeze({
+    id: 'tt209m' as const,
+    shortLabel: 'TwoTower-209M',
+    title: 'Small TwoTower 209M (4+2 Arms)',
+    subtitle: '2×24L Pure Transformer · Dilution D4 + Case B',
+    pathSuffix: 'tt209m/',
+    testId: 'nav-to-tt209m' as const,
   }),
 ]);
 

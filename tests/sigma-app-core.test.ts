@@ -1142,10 +1142,10 @@ describe('2. createAtlasUploadTracker dual-hash RG32F upload deduplication', () 
 // 3. `buildSigmaSwitcherEntries` 6-MODEL REGISTRY ADAPTER TESTS
 // ============================================================================
 
-describe('3. buildSigmaSwitcherEntries (6-model navigation without mutating MODEL_REGISTRY)', () => {
-  const expectedIds = ['nano', 'twotower', 'diffusion', 'uni', 'dory', 'sigma'] as const;
+describe('3. buildSigmaSwitcherEntries (7-model navigation without mutating MODEL_REGISTRY)', () => {
+  const expectedIds = ['nano', 'twotower', 'diffusion', 'uni', 'dory', 'sigma', 'tt209m'] as const;
 
-  it('returns 6 frozen entries without mutating MODEL_REGISTRY and resolves valid paths for / and /glassweights/', () => {
+  it('returns 7 frozen entries without mutating MODEL_REGISTRY and resolves valid paths for / and /glassweights/', () => {
     const registrySnapshotBefore = MODEL_REGISTRY.map((e) => ({ ...e }));
     const entriesRoot = buildSigmaSwitcherEntries('/');
     const entriesSubpath = buildSigmaSwitcherEntries('/glassweights/');
@@ -1156,7 +1156,7 @@ describe('3. buildSigmaSwitcherEntries (6-model navigation without mutating MODE
 
     for (const entries of [entriesRoot, entriesSubpath]) {
       expect(Object.isFrozen(entries)).toBe(true);
-      expect(entries).toHaveLength(6);
+      expect(entries).toHaveLength(7);
       expect(entries.map((e) => e.id as string)).toEqual([...expectedIds]);
 
       const sigmaEntry = entries[5]!;
@@ -1176,6 +1176,7 @@ describe('3. buildSigmaSwitcherEntries (6-model navigation without mutating MODE
       '/uni/',
       '/dory/',
       '/sigma/',
+      '/tt209m/',
     ]);
 
     // Valid resolved paths for GitHub Pages subpath `/glassweights/`
@@ -1186,6 +1187,7 @@ describe('3. buildSigmaSwitcherEntries (6-model navigation without mutating MODE
       '/glassweights/uni/',
       '/glassweights/dory/',
       '/glassweights/sigma/',
+      '/glassweights/tt209m/',
     ]);
 
     // Valid relative paths for `../` fallback
@@ -1196,14 +1198,15 @@ describe('3. buildSigmaSwitcherEntries (6-model navigation without mutating MODE
       '../uni/',
       '../dory/',
       '../sigma/',
+      '../tt209m/',
     ]);
   });
 
   it('is idempotent when passed a registry that already contains sigma (post-SIGMA7 zero duplicates)', () => {
-    const sixEntries = buildSigmaSwitcherEntries();
-    const postSigma7 = buildSigmaSwitcherEntries(sixEntries as readonly ModelEntryMeta[]);
-    expect(postSigma7).toBe(sixEntries);
-    expect(postSigma7).toHaveLength(6);
+    const sevenEntries = buildSigmaSwitcherEntries();
+    const postSigma7 = buildSigmaSwitcherEntries(sevenEntries as readonly ModelEntryMeta[]);
+    expect(postSigma7).toBe(sevenEntries);
+    expect(postSigma7).toHaveLength(7);
     expect(postSigma7.filter((e) => (e.id as string) === 'sigma')).toHaveLength(1);
   });
 });

@@ -17,6 +17,7 @@ const FULL_TOUR_SEQUENCE: readonly ModelEntryId[] = [
   'uni',
   'dory',
   'sigma',
+  'tt209m',
   'nano',
 ];
 
@@ -33,8 +34,8 @@ function urlFor(baseUrl: string, id: ModelEntryId): string {
   return entry.pathSuffix ? `${cleanBase}${entry.pathSuffix}` : cleanBase;
 }
 
-test.describe('Multi-Model Top-Bar Switcher · 6-Way Navigation & Responsive Containment', () => {
-  test('1. Root / 6-way switcher navigation (click & keyboard ArrowDown/Enter) with non-blank WebGL2 & zero GL errors', async ({
+test.describe('Multi-Model Top-Bar Switcher · 7-Way Navigation & Responsive Containment', () => {
+  test('1. Root / 7-way switcher navigation (click & keyboard ArrowDown/Enter) with non-blank WebGL2 & zero GL errors', async ({
     page,
   }) => {
     const guards = attachRuntimeGuards(page);
@@ -78,7 +79,7 @@ test.describe('Multi-Model Top-Bar Switcher · 6-Way Navigation & Responsive Con
     guards.assertClean();
   });
 
-  test(`2. GitHub Pages ${PAGES_BASE_PATH} subpath 6-way switcher navigation (click & keyboard) with HTTP 200 assets`, async ({
+  test(`2. GitHub Pages ${PAGES_BASE_PATH} subpath 7-way switcher navigation (click & keyboard) with HTTP 200 assets`, async ({
     page,
   }) => {
     const guards = attachRuntimeGuards(page);
@@ -126,7 +127,7 @@ test.describe('Multi-Model Top-Bar Switcher · 6-Way Navigation & Responsive Con
     guards.assertClean();
   });
 
-  test('3. Top-bar model switcher popover never clips across all 6 apps × 4 viewports (1440×900, 1280×800, 1024×800, 390×844)', async ({
+  test('3. Top-bar model switcher popover never clips across all 7 apps × 4 viewports (1440×900, 1280×800, 1024×800, 390×844)', async ({
     page,
   }) => {
     const guards = attachRuntimeGuards(page);

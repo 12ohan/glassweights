@@ -149,6 +149,7 @@ describe('Sigma (3B / 8B) 6-Way MPA Navigation, Switcher & Release Metadata Cont
       'uni',
       'dory',
       'sigma',
+      'tt209m',
     ]);
 
     expect(MODEL_REGISTRY.map((e) => resolveModelHref('/', e))).toEqual([
@@ -158,6 +159,7 @@ describe('Sigma (3B / 8B) 6-Way MPA Navigation, Switcher & Release Metadata Cont
       '/uni/',
       '/dory/',
       '/sigma/',
+      '/tt209m/',
     ]);
     expect(MODEL_REGISTRY.map((e) => resolveModelHref('/glassweights/', e))).toEqual([
       '/glassweights/',
@@ -166,6 +168,7 @@ describe('Sigma (3B / 8B) 6-Way MPA Navigation, Switcher & Release Metadata Cont
       '/glassweights/uni/',
       '/glassweights/dory/',
       '/glassweights/sigma/',
+      '/glassweights/tt209m/',
     ]);
     expect(MODEL_REGISTRY.map((e) => resolveModelHref('/glassweights', e))).toEqual([
       '/glassweights/',
@@ -174,6 +177,7 @@ describe('Sigma (3B / 8B) 6-Way MPA Navigation, Switcher & Release Metadata Cont
       '/glassweights/uni/',
       '/glassweights/dory/',
       '/glassweights/sigma/',
+      '/glassweights/tt209m/',
     ]);
 
     const sigmaMeta = MODEL_REGISTRY.find((e) => e.id === 'sigma');
@@ -298,7 +302,7 @@ describe('Sigma (3B / 8B) 6-Way MPA Navigation, Switcher & Release Metadata Cont
         theme: 'light',
       });
 
-      expect(handle.links).toHaveLength(6);
+      expect(handle.links).toHaveLength(7);
       expect(handle.links.map((a) => a.href)).toEqual([
         '/glassweights/',
         '/glassweights/twotower/',
@@ -306,11 +310,13 @@ describe('Sigma (3B / 8B) 6-Way MPA Navigation, Switcher & Release Metadata Cont
         '/glassweights/uni/',
         '/glassweights/dory/',
         '/glassweights/sigma/',
+        '/glassweights/tt209m/',
       ]);
       expect(handle.links[5]!.getAttribute('aria-current')).toBe('page');
       for (let i = 0; i < 5; i += 1) {
         expect(handle.links[i]!.getAttribute('aria-current')).toBeNull();
       }
+      expect(handle.links[6]!.getAttribute('aria-current')).toBeNull();
 
       // Open via ArrowDown -> focuses first non-current entry (Nano, links[0])
       (handle.trigger as unknown as MockElement).dispatch('keydown', {
@@ -339,19 +345,19 @@ describe('Sigma (3B / 8B) 6-Way MPA Navigation, Switcher & Release Metadata Cont
       });
       expect(mockDoc.activeElement).toBe(handle.links[0]);
 
-      // End -> focuses last entry (Sigma, links[5])
+      // End -> focuses last entry (TwoTower-209M, links[6])
       (handle.menu as unknown as MockElement).dispatch('keydown', {
         key: 'End',
         target: handle.links[0],
         preventDefault: () => {},
         stopPropagation: () => {},
       });
-      expect(mockDoc.activeElement).toBe(handle.links[5]);
+      expect(mockDoc.activeElement).toBe(handle.links[6]);
 
       // Home -> focuses first entry (Nano, links[0])
       (handle.menu as unknown as MockElement).dispatch('keydown', {
         key: 'Home',
-        target: handle.links[5],
+        target: handle.links[6],
         preventDefault: () => {},
         stopPropagation: () => {},
       });

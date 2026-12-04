@@ -252,6 +252,8 @@ export function getAppCanvasLocator(page: Page, appId: ModelEntryId): Locator {
       return page.getByTestId('dory-webgl-canvas');
     case 'sigma':
       return page.getByTestId('sigma-webgl-canvas');
+    case 'tt209m':
+      return page.getByTestId('tt209m-webgl-canvas');
   }
 }
 
@@ -341,6 +343,21 @@ export async function waitForAppSettled(page: Page, appId: ModelEntryId): Promis
         .toBe(true);
       await waitFrames(page, 1);
       return;
+    case 'tt209m':
+      await expect
+        .poll(
+          () =>
+            page.evaluate(() => {
+              const dbg = (
+                window as unknown as { __tt209mSpatialDebug?: { readonly rafActive?: boolean } }
+              ).__tt209mSpatialDebug;
+              return dbg ? !dbg.rafActive : false;
+            }),
+          { timeout: 6000 },
+        )
+        .toBe(true);
+      await waitFrames(page, 1);
+      return;
   }
 }
 
@@ -386,6 +403,15 @@ export async function getAppGlErrorCount(page: Page, appId: ModelEntryId): Promi
               __sigmaSpatialDebug?: { getSnapshot: () => { glErrorCount: number } };
             }
           ).__sigmaSpatialDebug?.getSnapshot().glErrorCount ?? -1,
+      );
+    case 'tt209m':
+      return page.evaluate(
+        () =>
+          (
+            window as unknown as {
+              __tt209mSpatialDebug?: { getSnapshot: () => { glErrorCount: number } };
+            }
+          ).__tt209mSpatialDebug?.getSnapshot().glErrorCount ?? -1,
       );
   }
 }

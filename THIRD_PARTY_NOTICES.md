@@ -1,6 +1,6 @@
 # Third-Party Notices & Attribution
 
-This document records the verified provenance, licenses, and applicable obligations for upstream projects, architectural references, and development tooling associated with all six interactive WebGL2 applications in this repository:
+This document records the verified provenance, licenses, and applicable obligations for upstream projects, architectural references, and development tooling associated with all seven interactive WebGL2 applications in this repository:
 
 - **Nemotron 3 Nano 30B-A3B** (`/` · `v1.0.0`)
 - **Nemotron-Labs-TwoTower 30B-A3B** (`/twotower/` · `twotower-v1.0.0`)
@@ -8,6 +8,7 @@ This document records the verified provenance, licenses, and applicable obligati
 - **Nemotron-Labs-Diffusion-Uni (NLD-Uni)** (`/uni/` · `uni-v1.0.0`)
 - **Nemotron-Labs-Dory1.0-4B (`Dory1.0-4B`)** (`/dory/` · `dory-v1.0.0`)
 - **NVIDIA Nemotron-Labs-Sigma (3B / 8B)** (`/sigma/` · `sigma-v1.0.0`)
+- **Small TwoTower 209M (4+2 Arms)** (`/tt209m/` · `tt209m-v1.0.0`)
 
 ---
 
@@ -21,14 +22,14 @@ This document records the verified provenance, licenses, and applicable obligati
   `Copyright (c) 2023-2026 Brendan Bycroft`
 - **Fork Contributions:**
   `Copyright (c) 2026 Rohan Master`
-- **Scope & Distinction:** This repository descends from `bbycroft/llm-viz` and adapts its interactive architectural walkthrough idiom and adaptive screen-space (`fwidth()`) cell-grid LOD principle (credited in `src/render/sheets.ts`). All Nemotron 3 Nano, Nemotron-Labs-TwoTower, Nemotron-Labs-Diffusion-14B, Nemotron-Labs-Diffusion-Uni, Nemotron-Labs-Dory1.0-4B, and NVIDIA Nemotron-Labs-Sigma (3B / 8B) browser application modules (`src/`), unit/parity/E2E test suites (`tests/`), isolation gates (`scripts/verify_bundle_isolation.mjs`), and reference verification scripts (`scripts/reference/`) were newly authored; legacy `bbycroft/llm-viz` source files and `public/` assets were removed prior to `v1.0.0`.
+- **Scope & Distinction:** This repository descends from `bbycroft/llm-viz` and adapts its interactive architectural walkthrough idiom and adaptive screen-space (`fwidth()`) cell-grid LOD principle (credited in `src/render/sheets.ts`). All Nemotron 3 Nano, Nemotron-Labs-TwoTower, Nemotron-Labs-Diffusion-14B, Nemotron-Labs-Diffusion-Uni, Nemotron-Labs-Dory1.0-4B, NVIDIA Nemotron-Labs-Sigma (3B / 8B), and Small TwoTower 209M browser application modules (`src/`), unit/parity/E2E test suites (`tests/`), isolation gates (`scripts/verify_bundle_isolation.mjs`), and reference verification scripts (`scripts/reference/`) were newly authored; legacy `bbycroft/llm-viz` source files and `public/` assets were removed prior to `v1.0.0`.
 - **Applicable Obligation:** Retain the upstream MIT copyright notice and permission notice in [`LICENSE`](LICENSE) and in copies or substantial portions of the Software.
 
 ---
 
 ## 2. Referenced Architectural Equations & Pinned Public Metadata (Not Redistributed Artifacts)
 
-All six interactive explainers ground their layer topologies, tensor dimensions, memory formulas, and precision policies in publicly published research papers and Hugging Face model metadata. All mathematical forward passes are **clean-room first-principles implementations** — zero proprietary, AGPL, or upstream model source files are copied into this repository.
+All seven interactive explainers ground their layer topologies, tensor dimensions, memory formulas, and precision policies in publicly published research papers and Hugging Face model metadata. All mathematical forward passes are **clean-room first-principles implementations** — zero proprietary, AGPL, or upstream model source files are copied into this repository.
 
 ### A. Nemotron 3 Nano 30B-A3B (`/` Entry)
 
@@ -104,11 +105,24 @@ Exact **3-tier license breakdown** across all upstream NVIDIA Nemotron-Labs-Sigm
    - **Direct Ancestor:** *RePlaid*, [`arXiv:2605.18530v3`](https://arxiv.org/abs/2605.18530) — **CC BY 4.0** on arXiv metadata.
    - **Foundational Methods:** Plaid (Gulrajani & Hashimoto 2023), VDM (Kingma et al. 2021), DeepSeek-V3 YaRN RoPE, and Llama-4 query temperature scaling.
 
-> **No NVIDIA Model Artifacts Redistributed**
+### G. Small TwoTower 209M (4+2 Arms) (`/tt209m/` Entry)
+
+1. **Upstream Base Architecture & Pretrained Tower A Backbones (`Royer-Research-Labs`, License: Apache-2.0):**
+   - **Code & Technical Reports:** [`Royer-Research-Labs/Dilution-Attention`](https://github.com/Royer-Research-Labs/Dilution-Attention) (Software DOI `10.5281/zenodo.23073037`, Tech Report DOI `10.5281/zenodo.23073151`, **Apache License 2.0**).
+   - **Pinned `Royer-209M` Checkpoints (`0 B` diff audit, `170` F32 tensors = `208,540,416` params each, `834,179,760 B` per file):**
+     - `Royer-Research-Labs/softmax-209m-1k-rope-s1337` @ `5bd1f41a9675f9bb390662bc4e371dd0ca7a8d1d` (SHA-256 `1bb5ef09cc99...`).
+     - `Royer-Research-Labs/softmax-209m-1k-nope-s1337` @ `106883ac8ac4fc200429f6e25b9a20da247d7d30` (SHA-256 `3ef8052e6110...`).
+     - `Royer-Research-Labs/dilution-209m-1k-nope-s1337` @ `86241fc864616ff72ff5d5702586b92748a02f5c` (SHA-256 `7a64448e4c09...`).
+2. **Pretraining / Evaluation Corpus Attribution:** `HuggingFaceFW/fineweb-edu` (`ODC-By 1.0`, rev `fc9850d`) — referenced strictly as the upstream training corpus (`500M` tokens Stage D / `1B–3B` `EXPLORATORY` Arm 1 WSD scout); zero dataset shards are stored or redistributed.
+3. **Trained Tower B Phase-3 & Bonus Checkpoints (`12ohan/twotower-small-checkpoints`, License: Apache-2.0 Derivative, `0 B` Diff Header Audit Only):**
+   - `arm1_rope` (`phase3_arm1_rope_stage1_ema.safetensors` @ `49de1b53...`, `417,100,352 B`), `arm2_nope` (`phase3_arm2_nope_stage1_ema.safetensors` @ `35a94fff...`, `417,198,816 B`), `arm3_dilution` (`phase3_arm3_dilution_stage1_ema.safetensors` @ `723ec1e9...`, `417,207,408 B`), `case_b` (`phase3_case_b_stage1_ema.safetensors` @ `35a94fff...`, `455,129,368 B`), `arm2_nope_option2c` (`phase3_arm2_nope_option2c_stage1_ema.safetensors` @ `08889097...`, `417,204,968 B`), and `arm3_b32_mbe` (`phase3_arm3_b32_mbe_ema.safetensors` @ `85f72392...`, `417,305,712 B`).
+   - **Zero-Weight-Redistribution Proof (`< 0.05%`):** Zero raw backbone matrices, embeddings, LM heads, tokenizer files, singular vectors (`U`/`V`), or `.safetensors` payloads are bundled in `src/tt209m/data/` or `dist/`. Exported scalar telemetry totals `14,815` diagnostic values over `1,895,932,224` audited parameters (`0.000781%`), strictly clean-room verified against `tests/fixtures/tt209m-reference-math-parity.json` (`dd1e82f8ad59...`, absent from `dist/`).
+
+> **No Upstream Model Weights Redistributed**
 >
-> **NO NVIDIA model weights, checkpoints, safetensors shards, GGUF binaries, LoRA adapters, `pca_tree.pt` binaries, tokenizers, vocabulary files, upstream `modeling_*.py` / `configuration_*.py` / `dory.py` / `dory.cpp` source files, private research datasets, or OpenMDW-1.1 / NVIDIA Open Model License / NVIDIA Nemotron Open Model License artifacts are redistributed in this repository or in any built `dist/` bundle.**
+> **NO model weights, checkpoints, safetensors shards, GGUF binaries, LoRA adapters, `pca_tree.pt` binaries, singular vector matrices, tokenizers, vocabulary files, upstream `modeling_*.py` / `configuration_*.py` / `dory.py` / `dory.cpp` source files, private research datasets, or OpenMDW-1.1 / NVIDIA Open Model License / NVIDIA Nemotron Open Model License artifacts are redistributed in this repository or in any built `dist/` bundle.**
 >
-> All six browser simulators and offline PyTorch parity generators are clean-room implementations driven solely by deterministic synthetic miniature Float32/Float64 weights (**Nano:** `d = 8`, `V_mini = 32`, `299,192` Float32s; **TwoTower:** `d = 8`, `V_mini = 34`, `600,120` Float32s; **Diffusion:** `d = 8`, `V_mini = 36`, `271,304` Float32s [`229,064` backbone + `42,240` LoRA]; **NLD-Uni:** `d = 8`, `V_txt = 64` [`+17 <LOC_0..16>` bins], `V_vq = 256` [`D = 8` synthetic ball-tree], `766` tensors = `191,235` Float32s + `3,068 B` tree; **Dory1.0-4B:** `72` physical sublayers, `507` tensors = `93,248` Float32s [`372,992 B` = `0.356 MiB`], `d = 8`, `d_ff = 24`, `8Q / 2KV`, `d_h = 8`, `V = 64`, `seed = 0xD0411004`; **Sigma (3B / 8B):** co-resident `FullDepth-Narrow` miniature — `C1` `26L` `d = 24`, `d_ff = 72`, `354` tensors = `927,360 B`, `seed = 0x5164a3b1`, and `C2` `34L` `d = 32`, `d_ff = 112`, `458` tensors = `2,048,544 B`, `seed = 0x5164a8b2`; shared `8Q / 2KV`, `d_h = 4`, `d_e = 16`, `d_sin = 64`, `V = 256`, `L' = 8`, `P_B = 32`, generated via deterministic seeded PRNGs) while presenting pinned production architectural metadata.
+> All seven browser simulators and offline reference parity fixtures are clean-room implementations driven solely by deterministic synthetic miniature Float32/Float64 weights (**Nano:** `d = 8`, `V_mini = 32`, `299,192` Float32s; **TwoTower:** `d = 8`, `V_mini = 34`, `600,120` Float32s; **Diffusion:** `d = 8`, `V_mini = 36`, `271,304` Float32s [`229,064` backbone + `42,240` LoRA]; **NLD-Uni:** `d = 8`, `V_txt = 64` [`+17 <LOC_0..16>` bins], `V_vq = 256` [`D = 8` synthetic ball-tree], `766` tensors = `191,235` Float32s + `3,068 B` tree; **Dory1.0-4B:** `72` physical sublayers, `507` tensors = `93,248` Float32s [`372,992 B` = `0.356 MiB`], `d = 8`, `d_ff = 24`, `8Q / 2KV`, `d_h = 8`, `V = 64`, `seed = 0xD0411004`; **Sigma (3B / 8B):** co-resident `FullDepth-Narrow` miniature — `C1` `26L` `d = 24`, `d_ff = 72`, `354` tensors = `927,360 B`, `seed = 0x5164a3b1`, and `C2` `34L` `d = 32`, `d_ff = 112`, `458` tensors = `2,048,544 B`, `seed = 0x5164a8b2`; shared `8Q / 2KV`, `d_h = 4`, `d_e = 16`, `d_sin = 64`, `V = 256`, `L' = 8`, `P_B = 32`; **Small TwoTower 209M:** `TT209M_MINI_CONFIG` `2L`, `d = 16`, `4H`, `d_h = 4`, `d_ff = 48`, `B = 4`, `2B = 8`, `r = 4`, `V = 64`, generated via deterministic `SplitMix32`/`Xoshiro128**` PRNGs) while presenting pinned production architectural metadata.
 
 **Trademark Notice:** NVIDIA and Nemotron are trademarks or registered trademarks of NVIDIA Corporation. This project is an independent educational visualization and is not affiliated with, sponsored by, or endorsed by NVIDIA Corporation.
 
@@ -116,9 +130,9 @@ Exact **3-tier license breakdown** across all upstream NVIDIA Nemotron-Labs-Sigm
 
 ## 3. Development-Only Offline Parity, Build & Test Tooling
 
-### Browser Runtime Bundles (`dist/`, `dist/twotower/`, `dist/diffusion/`, `dist/uni/`, `dist/dory/` & `dist/sigma/`)
+### Browser Runtime Bundles (`dist/`, `dist/twotower/`, `dist/diffusion/`, `dist/uni/`, `dist/dory/`, `dist/sigma/` & `dist/tt209m/`)
 
-All six compiled browser applications have **zero third-party runtime dependencies** (`dependencies` is omitted/empty in `package.json`; all `73/73` non-root entries in `package-lock.json` are `dev: true`). All WebGL2 rendering, math simulation, layout, timeline/sampler/tour logic, and SVG/DOM charting run exclusively from first-party TypeScript and CSS modules.
+All seven compiled browser applications have **zero third-party runtime dependencies** (`dependencies` is omitted/empty in `package.json`; all `73/73` non-root entries in `package-lock.json` are `dev: true`). All WebGL2 rendering, math simulation, layout, timeline/sampler/tour logic, and SVG/DOM charting run exclusively from first-party TypeScript and CSS modules.
 
 ### Offline PyTorch Reference Parity Tooling (`scripts/reference/`)
 
@@ -134,7 +148,7 @@ Installed only during local development and CI (`.npmrc` sets `save-exact=true`)
 
 | Package | Exact Pinned Version (`package.json`) | License | Usage |
 | --- | --- | --- | --- |
-| `@playwright/test` | `1.65.1` | Apache-2.0 | Headless Chromium WebGL2 E2E smoke suite (`tests/e2e/smoke.spec.ts`, `tests/e2e/twotower-smoke.spec.ts`, `tests/e2e/diffusion-smoke.spec.ts`, `tests/e2e/uni-smoke.spec.ts`, `tests/e2e/dory-smoke.spec.ts`, `tests/e2e/sigma-smoke.spec.ts`, `tests/e2e/navigation.spec.ts`); downloads Chromium binary strictly for test execution |
+| `@playwright/test` | `1.65.1` | Apache-2.0 | Headless Chromium WebGL2 E2E smoke suite (`tests/e2e/smoke.spec.ts`, `tests/e2e/twotower-smoke.spec.ts`, `tests/e2e/diffusion-smoke.spec.ts`, `tests/e2e/uni-smoke.spec.ts`, `tests/e2e/dory-smoke.spec.ts`, `tests/e2e/sigma-smoke.spec.ts`, `tests/e2e/tt209m-smoke.spec.ts`, `tests/e2e/navigation.spec.ts`); downloads Chromium binary strictly for test execution |
 | `@types/node` | `22.20.5` | MIT | Node.js type definitions for build, isolation-gate, and test tooling |
 | `typescript` | `5.9.3` | Apache-2.0 | Static type checker (`tsc --noEmit`) and ECMAScript AST parser inside `scripts/verify_bundle_isolation.mjs` |
 | `vite` | `8.3.8` | MIT | Dev server, SSR module loader for offline parameter export, Topology A multi-entry static production bundler |

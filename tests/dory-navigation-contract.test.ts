@@ -149,6 +149,7 @@ describe('Dory1.0-4B 6-Way MPA Navigation, Switcher & Release Metadata Contract'
       'uni',
       'dory',
       'sigma',
+      'tt209m',
     ]);
 
     expect(MODEL_REGISTRY.map((e) => resolveModelHref('/', e))).toEqual([
@@ -158,6 +159,7 @@ describe('Dory1.0-4B 6-Way MPA Navigation, Switcher & Release Metadata Contract'
       '/uni/',
       '/dory/',
       '/sigma/',
+      '/tt209m/',
     ]);
     expect(MODEL_REGISTRY.map((e) => resolveModelHref('/glassweights/', e))).toEqual([
       '/glassweights/',
@@ -166,6 +168,7 @@ describe('Dory1.0-4B 6-Way MPA Navigation, Switcher & Release Metadata Contract'
       '/glassweights/uni/',
       '/glassweights/dory/',
       '/glassweights/sigma/',
+      '/glassweights/tt209m/',
     ]);
     expect(MODEL_REGISTRY.map((e) => resolveModelHref('/glassweights', e))).toEqual([
       '/glassweights/',
@@ -174,6 +177,7 @@ describe('Dory1.0-4B 6-Way MPA Navigation, Switcher & Release Metadata Contract'
       '/glassweights/uni/',
       '/glassweights/dory/',
       '/glassweights/sigma/',
+      '/glassweights/tt209m/',
     ]);
 
     const doryMeta = MODEL_REGISTRY.find((e) => e.id === 'dory');
@@ -294,7 +298,7 @@ describe('Dory1.0-4B 6-Way MPA Navigation, Switcher & Release Metadata Contract'
         theme: 'light',
       });
 
-      expect(handle.links).toHaveLength(6);
+      expect(handle.links).toHaveLength(7);
       expect(handle.links.map((a) => a.href)).toEqual([
         '/glassweights/',
         '/glassweights/twotower/',
@@ -302,9 +306,11 @@ describe('Dory1.0-4B 6-Way MPA Navigation, Switcher & Release Metadata Contract'
         '/glassweights/uni/',
         '/glassweights/dory/',
         '/glassweights/sigma/',
+        '/glassweights/tt209m/',
       ]);
       expect(handle.links[4]!.getAttribute('aria-current')).toBe('page');
       expect(handle.links[5]!.getAttribute('aria-current')).toBeNull();
+      expect(handle.links[6]!.getAttribute('aria-current')).toBeNull();
       expect(handle.links[0]!.getAttribute('aria-current')).toBeNull();
 
       // Open via ArrowDown -> focuses first non-current entry (Nano, links[0])
@@ -316,19 +322,19 @@ describe('Dory1.0-4B 6-Way MPA Navigation, Switcher & Release Metadata Contract'
       expect(handle.isOpen()).toBe(true);
       expect(mockDoc.activeElement).toBe(handle.links[0]);
 
-      // End -> focuses last entry (Sigma, links[5])
+      // End -> focuses last entry (TwoTower-209M, links[6])
       (handle.menu as unknown as MockElement).dispatch('keydown', {
         key: 'End',
         target: handle.links[0],
         preventDefault: () => {},
         stopPropagation: () => {},
       });
-      expect(mockDoc.activeElement).toBe(handle.links[5]);
+      expect(mockDoc.activeElement).toBe(handle.links[6]);
 
       // Escape -> closes and restores focus to trigger
       (handle.menu as unknown as MockElement).dispatch('keydown', {
         key: 'Escape',
-        target: handle.links[5],
+        target: handle.links[6],
         preventDefault: () => {},
         stopPropagation: () => {},
       });

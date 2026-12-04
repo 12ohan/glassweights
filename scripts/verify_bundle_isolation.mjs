@@ -98,6 +98,16 @@ const FORBIDDEN_SIGMA_MARKERS = Object.freeze([
   'ANALYTIC REFERENCE DENOISER',
 ]);
 
+const FORBIDDEN_TT209M_MARKERS = Object.freeze([
+  '__tt209mSpatialDebug',
+  'tt209m-glassweights-spec-v1',
+  'tt209m-glassweights-traces-v1',
+  'tt209m-webgl-canvas',
+  'e2a_single_needle_idx0_seed9999',
+  'scout_arm1_rope_wsd',
+  'Royer-Research-Labs/dilution-209m-1k-nope-s1337',
+]);
+
 const NANO_ONLY_SOURCE_RE =
   /(?:^|\/)src\/(?:main\.ts|ui\/memoryChart\.ts)$|^(?:main\.ts|ui\/memoryChart\.ts)$/i;
 const TWOTOWER_SOURCE_RE = /(?:^|\/)(?:src\/)?twotower\//i;
@@ -105,6 +115,7 @@ const DIFFUSION_SOURCE_RE = /(?:^|\/)(?:src\/)?diffusion\//i;
 const UNI_SOURCE_RE = /(?:^|\/)(?:src\/)?uni\//i;
 const DORY_SOURCE_RE = /(?:^|\/)(?:src\/)?dory\//i;
 const SIGMA_SOURCE_RE = /(?:^|\/)(?:src\/)?sigma\//i;
+const TT209M_SOURCE_RE = /(?:^|\/)(?:src\/)?tt209m\//i;
 const CONTROLS_SOURCE_RE = /(?:^|\/)(?:src\/)?ui\/controls(?:\.ts)?$/i;
 
 // Gate 4b: Nano UI, controller, walkthrough, and exclusive cutaway modules forbidden in EVERY non-Nano entry.
@@ -187,6 +198,18 @@ const ENTRIES = Object.freeze([
     sourceRe: SIGMA_SOURCE_RE,
     sourceDesc: '"src/sigma/"',
     markers: FORBIDDEN_SIGMA_MARKERS,
+  },
+  {
+    key: 'tt209m',
+    label: 'TwoTower209M',
+    shortCode: 'tt209m',
+    camelKey: 'tt209m',
+    pascalKey: 'Tt209m',
+    htmlRelPath: 'tt209m/index.html',
+    usesNanoHybridMath: false,
+    sourceRe: TT209M_SOURCE_RE,
+    sourceDesc: '"src/tt209m/"',
+    markers: FORBIDDEN_TT209M_MARKERS,
   },
 ]);
 

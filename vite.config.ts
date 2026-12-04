@@ -34,6 +34,7 @@ export default defineConfig({
         uni: resolve(__dirname, 'uni/index.html'),
         dory: resolve(__dirname, 'dory/index.html'),
         sigma: resolve(__dirname, 'sigma/index.html'),
+        tt209m: resolve(__dirname, 'tt209m/index.html'),
       },
     },
   },
