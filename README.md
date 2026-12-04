@@ -4,14 +4,14 @@ A zero-runtime-dependency WebGL2 multi-page application (MPA) hosting **six isol
 
 | Interactive App | Entry Path | GitHub Pages URL | Release Status | Architecture Scope |
 | --- | --- | --- | --- | --- |
-| **Nemotron 3 Nano 30B-A3B** | `/` (`index.html`) | <https://12ohan.github.io/llm-viz/> | **`v1.0.0`** (preserved & live) | Single-tower 52-layer causal hybrid (`23 Mamba-2 · 23 MoE 128+1 · 6 GQA`), live cached AR decode & branching, 5 cutaways, 22-beat tour, Selective FP8 & `1 → 1M` chart. |
-| **Nemotron-Labs-TwoTower 30B-A3B** | `/twotower/` (`twotower/index.html`) | <https://12ohan.github.io/llm-viz/twotower/> | **`twotower-v1.0.0`** (released & live) | Dual-tower `2 × 52`-layer Context + Block-Diffusion Denoiser (`63.19B` / `126.37 GB` SI / `117.69 GiB` IEC), 7 spatial views, 3 execution modes, persistent nested timeline, MDLM sampler, 4-act / 28-beat tour. |
-| **Nemotron-Labs-Diffusion-14B** | `/diffusion/` (`diffusion/index.html`) | <https://12ohan.github.io/llm-viz/diffusion/> | **`diffusion-v1.0.0`** (released & live) | Single `40`-layer homogeneous Ministral 3 dense decoder (`25.16 GiB` BF16 backbone + `180.00 MiB` FP32 draft-only `o_proj` LoRA), dyadic YaRN RoPE + Llama-4 `p = 16` scaling, 7 spatial views, 5-tab Mask Explorer, 4 live modes (`AR`, `DLM Causal/Bidir`, `Linear Spec`, `Spec + LoRA`), unified timeline, 3-tab Inspector (`D1–D24`), 4-act / 26-beat tour. |
-| **Nemotron-Labs-Diffusion-Uni (NLD-Uni)** | `/uni/` (`uni/index.html`) | <https://12ohan.github.io/llm-viz/uni/> | **`uni-v1.0.0`** (released & live) | Unified multimodal `18.27B` Elastic-MoT (`34L`: `18` Joint `L0..17` + `16` Split `L18..33` parallel `U`/`G` towers, RADIO-H + Emu3 IBQ + `2×2` Packed Codec), 7 spatial views + 2D RGB canvas insets, live `D5` (`HF-Faithful` vs. `Elastic-Pruned`) toggle, 256-code PCA ball-tree (`U26` `D = 17` mismatch), Dual-CFG editing (`U18` border-lock), `<LOC_0..16>` grounding (`U27`), Read-Only OPD (`U28`), 3-tab Inspector (`U1–U30`), 5-act / 28-beat tour. |
-| **Nemotron-Labs-Dory1.0-4B (`Dory1.0-4B`)** | `/dory/` (`dory/index.html`) | <https://12ohan.github.io/llm-viz/dory/> | **`dory-v1.0.0`** (released & live) | Looped Full-nGPT `3.975B` causal LLM (`72` physical sublayers: `16` Prelude + `40` Shared Recurrent Core + `16` Coda; `3:1` SWA/Full Gated GQA + Dual RoPE; elastic `k ∈ {1..4}` + `{6, 8}`), channel-wise nGPT NLERP (`DR7` anti-SLERP), `5` active scale families (`σ_0 = 0.0177`), dual-axis `per_loop` vs. `last_loop` KV (`DR17` partition divergence + `S`-invariant `(4+5k)/9`), reconstructed Paper §6.2 Contract A Self-Spec (`104` Dual-Coda banks, `DR23`), 7 editorial WebGL2 views + 6 analytical `<svg>` insets, `0 B` diff 4-format readouts (`BF16/MXFP8/NVFP4/Q5_K_M`), `READ-ONLY` TBPTL, 3-tab Inspector (`DR1–DR24`), 4-act / 14-beat tour. |
-| **NVIDIA Nemotron-Labs-Sigma (3B / 8B)** | `/sigma/` (`sigma/index.html`) | <https://12ohan.github.io/llm-viz/sigma/> | **`sigma-v1.0.0`** (new) | Weight-tied `26L` (3B) / `34L` (8B) Ministral-3 dual-stream continuous block-diffusion + causal AR (`3.834B`/`4.237B` & `8.492B`/`9.029B`, `0 B` diff across `42` shards / `14` HF checkpoints), Layer-0 `FP32→BF16` cast weir (`0` AdaLN), 3-zone 16D hypersphere (`S^15` / `B^16` / `R^16`), default-ON `FP32` `Op-LogitPost`, commutative affine steering cone + unsteered `e_fb ← e_c`, 5 unified modes (`A`, `A'`, `B`, `C`, `D`), Hybrid `C+` (`4` True-3D + `3` Native-2D views), co-resident `FullDepth-Narrow` miniature + 3B/8B Spec-Scale Mirror to `T = 65,536`, `S1–S30` ledger, 6 Fault Breakers, 5-act / 20-beat `A-76` tour. |
+| **Nemotron 3 Nano 30B-A3B** | `/` (`index.html`) | <https://12ohan.github.io/glassweights/> | **`v1.0.0`** (preserved & live) | Single-tower 52-layer causal hybrid (`23 Mamba-2 · 23 MoE 128+1 · 6 GQA`), live cached AR decode & branching, 5 cutaways, 22-beat tour, Selective FP8 & `1 → 1M` chart. |
+| **Nemotron-Labs-TwoTower 30B-A3B** | `/twotower/` (`twotower/index.html`) | <https://12ohan.github.io/glassweights/twotower/> | **`twotower-v1.0.0`** (released & live) | Dual-tower `2 × 52`-layer Context + Block-Diffusion Denoiser (`63.19B` / `126.37 GB` SI / `117.69 GiB` IEC), 7 spatial views, 3 execution modes, persistent nested timeline, MDLM sampler, 4-act / 28-beat tour. |
+| **Nemotron-Labs-Diffusion-14B** | `/diffusion/` (`diffusion/index.html`) | <https://12ohan.github.io/glassweights/diffusion/> | **`diffusion-v1.0.0`** (released & live) | Single `40`-layer homogeneous Ministral 3 dense decoder (`25.16 GiB` BF16 backbone + `180.00 MiB` FP32 draft-only `o_proj` LoRA), dyadic YaRN RoPE + Llama-4 `p = 16` scaling, 7 spatial views, 5-tab Mask Explorer, 4 live modes (`AR`, `DLM Causal/Bidir`, `Linear Spec`, `Spec + LoRA`), unified timeline, 3-tab Inspector (`D1–D24`), 4-act / 26-beat tour. |
+| **Nemotron-Labs-Diffusion-Uni (NLD-Uni)** | `/uni/` (`uni/index.html`) | <https://12ohan.github.io/glassweights/uni/> | **`uni-v1.0.0`** (released & live) | Unified multimodal `18.27B` Elastic-MoT (`34L`: `18` Joint `L0..17` + `16` Split `L18..33` parallel `U`/`G` towers, RADIO-H + Emu3 IBQ + `2×2` Packed Codec), 7 spatial views + 2D RGB canvas insets, live `D5` (`HF-Faithful` vs. `Elastic-Pruned`) toggle, 256-code PCA ball-tree (`U26` `D = 17` mismatch), Dual-CFG editing (`U18` border-lock), `<LOC_0..16>` grounding (`U27`), Read-Only OPD (`U28`), 3-tab Inspector (`U1–U30`), 5-act / 28-beat tour. |
+| **Nemotron-Labs-Dory1.0-4B (`Dory1.0-4B`)** | `/dory/` (`dory/index.html`) | <https://12ohan.github.io/glassweights/dory/> | **`dory-v1.0.0`** (released & live) | Looped Full-nGPT `3.975B` causal LLM (`72` physical sublayers: `16` Prelude + `40` Shared Recurrent Core + `16` Coda; `3:1` SWA/Full Gated GQA + Dual RoPE; elastic `k ∈ {1..4}` + `{6, 8}`), channel-wise nGPT NLERP (`DR7` anti-SLERP), `5` active scale families (`σ_0 = 0.0177`), dual-axis `per_loop` vs. `last_loop` KV (`DR17` partition divergence + `S`-invariant `(4+5k)/9`), reconstructed Paper §6.2 Contract A Self-Spec (`104` Dual-Coda banks, `DR23`), 7 editorial WebGL2 views + 6 analytical `<svg>` insets, `0 B` diff 4-format readouts (`BF16/MXFP8/NVFP4/Q5_K_M`), `READ-ONLY` TBPTL, 3-tab Inspector (`DR1–DR24`), 4-act / 14-beat tour. |
+| **NVIDIA Nemotron-Labs-Sigma (3B / 8B)** | `/sigma/` (`sigma/index.html`) | <https://12ohan.github.io/glassweights/sigma/> | **`sigma-v1.0.0`** (new) | Weight-tied `26L` (3B) / `34L` (8B) Ministral-3 dual-stream continuous block-diffusion + causal AR (`3.834B`/`4.237B` & `8.492B`/`9.029B`, `0 B` diff across `42` shards / `14` HF checkpoints), Layer-0 `FP32→BF16` cast weir (`0` AdaLN), 3-zone 16D hypersphere (`S^15` / `B^16` / `R^16`), default-ON `FP32` `Op-LogitPost`, commutative affine steering cone + unsteered `e_fb ← e_c`, 5 unified modes (`A`, `A'`, `B`, `C`, `D`), Hybrid `C+` (`4` True-3D + `3` Native-2D views), co-resident `FullDepth-Narrow` miniature + 3B/8B Spec-Scale Mirror to `T = 65,536`, `S1–S30` ledger, 6 Fault Breakers, 5-act / 20-beat `A-76` tour. |
 
-All six apps compile as an isolated **Topology A 6-entry Vite MPA** enforced by an automated 7-gate N-way mutual bundle-isolation & architectural-boundary check (`npm run verify:isolation`, covering all `30` directional pairs plus strict non-Nano UI and non-hybrid core boundary gates) so apps never leak into Nano's `/` bundle or cross-import each other, connected by a **compact, base-path-aware multi-model top-bar switcher** (`Models (6) ▾`, `src/shared/modelRegistry.ts` + `src/shared/modelSwitcher.ts`) across both root `/` and GitHub Pages `/llm-viz/`.
+All six apps compile as an isolated **Topology A 6-entry Vite MPA** enforced by an automated 7-gate N-way mutual bundle-isolation & architectural-boundary check (`npm run verify:isolation`, covering all `30` directional pairs plus strict non-Nano UI and non-hybrid core boundary gates) so apps never leak into Nano's `/` bundle or cross-import each other, connected by a **compact, base-path-aware multi-model top-bar switcher** (`Models (6) ▾`, `src/shared/modelRegistry.ts` + `src/shared/modelSwitcher.ts`) across both root `/` and GitHub Pages `/glassweights/`.
 
 > [!IMPORTANT]
 > **3-Tier Epistemic Sourcing Disclosure (Applies to All Six Applications)**
@@ -22,7 +22,7 @@ All six apps compile as an isolated **Topology A 6-entry Vite MPA** enforced by 
 
 ---
 
-## 1. NVIDIA Nemotron-Labs-Sigma (3B / 8B) (`/sigma/` & `/llm-viz/sigma/`)
+## 1. NVIDIA Nemotron-Labs-Sigma (3B / 8B) (`/sigma/` & `/glassweights/sigma/`)
 
 Interactive `#F7F8FA` drafting-table **Hybrid `C+`** (`4` True-3D WebGL2 + `3` Native-2D `<canvas>`/`<svg>`) architecture visualizer for NVIDIA's **weight-tied dual-stream continuous block-diffusion and causal autoregressive** language model (`arXiv:2610.02665v2`, 14-checkpoint HF collection `nvidia/nemotron-labs-sigma`), verified clean-room against independent **PyTorch `2.15.0`** parity fixtures across all 15 verification categories:
 
@@ -39,7 +39,7 @@ Interactive `#F7F8FA` drafting-table **Hybrid `C+`** (`4` True-3D WebGL2 + `3` N
 
 ---
 
-## 2. Nemotron-Labs-Dory1.0-4B (`/dory/` & `/llm-viz/dory/`)
+## 2. Nemotron-Labs-Dory1.0-4B (`/dory/` & `/glassweights/dory/`)
 
 Interactive editorial WebGL2 (`#F7F8FA` light drafting-table) explorer for NVIDIA's `3.975B` **looped Full-Normalized-GPT (nGPT)** causal language model (`arXiv:2611.03998`, `nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-{BF16,MXFP8,NVFP4,GGUF}`), verified clean-room against independent **PyTorch `2.15.0`** backbone & 6-layer speculative parity fixtures:
 
@@ -56,7 +56,7 @@ Interactive editorial WebGL2 (`#F7F8FA` light drafting-table) explorer for NVIDI
 
 ---
 
-## 3. Nemotron-Labs-Diffusion-Uni (`/uni/` & `/llm-viz/uni/`)
+## 3. Nemotron-Labs-Diffusion-Uni (`/uni/` & `/glassweights/uni/`)
 
 Interactive editorial WebGL2 explorer for NVIDIA's unified multimodal `18.27B` **Elastic Mixture-of-Transformers (Elastic-MoT)** discrete diffusion model (`arXiv:2610.36466v1`, `nvidia/NLD-Uni` @ `5db755a2`, `NVlabs/Nemotron-Labs-Diffusion-Uni` @ `16916949`), verified clean-room against independent **PyTorch `2.15.0`** reference fixtures:
 
@@ -73,7 +73,7 @@ Interactive editorial WebGL2 explorer for NVIDIA's unified multimodal `18.27B` *
 
 ---
 
-## 4. Nemotron-Labs-Diffusion-14B (`/diffusion/` & `/llm-viz/diffusion/`)
+## 4. Nemotron-Labs-Diffusion-14B (`/diffusion/` & `/glassweights/diffusion/`)
 
 Interactive editorial WebGL2 explorer for NVIDIA's 40-layer homogeneous Ministral 3 dense decoder (`nvidia/Nemotron-Labs-Diffusion-14B` @ `f8c3e2c0`), verified against independent **PyTorch `2.15.0`** reference fixtures across Categories 1–12:
 
@@ -90,7 +90,7 @@ Interactive editorial WebGL2 explorer for NVIDIA's 40-layer homogeneous Ministra
 
 ---
 
-## 5. Nemotron-Labs-TwoTower 30B-A3B (`/twotower/` & `/llm-viz/twotower/`)
+## 5. Nemotron-Labs-TwoTower 30B-A3B (`/twotower/` & `/glassweights/twotower/`)
 
 Interactive WebGL2 explorer for NVIDIA's dual-tower **Autoregressive Context + Block-Diffusion Denoiser** hybrid (`NemotronHTwoTowerForCausalLM`), verified against independent **PyTorch `2.15.0`** reference fixtures across all 8 verification categories:
 
@@ -99,7 +99,7 @@ Interactive WebGL2 explorer for NVIDIA's dual-tower **Autoregressive Context + B
 
 ---
 
-## 6. Nemotron 3 Nano 30B-A3B (`/` & `/llm-viz/` · `v1.0.0` Preserved)
+## 6. Nemotron 3 Nano 30B-A3B (`/` & `/glassweights/` · `v1.0.0` Preserved)
 
 The finalized single-tower **`v1.0.0`** visualizer remains completely intact and bundle-isolated at `/`:
 
@@ -163,9 +163,9 @@ npm test
 npm run build
 npm run verify:isolation
 
-# 6. Production build for GitHub Pages subpath (`/llm-viz/`, `/llm-viz/twotower/`, `/llm-viz/diffusion/`, `/llm-viz/uni/`, `/llm-viz/dory/`, `/llm-viz/sigma/`)
+# 6. Production build for GitHub Pages subpath (`/glassweights/`, `/glassweights/twotower/`, `/glassweights/diffusion/`, `/glassweights/uni/`, `/glassweights/dory/`, `/glassweights/sigma/`)
 #    + 6-way 30-pair isolation check
-VITE_BASE_PATH=/llm-viz/ npm run build
+VITE_BASE_PATH=/glassweights/ npm run build
 npm run verify:isolation
 
 # 7. Run Playwright Chromium WebGL2 E2E smoke suite across all 6 apps & both base paths
@@ -174,14 +174,14 @@ npm run verify:isolation
 npm run test:e2e
 ```
 
-**Measured 6-Way Production Bundle Sizes (`npm run verify:isolation`, enforced on both `/` and `/llm-viz/`):**
+**Measured 6-Way Production Bundle Sizes (`npm run verify:isolation`, enforced on both `/` and `/glassweights/`):**
 
-- **Nano transitive JS+CSS (`5` JS, `2` CSS):** **`212.04 KiB`** (`217,127 B` root) / **`212.05 KiB`** (`217,135 B` `/llm-viz/`) gzip (`774,469 B` / `774,477 B` raw) vs. `215.00 KiB` (`220,160 B`) hard cap (**`+2.96 KiB` / `+3,033 B` root, `+2.95 KiB` / `+3,025 B` `/llm-viz/` headroom**, `0` leaks across all `30` directional pairs).
-- **TwoTower transitive JS+CSS (`5` JS, `2` CSS):** **`313.94 KiB`** (`321,476 B` root) / **`313.95 KiB`** (`321,487 B` `/llm-viz/`) gzip (`1,129,525 B` / `1,129,533 B` raw, `22` `src/twotower/*` sources, `0` leaks, `nanoUI=0`).
-- **Diffusion transitive JS+CSS (`4` JS, `2` CSS):** **`143.95 KiB`** (`147,402 B` root) / **`143.96 KiB`** (`147,410 B` `/llm-viz/`) gzip (`492,341 B` / `492,349 B` raw, `31` `src/diffusion/*` sources, `0` leaks, `nanoUI=0`, `nonHybridCore=0`).
-- **NLD-Uni transitive JS+CSS (`2` JS, `2` CSS):** **`165.66 KiB`** (`169,639 B` root) / **`165.67 KiB`** (`169,646 B` `/llm-viz/`) gzip (`578,675 B` / `578,683 B` raw, `36` `src/uni/*` sources, `0` leaks, `nanoUI=0`, `nonHybridCore=0`).
-- **Dory1.0-4B transitive JS+CSS (`3` JS, `2` CSS):** **`212.53 KiB`** (`217,633 B` root) / **`212.55 KiB`** (`217,647 B` `/llm-viz/`) gzip (`753,405 B` / `753,421 B` raw, `32` `src/dory/*` sources, `0` leaks, `nanoUI=0`, `nonHybridCore=0`).
-- **Sigma (3B / 8B) transitive JS+CSS (`3` JS, `2` CSS):** **`289.37 KiB`** (`296,313 B` root) / **`289.38 KiB`** (`296,320 B` `/llm-viz/`) gzip (`1,017,051 B` / `1,017,059 B` raw, `32` `src/sigma/*` sources, `0` leaks, `nanoUI=0`, `nonHybridCore=0`).
+- **Nano transitive JS+CSS (`5` JS, `2` CSS):** **`212.04 KiB`** (`217,127 B` root) / **`212.05 KiB`** (`217,136 B` `/glassweights/`) gzip (`774,469 B` / `774,482 B` raw) vs. `215.00 KiB` (`220,160 B`) hard cap (**`+2.96 KiB` / `+3,033 B` root, `+2.95 KiB` / `+3,024 B` `/glassweights/` headroom**, `0` leaks across all `30` directional pairs).
+- **TwoTower transitive JS+CSS (`5` JS, `2` CSS):** **`313.94 KiB`** (`321,476 B` root) / **`313.95 KiB`** (`321,485 B` `/glassweights/`) gzip (`1,129,525 B` / `1,129,538 B` raw, `22` `src/twotower/*` sources, `0` leaks, `nanoUI=0`).
+- **Diffusion transitive JS+CSS (`4` JS, `2` CSS):** **`143.95 KiB`** (`147,402 B` root) / **`143.96 KiB`** (`147,412 B` `/glassweights/`) gzip (`492,341 B` / `492,354 B` raw, `31` `src/diffusion/*` sources, `0` leaks, `nanoUI=0`, `nonHybridCore=0`).
+- **NLD-Uni transitive JS+CSS (`2` JS, `2` CSS):** **`165.66 KiB`** (`169,639 B` root) / **`165.67 KiB`** (`169,648 B` `/glassweights/`) gzip (`578,675 B` / `578,688 B` raw, `36` `src/uni/*` sources, `0` leaks, `nanoUI=0`, `nonHybridCore=0`).
+- **Dory1.0-4B transitive JS+CSS (`3` JS, `2` CSS):** **`212.53 KiB`** (`217,629 B` root) / **`212.54 KiB`** (`217,646 B` `/glassweights/`) gzip (`753,405 B` / `753,431 B` raw, `32` `src/dory/*` sources, `0` leaks, `nanoUI=0`, `nonHybridCore=0`).
+- **Sigma (3B / 8B) transitive JS+CSS (`3` JS, `2` CSS):** **`289.38 KiB`** (`296,322 B` root) / **`289.38 KiB`** (`296,330 B` `/glassweights/`) gzip (`1,017,036 B` / `1,017,049 B` raw, `32` `src/sigma/*` sources, `0` leaks, `nanoUI=0`, `nonHybridCore=0`).
 - **Shared Chunks (`4` JS + `1` CSS):** `assets/atlasPacker-*.js` (`shared(all6)`, `25,835 B` gzip) + `assets/atlasPacker-*.css` (`shared(all6)`, `1,178 B` gzip) + `assets/moeCutaway-*.js` (`shared(n+tt)`, `95,062 B` gzip) + `assets/overlayLayout-*.js` (`shared(n+tt+df+dory+sigma)`, `2,542 B` gzip) + `assets/sheetInspector-*.js` (`shared(n+tt+df)`, `2,101 B` gzip) = **`123.75 KiB`** (`126,718 B` gzip / `424,330 B` raw).
 
 ---

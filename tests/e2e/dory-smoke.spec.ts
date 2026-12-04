@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { PAGES_BASE_URL, ROOT_BASE_URL } from '../../playwright.config';
+import { PAGES_BASE_PATH, PAGES_BASE_URL, ROOT_BASE_URL } from '../../playwright.config';
 import type { DorySpatialDebugHandle, DorySpatialDebugSnapshot } from '../../src/dory/app/types';
 import type { DorySpatialViewMode } from '../../src/dory/scene/types';
 import {
@@ -680,7 +680,7 @@ test.describe('NVIDIA Nemotron-Labs-Dory1.0-4B · Full Chromium WebGL2 E2E Suite
     guards.assertClean();
   });
 
-  test('7. GitHub Pages Subpath /llm-viz/dory/ Parity (HTTP 200 Assets, WebGL2 Render & 5-Way Base-Path Switcher Links)', async ({
+  test(`7. GitHub Pages Subpath ${PAGES_BASE_PATH}dory/ Parity (HTTP 200 Assets, WebGL2 Render & 5-Way Base-Path Switcher Links)`, async ({
     page,
   }) => {
     const guards = attachRuntimeGuards(page);
@@ -689,31 +689,37 @@ test.describe('NVIDIA Nemotron-Labs-Dory1.0-4B · Full Chromium WebGL2 E2E Suite
     await page.goto(`${PAGES_BASE_URL}dory/`, { waitUntil: 'networkidle' });
     await waitForDorySettled(page);
 
-    const subpathJs = guards.loadedJsAssets.filter((u) => u.includes('/llm-viz/assets/'));
-    const subpathCss = guards.loadedCssAssets.filter((u) => u.includes('/llm-viz/assets/'));
-    expect(subpathJs.length, 'Expected /llm-viz/assets/*.js HTTP 200').toBeGreaterThan(0);
-    expect(subpathCss.length, 'Expected /llm-viz/assets/*.css HTTP 200').toBeGreaterThan(0);
+    const subpathJs = guards.loadedJsAssets.filter((u) => u.includes(`${PAGES_BASE_PATH}assets/`));
+    const subpathCss = guards.loadedCssAssets.filter((u) => u.includes(`${PAGES_BASE_PATH}assets/`));
+    expect(subpathJs.length, `Expected ${PAGES_BASE_PATH}assets/*.js HTTP 200`).toBeGreaterThan(0);
+    expect(subpathCss.length, `Expected ${PAGES_BASE_PATH}assets/*.css HTTP 200`).toBeGreaterThan(0);
 
-    await assertCanvasNonBlank(doryCanvas, 'Subpath /llm-viz/dory/ Macro');
+    await assertCanvasNonBlank(doryCanvas, `Subpath ${PAGES_BASE_PATH}dory/ Macro`);
     const initDbg = await getDoryDebug(page);
     expect(initDbg.glErrorCount).toBe(0);
     expect(initDbg.rafActive).toBe(false);
 
     // Verify all 5 base-path-aware links in top-bar switcher
-    await expect(page.getByTestId('nav-to-nano')).toHaveAttribute('href', '/llm-viz/');
-    await expect(page.getByTestId('nav-to-twotower')).toHaveAttribute('href', '/llm-viz/twotower/');
+    await expect(page.getByTestId('nav-to-nano')).toHaveAttribute('href', PAGES_BASE_PATH);
+    await expect(page.getByTestId('nav-to-twotower')).toHaveAttribute(
+      'href',
+      `${PAGES_BASE_PATH}twotower/`,
+    );
     await expect(page.getByTestId('nav-to-diffusion')).toHaveAttribute(
       'href',
-      '/llm-viz/diffusion/',
+      `${PAGES_BASE_PATH}diffusion/`,
     );
-    await expect(page.getByTestId('nav-to-uni')).toHaveAttribute('href', '/llm-viz/uni/');
-    await expect(page.getByTestId('nav-to-dory')).toHaveAttribute('href', '/llm-viz/dory/');
+    await expect(page.getByTestId('nav-to-uni')).toHaveAttribute('href', `${PAGES_BASE_PATH}uni/`);
+    await expect(page.getByTestId('nav-to-dory')).toHaveAttribute(
+      'href',
+      `${PAGES_BASE_PATH}dory/`,
+    );
     await expect(page.getByTestId('nav-to-dory')).toHaveAttribute('aria-current', 'page');
 
-    // Interactive view switch + Contract A Self-Spec activation under /llm-viz/ subpath
+    // Interactive view switch + Contract A Self-Spec activation under GitHub Pages subpath
     await page.getByTestId('dory-view-tab-hypersphere').click();
     await waitForDorySettled(page);
-    await assertCanvasNonBlank(doryCanvas, 'Subpath /llm-viz/dory/ Hypersphere');
+    await assertCanvasNonBlank(doryCanvas, `Subpath ${PAGES_BASE_PATH}dory/ Hypersphere`);
     await expect(page.getByTestId('dory-chart-spanning_subspace')).toBeVisible();
     await expect(page.getByTestId('dory-chart-exploratory_pca')).toBeVisible();
 
@@ -725,7 +731,7 @@ test.describe('NVIDIA Nemotron-Labs-Dory1.0-4B · Full Chromium WebGL2 E2E Suite
     expect(specDbg.executionMode).toBe('self_spec');
     expect(specDbg.kvBankCount).toBe(104);
     expect(specDbg.glErrorCount).toBe(0);
-    await assertCanvasNonBlank(doryCanvas, 'Subpath /llm-viz/dory/ Self-Spec');
+    await assertCanvasNonBlank(doryCanvas, `Subpath ${PAGES_BASE_PATH}dory/ Self-Spec`);
 
     guards.assertClean();
   });

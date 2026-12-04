@@ -725,7 +725,7 @@ export interface SigmaSpatialDebugHandle {
 
 export interface SigmaAppMountOptions {
   readonly host: HTMLElement;
-  /** Normalized Vite `import.meta.env.BASE_URL` (e.g. `'/'` or `'/llm-viz/'`). */
+  /** Normalized Vite `import.meta.env.BASE_URL` (e.g. `'/'` or `'/glassweights/'`). */
   readonly baseUrl?: string;
   readonly initialView?: SigmaViewId;
   readonly initialScale?: SigmaModelScale;

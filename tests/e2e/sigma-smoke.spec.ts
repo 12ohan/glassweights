@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import { PAGES_BASE_URL, ROOT_BASE_URL } from '../../playwright.config';
+import { PAGES_BASE_PATH, PAGES_BASE_URL, ROOT_BASE_URL } from '../../playwright.config';
 import type { SigmaSpatialDebugSnapshot } from '../../src/sigma/app/types';
 import type { SigmaViewId } from '../../src/sigma/scene/types';
 import {
@@ -535,7 +535,7 @@ test.describe('NVIDIA Nemotron-Labs-Sigma (3B / 8B) · Chromium WebGL2 E2E Suite
     guards.assertClean();
   });
 
-  test('7. A-76 20-Beat Guided Tour (Beat 1 -> 18 -> 19 Handoff -> 20 -> Escape Restore) & /llm-viz/sigma/ Subpath Parity', async ({
+  test(`7. A-76 20-Beat Guided Tour (Beat 1 -> 18 -> 19 Handoff -> 20 -> Escape Restore) & ${PAGES_BASE_PATH}sigma/ Subpath Parity`, async ({
     page,
   }) => {
     const guards = attachRuntimeGuards(page);
@@ -611,35 +611,47 @@ test.describe('NVIDIA Nemotron-Labs-Sigma (3B / 8B) · Chromium WebGL2 E2E Suite
     expect(restored.activeBranchId).toBe(preTour.activeBranchId);
     expect(restored.glErrorCount).toBe(0);
 
-    // Part B: GitHub Pages /llm-viz/sigma/ Subpath Parity
+    // Part B: GitHub Pages Subpath Parity
     await page.goto(`${PAGES_BASE_URL}sigma/`, { waitUntil: 'networkidle' });
     await waitForSigmaSettled(page);
 
-    const subpathJs = guards.loadedJsAssets.filter((u) => u.includes('/llm-viz/assets/'));
-    const subpathCss = guards.loadedCssAssets.filter((u) => u.includes('/llm-viz/assets/'));
-    expect(subpathJs.length, 'Expected /llm-viz/assets/*.js HTTP 200').toBeGreaterThan(0);
-    expect(subpathCss.length, 'Expected /llm-viz/assets/*.css HTTP 200').toBeGreaterThan(0);
+    const subpathJs = guards.loadedJsAssets.filter((u) => u.includes(`${PAGES_BASE_PATH}assets/`));
+    const subpathCss = guards.loadedCssAssets.filter((u) => u.includes(`${PAGES_BASE_PATH}assets/`));
+    expect(subpathJs.length, `Expected ${PAGES_BASE_PATH}assets/*.js HTTP 200`).toBeGreaterThan(0);
+    expect(subpathCss.length, `Expected ${PAGES_BASE_PATH}assets/*.css HTTP 200`).toBeGreaterThan(0);
 
     await assertCanvasNonBlank(
       getAppCanvasLocator(page, 'sigma'),
-      'Subpath /llm-viz/sigma/ Macro initial frame',
+      `Subpath ${PAGES_BASE_PATH}sigma/ Macro initial frame`,
     );
     expect(await getAppGlErrorCount(page, 'sigma')).toBe(0);
     expect((await getSigmaDebug(page)).rafActive).toBe(false);
 
     // Verify all 6 base-path-aware switcher links
-    await expect(page.getByTestId('nav-to-nano')).toHaveAttribute('href', '/llm-viz/');
-    await expect(page.getByTestId('nav-to-twotower')).toHaveAttribute('href', '/llm-viz/twotower/');
+    await expect(page.getByTestId('nav-to-nano')).toHaveAttribute('href', PAGES_BASE_PATH);
+    await expect(page.getByTestId('nav-to-twotower')).toHaveAttribute(
+      'href',
+      `${PAGES_BASE_PATH}twotower/`,
+    );
     await expect(page.getByTestId('nav-to-diffusion')).toHaveAttribute(
       'href',
-      '/llm-viz/diffusion/',
+      `${PAGES_BASE_PATH}diffusion/`,
     );
-    await expect(page.getByTestId('nav-to-uni')).toHaveAttribute('href', '/llm-viz/uni/');
-    await expect(page.getByTestId('nav-to-dory')).toHaveAttribute('href', '/llm-viz/dory/');
-    await expect(page.getByTestId('nav-to-sigma')).toHaveAttribute('href', '/llm-viz/sigma/');
+    await expect(page.getByTestId('nav-to-uni')).toHaveAttribute('href', `${PAGES_BASE_PATH}uni/`);
+    await expect(page.getByTestId('nav-to-dory')).toHaveAttribute(
+      'href',
+      `${PAGES_BASE_PATH}dory/`,
+    );
+    await expect(page.getByTestId('nav-to-sigma')).toHaveAttribute(
+      'href',
+      `${PAGES_BASE_PATH}sigma/`,
+    );
     await expect(page.getByTestId('nav-to-sigma')).toHaveAttribute('aria-current', 'page');
 
-    assertCleanUiStrings(await page.locator('body').textContent(), 'Subpath /llm-viz/sigma/ body');
+    assertCleanUiStrings(
+      await page.locator('body').textContent(),
+      `Subpath ${PAGES_BASE_PATH}sigma/ body`,
+    );
     guards.assertClean();
   });
 });

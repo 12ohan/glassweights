@@ -58,7 +58,7 @@ import torch.nn.functional as F
 
 PINNED_TORCH_VERSION = "2.15.0"
 CANONICAL_MAGIC = "SIGMA-MINI-V1\n"
-DEFAULT_PARAMS_DIR = Path("/tmp/nemotron-viz-sigma-ref")
+DEFAULT_PARAMS_DIR = Path("/tmp/glassweights-sigma-ref")
 DEFAULT_OUT_PATH = Path("tests/fixtures/pytorch-sigma-parity.json")
 
 torch.set_num_threads(1)

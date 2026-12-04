@@ -12,11 +12,11 @@ Development-only verification scripts that validate all six TypeScript miniature
 
 ```bash
 # 1. Export all 52 layers of createDefaultHybridModel() as exact little-endian IEEE-754 Float32 + SHA-256
-node scripts/reference/export_52layer_params.mjs /tmp/nemotron-viz-ref-params
+node scripts/reference/export_52layer_params.mjs /tmp/glassweights-ref-params
 
 # 2. Run pinned PyTorch 2.15.0 over single-layer components AND the full 52-layer chain
 uv run scripts/reference/generate_pytorch_parity_fixtures.py \
-  --model-manifest /tmp/nemotron-viz-ref-params/model_52layer_manifest.json
+  --model-manifest /tmp/glassweights-ref-params/model_52layer_manifest.json
 ```
 
 Outputs written to `tests/fixtures/`:
@@ -82,17 +82,17 @@ Outputs written to `tests/fixtures/`:
 
 ```bash
 # 1. Export all 507 canonical Float32 tensors (`93,248` floats = `372,992 B`)
-#    + `DORY-MINI-F32-V1\n` framed SHA-256 manifest into `/tmp/nemotron-viz-dory-ref`
-node scripts/reference/export_dory_params.mjs /tmp/nemotron-viz-dory-ref
+#    + `DORY-MINI-F32-V1\n` framed SHA-256 manifest into `/tmp/glassweights-dory-ref`
+node scripts/reference/export_dory_params.mjs /tmp/glassweights-dory-ref
 
 # 2. Generate 72-sublayer looped Full-nGPT backbone & upstream differential parity fixture
 uv run scripts/reference/generate_dory_pytorch_fixtures.py \
-  --params-dir /tmp/nemotron-viz-dory-ref \
+  --params-dir /tmp/glassweights-dory-ref \
   --out tests/fixtures/pytorch-dory-backbone.json
 
 # 3. Generate 6-layer Contract A Paper §6.2 self-speculative decoding parity fixture
 uv run scripts/reference/generate_dory_spec_fixtures.py \
-  --params-dir /tmp/nemotron-viz-dory-ref \
+  --params-dir /tmp/glassweights-dory-ref \
   --out tests/fixtures/pytorch-dory-spec.json
 ```
 
@@ -107,19 +107,19 @@ Outputs written to `tests/fixtures/`:
 #    927,360 B; `C2` 8B: 34L, 458 tensors / 2,048,544 B) plus isolated micro-fixture bundles
 #    (`A-62` 2L BF16 tie-flip, `A-10` V=1,920 30x64, `A-77` coupled chain, `A-68` sphere inputs)
 #    and `sigma_manifest.json` with exact `SIGMA-MINI-V1\n` framed SHA-256 `weightHash` digests
-node scripts/reference/export_sigma_params.mjs /tmp/nemotron-viz-sigma-ref
+node scripts/reference/export_sigma_params.mjs /tmp/glassweights-sigma-ref
 
 # 2. Run pinned Python 3.12 / PyTorch 2.15.0 clean-room reference generator
 #    (re-verifies every per-tensor, file, and canonical framed SHA-256 digest and writes all 15 categories)
 uv run scripts/reference/generate_sigma_pytorch_fixtures.py \
-  --params-dir /tmp/nemotron-viz-sigma-ref \
+  --params-dir /tmp/glassweights-sigma-ref \
   --out tests/fixtures/pytorch-sigma-parity.json
 
 # 3. Optional: confirm exact 0-byte diff against the checked-in parity fixture
 git diff --stat tests/fixtures/pytorch-sigma-parity.json
 ```
 
-Exported temporary bundles under `/tmp/nemotron-viz-sigma-ref`:
+Exported temporary bundles under `/tmp/glassweights-sigma-ref`:
 - `sigma_c1_weights.bin` (`354` tensors, `927,360 B`, `C1` `26L` `d=24` `d_ff=72`), `sigma_c2_weights.bin` (`458` tensors, `2,048,544 B`, `C2` `34L` `d=32` `d_ff=112`), `sigma_a62_weights.bin` (`9` tensors, `53,088 B`), `sigma_a10_weights.bin` (`4` tensors, `308,992 B`), `sigma_a77_weights.bin` (`3` tensors, `4,224 B`), `sigma_a68_inputs.bin` (`2` tensors, `7,168 B`), and `sigma_manifest.json`.
 
 Output written to `tests/fixtures/` (reproduced deterministically with **`0 B` diff**):

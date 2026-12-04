@@ -234,16 +234,16 @@ All TwoTower spatial views distinguish the miniature model's **complete logical 
 
 `vite.config.ts` compiles two isolated HTML entry points under `build.rollupOptions.input` while preserving `base: process.env.VITE_BASE_PATH ?? '/'`:
 
-| Entry | Source HTML & Boot Script | Root Deployment (`/`) | GitHub Pages Subpath (`/llm-viz/`) | Measured Transitive JS+CSS Gzip (`/` & `/llm-viz/`) |
+| Entry | Source HTML & Boot Script | Root Deployment (`/`) | GitHub Pages Subpath (`/glassweights/`) | Measured Transitive JS+CSS Gzip (`/` & `/glassweights/`) |
 | --- | --- | --- | --- | ---: |
-| **Nano `v1.0.0`** | `index.html` → `/src/main.ts` | `/` | `/llm-viz/` | **`207.60 KiB`** (`212,585 B` gzip / `764,974 B` raw vs. `215.00 KiB` / `220,160 B` hard budget; `7.40 KiB` headroom; `+77 B` gzip CSS for quiet `TwoTower ↗` link, `0 B` Nano JS, `0` leaks, `0` markers) |
+| **Nano `v1.0.0`** | `index.html` → `/src/main.ts` | `/` | `/glassweights/` | **`207.60 KiB`** (`212,585 B` gzip / `764,974 B` raw vs. `215.00 KiB` / `220,160 B` hard budget; `7.40 KiB` headroom; `+77 B` gzip CSS for quiet `TwoTower ↗` link, `0 B` Nano JS, `0` leaks, `0` markers) |
 | **Shared Nano Primitives** | `assets/overlay-*.js` (`0` TwoTower sources) | Shared chunk | Shared chunk | **`127.27 KiB`** (`130,321 B` gzip / `442,996 B` raw, subset included in both entries) |
-| **TwoTower `v1.0.0`** | `twotower/index.html` → `/src/twotower/app/main.ts` | `/twotower/` | `/llm-viz/twotower/` | **`317.74 KiB`** (`325,363 B` root / `325,370 B` `/llm-viz/` gzip; `1,149,477 B` / `1,149,485 B` raw, `22` confirmed `src/twotower/*` modules, `0` runtime dependencies) |
+| **TwoTower `v1.0.0`** | `twotower/index.html` → `/src/twotower/app/main.ts` | `/twotower/` | `/glassweights/twotower/` | **`317.74 KiB`** (`325,363 B` root / `325,370 B` `/glassweights/` gzip; `1,149,477 B` / `1,149,485 B` raw, `22` confirmed `src/twotower/*` modules, `0` runtime dependencies) |
 
-`scripts/verify_bundle_isolation.mjs` enforces **7 hard gates** across both root (`/`) and GitHub Pages (`/llm-viz/`) builds in CI and Pages deploy:
+`scripts/verify_bundle_isolation.mjs` enforces **7 hard gates** across both root (`/`) and GitHub Pages (`/glassweights/`) builds in CI and Pages deploy:
 
 1. **Entry Existence:** Both `index.html` and `twotower/index.html` exist in the build output.
-2. **HTML Reference Resolution:** Parses all `<script src>`, `<link rel="modulepreload" href>`, and `<link rel="stylesheet" href>` references across `/` and `/llm-viz/` base paths (quiet `<a href>` navigation links are unaffected).
+2. **HTML Reference Resolution:** Parses all `<script src>`, `<link rel="modulepreload" href>`, and `<link rel="stylesheet" href>` references across `/` and `/glassweights/` base paths (quiet `<a href>` navigation links are unaffected).
 3. **Full Transitive ES Graph Walk:** Uses TypeScript's ECMAScript AST parser to walk every static `import` / `export ... from` edge and literal dynamic `import(...)` edge reachable from both entries.
 4. **Strict Source-Map Isolation Gate:** Reads every `.map` file in Nano's transitive JS graph and fails if any source path references `src/twotower/` or `twotower/`.
 5. **Strict Payload Marker Gate:** Scans every JS and CSS asset in Nano's transitive graph and fails if any TwoTower identifier appears (`NemotronHTwoTowerForCausalLM`, `twotower-denoiser-v1`, `twotower-context-v1`, `TwoTowerSession`, `diffusion_block_commit`, `TWOTOWER_SPEC`).

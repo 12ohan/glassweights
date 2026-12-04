@@ -8,7 +8,7 @@
  * clean-room Python 3.12 / PyTorch 2.15.0 reference generator
  * (`generate_dory_pytorch_fixtures.py`).
  *
- * Exports into `[outputDir]` (default `/tmp/nemotron-viz-dory-ref`):
+ * Exports into `[outputDir]` (default `/tmp/glassweights-dory-ref`):
  *   - `dory_mini_weights.f32`
  *   - `dory_mini_manifest.json`
  *
@@ -25,7 +25,7 @@ const EXPECTED_TENSOR_COUNT = 507;
 const EXPECTED_FLOAT_COUNT = 93_248;
 const EXPECTED_WEIGHT_BYTES = 372_992;
 
-const outDir = resolve(process.argv[2] ?? '/tmp/nemotron-viz-dory-ref');
+const outDir = resolve(process.argv[2] ?? '/tmp/glassweights-dory-ref');
 mkdirSync(outDir, { recursive: true });
 
 function encodeFloat32LE(data, label) {

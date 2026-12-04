@@ -141,7 +141,7 @@ The following trade-offs are deliberate Nano `v1.0.0` scope boundaries rather th
 
 ### How the Nano v1.0 Seams Power the Shipped TwoTower Entry (`/twotower/`)
 
-The v1.0 math, cache, and WebGL2 rendering seams now directly power the shipped **Nemotron-Labs-TwoTower 30B-A3B** Topology A entry (`twotower/index.html` → `/twotower/` and `/llm-viz/twotower/`), reusing `31` shared Nano primitives (`src/render/`, `src/math/`, `src/model/`, `src/scene/`) while `scripts/verify_bundle_isolation.mjs` enforces zero TwoTower leakage back into Nano's `/` bundle:
+The v1.0 math, cache, and WebGL2 rendering seams now directly power the shipped **Nemotron-Labs-TwoTower 30B-A3B** Topology A entry (`twotower/index.html` → `/twotower/` and `/glassweights/twotower/`), reusing `31` shared Nano primitives (`src/render/`, `src/math/`, `src/model/`, `src/scene/`) while `scripts/verify_bundle_isolation.mjs` enforces zero TwoTower leakage back into Nano's `/` bundle:
 
 | Shipped TwoTower Capability | Reused Nano v1.0 Seam | How It Connects |
 | --- | --- | --- |

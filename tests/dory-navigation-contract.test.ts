@@ -141,7 +141,7 @@ class MockElement {
 }
 
 describe('Dory1.0-4B 6-Way MPA Navigation, Switcher & Release Metadata Contract', () => {
-  it('registers dory as the 5th canonical entry in the 6-way MODEL_REGISTRY for root / and /llm-viz/', () => {
+  it('registers dory as the 5th canonical entry in the 6-way MODEL_REGISTRY for root / and /glassweights/', () => {
     expect(MODEL_REGISTRY.map((e) => e.id)).toEqual([
       'nano',
       'twotower',
@@ -159,21 +159,21 @@ describe('Dory1.0-4B 6-Way MPA Navigation, Switcher & Release Metadata Contract'
       '/dory/',
       '/sigma/',
     ]);
-    expect(MODEL_REGISTRY.map((e) => resolveModelHref('/llm-viz/', e))).toEqual([
-      '/llm-viz/',
-      '/llm-viz/twotower/',
-      '/llm-viz/diffusion/',
-      '/llm-viz/uni/',
-      '/llm-viz/dory/',
-      '/llm-viz/sigma/',
+    expect(MODEL_REGISTRY.map((e) => resolveModelHref('/glassweights/', e))).toEqual([
+      '/glassweights/',
+      '/glassweights/twotower/',
+      '/glassweights/diffusion/',
+      '/glassweights/uni/',
+      '/glassweights/dory/',
+      '/glassweights/sigma/',
     ]);
-    expect(MODEL_REGISTRY.map((e) => resolveModelHref('/llm-viz', e))).toEqual([
-      '/llm-viz/',
-      '/llm-viz/twotower/',
-      '/llm-viz/diffusion/',
-      '/llm-viz/uni/',
-      '/llm-viz/dory/',
-      '/llm-viz/sigma/',
+    expect(MODEL_REGISTRY.map((e) => resolveModelHref('/glassweights', e))).toEqual([
+      '/glassweights/',
+      '/glassweights/twotower/',
+      '/glassweights/diffusion/',
+      '/glassweights/uni/',
+      '/glassweights/dory/',
+      '/glassweights/sigma/',
     ]);
 
     const doryMeta = MODEL_REGISTRY.find((e) => e.id === 'dory');
@@ -290,18 +290,18 @@ describe('Dory1.0-4B 6-Way MPA Navigation, Switcher & Release Metadata Contract'
       const host = new MockElement('div');
       const handle = mountModelSwitcher(host as unknown as HTMLElement, {
         activeId: 'dory',
-        baseUrl: '/llm-viz/',
+        baseUrl: '/glassweights/',
         theme: 'light',
       });
 
       expect(handle.links).toHaveLength(6);
       expect(handle.links.map((a) => a.href)).toEqual([
-        '/llm-viz/',
-        '/llm-viz/twotower/',
-        '/llm-viz/diffusion/',
-        '/llm-viz/uni/',
-        '/llm-viz/dory/',
-        '/llm-viz/sigma/',
+        '/glassweights/',
+        '/glassweights/twotower/',
+        '/glassweights/diffusion/',
+        '/glassweights/uni/',
+        '/glassweights/dory/',
+        '/glassweights/sigma/',
       ]);
       expect(handle.links[4]!.getAttribute('aria-current')).toBe('page');
       expect(handle.links[5]!.getAttribute('aria-current')).toBeNull();

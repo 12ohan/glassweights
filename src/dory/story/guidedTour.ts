@@ -262,7 +262,7 @@ export const DORY_TOUR_BEATS: readonly DoryTourBeatSpec[] = Object.freeze([
       'The folded macro architecture reveals Dory’s canonical physical-72 indexing (D1, DR4): even indices 0..70 are attention sublayers and odd indices 1..71 are SwiGLU MLPs, matching the 507-tensor HF checkpoint keys (with Pair L{p>>1} badges mapping to transformers’ 36 paired layers). At default k=2, the 40-sublayer core executes twice for 112 executed sublayers (56 paired layers) without cloning a single weight.',
     equation: 'D_sub(k) = 16 + 40k + 16 = 32 + 40k   (k=2 -> 112 sublayers, 507 physical tensors)',
     epistemicNote:
-      'Physical 72-sublayer topology and 507 tensor count match production BF16 1:1; miniature d=8 matches the 8-channel sheet grammar of all nemotron-viz apps (D2).',
+      'Physical 72-sublayer topology and 507 tensor count match production BF16 1:1; miniature d=8 matches the 8-channel sheet grammar of all glassweights apps (D2).',
     discrepancyRefs: ['DR2', 'DR4', 'DR12'],
     designDecisionRefs: ['D1', 'D2', 'D7'],
     viewMode: 'macro',

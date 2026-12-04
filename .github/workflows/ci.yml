@@ -47,9 +47,9 @@ jobs:
           npm run build
           npm run verify:isolation
 
-      - name: Build GitHub Pages subpath bundle (/llm-viz/) & verify MPA isolation
+      - name: Build GitHub Pages subpath bundle (/glassweights/) & verify MPA isolation
         env:
-          VITE_BASE_PATH: /llm-viz/
+          VITE_BASE_PATH: /glassweights/
         run: |
           npx vite build --outDir test-results/dist-pages
           node scripts/verify_bundle_isolation.mjs --dir test-results/dist-pages
@@ -57,7 +57,7 @@ jobs:
       - name: Install Playwright Chromium & system dependencies
         run: npx playwright install --with-deps chromium
 
-      - name: Run Playwright Chromium WebGL2 smoke suite (root & /llm-viz/)
+      - name: Run Playwright Chromium WebGL2 smoke suite (root & /glassweights/)
         env:
           PLAYWRIGHT_SKIP_BUILD: '1'
         run: npm run test:e2e

@@ -163,9 +163,9 @@ The complete 24-entry ledger (`DIFFUSION_DISCREPANCY_LEDGER` in `src/diffusion/s
 
 ### 3-Way Topology A Bundle-Isolation Metrics (`npm run verify:isolation`)
 
-`vite.config.ts` compiles three isolated entry points (`index.html`, `twotower/index.html`, `diffusion/index.html`) verified on both `/` and `/llm-viz/` by `scripts/verify_bundle_isolation.mjs`:
+`vite.config.ts` compiles three isolated entry points (`index.html`, `twotower/index.html`, `diffusion/index.html`) verified on both `/` and `/glassweights/` by `scripts/verify_bundle_isolation.mjs`:
 
-| Bundle / Entry | Raw Bytes (`/` · `/llm-viz/`) | Gzip Level-9 Bytes (`/` · `/llm-viz/`) | Isolation & Budget Status |
+| Bundle / Entry | Raw Bytes (`/` · `/glassweights/`) | Gzip Level-9 Bytes (`/` · `/glassweights/`) | Isolation & Budget Status |
 | --- | --- | --- | --- |
 | **Nano `v1.0.0`** (`3` JS, `1` CSS) | `765,400 B` (`747.46 KiB`) | **`213,671 B` (`208.66 KiB`)** | `<= 215.00 KiB` (`220,160 B`) cap — **`+6.34 KiB` (`6,489 B`) headroom**, `0` leaks, `0 B` Nano JS/CSS added for quiet `Diffusion ↗` HTML link. |
 | **TwoTower** (`2` JS, `1` CSS) | `1,149,770 B` · `1,149,778 B` | **`325,423 B` (`317.80 KiB`)** · **`325,434 B` (`317.81 KiB`)** | `22` `src/twotower/*` sources; `0` Diffusion/Nano leaks. |

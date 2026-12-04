@@ -13,7 +13,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createServer } from 'vite';
 
-const outDir = resolve(process.argv[2] ?? '/tmp/nemotron-viz-ref-params');
+const outDir = resolve(process.argv[2] ?? '/tmp/glassweights-ref-params');
 mkdirSync(outDir, { recursive: true });
 
 const server = await createServer({

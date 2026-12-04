@@ -141,7 +141,7 @@ class MockElement {
 }
 
 describe('Sigma (3B / 8B) 6-Way MPA Navigation, Switcher & Release Metadata Contract', () => {
-  it('registers sigma as the 6th canonical entry in MODEL_REGISTRY for root / and /llm-viz/', () => {
+  it('registers sigma as the 6th canonical entry in MODEL_REGISTRY for root / and /glassweights/', () => {
     expect(MODEL_REGISTRY.map((e) => e.id)).toEqual([
       'nano',
       'twotower',
@@ -159,21 +159,21 @@ describe('Sigma (3B / 8B) 6-Way MPA Navigation, Switcher & Release Metadata Cont
       '/dory/',
       '/sigma/',
     ]);
-    expect(MODEL_REGISTRY.map((e) => resolveModelHref('/llm-viz/', e))).toEqual([
-      '/llm-viz/',
-      '/llm-viz/twotower/',
-      '/llm-viz/diffusion/',
-      '/llm-viz/uni/',
-      '/llm-viz/dory/',
-      '/llm-viz/sigma/',
+    expect(MODEL_REGISTRY.map((e) => resolveModelHref('/glassweights/', e))).toEqual([
+      '/glassweights/',
+      '/glassweights/twotower/',
+      '/glassweights/diffusion/',
+      '/glassweights/uni/',
+      '/glassweights/dory/',
+      '/glassweights/sigma/',
     ]);
-    expect(MODEL_REGISTRY.map((e) => resolveModelHref('/llm-viz', e))).toEqual([
-      '/llm-viz/',
-      '/llm-viz/twotower/',
-      '/llm-viz/diffusion/',
-      '/llm-viz/uni/',
-      '/llm-viz/dory/',
-      '/llm-viz/sigma/',
+    expect(MODEL_REGISTRY.map((e) => resolveModelHref('/glassweights', e))).toEqual([
+      '/glassweights/',
+      '/glassweights/twotower/',
+      '/glassweights/diffusion/',
+      '/glassweights/uni/',
+      '/glassweights/dory/',
+      '/glassweights/sigma/',
     ]);
 
     const sigmaMeta = MODEL_REGISTRY.find((e) => e.id === 'sigma');
@@ -294,18 +294,18 @@ describe('Sigma (3B / 8B) 6-Way MPA Navigation, Switcher & Release Metadata Cont
       const host = new MockElement('div');
       const handle = mountModelSwitcher(host as unknown as HTMLElement, {
         activeId: 'sigma',
-        baseUrl: '/llm-viz/',
+        baseUrl: '/glassweights/',
         theme: 'light',
       });
 
       expect(handle.links).toHaveLength(6);
       expect(handle.links.map((a) => a.href)).toEqual([
-        '/llm-viz/',
-        '/llm-viz/twotower/',
-        '/llm-viz/diffusion/',
-        '/llm-viz/uni/',
-        '/llm-viz/dory/',
-        '/llm-viz/sigma/',
+        '/glassweights/',
+        '/glassweights/twotower/',
+        '/glassweights/diffusion/',
+        '/glassweights/uni/',
+        '/glassweights/dory/',
+        '/glassweights/sigma/',
       ]);
       expect(handle.links[5]!.getAttribute('aria-current')).toBe('page');
       for (let i = 0; i < 5; i += 1) {

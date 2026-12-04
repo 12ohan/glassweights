@@ -1,6 +1,6 @@
 # NVIDIA Nemotron-Labs-Dory1.0-4B — User Guide
 
-This guide explains how to explore the **NVIDIA Nemotron-Labs-Dory1.0-4B** interactive 3D WebGL2 drafting-table visualizer (`/dory/` locally, live at <https://12ohan.github.io/llm-viz/dory/>), switch elastic loop depths `k ∈ {1..4}` (plus optional base-model extrapolation `{6, 8}`), compare `per_loop` vs. `last_loop` KV policies, inspect reconstructed Paper §6.2 Contract A self-speculative decoding, and step through the isolated 4-Act / 14-Beat Guided Tour.
+This guide explains how to explore the **NVIDIA Nemotron-Labs-Dory1.0-4B** interactive 3D WebGL2 drafting-table visualizer (`/dory/` locally, live at <https://12ohan.github.io/glassweights/dory/>), switch elastic loop depths `k ∈ {1..4}` (plus optional base-model extrapolation `{6, 8}`), compare `per_loop` vs. `last_loop` KV policies, inspect reconstructed Paper §6.2 Contract A self-speculative decoding, and step through the isolated 4-Act / 14-Beat Guided Tour.
 
 > [!NOTE]
 > **Synthetic Miniature Simulator vs. Canonical 3.975B Production Metadata**

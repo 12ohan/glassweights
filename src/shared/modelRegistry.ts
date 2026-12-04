@@ -72,7 +72,7 @@ export const MODEL_REGISTRY: readonly ModelEntryMeta[] = Object.freeze([
 
 /**
  * Normalize Vite's `import.meta.env.BASE_URL` (root `/` or GitHub Pages subpath
- * `/llm-viz/`, or relative fallback `../`) and resolve the target model URL.
+ * `/glassweights/`, or relative fallback `../`) and resolve the target model URL.
  */
 export function resolveModelHref(
   baseUrl: string | undefined,

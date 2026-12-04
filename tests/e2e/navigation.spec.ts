@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { PAGES_BASE_URL, ROOT_BASE_URL } from '../../playwright.config';
+import { PAGES_BASE_PATH, PAGES_BASE_URL, ROOT_BASE_URL } from '../../playwright.config';
 import { MODEL_REGISTRY, resolveModelHref, type ModelEntryId } from '../../src/shared/modelRegistry';
 import {
   assertCanvasNonBlank,
@@ -78,7 +78,7 @@ test.describe('Multi-Model Top-Bar Switcher · 6-Way Navigation & Responsive Con
     guards.assertClean();
   });
 
-  test('2. GitHub Pages /llm-viz/ subpath 6-way switcher navigation (click & keyboard) with HTTP 200 assets', async ({
+  test(`2. GitHub Pages ${PAGES_BASE_PATH} subpath 6-way switcher navigation (click & keyboard) with HTTP 200 assets`, async ({
     page,
   }) => {
     const guards = attachRuntimeGuards(page);
@@ -86,22 +86,22 @@ test.describe('Multi-Model Top-Bar Switcher · 6-Way Navigation & Responsive Con
     await page.goto(PAGES_BASE_URL, { waitUntil: 'networkidle' });
     await waitForAppSettled(page, 'nano');
 
-    const initialJs = guards.loadedJsAssets.filter((u) => u.includes('/llm-viz/assets/'));
-    const initialCss = guards.loadedCssAssets.filter((u) => u.includes('/llm-viz/assets/'));
-    expect(initialJs.length, 'Expected /llm-viz/assets/*.js HTTP 200').toBeGreaterThan(0);
-    expect(initialCss.length, 'Expected /llm-viz/assets/*.css HTTP 200').toBeGreaterThan(0);
+    const initialJs = guards.loadedJsAssets.filter((u) => u.includes(`${PAGES_BASE_PATH}assets/`));
+    const initialCss = guards.loadedCssAssets.filter((u) => u.includes(`${PAGES_BASE_PATH}assets/`));
+    expect(initialJs.length, `Expected ${PAGES_BASE_PATH}assets/*.js HTTP 200`).toBeGreaterThan(0);
+    expect(initialCss.length, `Expected ${PAGES_BASE_PATH}assets/*.css HTTP 200`).toBeGreaterThan(0);
 
-    // Click cycle across all 6 apps under /llm-viz/
+    // Click cycle across all 6 apps under GitHub Pages subpath
     for (const targetId of FULL_TOUR_SEQUENCE) {
       const entry = MODEL_REGISTRY.find((e) => e.id === targetId)!;
       await navigateViaModelSwitcher(page, targetId, urlFor(PAGES_BASE_URL, targetId), {
-        expectedHref: resolveModelHref('/llm-viz/', entry),
+        expectedHref: resolveModelHref(PAGES_BASE_PATH, entry),
         mode: 'click',
       });
       await waitForAppSettled(page, targetId);
       await assertCanvasNonBlank(
         getAppCanvasLocator(page, targetId),
-        `Subpath /llm-viz/ click hop -> ${targetId}`,
+        `Subpath ${PAGES_BASE_PATH} click hop -> ${targetId}`,
       );
       expect(
         await getAppGlErrorCount(page, targetId),
@@ -109,11 +109,11 @@ test.describe('Multi-Model Top-Bar Switcher · 6-Way Navigation & Responsive Con
       ).toBe(0);
     }
 
-    // Keyboard cycle across all 6 apps under /llm-viz/
+    // Keyboard cycle across all 6 apps under GitHub Pages subpath
     for (const targetId of FULL_TOUR_SEQUENCE) {
       const entry = MODEL_REGISTRY.find((e) => e.id === targetId)!;
       await navigateViaModelSwitcher(page, targetId, urlFor(PAGES_BASE_URL, targetId), {
-        expectedHref: resolveModelHref('/llm-viz/', entry),
+        expectedHref: resolveModelHref(PAGES_BASE_PATH, entry),
         mode: 'keyboard',
       });
       await waitForAppSettled(page, targetId);

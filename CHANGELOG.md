@@ -3,12 +3,18 @@
 All notable changes to the **Nemotron 3 Nano, Nemotron-Labs-TwoTower, Nemotron-Labs-Diffusion-14B, Nemotron-Labs-Diffusion-Uni, Nemotron-Labs-Dory1.0-4B & NVIDIA Nemotron-Labs-Sigma (3B / 8B) — Interactive 3D Architecture Visualizations** repository are documented in this file.
 
 > **Release Status:**
-> - **Nemotron 3 Nano `v1.0.0`** — Finalized and preserved ([Live Demo](https://12ohan.github.io/llm-viz/)).
-> - **Nemotron-Labs-TwoTower `twotower-v1.0.0`** — Released on `2026-11-25` ([Live Demo](https://12ohan.github.io/llm-viz/twotower/); see [`docs/RELEASE_NOTES_TWOTOWER_v1.0.0.md`](docs/RELEASE_NOTES_TWOTOWER_v1.0.0.md)).
-> - **Nemotron-Labs-Diffusion-14B `diffusion-v1.0.0`** — Released on `2026-11-26` ([Live Demo](https://12ohan.github.io/llm-viz/diffusion/); see [`docs/DIFFUSION_ARCHITECTURE.md`](docs/DIFFUSION_ARCHITECTURE.md) & [`docs/DIFFUSION_USER_GUIDE.md`](docs/DIFFUSION_USER_GUIDE.md)).
-> - **Nemotron-Labs-Diffusion-Uni `uni-v1.0.0`** — Released on `2026-11-27` ([Live Demo](https://12ohan.github.io/llm-viz/uni/)).
-> - **Nemotron-Labs-Dory1.0-4B `dory-v1.0.0`** — Released on `2026-11-27` ([Live Demo](https://12ohan.github.io/llm-viz/dory/); see [`docs/DORY_ARCHITECTURE.md`](docs/DORY_ARCHITECTURE.md) & [`docs/DORY_USER_GUIDE.md`](docs/DORY_USER_GUIDE.md)).
-> - **NVIDIA Nemotron-Labs-Sigma (3B / 8B) `sigma-v1.0.0`** — Completed on `2026-12-01` ([Live Demo](https://12ohan.github.io/llm-viz/sigma/)). Combined 6-app Topology A MPA suite: `14` independent clean-room PyTorch `2.15.0` parity fixtures (incl. Sigma's 15-category `pytorch-sigma-parity.json` & `158` Sigma Vitest tests across `7` `tests/sigma-*.test.ts` suites), 7-gate N-way mutual bundle-isolation & architectural-boundary checks (`0` leaks across all `30` directional pairs; Nano `212.04 KiB` root / `212.05 KiB` `/llm-viz/` gzip vs. `215.00 KiB` cap), 6-app Playwright Chromium WebGL2 E2E coverage across `/` and `/llm-viz/`, and zero browser runtime dependencies.
+> - **Nemotron 3 Nano `v1.0.0`** — Finalized and preserved ([Live Demo](https://12ohan.github.io/glassweights/)).
+> - **Nemotron-Labs-TwoTower `twotower-v1.0.0`** — Released on `2026-11-25` ([Live Demo](https://12ohan.github.io/glassweights/twotower/); see [`docs/RELEASE_NOTES_TWOTOWER_v1.0.0.md`](docs/RELEASE_NOTES_TWOTOWER_v1.0.0.md)).
+> - **Nemotron-Labs-Diffusion-14B `diffusion-v1.0.0`** — Released on `2026-11-26` ([Live Demo](https://12ohan.github.io/glassweights/diffusion/); see [`docs/DIFFUSION_ARCHITECTURE.md`](docs/DIFFUSION_ARCHITECTURE.md) & [`docs/DIFFUSION_USER_GUIDE.md`](docs/DIFFUSION_USER_GUIDE.md)).
+> - **Nemotron-Labs-Diffusion-Uni `uni-v1.0.0`** — Released on `2026-11-27` ([Live Demo](https://12ohan.github.io/glassweights/uni/)).
+> - **Nemotron-Labs-Dory1.0-4B `dory-v1.0.0`** — Released on `2026-11-27` ([Live Demo](https://12ohan.github.io/glassweights/dory/); see [`docs/DORY_ARCHITECTURE.md`](docs/DORY_ARCHITECTURE.md) & [`docs/DORY_USER_GUIDE.md`](docs/DORY_USER_GUIDE.md)).
+> - **NVIDIA Nemotron-Labs-Sigma (3B / 8B) `sigma-v1.0.0`** — Completed on `2026-12-01` ([Live Demo](https://12ohan.github.io/glassweights/sigma/)). Combined 6-app Topology A MPA suite: `14` independent clean-room PyTorch `2.15.0` parity fixtures (incl. Sigma's 15-category `pytorch-sigma-parity.json` & `158` Sigma Vitest tests across `7` `tests/sigma-*.test.ts` suites), 7-gate N-way mutual bundle-isolation & architectural-boundary checks (`0` leaks across all `30` directional pairs; Nano `212.04 KiB` root / `212.05 KiB` `/glassweights/` gzip vs. `215.00 KiB` cap), 6-app Playwright Chromium WebGL2 E2E coverage across `/` and `/glassweights/`, and zero browser runtime dependencies.
+
+## [2026-12-04] — Repository Renamed to `glassweights`
+
+### Changed
+
+- **Repository & GitHub Pages Subpath Migration (`12ohan/llm-viz` → `12ohan/glassweights`)**: Updated `.github/workflows/deploy.yml` to derive `VITE_BASE_PATH` dynamically from `actions/configure-pages@v5` (`steps.pages.outputs.base_path`), updated `.github/workflows/ci.yml`, `playwright.config.ts` (exporting `PAGES_BASE_PATH = '/glassweights/'`), all 7 Playwright E2E subpath specs, 4 Vitest navigation contract suites, `package.json`/`package-lock.json` (`"name": "glassweights"`), `scripts/reference/*` `/tmp/glassweights-*` defaults, and documentation live demo links while preserving all upstream `bbycroft/llm-viz` MIT attribution verbatim.
 
 ## [sigma-v1.0.0] — 2026-12-01
 

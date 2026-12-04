@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import { PAGES_BASE_URL, ROOT_BASE_URL } from '../../playwright.config';
+import { PAGES_BASE_PATH, PAGES_BASE_URL, ROOT_BASE_URL } from '../../playwright.config';
 import { assertCanvasNonBlank, waitFrames } from './helpers';
 
 interface WebGL2Telemetry {
@@ -1079,7 +1079,7 @@ test.describe('Nemotron 3 Nano v1.0 · WebGL2 & UI Hardening Smoke Suite', () =>
     guard.assertClean();
   });
 
-  test('9. Production build under GitHub Pages subpath /llm-viz/ serves all assets HTTP 200 and renders WebGL2 cutaways', async ({
+  test(`9. Production build under GitHub Pages subpath ${PAGES_BASE_PATH} serves all assets HTTP 200 and renders WebGL2 cutaways`, async ({
     page,
   }) => {
     const guard = attachErrorGuards(page);
@@ -1099,7 +1099,7 @@ test.describe('Nemotron 3 Nano v1.0 · WebGL2 & UI Hardening Smoke Suite', () =>
       if (status >= 400) {
         errorResponses.push(`${status} ${url}`);
       }
-      if (status === 200 && url.includes('/llm-viz/assets/')) {
+      if (status === 200 && url.includes(`${PAGES_BASE_PATH}assets/`)) {
         if (url.endsWith('.js')) loadedJsAssets.push(url);
         if (url.endsWith('.css')) loadedCssAssets.push(url);
       }
@@ -1108,17 +1108,17 @@ test.describe('Nemotron 3 Nano v1.0 · WebGL2 & UI Hardening Smoke Suite', () =>
     await page.goto(PAGES_BASE_URL, { waitUntil: 'networkidle' });
     await waitFrames(page, 4);
 
-    expect(failedRequests, `Failed network requests under /llm-viz/`).toEqual([]);
-    expect(errorResponses, `HTTP >= 400 responses under /llm-viz/`).toEqual([]);
-    expect(loadedJsAssets.length, 'Expected /llm-viz/assets/*.js HTTP 200').toBeGreaterThan(0);
-    expect(loadedCssAssets.length, 'Expected /llm-viz/assets/*.css HTTP 200').toBeGreaterThan(0);
+    expect(failedRequests, `Failed network requests under ${PAGES_BASE_PATH}`).toEqual([]);
+    expect(errorResponses, `HTTP >= 400 responses under ${PAGES_BASE_PATH}`).toEqual([]);
+    expect(loadedJsAssets.length, `Expected ${PAGES_BASE_PATH}assets/*.js HTTP 200`).toBeGreaterThan(0);
+    expect(loadedCssAssets.length, `Expected ${PAGES_BASE_PATH}assets/*.css HTTP 200`).toBeGreaterThan(0);
 
     const canvas = page.locator('#gl-canvas');
     await expect(canvas).toBeVisible();
     await expect(page.locator('#webgl-fallback')).toBeHidden();
-    await assertCanvasRenderedNonBlank(canvas, '/llm-viz/ Tower');
+    await assertCanvasRenderedNonBlank(canvas, `${PAGES_BASE_PATH} Tower`);
 
-    // Verify cutaways load and render cleanly under /llm-viz/ subpath
+    // Verify cutaways load and render cleanly under GitHub Pages subpath
     await page.locator('#tour-toggle-btn').click();
     await page.locator('#gl-canvas').focus();
     for (const [key, mode] of [
@@ -1133,8 +1133,8 @@ test.describe('Nemotron 3 Nano v1.0 · WebGL2 & UI Hardening Smoke Suite', () =>
         'aria-selected',
         'true',
       );
-      await waitForProjectedOverlaySettled(page, { description: `Test 9 /llm-viz/ ${mode}` });
-      await assertCanvasRenderedNonBlank(canvas, `/llm-viz/ ${mode}`);
+      await waitForProjectedOverlaySettled(page, { description: `Test 9 ${PAGES_BASE_PATH} ${mode}` });
+      await assertCanvasRenderedNonBlank(canvas, `${PAGES_BASE_PATH} ${mode}`);
     }
 
     const tel = await getTelemetry(page);

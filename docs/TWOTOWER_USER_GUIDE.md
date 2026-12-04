@@ -1,6 +1,6 @@
 # Nemotron-Labs-TwoTower — User Guide
 
-This guide explains how to explore the **Nemotron-Labs-TwoTower 30B-A3B** interactive 3D WebGL2 visualizer (`/twotower/` locally, live at <https://12ohan.github.io/llm-viz/twotower/>), understand its dual-tower block-diffusion lifecycle, and interpret every inspector readout accurately.
+This guide explains how to explore the **Nemotron-Labs-TwoTower 30B-A3B** interactive 3D WebGL2 visualizer (`/twotower/` locally, live at <https://12ohan.github.io/glassweights/twotower/>), understand its dual-tower block-diffusion lifecycle, and interpret every inspector readout accurately.
 
 > [!NOTE]
 > **Synthetic Miniature Execution vs. Production Metadata**
@@ -134,7 +134,7 @@ Open the **`Architecture`** tab in the right inspector rail to inspect pinned pr
 ## 9. Developer Workbench (`W`), Reciprocal Navigation, Shortcuts & Accessibility
 
 - **Developer Diagnostic Workbench (`W` or `Workbench` button):** Opens a collapsible, bidirectionally synced diagnostic drawer displaying full session state digests, transition provenance, and manual execution controls. Press **`Esc`** or **`W`** to close.
-- **Quiet Reciprocal Nano Navigation:** Click **`Nano ↗`** in the trailing top bar to jump directly to the single-tower Nemotron 3 Nano `v1.0.0` visualizer (`/` locally or `/llm-viz/` on GitHub Pages); Nano carries a matching **`TwoTower ↗`** link back to `/twotower/` (`/llm-viz/twotower/`).
+- **Quiet Reciprocal Nano Navigation:** Click **`Nano ↗`** in the trailing top bar to jump directly to the single-tower Nemotron 3 Nano `v1.0.0` visualizer (`/` locally or `/glassweights/` on GitHub Pages); Nano carries a matching **`TwoTower ↗`** link back to `/twotower/` (`/glassweights/twotower/`).
 
 ### Pointer & Keyboard Shortcuts
 

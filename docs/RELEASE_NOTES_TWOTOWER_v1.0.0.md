@@ -6,8 +6,8 @@
 
 ## Public Demo URLs
 
-- **Nemotron-Labs-TwoTower 30B-A3B (`twotower-v1.0.0`):** <https://12ohan.github.io/llm-viz/twotower/>
-- **Nemotron 3 Nano 30B-A3B (`v1.0.0` preserved):** <https://12ohan.github.io/llm-viz/>
+- **Nemotron-Labs-TwoTower 30B-A3B (`twotower-v1.0.0`):** <https://12ohan.github.io/glassweights/twotower/>
+- **Nemotron 3 Nano 30B-A3B (`v1.0.0` preserved):** <https://12ohan.github.io/glassweights/>
 
 Both applications ship together as a zero-runtime-dependency **Topology A multi-entry Vite MPA** connected by quiet, base-path-aware reciprocal navigation (`TwoTower ↗` / `Nano ↗`), while preserving Nano `v1.0.0`'s strict bundle isolation (`<= 215.00 KiB` gzip hard budget, zero TwoTower sourcemap or marker leakage).
 

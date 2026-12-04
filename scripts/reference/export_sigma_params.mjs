@@ -8,7 +8,7 @@
  * per-tensor SHA-256 digests, and exact `SIGMA-MINI-V1\n` framed `weightHash`
  * matching pure-TS `computeSigmaWeightsHash` bit-for-bit.
  *
- * Exports into `[outputDir]` (default `/tmp/nemotron-viz-sigma-ref`):
+ * Exports into `[outputDir]` (default `/tmp/glassweights-sigma-ref`):
  *   - `sigma_c1_weights.bin`
  *   - `sigma_c2_weights.bin`
  *   - `sigma_a62_weights.bin`
@@ -26,7 +26,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createServer } from 'vite';
 
-const outDir = resolve(process.argv[2] ?? '/tmp/nemotron-viz-sigma-ref');
+const outDir = resolve(process.argv[2] ?? '/tmp/glassweights-sigma-ref');
 mkdirSync(outDir, { recursive: true });
 
 const A68_EXPORT_CONFIG = {

@@ -6,7 +6,7 @@
  * consumption by the independent Python 3.12 / PyTorch 2.15.0 Diffusion reference script
  * (`generate_diffusion_pytorch_fixtures.py`).
  *
- * Exports into `[outputDir]` (default `/tmp/nemotron-viz-diffusion-ref`):
+ * Exports into `[outputDir]` (default `/tmp/glassweights-diffusion-ref`):
  *   - `diffusion_mini_weights.f32`
  *   - `diffusion_mini_manifest.json`
  *
@@ -26,7 +26,7 @@ const EXPECTED_TOTAL_FLOATS = 271_304;
 const EXPECTED_BACKBONE_FLOATS = 229_064;
 const EXPECTED_LORA_FLOATS = 42_240;
 
-const outDir = resolve(process.argv[2] ?? '/tmp/nemotron-viz-diffusion-ref');
+const outDir = resolve(process.argv[2] ?? '/tmp/glassweights-diffusion-ref');
 mkdirSync(outDir, { recursive: true });
 
 function encodeFloat32Buffer(data, label) {

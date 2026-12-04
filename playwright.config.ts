@@ -16,7 +16,8 @@ export const HEADLESS_WEBGL2_CHROMIUM_ARGS: string[] = [
 export const ROOT_PREVIEW_PORT = 4173;
 export const PAGES_PREVIEW_PORT = 4174;
 export const ROOT_BASE_URL = `http://127.0.0.1:${ROOT_PREVIEW_PORT}`;
-export const PAGES_BASE_URL = `http://127.0.0.1:${PAGES_PREVIEW_PORT}/llm-viz/`;
+export const PAGES_BASE_PATH = '/glassweights/';
+export const PAGES_BASE_URL = `http://127.0.0.1:${PAGES_PREVIEW_PORT}${PAGES_BASE_PATH}`;
 
 const SKIP_BUILD = process.env.PLAYWRIGHT_SKIP_BUILD === '1';
 
@@ -71,16 +72,16 @@ export default defineConfig({
       },
     },
     {
-      // Built production bundle for GitHub Pages subpath `/llm-viz/` in gitignored test-results/
+      // Built production bundle for GitHub Pages subpath `/glassweights/` in gitignored test-results/
       command: SKIP_BUILD
-        ? `npx vite preview --outDir test-results/dist-pages --base /llm-viz/ --port ${PAGES_PREVIEW_PORT} --strictPort --host 127.0.0.1`
-        : `npx vite build --outDir test-results/dist-pages && npx vite preview --outDir test-results/dist-pages --base /llm-viz/ --port ${PAGES_PREVIEW_PORT} --strictPort --host 127.0.0.1`,
+        ? `npx vite preview --outDir test-results/dist-pages --base ${PAGES_BASE_PATH} --port ${PAGES_PREVIEW_PORT} --strictPort --host 127.0.0.1`
+        : `npx vite build --outDir test-results/dist-pages && npx vite preview --outDir test-results/dist-pages --base ${PAGES_BASE_PATH} --port ${PAGES_PREVIEW_PORT} --strictPort --host 127.0.0.1`,
       url: PAGES_BASE_URL,
       reuseExistingServer: false,
       timeout: 90_000,
       env: {
         ...process.env,
-        VITE_BASE_PATH: '/llm-viz/',
+        VITE_BASE_PATH: PAGES_BASE_PATH,
       },
     },
   ],

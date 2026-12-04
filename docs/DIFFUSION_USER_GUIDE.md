@@ -1,6 +1,6 @@
 # Nemotron-Labs-Diffusion-14B — User Guide
 
-This guide explains how to explore the **Nemotron-Labs-Diffusion-14B** interactive 3D WebGL2 drafting-table visualizer (`/diffusion/` locally, live at <https://12ohan.github.io/llm-viz/diffusion/>), switch between all 4 live generation paths, scrub the 2D unit-circle YaRN RoPE phasor across the `p = 16` Llama-4 boundary, and inspect every production metric and `D1–D24` discrepancy entry.
+This guide explains how to explore the **Nemotron-Labs-Diffusion-14B** interactive 3D WebGL2 drafting-table visualizer (`/diffusion/` locally, live at <https://12ohan.github.io/glassweights/diffusion/>), switch between all 4 live generation paths, scrub the 2D unit-circle YaRN RoPE phasor across the `p = 16` Llama-4 boundary, and inspect every production metric and `D1–D24` discrepancy entry.
 
 > [!NOTE]
 > **Synthetic Miniature Simulator vs. Canonical 14B Instruct Metadata**

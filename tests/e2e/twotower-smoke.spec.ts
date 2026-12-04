@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import { PAGES_BASE_URL, ROOT_BASE_URL } from '../../playwright.config';
+import { PAGES_BASE_PATH, PAGES_BASE_URL, ROOT_BASE_URL } from '../../playwright.config';
 import type {
   TwoTowerAppHandle,
   TwoTowerSpatialDebugHandle,
@@ -405,7 +405,7 @@ test.describe('Nemotron-Labs-TwoTower Stage TT3 · Interactive WebGL2 Spatial Sm
     guards.assertClean();
   });
 
-  test('5. GitHub Pages Subpath /llm-viz/twotower/ WebGL2 Build, HTTP 200 Assets & Interactive Cutaway', async ({
+  test(`5. GitHub Pages Subpath ${PAGES_BASE_PATH}twotower/ WebGL2 Build, HTTP 200 Assets & Interactive Cutaway`, async ({
     page,
   }) => {
     const guards = attachRuntimeGuards(page);
@@ -413,17 +413,17 @@ test.describe('Nemotron-Labs-TwoTower Stage TT3 · Interactive WebGL2 Spatial Sm
     await page.goto(`${PAGES_BASE_URL}twotower/`, { waitUntil: 'networkidle' });
     await waitFrames(page, 5);
 
-    // Subpath-prefixed JS and CSS assets loaded HTTP 200 with zero 404s, and Nano link points to /llm-viz/
-    const subpathJs = guards.loadedJsAssets.filter((u) => u.includes('/llm-viz/assets/'));
-    const subpathCss = guards.loadedCssAssets.filter((u) => u.includes('/llm-viz/assets/'));
-    expect(subpathJs.length, 'Expected /llm-viz/assets/*.js HTTP 200').toBeGreaterThan(0);
-    expect(subpathCss.length, 'Expected /llm-viz/assets/*.css HTTP 200').toBeGreaterThan(0);
-    await expect(page.getByTestId('nav-to-nano')).toHaveAttribute('href', '/llm-viz/');
+    // Subpath-prefixed JS and CSS assets loaded HTTP 200 with zero 404s, and Nano link points to PAGES_BASE_PATH
+    const subpathJs = guards.loadedJsAssets.filter((u) => u.includes(`${PAGES_BASE_PATH}assets/`));
+    const subpathCss = guards.loadedCssAssets.filter((u) => u.includes(`${PAGES_BASE_PATH}assets/`));
+    expect(subpathJs.length, `Expected ${PAGES_BASE_PATH}assets/*.js HTTP 200`).toBeGreaterThan(0);
+    expect(subpathCss.length, `Expected ${PAGES_BASE_PATH}assets/*.css HTTP 200`).toBeGreaterThan(0);
+    await expect(page.getByTestId('nav-to-nano')).toHaveAttribute('href', PAGES_BASE_PATH);
 
     const canvas = page.getByTestId('twotower-canvas');
     await expect(canvas).toBeVisible();
     await expect(page.locator('#webgl-fallback')).toBeHidden();
-    await assertCanvasNonBlank(canvas, 'Subpath /llm-viz/twotower/ Macro WebGL2 frame');
+    await assertCanvasNonBlank(canvas, `Subpath ${PAGES_BASE_PATH}twotower/ Macro WebGL2 frame`);
 
     // Interactive diffusion step + Paired GQA cutaway switch under subpath build
     await page.getByTestId('sp-btn-init').click();
@@ -433,7 +433,7 @@ test.describe('Nemotron-Labs-TwoTower Stage TT3 · Interactive WebGL2 Spatial Sm
 
     await page.getByTestId('view-tab-paired_gqa').click();
     await waitFrames(page, 5);
-    await assertCanvasNonBlank(canvas, 'Subpath /llm-viz/twotower/ Paired GQA WebGL2 frame');
+    await assertCanvasNonBlank(canvas, `Subpath ${PAGES_BASE_PATH}twotower/ Paired GQA WebGL2 frame`);
 
     const tel = await getTelemetry(page);
     expect(tel.viewMode).toBe('paired_gqa');
@@ -1015,7 +1015,7 @@ test.describe('Nemotron-Labs-TwoTower Stage TT4 · Walkthrough, Timeline, Sample
     guards.assertClean();
   });
 
-  test('11. GitHub Pages Subpath /llm-viz/twotower/ TT4 Parity (Tour, Timeline, Sampler & Architecture)', async ({
+  test(`11. GitHub Pages Subpath ${PAGES_BASE_PATH}twotower/ TT4 Parity (Tour, Timeline, Sampler & Architecture)`, async ({
     page,
   }) => {
     const guards = attachRuntimeGuards(page);
@@ -1023,8 +1023,8 @@ test.describe('Nemotron-Labs-TwoTower Stage TT4 · Walkthrough, Timeline, Sample
     await page.goto(`${PAGES_BASE_URL}twotower/`, { waitUntil: 'networkidle' });
     await waitFrames(page, 5);
 
-    const subpathJs = guards.loadedJsAssets.filter((u) => u.includes('/llm-viz/assets/'));
-    const subpathCss = guards.loadedCssAssets.filter((u) => u.includes('/llm-viz/assets/'));
+    const subpathJs = guards.loadedJsAssets.filter((u) => u.includes(`${PAGES_BASE_PATH}assets/`));
+    const subpathCss = guards.loadedCssAssets.filter((u) => u.includes(`${PAGES_BASE_PATH}assets/`));
     expect(subpathJs.length).toBeGreaterThan(0);
     expect(subpathCss.length).toBeGreaterThan(0);
 
@@ -1068,7 +1068,7 @@ test.describe('Nemotron-Labs-TwoTower Stage TT4 · Walkthrough, Timeline, Sample
 
     await assertCanvasNonBlank(
       page.getByTestId('twotower-canvas'),
-      'Subpath /llm-viz/twotower/ post-tour WebGL2 frame',
+      `Subpath ${PAGES_BASE_PATH}twotower/ post-tour WebGL2 frame`,
     );
     guards.assertClean();
   });

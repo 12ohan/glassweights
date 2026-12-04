@@ -6,7 +6,7 @@
  * independent Python 3.12 / PyTorch 2.15.0 TwoTower reference script
  * (`generate_twotower_pytorch_fixtures.py`).
  *
- * Exports TWO variants into `[outputDir]` (default `/tmp/nemotron-viz-twotower-ref`):
+ * Exports TWO variants into `[outputDir]` (default `/tmp/glassweights-twotower-ref`):
  *   1. `twotower_default_weights.f32` + `twotower_default_manifest.json`
  *      (`createDefaultTwoTowerModel()`, V=34, d=8, freqDim=16, perturbationScale=0.15, float64_reference)
  *   2. `twotower_identity_weights.f32` + `twotower_identity_manifest.json`
@@ -22,7 +22,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createServer } from 'vite';
 
-const outDir = resolve(process.argv[2] ?? '/tmp/nemotron-viz-twotower-ref');
+const outDir = resolve(process.argv[2] ?? '/tmp/glassweights-twotower-ref');
 mkdirSync(outDir, { recursive: true });
 
 function exportVariant(outDirPath, filePrefix, variant, model, collectCanonicalWeights) {

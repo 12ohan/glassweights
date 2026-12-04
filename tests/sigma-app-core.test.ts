@@ -14,7 +14,7 @@
  *      on identical key, true + `uploadCount++` on any 1-texel R-value or G-mask change, `null`
  *      pass-through for Native-2D views, and context-loss `reset()`).
  *   3. `buildSigmaSwitcherEntries`: 6-model switcher list (`nano`, `twotower`, `diffusion`, `uni`,
- *      `dory`, `sigma`) with valid resolved paths for both `/` and `/llm-viz/` without mutating
+ *      `dory`, `sigma`) with valid resolved paths for both `/` and `/glassweights/` without mutating
  *      `MODEL_REGISTRY`, plus post-`SIGMA7` duplicate-free idempotence.
  *   4. Mode D cooperative `requestGenId` cancellation & stale-write suppression: mid-run cancellation
  *      via `SigmaSession` and superseding requests return `cancelled: true` with `0` stale progress
@@ -1145,10 +1145,10 @@ describe('2. createAtlasUploadTracker dual-hash RG32F upload deduplication', () 
 describe('3. buildSigmaSwitcherEntries (6-model navigation without mutating MODEL_REGISTRY)', () => {
   const expectedIds = ['nano', 'twotower', 'diffusion', 'uni', 'dory', 'sigma'] as const;
 
-  it('returns 6 frozen entries without mutating MODEL_REGISTRY and resolves valid paths for / and /llm-viz/', () => {
+  it('returns 6 frozen entries without mutating MODEL_REGISTRY and resolves valid paths for / and /glassweights/', () => {
     const registrySnapshotBefore = MODEL_REGISTRY.map((e) => ({ ...e }));
     const entriesRoot = buildSigmaSwitcherEntries('/');
-    const entriesSubpath = buildSigmaSwitcherEntries('/llm-viz/');
+    const entriesSubpath = buildSigmaSwitcherEntries('/glassweights/');
 
     // MODEL_REGISTRY remains completely untouched
     expect(MODEL_REGISTRY).toHaveLength(registrySnapshotBefore.length);
@@ -1178,14 +1178,14 @@ describe('3. buildSigmaSwitcherEntries (6-model navigation without mutating MODE
       '/sigma/',
     ]);
 
-    // Valid resolved paths for GitHub Pages subpath `/llm-viz/`
-    expect(entriesSubpath.map((e) => resolveModelHref('/llm-viz/', e))).toEqual([
-      '/llm-viz/',
-      '/llm-viz/twotower/',
-      '/llm-viz/diffusion/',
-      '/llm-viz/uni/',
-      '/llm-viz/dory/',
-      '/llm-viz/sigma/',
+    // Valid resolved paths for GitHub Pages subpath `/glassweights/`
+    expect(entriesSubpath.map((e) => resolveModelHref('/glassweights/', e))).toEqual([
+      '/glassweights/',
+      '/glassweights/twotower/',
+      '/glassweights/diffusion/',
+      '/glassweights/uni/',
+      '/glassweights/dory/',
+      '/glassweights/sigma/',
     ]);
 
     // Valid relative paths for `../` fallback
@@ -2255,7 +2255,7 @@ describe('7. Core app-shell component invariants (spatialOverlay, timelineDock, 
     try {
       const host = harness.makeNode('div');
       const app = createSigmaSpatialApp(host as unknown as HTMLElement, {
-        baseUrl: '/llm-viz/',
+        baseUrl: '/glassweights/',
       });
       const debug = app.getDebugHandle();
       expect(win.winObj.__sigmaSpatialDebug).toBe(debug);

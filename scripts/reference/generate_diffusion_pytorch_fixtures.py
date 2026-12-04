@@ -44,7 +44,7 @@ import torch
 import torch.nn.functional as F
 
 PINNED_TORCH_VERSION = "2.15.0"
-DEFAULT_PARAMS_DIR = Path("/tmp/nemotron-viz-diffusion-ref")
+DEFAULT_PARAMS_DIR = Path("/tmp/glassweights-diffusion-ref")
 EXPECTED_DYADIC_INV_FREQ = [1.0, 0.3125, 0.0625, 0.03125]
 
 

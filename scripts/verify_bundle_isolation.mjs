@@ -8,7 +8,7 @@
  * over a built Vite MPA output directory (default `dist`, or `--dir <path>`):
  *   1. All entry HTML files exist.
  *   2. Parse all `<script src>`, `<link rel="modulepreload" href>`, and `<link rel="stylesheet" href>`
- *      references from all entry HTML files under root (`/`) or subpath (`/llm-viz/`) base paths
+ *      references from all entry HTML files under root (`/`) or subpath (`/glassweights/`) base paths
  *      and verify base-path consistency.
  *   3. Recursively walk every static ES `import` / `export ... from` edge (plus literal dynamic
  *      `import(...)` edges) inside every JS chunk reachable from all entries via TypeScript AST.
@@ -285,7 +285,7 @@ function isInsideDir(targetPath, baseDir) {
 
 /**
  * Resolve an HTML asset URL (`src` or `href`) to an absolute file path inside `outDir`,
- * supporting both root base (`/`) and subpath bases (e.g. `/llm-viz/`).
+ * supporting both root base (`/`) and subpath bases (e.g. `/glassweights/`).
  */
 function resolveHtmlAssetPath(rawRef, htmlFilePath, outDir, detectedBasePrefixes) {
   const clean = stripQueryAndHash(rawRef);

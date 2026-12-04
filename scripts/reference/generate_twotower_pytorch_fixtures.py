@@ -45,7 +45,7 @@ import torch
 import torch.nn.functional as F
 
 PINNED_TORCH_VERSION = "2.15.0"
-DEFAULT_PARAMS_DIR = Path("/tmp/nemotron-viz-twotower-ref")
+DEFAULT_PARAMS_DIR = Path("/tmp/glassweights-twotower-ref")
 MDLM_MASK_SUPPRESS_LOGIT = -1e12
 GUMBEL_UNIFORM_MIN = 1e-10
 

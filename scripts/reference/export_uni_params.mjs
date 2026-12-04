@@ -6,7 +6,7 @@
  * SHA-256 digests for consumption by the independent Python 3.12 / PyTorch 2.15.0
  * backbone reference script (`generate_uni_backbone_pytorch_fixtures.py`).
  *
- * Exports into `[outputDir]` (default `/tmp/nemotron-viz-uni-ref`):
+ * Exports into `[outputDir]` (default `/tmp/glassweights-uni-ref`):
  *   - `uni_mini_core_weights.f32`
  *   - `uni_mini_core_manifest.json`
  *
@@ -23,7 +23,7 @@ const EXPECTED_CORE_TENSORS = 618;
 const EXPECTED_CORE_FLOATS = 139_024;
 const EXPECTED_CORE_BYTES = 556_096;
 
-const outDir = resolve(process.argv[2] ?? '/tmp/nemotron-viz-uni-ref');
+const outDir = resolve(process.argv[2] ?? '/tmp/glassweights-uni-ref');
 mkdirSync(outDir, { recursive: true });
 
 function encodeFloat32Buffer(data, label) {

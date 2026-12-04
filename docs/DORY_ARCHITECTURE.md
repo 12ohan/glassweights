@@ -154,6 +154,6 @@ All 24 verified discrepancies and browser guards (`DR1–DR24`) and all 10 locke
 | **Browser App Shell & 2D `<svg>` Insets** | `src/dory/app/{types,spatialOverlay,charts,timelineDock,spatialApp,main}.ts`, `spatial.css` | Mounted by `dory/index.html`; uses `#F7F8FA` light theme, `<= 64` overlay cell nodes, `idle-RAF` (`rafActive === false`), atlas dedup, and shared `mountModelSwitcher(..., { activeId: 'dory', theme: 'light' })`. |
 
 ### Measured 5-Way Bundle Isolation (`npm run verify:isolation`)
-- **Dory transitive JS+CSS (`3` JS, `2` CSS):** `753,226 B` (`/`) / `753,242 B` (`/llm-viz/`) raw | **`217,516 B` (`212.42 KiB`)** `/` / **`217,531 B` (`212.43 KiB`)** `/llm-viz/` gzip (`32` `src/dory/*` sources, `0` leaks across all `20` directional pairs, `nanoUI = 0`, `nonHybridCore = 0`).
-- **Nano preserved under budget:** **`211.83 KiB`** `/` (`+3.17 KiB` headroom) / **`211.84 KiB`** `/llm-viz/` (`+3.16 KiB` headroom) vs. `215.00 KiB` hard cap.
+- **Dory transitive JS+CSS (`3` JS, `2` CSS):** `753,226 B` (`/`) / `753,242 B` (`/glassweights/`) raw | **`217,516 B` (`212.42 KiB`)** `/` / **`217,531 B` (`212.43 KiB`)** `/glassweights/` gzip (`32` `src/dory/*` sources, `0` leaks across all `20` directional pairs, `nanoUI = 0`, `nonHybridCore = 0`).
+- **Nano preserved under budget:** **`211.83 KiB`** `/` (`+3.17 KiB` headroom) / **`211.84 KiB`** `/glassweights/` (`+3.16 KiB` headroom) vs. `215.00 KiB` hard cap.
 - **Shared chunks with Dory:** `assets/atlasPacker-*.js` + `assets/atlasPacker-*.css` (`shared(all5)`) and `assets/overlayLayout-*.js` (`shared(n+tt+df+dory)`).

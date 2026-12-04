@@ -47,7 +47,7 @@ import torch
 import torch.nn.functional as F
 
 PINNED_TORCH_VERSION = "2.15.0"
-DEFAULT_PARAMS_DIR = Path("/tmp/nemotron-viz-uni-ref")
+DEFAULT_PARAMS_DIR = Path("/tmp/glassweights-uni-ref")
 DEFAULT_OUT_PATH = Path("tests/fixtures/pytorch-uni-backbone.json")
 
 EXPECTED_CORE_TENSORS = 618

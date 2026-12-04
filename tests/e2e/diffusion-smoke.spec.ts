@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { PAGES_BASE_URL, ROOT_BASE_URL } from '../../playwright.config';
+import { PAGES_BASE_PATH, PAGES_BASE_URL, ROOT_BASE_URL } from '../../playwright.config';
 import type { DiffusionSpatialDebugHandle } from '../../src/diffusion/app/spatialApp';
 import {
   assertCanvasNonBlank,
@@ -412,7 +412,7 @@ test.describe('Nemotron-Labs-Diffusion-14B · Full Chromium WebGL2 E2E Suite', (
     guards.assertClean();
   });
 
-  test('5. GitHub Pages Subpath /llm-viz/diffusion/ Parity (HTTP 200 Assets, RoPE GQA, Tour & Architecture)', async ({
+  test(`5. GitHub Pages Subpath ${PAGES_BASE_PATH}diffusion/ Parity (HTTP 200 Assets, RoPE GQA, Tour & Architecture)`, async ({
     page,
   }) => {
     const guards = attachRuntimeGuards(page);
@@ -420,23 +420,26 @@ test.describe('Nemotron-Labs-Diffusion-14B · Full Chromium WebGL2 E2E Suite', (
     await page.goto(`${PAGES_BASE_URL}diffusion/`, { waitUntil: 'networkidle' });
     await waitForDiffusionSettled(page);
 
-    const subpathJs = guards.loadedJsAssets.filter((u) => u.includes('/llm-viz/assets/'));
-    const subpathCss = guards.loadedCssAssets.filter((u) => u.includes('/llm-viz/assets/'));
-    expect(subpathJs.length, 'Expected /llm-viz/assets/*.js HTTP 200').toBeGreaterThan(0);
-    expect(subpathCss.length, 'Expected /llm-viz/assets/*.css HTTP 200').toBeGreaterThan(0);
+    const subpathJs = guards.loadedJsAssets.filter((u) => u.includes(`${PAGES_BASE_PATH}assets/`));
+    const subpathCss = guards.loadedCssAssets.filter((u) => u.includes(`${PAGES_BASE_PATH}assets/`));
+    expect(subpathJs.length, `Expected ${PAGES_BASE_PATH}assets/*.js HTTP 200`).toBeGreaterThan(0);
+    expect(subpathCss.length, `Expected ${PAGES_BASE_PATH}assets/*.css HTTP 200`).toBeGreaterThan(0);
 
-    await expect(page.getByTestId('nav-to-nano')).toHaveAttribute('href', '/llm-viz/');
-    await expect(page.getByTestId('nav-to-twotower')).toHaveAttribute('href', '/llm-viz/twotower/');
-    await expect(page.getByTestId('nav-to-uni')).toHaveAttribute('href', '/llm-viz/uni/');
+    await expect(page.getByTestId('nav-to-nano')).toHaveAttribute('href', PAGES_BASE_PATH);
+    await expect(page.getByTestId('nav-to-twotower')).toHaveAttribute(
+      'href',
+      `${PAGES_BASE_PATH}twotower/`,
+    );
+    await expect(page.getByTestId('nav-to-uni')).toHaveAttribute('href', `${PAGES_BASE_PATH}uni/`);
 
     const diffCanvas = page.getByTestId('diffusion-canvas');
     await expect(diffCanvas).toBeVisible();
-    await assertCanvasNonBlank(diffCanvas, 'Subpath /llm-viz/diffusion/ Macro');
+    await assertCanvasNonBlank(diffCanvas, `Subpath ${PAGES_BASE_PATH}diffusion/ Macro`);
 
     await page.getByTestId('diffusion-view-gqa_rope').click();
     await waitForDiffusionSettled(page);
     await expect(page.getByTestId('diffusion-rope-phasor')).toBeVisible();
-    await assertCanvasNonBlank(diffCanvas, 'Subpath /llm-viz/diffusion/ RoPE GQA');
+    await assertCanvasNonBlank(diffCanvas, `Subpath ${PAGES_BASE_PATH}diffusion/ RoPE GQA`);
 
     await page.getByTestId('diffusion-tour-toggle').click();
     await waitForDiffusionSettled(page);

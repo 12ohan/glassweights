@@ -12,8 +12,8 @@ Development/reference script ONLY — NOT a browser runtime dependency.
 Pinned environment: Python 3.12 + PyTorch 2.15.0 (enforced automatically via PEP 723 metadata).
 
 Reproduce both single-layer and complete 52-layer end-to-end fixtures:
-  node scripts/reference/export_52layer_params.mjs /tmp/nemotron-viz-ref-params
-  uv run scripts/reference/generate_pytorch_parity_fixtures.py --model-manifest /tmp/nemotron-viz-ref-params/model_52layer_manifest.json
+  node scripts/reference/export_52layer_params.mjs /tmp/glassweights-ref-params
+  uv run scripts/reference/generate_pytorch_parity_fixtures.py --model-manifest /tmp/glassweights-ref-params/model_52layer_manifest.json
 
 Mathematical Reference & Licensing Note:
   Implements NVIDIA NemotronH architecture equations (`NemotronHRMSNorm`, `NemotronHMamba2Mixer` +

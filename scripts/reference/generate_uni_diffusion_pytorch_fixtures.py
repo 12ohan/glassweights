@@ -14,9 +14,9 @@ Development/reference verification script ONLY — NOT a browser runtime depende
 Pinned environment: Python 3.12 + PyTorch 2.15.0 (enforced via PEP 723 metadata).
 
 Reproduce `tests/fixtures/pytorch-uni-diffusion.json`:
-  node scripts/reference/export_uni_multimodal_params.mjs /tmp/nemotron-viz-uni-mm-ref
+  node scripts/reference/export_uni_multimodal_params.mjs /tmp/glassweights-uni-mm-ref
   uv run scripts/reference/generate_uni_diffusion_pytorch_fixtures.py \
-    --params-dir /tmp/nemotron-viz-uni-mm-ref \
+    --params-dir /tmp/glassweights-uni-mm-ref \
     --out tests/fixtures/pytorch-uni-diffusion.json
 
 Clean-Room Mathematical Reference (zero NVIDIA/Adobe source code or checkpoints):
@@ -60,7 +60,7 @@ import torch
 import torch.nn.functional as F
 
 PINNED_TORCH_VERSION = "2.15.0"
-DEFAULT_PARAMS_DIR = Path("/tmp/nemotron-viz-uni-mm-ref")
+DEFAULT_PARAMS_DIR = Path("/tmp/glassweights-uni-mm-ref")
 DEFAULT_OUT_PATH = Path("tests/fixtures/pytorch-uni-diffusion.json")
 
 EXPECTED_FULL_TENSORS = 766

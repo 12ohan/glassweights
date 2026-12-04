@@ -12,7 +12,7 @@
  * `harbor_panorama_16x8 -> 16x16`) into the manifest JSON so Python evaluates the
  * exact bit-identical input pixels without duplicating procedural scene code.
  *
- * Exports into `[outputDir]` (default `/tmp/nemotron-viz-uni-mm-ref`):
+ * Exports into `[outputDir]` (default `/tmp/glassweights-uni-mm-ref`):
  *   - `uni_mini_full_weights.f32`
  *   - `uni_mini_full_manifest.json`
  *
@@ -43,7 +43,7 @@ const EXPECTED_FULL_TENSORS = EXPECTED_CORE_TENSORS + EXPECTED_MULTIMODAL_TENSOR
 const EXPECTED_FULL_FLOATS = EXPECTED_CORE_FLOATS + EXPECTED_MULTIMODAL_FLOATS; // 191,235
 const EXPECTED_FULL_BYTES = EXPECTED_FULL_FLOATS * 4; // 764,940
 
-const outDir = resolve(process.argv[2] ?? '/tmp/nemotron-viz-uni-mm-ref');
+const outDir = resolve(process.argv[2] ?? '/tmp/glassweights-uni-mm-ref');
 mkdirSync(outDir, { recursive: true });
 
 function encodeFloat32Buffer(data, label) {

@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import { PAGES_BASE_URL, ROOT_BASE_URL } from '../../playwright.config';
+import { PAGES_BASE_PATH, PAGES_BASE_URL, ROOT_BASE_URL } from '../../playwright.config';
 import type { UniSpatialDebugHandle, UniSpatialDebugSnapshot } from '../../src/uni/app/types';
 import type { UniSpatialViewMode } from '../../src/uni/scene/types';
 import {
@@ -703,7 +703,7 @@ test.describe('Nemotron-Labs-Diffusion-Uni · Full Chromium WebGL2 E2E Suite', (
     guards.assertClean();
   });
 
-  test('8. GitHub Pages Subpath /llm-viz/uni/ Parity (HTTP 200 Assets, WebGL2 Render & Base-Path Switcher Links)', async ({
+  test(`8. GitHub Pages Subpath ${PAGES_BASE_PATH}uni/ Parity (HTTP 200 Assets, WebGL2 Render & Base-Path Switcher Links)`, async ({
     page,
   }) => {
     const guards = attachRuntimeGuards(page);
@@ -712,26 +712,29 @@ test.describe('Nemotron-Labs-Diffusion-Uni · Full Chromium WebGL2 E2E Suite', (
     await page.goto(`${PAGES_BASE_URL}uni/`, { waitUntil: 'networkidle' });
     await waitForUniSettled(page);
 
-    const subpathJs = guards.loadedJsAssets.filter((u) => u.includes('/llm-viz/assets/'));
-    const subpathCss = guards.loadedCssAssets.filter((u) => u.includes('/llm-viz/assets/'));
-    expect(subpathJs.length, 'Expected /llm-viz/assets/*.js HTTP 200').toBeGreaterThan(0);
-    expect(subpathCss.length, 'Expected /llm-viz/assets/*.css HTTP 200').toBeGreaterThan(0);
+    const subpathJs = guards.loadedJsAssets.filter((u) => u.includes(`${PAGES_BASE_PATH}assets/`));
+    const subpathCss = guards.loadedCssAssets.filter((u) => u.includes(`${PAGES_BASE_PATH}assets/`));
+    expect(subpathJs.length, `Expected ${PAGES_BASE_PATH}assets/*.js HTTP 200`).toBeGreaterThan(0);
+    expect(subpathCss.length, `Expected ${PAGES_BASE_PATH}assets/*.css HTTP 200`).toBeGreaterThan(0);
 
-    await assertCanvasNonBlank(uniCanvas, 'Subpath /llm-viz/uni/ Macro');
+    await assertCanvasNonBlank(uniCanvas, `Subpath ${PAGES_BASE_PATH}uni/ Macro`);
     expect((await getUniDebug(page)).glErrorCount).toBe(0);
 
-    await expect(page.getByTestId('nav-to-nano')).toHaveAttribute('href', '/llm-viz/');
-    await expect(page.getByTestId('nav-to-twotower')).toHaveAttribute('href', '/llm-viz/twotower/');
+    await expect(page.getByTestId('nav-to-nano')).toHaveAttribute('href', PAGES_BASE_PATH);
+    await expect(page.getByTestId('nav-to-twotower')).toHaveAttribute(
+      'href',
+      `${PAGES_BASE_PATH}twotower/`,
+    );
     await expect(page.getByTestId('nav-to-diffusion')).toHaveAttribute(
       'href',
-      '/llm-viz/diffusion/',
+      `${PAGES_BASE_PATH}diffusion/`,
     );
     await expect(page.getByTestId('nav-to-uni')).toHaveAttribute('aria-current', 'page');
 
-    // Interactive view switch + D5 prefill toggle under /llm-viz/ subpath
+    // Interactive view switch + D5 prefill toggle under GitHub Pages subpath
     await page.getByTestId('uni-view-tab-joint_attn').click();
     await waitForUniSettled(page);
-    await assertCanvasNonBlank(uniCanvas, 'Subpath /llm-viz/uni/ Joint Attn');
+    await assertCanvasNonBlank(uniCanvas, `Subpath ${PAGES_BASE_PATH}uni/ Joint Attn`);
     await page.getByTestId('uni-dock-prefill-hf_faithful').click();
     await waitForUniSettled(page);
     expect((await getUniDebug(page)).prefillMode).toBe('hf_faithful');
