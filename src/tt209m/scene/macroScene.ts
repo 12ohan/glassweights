@@ -49,12 +49,13 @@ export function buildTt209mMacroScene(
   const b = createTt209mSceneBuilder(desc.atlasWidth, desc.atlasHeight);
   const armSpec = spec.architectureSpec.arms[state.activeArmId];
   const learned = spec.learnedParameters.byArm[state.activeArmId];
-  const divSource =
+  const usingVsTowerBInit =
     state.activeArmId === 'case_b' &&
     state.divergenceRef === 'vsTowerBInit' &&
-    learned.crossTowerDivergence.vsTowerBInit
-      ? learned.crossTowerDivergence.vsTowerBInit
-      : learned.crossTowerDivergence.vsTowerA;
+    Boolean(learned.crossTowerDivergence.vsTowerBInit);
+  const divSource = usingVsTowerBInit
+    ? learned.crossTowerDivergence.vsTowerBInit!
+    : learned.crossTowerDivergence.vsTowerA;
   const divUnpacked = unpackFlatTensor2D(divSource.relativeL2Delta);
 
   // Pack 24x9 cross-tower divergence into atlas at (0, 0)
@@ -71,14 +72,12 @@ export function buildTt209mMacroScene(
 
   // Pack 24x12 Tower A / Sink profile into atlas at (16, 0)
   const sinkTensor = traces?.niahTrace.conditions.spliced_4x240.byArm[state.activeArmId]?.sinkMassPos0;
+  const stageDSinkFallback =
+    spec.stageDScoreboard.arms[state.activeArmId].phase3.e1b_spliced_4x256.e2b_tower_b_f_attn_tok0 ??
+    0;
   const sinkData = sinkTensor
     ? unpackFlatTensor2D(sinkTensor).data
-    : new Float32Array(24 * 12).map((_, idx) => {
-        const l = Math.floor(idx / 12);
-        return armSpec.towerABackboneId === 'dilution_nope'
-          ? 0.006 + 0.002 * Math.sin(l * 0.4)
-          : 0.065 + 0.02 * Math.cos(l * 0.3);
-      });
+    : new Float32Array(24 * 12).fill(stageDSinkFallback);
   const sinkPack = b.packMatrixToAtlas({
     id: 'tower_a_sink_24x12',
     x0: 16,
@@ -310,15 +309,16 @@ export function buildTt209mMacroScene(
     highlight: SHEET_HL_ACTIVE,
   });
 
-  // Floor reference sheet showing Layer-0 / selected-layer summary
+  // Floor reference sheet showing exact selected-layer 9-submodule divergence slice
+  const selRowTexRect = b.atlasWriter.makeRect(0, state.selectedLayer, divUnpacked.cols, 1);
   b.addSheet({
     center: [0, -0.09, 2.3],
     extent: [3.2, 0.06, 1.4],
-    cols: 9,
+    cols: divUnpacked.cols,
     rows: 1,
     axes: FRAME_XZ_AXES,
     role: SHEET_ROLE_WEIGHT,
-    texRect: divPack.texRect,
+    texRect: selRowTexRect,
     valueScale: divPack.scale,
     paletteMode: 1,
   });
@@ -396,9 +396,9 @@ export function buildTt209mMacroScene(
     { label: 'Tower A -> B', value: `${armSpec.towerABackboneId} -> ${armSpec.towerBInitBackboneId}` },
     { label: 'Selected Layer', value: `L${state.selectedLayer} / 23` },
     {
-      label: `Drift (${state.divergenceRef === 'vsTowerBInit' ? 'vs Init' : 'vs Tower A'})`,
+      label: `Drift (${usingVsTowerBInit ? 'vs Tower B Init' : 'vs Tower A'})`,
       value: `ln_2 ${(ln2Mean * 100).toFixed(2)}% · attn.v ${(attnVMean * 100).toFixed(2)}%`,
-      tone: state.activeArmId === 'case_b' && state.divergenceRef === 'vsTowerBInit' ? 'warn' : 'neutral',
+      tone: usingVsTowerBInit ? 'warn' : 'neutral',
     },
     {
       label: 'Runtime BF16',
@@ -409,9 +409,11 @@ export function buildTt209mMacroScene(
   return b.build({
     viewId: 'macro',
     title: '2×24L Dual-Tower Macro & Cross-Tower Divergence',
-    subtitle: `${armSpec.displayName} · ${armSpec.splicingMode} · ${armSpec.logitMode}`,
+    subtitle: `${armSpec.displayName} · ${armSpec.splicingMode} · ${armSpec.logitMode}${
+      traces ? '' : ' · Stage D spec (traces loading)'
+    }`,
     epistemicBadge: traces ? 'T4' : 'T1',
-    atlasKey: `macro:${state.activeArmId}:${state.divergenceRef}:${state.selectedLayer}:${traces ? 'T' : 'S'}`,
+    atlasKey: `macro:${state.activeArmId}:${state.divergenceRef}:${traces ? 'T' : 'S'}`,
     defaultCameraPose: desc.defaultCameraPose,
   });
 }

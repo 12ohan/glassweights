@@ -271,16 +271,40 @@ export function createTt209mSession(
     runMiniMbeCheck: (armOverride) => {
       const cur = getActiveBranch();
       const targetArm = armOverride ?? toCoreArm(state.activeArmId);
+      if (targetArm !== cur.armId) {
+        const rebuilt = computeBranchEval(
+          cur.id,
+          `Branch ${cur.id.slice(1)} (${targetArm})`,
+          targetArm,
+          cur.seed,
+          cur.stepCount + 1,
+          state.samplerKind,
+        );
+        replaceActiveBranch(rebuilt);
+        return rebuilt.mbeRollback;
+      }
       const res = runMiniMbeRollbackCheck(targetArm, cur.seed);
-      replaceActiveBranch({ ...cur, armId: targetArm, mbeRollback: res });
+      replaceActiveBranch({ ...cur, mbeRollback: res });
       return res;
     },
     runMiniSampler: (samplerKindOverride, armOverride) => {
       const cur = getActiveBranch();
       const targetArm = armOverride ?? toCoreArm(state.activeArmId);
       const kind = samplerKindOverride ?? state.samplerKind;
+      if (targetArm !== cur.armId) {
+        const rebuilt = computeBranchEval(
+          cur.id,
+          `Branch ${cur.id.slice(1)} (${targetArm})`,
+          targetArm,
+          cur.seed,
+          cur.stepCount + 1,
+          kind,
+        );
+        replaceActiveBranch(rebuilt);
+        return rebuilt.samplerRun;
+      }
       const run = runMiniSamplerBlock(targetArm, kind, 7777 + cur.stepCount + 1);
-      replaceActiveBranch({ ...cur, armId: targetArm, stepCount: cur.stepCount + 1, samplerRun: run });
+      replaceActiveBranch({ ...cur, stepCount: cur.stepCount + 1, samplerRun: run });
       return run;
     },
     forkMiniBranch: () => {

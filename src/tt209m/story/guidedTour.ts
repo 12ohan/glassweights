@@ -97,7 +97,7 @@ export const TT209M_TOUR_BEATS: readonly Tt209mTourBeat[] = Object.freeze([
     actId: 'act2',
     title: 'Case B Rank-256 Bridge Uses Near-Full Capacity',
     narration:
-      'Layer-15 thin-QR SVD reveals effective ranks of 222.3/256 (M_k) and 224.4/256 (M_v), yet the cross-head projection still creates a splicing NLL bottleneck.',
+      'Layer-15 thin-QR SVD shows effective ranks of 204.8/256 (M_k) and 228.2/256 (M_v) (24-layer means: 222.3/256 and 224.4/256), yet the cross-head projection still creates a splicing NLL bottleneck.',
     badge: 'T4',
     viewId: 'bridge_dct',
     activeArmId: 'case_b',
@@ -108,9 +108,9 @@ export const TT209M_TOUR_BEATS: readonly Tt209mTourBeat[] = Object.freeze([
     index: 6,
     id: 'beat-07-caseb-ln2-drift',
     actId: 'act2',
-    title: 'Case B ln_2 Drifts 2.9× More to Absorb Split-Softmax',
+    title: 'Case B ln_2 Drifts 2.88× More vs Arm 1 to Absorb Split-Softmax',
     narration:
-      'Measured against its own softmax_rope Tower B init, Case B drifts less in attn.v (13.4% vs 19.1%) while ln_2 drifts 2.9× more (6.67% vs 2.32%).',
+      'Measured against its own softmax_rope Tower B init, Case B drifts less in attn.v (13.4% vs Arm 1 19.1%) while ln_2 drifts 2.88× more than Arm 1 (6.67% vs 2.32%).',
     badge: 'T4',
     viewId: 'macro',
     activeArmId: 'case_b',
@@ -136,7 +136,7 @@ export const TT209M_TOUR_BEATS: readonly Tt209mTourBeat[] = Object.freeze([
     actId: 'act3',
     title: 'E3a Bidirectional Reversal & T=16 Unmasking Trajectory',
     narration:
-      'Bidirectional Tower B outperforms causal Tower A on suffix-forced reversal across all arms (+18.25 pp on Arm 3; +25.00 pp on Arm 1).',
+      'Bidirectional Tower B outperforms causal Tower A on suffix-forced reversal across all arms (+18.25 pp on Arm 3; +17.00 pp on Arm 1; up to +27.50 pp on Bonus Arm 2 Opt2C).',
     badge: 'T4',
     viewId: 'repair',
     activeArmId: 'arm3_dilution',
@@ -147,22 +147,22 @@ export const TT209M_TOUR_BEATS: readonly Tt209mTourBeat[] = Object.freeze([
     index: 9,
     id: 'beat-10-e3b-mini-crb',
     actId: 'act3',
-    title: 'E3b Mini-CRB: 92% AUROC Corruption Detection & Repair',
+    title: 'E3b Mini-CRB-Text: 92% AUROC Corruption Detection & Repair',
     narration:
-      'Pass 1 spots the corrupted slot via argmin p_B(z_i|z) (0.9195 AUROC, 70.5% Hit@1 on Arm 3) and Pass 2 remasks to repair it.',
+      'Mini-CRB-Text (Plausible Corruption Repair): Pass 1 localizes the corrupted slot via argmin p_B(z_i|z) (0.9195 AUROC, 70.5% Hit@1 on Arm 3) and Pass 2 remasks to repair it (50.5% exact T=1 repair).',
     badge: 'T4',
     viewId: 'repair',
     activeArmId: 'arm3_dilution',
-    statePatch: { e3aItemIdx: 1, e3aStep: 15 },
+    statePatch: { e3aItemIdx: 0, e3aStep: 15 },
     openDrawerTab: null,
   },
   {
     index: 10,
     id: 'beat-11-mbe-slot-collision',
     actId: 'act3',
-    title: 'K=2 MBE 2B Collision: -75 to -89 pp Without Right-Slot Guard',
+    title: 'K=2 MBE 2B Collision: -75 to -96 pp on NoPE Arms Without Right-Slot Guard',
     narration:
-      'Tiling 16/17-slot DCT-II embeddings across 2B=32 tokens creates exact cos=1.000 left/right slot collisions, causing -75.00 to -89.00 pp boundary regressions.',
+      'Tiling 16/17-slot DCT-II embeddings across 2B=32 tokens creates exact cos=1.000 left/right slot collisions, causing -75.0 pp (Arm 2), -89.0 pp (Arm 3), and -96.0 pp (Bonus Arm 2 Opt2C) Stage D regressions (-3.0 pp tiled on Case B).',
     badge: 'T4',
     viewId: 'mbe_rollback',
     activeArmId: 'arm3_dilution',
@@ -175,11 +175,11 @@ export const TT209M_TOUR_BEATS: readonly Tt209mTourBeat[] = Object.freeze([
     actId: 'act3',
     title: '33-Slot DCT-II & zero_right_slot Rescue + >2.09M× Rollback',
     narration:
-      'arm3_b32_mbe (+19.00 pp Stage D, 0.00 pp trace regressions) and Case B zero_right_slot eliminate the collision while prev_block_delta_c rollback holds 7.629395e-6 vs 15.972 naive.',
+      'arm3_b32_mbe (+19.0 pp Stage D, 0.0 pp single-item trace regressions via native 33-slot DCT-II) and Case B zero_right_slot (+18.0 pp Stage D) eliminate the collision while prev_block_delta_c rollback holds 7.629395e-6 vs 15.972 naive.',
     badge: 'T4',
     viewId: 'mbe_rollback',
     activeArmId: 'arm3_b32_mbe',
-    statePatch: { mbePolicy: 'zero_right_slot', mbeRollbackMode: 'exact', mbeLiveSimMode: false },
+    statePatch: { mbePolicy: 'tiled', mbeRollbackMode: 'exact', mbeLiveSimMode: false },
     openDrawerTab: null,
   },
   {
@@ -188,7 +188,7 @@ export const TT209M_TOUR_BEATS: readonly Tt209mTourBeat[] = Object.freeze([
     actId: 'act4',
     title: '256-Tok Samplers: S2D2 Min-H Canary vs EDLM k=8',
     narration:
-      'On 256-token FineWeb-Edu generation, S2D2 reject_only trips the min H < 4.0 repetition canary (3.396 bits) while EDLM k=8 preserves diversity (4.321 bits, 2.5× lower GenPPL).',
+      'On 256-token FineWeb-Edu generation (Arm 3 Stage D), S2D2 reject_only trips the min H < 4.0 repetition canary (3.396 bits, GenPPL 17.17) while EDLM k=8 preserves diversity (4.321 bits) and cuts OLMo GenPPL 2.5× vs Static T=16 (50.91 -> 20.38).',
     badge: 'T4',
     viewId: 'samplers',
     activeArmId: 'arm3_dilution',
@@ -201,7 +201,7 @@ export const TT209M_TOUR_BEATS: readonly Tt209mTourBeat[] = Object.freeze([
     actId: 'act4',
     title: 'EXPLORATORY Arm 1 WSD 1B–3B Scaling Scout',
     narration:
-      'Tag-isolated EXPLORATORY continuation (500M to 3.00B tokens, 38,147 reconciled steps) cuts E1b NLL from 4.02 to 3.63 and boosts E3a iterative accuracy 3.3×.',
+      'Tag-isolated EXPLORATORY Arm 1 continuation (500M to 3.00B tokens; 38,147 continuation / 45,776 cumulative steps) lowers E1b NLL from 3.980 to 3.793 contig (3.994 to 3.807 spliced) and lifts E3a iterative accuracy from 10.5% to a 35.0% (3.33×) peak at 2.5B (28.0% / 2.67× at 3.0B).',
     badge: 'EXPLORATORY',
     viewId: 'scoreboard',
     activeArmId: 'arm1_rope',
@@ -231,7 +231,7 @@ export const TT209M_TOUR_BEATS: readonly Tt209mTourBeat[] = Object.freeze([
     badge: 'T3',
     viewId: 'macro',
     activeArmId: 'arm3_dilution',
-    statePatch: { selectedLayer: 15 },
+    statePatch: { selectedLayer: 15, divergenceRef: 'vsTowerA' },
     openDrawerTab: 'sim',
   },
 ]);

@@ -42,11 +42,12 @@ function resolveMbeTraceForState(
   state: Tt209mSessionState,
 ): Tt209mMbeArmTrace | null {
   if (!traces) return null;
-  if (state.mbePolicy === 'zero_right_slot') {
-    const alt = traces.mbeBoundaryTrace.alternateSlotPolicyByArm[state.activeArmId];
-    if (alt) return alt;
-  }
-  return traces.mbeBoundaryTrace.byArm[state.activeArmId];
+  const wantZeroRight = state.mbePolicy === 'zero_right_slot';
+  const primary = traces.mbeBoundaryTrace.byArm[state.activeArmId];
+  const alt = traces.mbeBoundaryTrace.alternateSlotPolicyByArm[state.activeArmId];
+  const candidates = [primary, alt].filter((c): c is Tt209mMbeArmTrace => Boolean(c));
+  const matched = candidates.find((c) => c.nopeZeroRightSlot === wantZeroRight);
+  return matched ?? primary ?? null;
 }
 
 export function buildTt209mMbeRollbackScene(
@@ -69,8 +70,9 @@ export function buildTt209mMbeRollbackScene(
           ? 0.0
           : 1.0,
       );
-  const confArr = mbe ? Float32Array.from(mbe.k2SlotConfidence) : new Float32Array(16).fill(0.55);
-  const entArr = mbe ? Float32Array.from(mbe.k2SlotEntropy) : new Float32Array(16).fill(1.2);
+  const confArr = mbe ? Float32Array.from(mbe.k2SlotConfidence) : new Float32Array(32).fill(0.55);
+  const entArr = mbe ? Float32Array.from(mbe.k2SlotEntropy) : new Float32Array(32).fill(1.2);
+  const slotCols = Math.min(32, Math.max(16, confArr.length));
 
   const cosPack = b.packMatrixToAtlas({
     id: 'mbe_slot_collision_1x16',
@@ -83,27 +85,27 @@ export function buildTt209mMbeRollbackScene(
     minScaleFloor: 0.2,
   });
   const confPack = b.packMatrixToAtlas({
-    id: 'mbe_slot_conf_1x16',
+    id: 'mbe_slot_conf_1x32',
     x0: 0,
     y0: 8,
-    cols: 16,
+    cols: slotCols,
     rows: 1,
     values: confArr,
     mode: 1,
     minScaleFloor: 0.1,
   });
   const entPack = b.packMatrixToAtlas({
-    id: 'mbe_slot_ent_1x16',
+    id: 'mbe_slot_ent_1x32',
     x0: 0,
     y0: 16,
-    cols: 16,
+    cols: slotCols,
     rows: 1,
     values: entArr,
     mode: 1,
     minScaleFloor: 0.25,
   });
 
-  // Stage Floor
+  // Stage Floor (top surface at y = -0.14)
   b.addSolid({
     center: [0, -0.25, 0],
     extent: [15.4, 0.22, 8.2],
@@ -112,17 +114,17 @@ export function buildTt209mMbeRollbackScene(
     wireAlpha: 0.25,
   });
 
-  // Left Block x_prev [0..15] and Right Block x_curr [16..31]
+  // Left Block x_prev [0..15] and Right Block x_curr [16..31] driven by all 32 slots of k2SlotConfidence
   const corruptSlot = traces?.mbeBoundaryTrace.corruptSlotIndex ?? 13;
   for (let i = 0; i < 32; i++) {
     const isLeft = i < 16;
     const x = -5.8 + i * 0.36 + (isLeft ? 0 : 0.45);
     const isCorrupt = i === corruptSlot;
     const isBoundary = i === 15 || i === 16;
-    const conf = isLeft ? (confArr[i] ?? 0.5) : 0.65;
-    const h = 0.22 + conf * 0.7;
+    const conf = confArr[i] ?? 0.5;
+    const h = 0.22 + conf * 0.72;
     b.addSolid({
-      center: [x, h * 0.5, -1.6],
+      center: [x, -0.14 + h * 0.5, -1.6],
       extent: [0.28, h, 0.72],
       cellFamily: isCorrupt
         ? CELL_MOE_AMBER
@@ -135,16 +137,18 @@ export function buildTt209mMbeRollbackScene(
     b.pickBoxes.push({
       bayId: i,
       partId: `mbe_slot_${i}`,
-      semanticTag: isCorrupt ? `Corrupt Boundary Slot ${i}` : `Window Slot ${i}`,
-      min: [x - 0.14, 0, -1.96],
-      max: [x + 0.14, h, -1.24],
+      semanticTag: isCorrupt
+        ? `Corrupt Boundary Slot ${i}`
+        : `Window Slot ${i} (conf ${(conf * 100).toFixed(0)}%)`,
+      min: [x - 0.14, -0.14, -1.96],
+      max: [x + 0.14, -0.14 + h, -1.24],
     });
   }
 
-  // RG32F Strips: Slot Collision Cosine, K=2 Confidence, K=2 Entropy
+  // RG32F Strips: Slot Collision Cosine (16 pairs), K=2 Confidence (all 32 slots), K=2 Entropy (all 32 slots)
   b.addSheet({
-    center: [-2.7, 0.05, 0.1],
-    extent: [6.0, 0.07, 0.9],
+    center: [-2.1, -0.09, 0.1],
+    extent: [7.2, 0.07, 0.85],
     cols: 16,
     rows: 1,
     axes: FRAME_XZ_AXES,
@@ -155,9 +159,9 @@ export function buildTt209mMbeRollbackScene(
     highlight: SHEET_HL_ACTIVE,
   });
   b.addSheet({
-    center: [-2.7, 0.05, 1.3],
-    extent: [6.0, 0.07, 0.9],
-    cols: 16,
+    center: [-2.1, -0.09, 1.25],
+    extent: [7.2, 0.07, 0.85],
+    cols: slotCols,
     rows: 1,
     axes: FRAME_XZ_AXES,
     role: SHEET_ROLE_ACTIVATION,
@@ -167,9 +171,9 @@ export function buildTt209mMbeRollbackScene(
     highlight: SHEET_HL_NORMAL,
   });
   b.addSheet({
-    center: [-2.7, 0.05, 2.5],
-    extent: [6.0, 0.07, 0.9],
-    cols: 16,
+    center: [-2.1, -0.09, 2.4],
+    extent: [7.2, 0.07, 0.85],
+    cols: slotCols,
     rows: 1,
     axes: FRAME_XZ_AXES,
     role: SHEET_ROLE_SOFTMAX,
@@ -179,38 +183,44 @@ export function buildTt209mMbeRollbackScene(
     highlight: SHEET_HL_BF16_GOLD,
   });
 
-  // Right Side: Tower A Cache Firewall Vault & Exact vs Naive Rollback Pillars
-  const exactErr =
-    state.mbeLiveSimMode && liveMiniRollback
-      ? liveMiniRollback.maxCommittedErr
-      : (mbe?.maxRollbackCommittedErr ?? 3.814697265625e-6);
-  const naiveErr =
-    state.mbeLiveSimMode && liveMiniRollback
-      ? liveMiniRollback.naiveTruncationCommittedErr
-      : (mbe?.naiveTruncationCommittedErr ?? 15.972);
+  // Right Side: Grounded Tower A Cache Firewall Vault & Exact vs Naive Rollback Pillars
+  const useLiveMini = state.mbeLiveSimMode && liveMiniRollback != null;
+  const fallbackRefErr =
+    spec.stageDScoreboard.arms[state.activeArmId].phase3.cache_firewall
+      ?.mbe_rollback_max_committed_err ?? 0;
+  const exactErr = useLiveMini
+    ? liveMiniRollback.maxCommittedErr
+    : (mbe?.maxRollbackCommittedErr ?? fallbackRefErr);
+  const naiveErr = useLiveMini
+    ? liveMiniRollback.naiveTruncationCommittedErr
+    : (mbe?.naiveTruncationCommittedErr ?? 15.972);
+  const firewallPass = useLiveMini
+    ? liveMiniRollback.firewallSha1Invariant
+    : (mbe?.cacheRollbackExact ?? true);
 
+  // Vault base rests directly on floor (y = -0.14 .. +0.58), z in [-0.8, +1.6]
+  const vaultTopY = 0.58;
   b.addSolid({
-    center: [4.2, 0.45, 0.2],
-    extent: [3.4, 0.72, 2.2],
+    center: [4.35, 0.22, 0.4],
+    extent: [3.4, 0.72, 2.4],
     cellFamily: CELL_SSM_CYAN,
     bayId: 50,
     highlight: 2,
   });
 
-  // Exact prev_block_delta_c rollback pillar (tiny sub-millimeter precision bar)
-  const exactH = Math.max(0.12, Math.min(0.35, exactErr * 10000));
-  // Naive truncation pillar (huge 15.972 error tower)
-  const naiveH = Math.max(0.3, Math.min(3.4, (naiveErr / 16.0) * 3.2));
+  // Exact prev_block_delta_c rollback pillar & Naive truncation pillar seated flush on vault deck
+  const exactH = Math.max(0.14, Math.min(0.35, exactErr * 10000));
+  const naiveH = Math.max(0.3, Math.min(3.2, (naiveErr / 16.0) * 3.0));
 
   b.addSolid({
-    center: [3.3, 0.82 + exactH * 0.5, 2.1],
+    center: [3.5, vaultTopY + exactH * 0.5, 0.4],
     extent: [0.95, exactH, 0.95],
     cellFamily: CELL_ACTIVATION_GREEN,
     bayId: 51,
     highlight: state.mbeRollbackMode === 'exact' ? 1 : 0,
   });
   b.addSolid({
-    center: [5.1, 0.82 + naiveH * 0.5, 2.1],
+    center: [5.2, vaultTopY + naiveH * 0.5, 0.4],
     extent: [0.95, naiveH, 0.95],
     cellFamily: CELL_MOE_AMBER,
     bayId: 52,
@@ -218,8 +228,8 @@ export function buildTt209mMbeRollbackScene(
   });
 
   b.addRibbon({
-    center: [1.5, 0.85, 0.2],
-    extent: [1.3, 0.22, 0.22],
+    center: [2.0, 0.45, 0.4],
+    extent: [0.9, 0.22, 0.22],
     kind: RIBBON_KIND_ARROW_POS_X,
     colorId:
       state.mbeRollbackMode === 'exact' ? RIBBON_COLOR_EMERALD : RIBBON_COLOR_AMBER,
@@ -228,13 +238,14 @@ export function buildTt209mMbeRollbackScene(
 
   const maxCos = Math.max(...Array.from(cosArr).map((v) => Math.abs(v)));
   const boundaryPp = mbe?.boundaryDeltaPp ?? 0;
+  const regCount = mbe ? mbe.cleanSlotRegressions.length : 0;
 
   b.landmarks.push(
     {
       id: 'mbe-window',
       label: `2B=32 Window · Boundary Delta ${boundaryPp >= 0 ? '+' : ''}${boundaryPp.toFixed(1)} pp`,
       sublabel: `Slot policy: ${mbe?.slotPolicy ?? state.mbePolicy} · max |cos| = ${formatSafeFixed(maxCos, 3)}`,
-      world: [-2.7, 1.45, -1.6],
+      world: [-2.4, 1.45, -1.6],
       tone: boundaryPp >= 0 ? 'cyan' : 'gold',
       align: 'center',
       tier: 'primary',
@@ -242,10 +253,10 @@ export function buildTt209mMbeRollbackScene(
     {
       id: 'mbe-rollback-vault',
       label: `Exact Rollback: ${formatRollbackDrift(exactErr)} vs Naive ${formatSafeFixed(naiveErr, 3)}`,
-      sublabel: state.mbeLiveSimMode
-        ? 'T3 LIVE MINIATURE FIREWALL'
-        : `SHA-1 Firewall Exact · ${mbe?.cacheRollbackExact ? 'PASS' : 'CHECK'}`,
-      world: [4.2, 2.8, 1.2],
+      sublabel: useLiveMini
+        ? `T3 LIVE MINI (${liveMiniRollback.armId}) · SHA-1 ${firewallPass ? 'PASS' : 'FAIL'}`
+        : `SHA-1 Firewall Exact · ${firewallPass ? 'PASS' : 'FAIL'}`,
+      world: [4.35, vaultTopY + Math.max(exactH, naiveH) + 0.55, 0.4],
       tone: 'gold',
       align: 'center',
       tier: 'primary',
@@ -256,14 +267,15 @@ export function buildTt209mMbeRollbackScene(
     { label: 'Arm & Policy', value: `${armSpec.shortLabel} (${mbe?.slotPolicy ?? state.mbePolicy})`, tone: 'accent' },
     {
       label: 'Boundary Repair',
-      value: `${boundaryPp >= 0 ? '+' : ''}${boundaryPp.toFixed(1)} pp (${mbe?.cleanSlotRegressions ?? 0} regressions)`,
+      value: `${boundaryPp >= 0 ? '+' : ''}${boundaryPp.toFixed(1)} pp (${regCount} ${regCount === 1 ? 'regression' : 'regressions'})`,
       tone: boundaryPp >= 0 ? 'good' : 'warn',
     },
     { label: 'Exact prev_block_delta_c', value: formatRollbackDrift(exactErr), tone: 'good' },
     { label: 'Naive Truncation Gap', value: formatSafeFixed(naiveErr, 3), tone: 'warn' },
     {
       label: 'Cache SHA-1 Firewall',
-      value: mbe?.cacheRollbackExact ?? true ? 'Invariant PASS' : 'Diverged',
+      value: firewallPass ? 'Invariant PASS' : 'Diverged',
+      tone: firewallPass ? 'good' : 'warn',
     },
   );
 
@@ -271,11 +283,11 @@ export function buildTt209mMbeRollbackScene(
     viewId: 'mbe_rollback',
     title: 'K=2 MBE 2B Boundary Repair & Cache Rollback',
     subtitle: `${armSpec.displayName} · ${mbe?.slotPolicy ?? state.mbePolicy} · ${
-      state.mbeLiveSimMode ? 'T3 Live Sim' : 'T4 Real Trace'
+      useLiveMini ? `T3 Live Sim (${liveMiniRollback.armId})` : 'T4 Real Trace'
     }`,
-    epistemicBadge: state.mbeLiveSimMode ? 'T3' : 'T4',
+    epistemicBadge: useLiveMini ? 'T3' : 'T4',
     atlasKey: `mbe_rollback:${state.activeArmId}:${state.mbePolicy}:${state.mbeRollbackMode}:${
-      state.mbeLiveSimMode ? 'L' : 'T'
+      useLiveMini ? `L:${liveMiniRollback.armId}` : 'T'
     }:${traces ? '1' : '0'}`,
     defaultCameraPose: desc.defaultCameraPose,
   });

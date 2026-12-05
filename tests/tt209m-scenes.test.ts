@@ -66,4 +66,86 @@ describe('TT209M 4-View 3D WebGL2 Scenes & RG32F Atlas Budget', () => {
       }
     }
   });
+
+  it('verifies audit regressions: H1 count, H2 Case B MBE toggle, H3 per-layer W_dil, H9 suppression ratio, M4 32-slot strips, M5 zero layer-scrub atlas re-upload & M7 33 DCT bars', async () => {
+    const traces = await loadTt209mTraces();
+    const session = createTt209mSession();
+    const spec = session.getSpec();
+
+    // [H1] MBE cleanSlotRegressions rendered as integer count (never comma list or blank)
+    session.patchState({ activeArmId: 'arm3_dilution', mbePolicy: 'tiled', mbeLiveSimMode: false });
+    const mbeArm3 = buildTt209mSpatialScene('mbe_rollback', spec, session.getState(), traces);
+    const arm3RepairMetric = mbeArm3.summaryMetrics.find((m) => m.label === 'Boundary Repair')!;
+    expect(arm3RepairMetric.value).toContain('(12 regressions)');
+    expect(arm3RepairMetric.value).not.toContain('2,3,5');
+
+    // [H2] Case B MBE toggle matches nopeZeroRightSlot (not inverted)
+    session.patchState({ activeArmId: 'case_b', mbePolicy: 'tiled' });
+    const mbeCaseBTiled = buildTt209mSpatialScene('mbe_rollback', spec, session.getState(), traces);
+    expect(mbeCaseBTiled.subtitle).toContain('nope_17slot_collision');
+    expect(
+      mbeCaseBTiled.summaryMetrics.find((m) => m.label === 'Boundary Repair')!.value,
+    ).toContain('(0 regressions)');
+
+    session.patchState({ activeArmId: 'case_b', mbePolicy: 'zero_right_slot' });
+    const mbeCaseBZero = buildTt209mSpatialScene('mbe_rollback', spec, session.getState(), traces);
+    expect(mbeCaseBZero.subtitle).toContain('zero_right_slot_local_rope');
+
+    // [M4] MBE RG32F strips pack all 32 slots
+    const confRect = mbeCaseBZero.atlasRects.find((r) => r.id === 'mbe_slot_conf_1x32');
+    const entRect = mbeCaseBZero.atlasRects.find((r) => r.id === 'mbe_slot_ent_1x32');
+    expect(confRect?.cols).toBe(32);
+    expect(entRect?.cols).toBe(32);
+
+    // [H3] Bridge W_dil diag/off-diag changes per layer (L0 vs L15 vs L23)
+    session.patchState({ activeArmId: 'case_b', bridgeSubmode: 'bridge', selectedLayer: 0 });
+    const brL0 = buildTt209mSpatialScene('bridge_dct', spec, session.getState(), traces);
+    expect(brL0.summaryMetrics.find((m) => m.label === 'Layer Selected')!.value).toContain(
+      '0.0899 / off 0.0914',
+    );
+    session.patchState({ selectedLayer: 15 });
+    const brL15 = buildTt209mSpatialScene('bridge_dct', spec, session.getState(), traces);
+    expect(brL15.summaryMetrics.find((m) => m.label === 'Layer Selected')!.value).toContain(
+      '0.0913 / off 0.0999',
+    );
+    expect(brL15.summaryMetrics.find((m) => m.label === 'ln_2 Drift Ratio')!.value).toContain(
+      'vs Arm 1',
+    );
+    session.patchState({ selectedLayer: 23 });
+    const brL23 = buildTt209mSpatialScene('bridge_dct', spec, session.getState(), traces);
+    expect(brL23.summaryMetrics.find((m) => m.label === 'Layer Selected')!.value).toContain(
+      '0.1178 / off 0.1181',
+    );
+
+    // [M7] Bridge dct_d4 renders all 33 DCT bars on arm3_b32_mbe (66 bars + floor = 67 solids)
+    session.patchState({ activeArmId: 'arm3_b32_mbe', bridgeSubmode: 'dct_d4', selectedLayer: 7 });
+    const dct33 = buildTt209mSpatialScene('bridge_dct', spec, session.getState(), traces);
+    expect(dct33.solidCount).toBe(1 + 33 * 2);
+    expect(dct33.summaryMetrics.find((m) => m.label === 'D4 L7 Beta / Tau')).toBeDefined();
+
+    // [H9] Splicing Beat 2 formats < 1 ratio as reciprocal suppression (never 0.0x)
+    // [M5] E1b metric gated on showE1bCompanion
+    session.patchState({
+      activeArmId: 'arm1_rope',
+      compareArmId: 'arm3_dilution',
+      niahCondition: 'spliced_4x240',
+      showE1bCompanion: false,
+    });
+    const splOff = buildTt209mSpatialScene('splicing', spec, session.getState(), traces);
+    const cmpLm = splOff.landmarks.find((l) => l.id === 'compare-sink')!;
+    expect(cmpLm.sublabel).toContain('lower vs Primary');
+    expect(cmpLm.sublabel).not.toContain('0.0×');
+    expect(splOff.summaryMetrics.some((m) => m.label.includes('E1b 4×256'))).toBe(false);
+
+    session.patchState({ showE1bCompanion: true });
+    const splOn = buildTt209mSpatialScene('splicing', spec, session.getState(), traces);
+    expect(splOn.summaryMetrics.some((m) => m.label.includes('E1b 4×256'))).toBe(true);
+
+    // [M5] Macro atlasKey does NOT change when scrubbing selectedLayer (0 redundant 128 KiB uploads)
+    session.patchState({ activeArmId: 'arm3_dilution', selectedLayer: 2 });
+    const macL2 = buildTt209mSpatialScene('macro', spec, session.getState(), traces);
+    session.patchState({ selectedLayer: 20 });
+    const macL20 = buildTt209mSpatialScene('macro', spec, session.getState(), traces);
+    expect(macL2.atlasKey).toBe(macL20.atlasKey);
+  });
 });

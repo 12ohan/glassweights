@@ -130,4 +130,42 @@ describe('TT209M App Helpers, Native-2D Charts Hygiene & 16-Beat Guided Tour', (
     expect(tour.getState().active).toBe(false);
     expect(restored).toEqual(snap);
   });
+
+  it('verifies Tour factual fidelity [H4] and View 5/6/7 truthfulness [M2][M7][M10]', async () => {
+    const traces = await loadTt209mTraces();
+    const session = createTt209mSession();
+    const spec = session.getSpec();
+
+    // [H4] Tour Beats 6, 9, 10, 11, 12, 13, 14 factual numbers
+    expect(TT209M_TOUR_BEATS[5]!.narration).toContain('204.8/256');
+    expect(TT209M_TOUR_BEATS[5]!.narration).toContain('228.2/256');
+    expect(TT209M_TOUR_BEATS[8]!.narration).toContain('+17.00 pp on Arm 1');
+    expect(TT209M_TOUR_BEATS[9]!.statePatch.e3aItemIdx).toBe(0);
+    expect(TT209M_TOUR_BEATS[10]!.narration).toContain('-96.0 pp');
+    expect(TT209M_TOUR_BEATS[10]!.narration).toContain('-3.0 pp');
+    expect(TT209M_TOUR_BEATS[11]!.statePatch.mbePolicy).toBe('tiled');
+    expect(TT209M_TOUR_BEATS[12]!.narration).toContain('Static T=16');
+    expect(TT209M_TOUR_BEATS[13]!.narration).toContain('45,776 cumulative');
+    expect(TT209M_TOUR_BEATS[13]!.narration).toContain('3.980 to 3.793');
+    expect(TT209M_TOUR_BEATS[13]!.narration).toContain('35.0%');
+    expect(TT209M_TOUR_BEATS[13]!.narration).toContain('28.0%');
+
+    // [M7] View 5 Item #100 does not silently display Item #0 T=16 unmasking
+    session.patchState({ activeArmId: 'arm3_dilution', e3aItemIdx: 1 });
+    const [repairTxt, samplersTxt, scoreTxt] = collectCharts2DTextAudit(
+      spec,
+      session.getState(),
+      traces,
+    );
+    expect(repairTxt).toContain('Item #100');
+    expect(repairTxt).toContain('single-pass logits only');
+
+    // [M10] View 6 shows explicit 74-doc vs 1-doc scope tags
+    expect(samplersTxt).toContain('74-doc Stage D Corpus');
+    expect(samplersTxt).toContain('1-doc 256-tok Replay');
+
+    // [M7] View 7 shows Case B both tiled and zero_right MBE
+    expect(scoreTxt).toContain('-3.0 pp');
+    expect(scoreTxt).toContain('+18.0 pp');
+  });
 });

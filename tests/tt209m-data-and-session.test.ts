@@ -15,6 +15,7 @@ import {
 } from '../src/tt209m/session';
 import {
   ALL_ARM_IDS,
+  escapeHtml,
   findForbiddenTt209mString,
   formatRollbackDrift,
   sanitizeUiText,
@@ -167,5 +168,34 @@ describe('TT209M Data Bundle, Lazy Trace Loader, Hygiene & CoW Session', () => {
     expect(audit.errors).toEqual([]);
     expect(audit.gate0MaxLogitDiff).toBe(0.0);
     expect(audit.memoryWithin12MiB).toBe(true);
+  });
+
+  it('recomputes branch weightsSha256 & logits cleanly on cross-arm MBE/sampler calls [H8] and escapes HTML [M6]', () => {
+    const session = createTt209mSession({ activeArmId: 'arm3_dilution' });
+    const initialBranch = session.getActiveBranch();
+    expect(initialBranch.armId).toBe('arm3_dilution');
+
+    // Switch top-bar arm to arm1_rope and invoke runMiniMbeCheck: digest & logits must update to arm1_rope
+    session.patchState({ activeArmId: 'arm1_rope' });
+    session.runMiniMbeCheck();
+    const afterMbe = session.getActiveBranch();
+    expect(afterMbe.armId).toBe('arm1_rope');
+    expect(afterMbe.weightsSha256).not.toBe(initialBranch.weightsSha256);
+    expect(afterMbe.mbeRollback.armId).toBe('arm1_rope');
+    expect(afterMbe.samplerRun.armId).toBe('arm1_rope');
+
+    // Switch to case_b and invoke runMiniSampler: digest & rollback must update to case_b
+    session.patchState({ activeArmId: 'case_b' });
+    session.runMiniSampler('edlm_k8');
+    const afterSmp = session.getActiveBranch();
+    expect(afterSmp.armId).toBe('case_b');
+    expect(afterSmp.weightsSha256).not.toBe(afterMbe.weightsSha256);
+    expect(afterSmp.mbeRollback.armId).toBe('case_b');
+    expect(afterSmp.samplerRun.armId).toBe('case_b');
+
+    // HTML escaping guard
+    expect(escapeHtml('<script>"a&b\'</script>')).toBe(
+      '&lt;script&gt;&quot;a&amp;b&#39;&lt;/script&gt;',
+    );
   });
 });

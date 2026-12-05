@@ -83,15 +83,19 @@ export function createTt209mSpatialOverlay(host: HTMLElement): Tt209mSpatialOver
         pill.titleEl.textContent = sanitizeUiText(lm.label);
         pill.subEl.textContent = lm.sublabel ? sanitizeUiText(lm.sublabel) : '';
         pill.el.dataset.tone = lm.tone ?? 'default';
+        const isDetail = lm.tier === 'detail';
+        pill.el.dataset.tier = isDetail ? 'detail' : 'primary';
 
-        const estW = 210;
-        const estH = 40;
+        const estW = isDetail ? 104 : 210;
+        const estH = isDetail ? 32 : 40;
+        const topMargin = 10;
+        const bottomMargin = isDetail ? 18 : 74;
         let x = Math.max(12, Math.min(w - estW - 12, proj.x - estW * 0.5));
-        let y = Math.max(54, Math.min(h - estH - 86, proj.y - estH - 8));
+        let y = Math.max(topMargin, Math.min(h - estH - bottomMargin, proj.y - estH - 6));
 
         for (const box of placedBoxes) {
           if (x < box.x1 && x + estW > box.x0 && y < box.y1 && y + estH > box.y0) {
-            y = Math.max(54, box.y0 - estH - 6);
+            y = Math.max(topMargin, box.y0 - estH - 6);
           }
         }
         placedBoxes.push({ x0: x, y0: y, x1: x + estW, y1: y + estH });

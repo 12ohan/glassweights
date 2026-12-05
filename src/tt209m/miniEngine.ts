@@ -1026,6 +1026,25 @@ export interface MiniSamplerRunResult {
   readonly ess: number;
 }
 
+function logProbFp64(
+  logitsRow: Float32Array,
+  tokenId: number,
+  vReal: number,
+  temp: number,
+): number {
+  const tEff = temp <= 0 ? 1.0 : temp;
+  let maxVal = -Infinity;
+  for (let v = 0; v < vReal; v++) {
+    const val = logitsRow[v]! / tEff;
+    if (val > maxVal) maxVal = val;
+  }
+  let sumExp = 0;
+  for (let v = 0; v < vReal; v++) {
+    sumExp += Math.exp(logitsRow[v]! / tEff - maxVal);
+  }
+  return logitsRow[tokenId]! / tEff - maxVal - Math.log(sumExp);
+}
+
 export function runMiniSamplerBlock(
   armId: Tt209mCoreArmId,
   samplerKind: 'static_t16' | 's2d2_reject_only' | 'edlm_k8',
@@ -1033,8 +1052,9 @@ export function runMiniSamplerBlock(
 ): MiniSamplerRunResult {
   const model = createMiniModelForArm(armId, 20261204);
   const rng = new DeterministicPrng(seed);
-  const { blockSize, maskId, vReal } = TT209M_MINI_CONFIG;
+  const { blockSize, maskId, vReal, vocabSize } = TT209M_MINI_CONFIG;
   const promptIds = [3, 11, 27, 42];
+  const temp = 0.9;
   const { cache, lastLogits, anchorTok } = prefillPromptForMiniModel(model, promptIds);
 
   if (samplerKind === 'static_t16') {
@@ -1050,7 +1070,7 @@ export function runMiniSamplerBlock(
         blockSize,
         anchorTok,
       });
-      const ent = exactEntropyFp32(logits, blockSize, vReal, 0.9, vReal);
+      const ent = exactEntropyFp32(logits, blockSize, vReal, temp, vReal);
       let bestPos = mPos[0]!;
       let bestH = ent[bestPos]!;
       for (const p of mPos) {
@@ -1064,7 +1084,7 @@ export function runMiniSamplerBlock(
         1,
         vReal,
         [rng.nextFloat64()],
-        0.9,
+        temp,
         vReal,
       );
       xB[bestPos] = tokens[0]!;
@@ -1073,6 +1093,8 @@ export function runMiniSamplerBlock(
   }
 
   if (samplerKind === 's2d2_reject_only') {
+    const tauSpan = 2;
+    const gamma = 0.9;
     const xB = new Int32Array(blockSize).fill(maskId);
     let nfe = 0;
     let acceptedCount = 0;
@@ -1092,7 +1114,14 @@ export function runMiniSamplerBlock(
       for (let j = 0; j < mPos.length; j++) {
         mLogits.set(logits.subarray(mPos[j]! * vReal, (mPos[j]! + 1) * vReal), j * vReal);
       }
-      const { tokens: hatM, probs: pM } = sampleCategoricalFp64(mLogits, mPos.length, vReal, uDraws, 0.9, vReal);
+      const { tokens: hatM, probs: pM } = sampleCategoricalFp64(
+        mLogits,
+        mPos.length,
+        vReal,
+        uDraws,
+        temp,
+        vReal,
+      );
       const hatX = xB.slice();
       const pFull = new Float32Array(blockSize);
       for (let j = 0; j < mPos.length; j++) {
@@ -1103,45 +1132,80 @@ export function runMiniSamplerBlock(
       let c = a;
       while (c + 1 < blockSize && xB[c + 1] === maskId) c++;
       const spanLen = c - a + 1;
-      if (spanLen >= 2) {
+      if (spanLen >= tauSpan) {
         nfe += 1;
         const tilde =
           anchorTok !== null
             ? [anchorTok, ...Array.from(xB.subarray(0, a)), ...Array.from(hatX.subarray(a, c))]
             : [...Array.from(xB.subarray(0, a)), ...Array.from(hatX.subarray(a, c))];
-        const aLogits = tilde.length > 0 ? towerAReadonlyStep(model, tilde, cache).logits : new Float32Array(0);
-        const { vocabSize } = TT209M_MINI_CONFIG;
-        let anyAccepted = false;
+        const aLogits =
+          tilde.length > 0 ? towerAReadonlyStep(model, tilde, cache).logits : new Float32Array(0);
+        const getVerRow = (k: number): Float32Array =>
+          anchorTok !== null
+            ? aLogits.subarray((a + k) * vocabSize, (a + k) * vocabSize + vReal)
+            : a === 0 && k === 0
+              ? lastLogits.subarray(0, vReal)
+              : aLogits.subarray((a + k - 1) * vocabSize, (a + k - 1) * vocabSize + vReal);
+
+        const accepted: [number, number][] = [];
         for (let k = 0; k < spanLen; k++) {
           const i = a + k;
-          const verRow =
-            anchorTok !== null
-              ? aLogits.subarray((a + k) * vocabSize, (a + k) * vocabSize + vReal)
-              : a === 0 && k === 0
-                ? lastLogits.subarray(0, vReal)
-                : aLogits.subarray((a + k - 1) * vocabSize, (a + k - 1) * vocabSize + vReal);
-          const qProbs = new Float32Array(vReal);
-          const scaled = new Float32Array(vReal);
-          for (let v = 0; v < vReal; v++) scaled[v] = verRow[v]! / 0.9;
-          softmaxRowInPlace(scaled, 0, qProbs, 0, vReal);
-          const ratio = qProbs[hatX[i]!]! / Math.max(pFull[i]!, 1e-12);
+          const verRow = getVerRow(k);
+          const qSel = Math.fround(Math.exp(logProbFp64(verRow, hatX[i]!, vReal, temp)));
+          const ratio = qSel / Math.max(pFull[i]!, 1e-12);
           if (rng.nextFloat64() < Math.min(1.0, ratio)) {
-            xB[i] = hatX[i]!;
+            accepted.push([i, hatX[i]!]);
             acceptedCount += 1;
-            anyAccepted = true;
           } else {
             rejectedCount += 1;
             break;
           }
         }
-        if (!anyAccepted) {
+        if (accepted.length > 0) {
+          for (const [i, tok] of accepted) {
+            xB[i] = tok;
+          }
+        } else {
+          // Bypass-free fallback (inference.py:538-548): argmax p_full among right-context slots j != a
           const others = mPos.filter((j) => j !== a);
-          const pickSlot = others.length > 0 ? others[0]! : a;
-          xB[pickSlot] = hatX[pickSlot]!;
+          if (others.length > 0) {
+            let jStar = others[0]!;
+            for (const j of others) {
+              if (pFull[j]! > pFull[jStar]!) jStar = j;
+            }
+            xB[jStar] = hatX[jStar]!;
+          } else {
+            const verRow0 = getVerRow(0);
+            const ellRowA = logits.subarray(a * vReal, (a + 1) * vReal);
+            const blended = new Float32Array(vReal);
+            for (let v = 0; v < vReal; v++) {
+              blended[v] = 0.5 * verRow0[v]! + 0.5 * ellRowA[v]!;
+            }
+            const { tokens: tokF } = sampleCategoricalFp64(
+              blended,
+              1,
+              vReal,
+              [rng.nextFloat64()],
+              temp,
+              vReal,
+            );
+            xB[a] = tokF[0]!;
+          }
         }
       } else {
-        xB[a] = hatX[a]!;
-        acceptedCount += 1;
+        // inference.py:550-552: unmask all slots with p_full >= gamma, else argmax p_full
+        const highConf = mPos.filter((i) => pFull[i]! >= gamma);
+        if (highConf.length > 0) {
+          for (const i of highConf) {
+            xB[i] = hatX[i]!;
+          }
+        } else {
+          let best = mPos[0]!;
+          for (const i of mPos) {
+            if (pFull[i]! > pFull[best]!) best = i;
+          }
+          xB[best] = hatX[best]!;
+        }
       }
     }
     return {
@@ -1155,26 +1219,28 @@ export function runMiniSamplerBlock(
     };
   }
 
-  // EDLM k=4 miniature
-  const kDrafts = 4;
-  const drafts: Int32Array[] = [];
-  const logPb: number[] = [];
-  const logPa: number[] = [];
+  // Exact Unbiased Chain-Rule TwoTower-EDLM (k=8, matching inference.py:561-666)
+  const kDrafts = 8;
+  const drafts: Int32Array[] = Array.from({ length: kDrafts }, () =>
+    new Int32Array(blockSize).fill(maskId),
+  );
+  const logPb = new Array<number>(kDrafts).fill(0);
+  const logPa = new Array<number>(kDrafts).fill(0);
   let nfe = 0;
-  for (let d = 0; d < kDrafts; d++) {
-    const xD = new Int32Array(blockSize).fill(maskId);
-    let lp = 0;
-    for (let step = 0; step < blockSize; step++) {
+
+  for (let step = 0; step < blockSize; step++) {
+    for (let d = 0; d < kDrafts; d++) {
+      const xD = drafts[d]!;
       const mPos: number[] = [];
       for (let i = 0; i < blockSize; i++) if (xD[i] === maskId) mPos.push(i);
-      if (mPos.length === 0) break;
+      if (mPos.length === 0) continue;
       nfe += 1;
       const logits = denoiseSingleBlock(model, Array.from(xD), cache, {
         blockOffset: promptIds.length,
         blockSize,
         anchorTok,
       });
-      const ent = exactEntropyFp32(logits, blockSize, vReal, 0.9, vReal);
+      const ent = exactEntropyFp32(logits, blockSize, vReal, temp, vReal);
       let bestPos = mPos[0]!;
       for (const p of mPos) if (ent[p]! < ent[bestPos]!) bestPos = p;
       const { tokens, probs } = sampleCategoricalFp64(
@@ -1182,19 +1248,23 @@ export function runMiniSamplerBlock(
         1,
         vReal,
         [rng.nextFloat64()],
-        0.9,
+        temp,
         vReal,
       );
       xD[bestPos] = tokens[0]!;
-      lp += Math.log(Math.max(probs[0]!, 1e-15));
+      logPb[d] = logPb[d]! + Math.log(Math.max(probs[0]!, 1e-15));
     }
-    drafts.push(xD);
-    logPb.push(lp);
+  }
 
-    const aFeed = anchorTok !== null ? [anchorTok, ...Array.from(xD.subarray(0, blockSize - 1))] : Array.from(xD);
+  // ONE batched [k, B] Tower A pass scores ALL k drafts in FP64 (inference.py:628-652)
+  nfe += 1;
+  for (let d = 0; d < kDrafts; d++) {
+    const xD = drafts[d]!;
+    const aFeed =
+      anchorTok !== null
+        ? [anchorTok, ...Array.from(xD.subarray(0, blockSize - 1))]
+        : Array.from(xD);
     const aOut = towerAReadonlyStep(model, aFeed, cache);
-    nfe += 1;
-    const { vocabSize } = TT209M_MINI_CONFIG;
     let lpa = 0;
     for (let s = 0; s < blockSize; s++) {
       const row =
@@ -1203,18 +1273,15 @@ export function runMiniSamplerBlock(
           : s === 0
             ? lastLogits.subarray(0, vReal)
             : aOut.logits.subarray((s - 1) * vocabSize, (s - 1) * vocabSize + vReal);
-      const scaled = new Float32Array(vReal);
-      const pr = new Float32Array(vReal);
-      for (let v = 0; v < vReal; v++) scaled[v] = row[v]! / 0.9;
-      softmaxRowInPlace(scaled, 0, pr, 0, vReal);
-      lpa += Math.log(Math.max(pr[xD[s]!]!, 1e-15));
+      lpa += logProbFp64(row, xD[s]!, vReal, temp);
     }
-    logPa.push(lpa);
+    logPa[d] = lpa;
   }
+
   const { weights, essExactFp64 } = computeEdlmImportanceWeights(logPa, logPb);
   const uSel = rng.nextFloat64();
   let cum = 0;
-  let jStar = 0;
+  let jStar = kDrafts - 1;
   for (let d = 0; d < kDrafts; d++) {
     cum += weights[d]!;
     if (cum > uSel) {

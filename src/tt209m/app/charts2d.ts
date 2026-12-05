@@ -14,20 +14,19 @@ import type { Tt209mSessionState } from '../session';
 import {
   ALL_ARM_IDS,
   CORE_ARM_IDS,
+  escapeHtml,
   formatRollbackDrift,
   formatSafeFixed,
-  sanitizeUiText,
   type Tt209mArmId,
+  type Tt209mCoreArmId,
   type Tt209mSpecBundle,
   type Tt209mTracesBundle,
 } from '../types';
 
-function escapeHtml(text: string): string {
-  return sanitizeUiText(text)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+function toCoreArmId(armId: Tt209mArmId): Tt209mCoreArmId {
+  if (armId === 'arm2_nope_option2c') return 'arm2_nope';
+  if (armId === 'arm3_b32_mbe') return 'arm3_dilution';
+  return armId;
 }
 
 function visibleArmsForState(state: Tt209mSessionState): readonly Tt209mArmId[] {
@@ -47,10 +46,10 @@ export function buildRepairViewHtml(
   const armMeta = spec.architectureSpec.arms;
   const activeArm = state.activeArmId;
 
-  // 1. E3a 6-Arm Bidirectional Gain SVG (bar chart)
-  const barW = 68;
-  const gap = 22;
-  const svgW = Math.max(540, 60 + armIds.length * (barW + gap));
+  // 1. E3a 6-Arm Bidirectional Gain SVG (bar chart with generous spacing for full labels)
+  const barW = 72;
+  const gap = 46;
+  const svgW = Math.max(660, 72 + armIds.length * (barW + gap));
   const svgH = 210;
   const baseLineY = 140;
   const barsSvg: string[] = [];
@@ -58,7 +57,7 @@ export function buildRepairViewHtml(
   armIds.forEach((id, idx) => {
     const p3 = spec.stageDScoreboard.arms[id].phase3;
     const gain = p3.e3a_reversal.bidir_gain_over_ar_pp;
-    const x = 44 + idx * (barW + gap);
+    const x = 52 + idx * (barW + gap);
     const barH = Math.min(108, Math.max(8, Math.abs(gain) * 3.4));
     const y = baseLineY - barH;
     const fill = id === activeArm ? '#1A8A7A' : id === 'arm1_rope' ? '#3861BD' : '#64748B';
@@ -75,20 +74,24 @@ export function buildRepairViewHtml(
     ${barsSvg.join('')}
   </svg>`;
 
-  // 2. Iterative T=16 Unmasking Step & Entropy Curve
+  // 2. Iterative T=16 Unmasking Step & Entropy Curve (honest per-item handling; never silently swap #100 -> #0)
   const e3aItems = traces?.diffusionRepairTrace.e3a.items ?? [];
   const item = e3aItems[state.e3aItemIdx] ?? e3aItems[0];
   const armE3a = item?.byArm[activeArm];
-  const iter = item?.byArm[activeArm]?.iterativeUnmasking ?? e3aItems[0]?.byArm[activeArm]?.iterativeUnmasking;
+  const iter = armE3a?.iterativeUnmasking ?? null;
   const steps = iter?.steps ?? [];
   const stepIdx = Math.min(state.e3aStep, Math.max(0, steps.length - 1));
   const curStep = steps[stepIdx];
 
   const curveW = 560;
   const curveH = 155;
-  const ptsMean: string[] = [];
-  const ptsMin: string[] = [];
-  if (steps.length > 0) {
+  let unmaskSvg = '';
+  let unmaskSub = '';
+  let tokenGridHtml = '';
+
+  if (steps.length > 0 && curStep) {
+    const ptsMean: string[] = [];
+    const ptsMin: string[] = [];
     const maxH = Math.max(7.5, ...steps.map((s) => s.meanEntropy));
     steps.forEach((s, idx) => {
       const px = 38 + (idx / Math.max(1, steps.length - 1)) * (curveW - 60);
@@ -97,63 +100,96 @@ export function buildRepairViewHtml(
       ptsMean.push(`${px.toFixed(1)},${pyMean.toFixed(1)}`);
       ptsMin.push(`${px.toFixed(1)},${pyMin.toFixed(1)}`);
     });
+    const activeStepX =
+      steps.length > 1 ? 38 + (stepIdx / (steps.length - 1)) * (curveW - 60) : 38;
+    unmaskSvg = `<svg data-testid="tt209m-e3a-unmask-svg" viewBox="0 0 ${curveW} ${curveH}" width="100%" height="155" role="img" aria-label="T=16 Iterative Unmasking Entropy Trajectory">
+      <line x1="38" y1="${curveH - 28}" x2="${curveW - 22}" y2="${curveH - 28}" stroke="#CBD5E1" stroke-width="1.2" />
+      <line x1="${activeStepX.toFixed(1)}" y1="12" x2="${activeStepX.toFixed(1)}" y2="${curveH - 28}" stroke="#D97706" stroke-width="1.5" stroke-dasharray="4 3" />
+      <polyline fill="none" stroke="#3861BD" stroke-width="2.2" points="${ptsMean.join(' ')}" />
+      <polyline fill="none" stroke="#1A8A7A" stroke-width="2.0" points="${ptsMin.join(' ')}" />
+      <text x="42" y="18" font-size="10.5" font-weight="600" fill="#3861BD">Mean H(p_B)</text>
+      <text x="132" y="18" font-size="10.5" font-weight="600" fill="#1A8A7A">Min H(p_B) (argmin pick)</text>
+      <text x="${curveW - 24}" y="${curveH - 10}" text-anchor="end" font-size="10" fill="#475569">Item #${item?.itemIndex ?? 0} · Step ${stepIdx + 1} / ${steps.length}</text>
+    </svg>`;
+    unmaskSub = `Item #${item?.itemIndex ?? 0} · Step ${stepIdx + 1}: unmasked ${curStep.unmaskedSlots.join(', ') || 'none'} · mean H = ${formatSafeFixed(curStep.meanEntropy, 3)} nats`;
+    tokenGridHtml = curStep.slotTokenIds
+      .map((tid, slot) => {
+        const isMask = tid === 50257;
+        const isNew = curStep.unmaskedSlots.includes(slot);
+        const tokStr = iter?.tokenTextVocab[String(tid)] ?? (isMask ? '[MASK]' : `#${tid}`);
+        const prob = curStep.slotTop1Prob[slot] ?? 0;
+        return `<div class="tt209m-slot-pill ${isMask ? 'is-masked' : isNew ? 'is-new' : 'is-unmasked'}">
+          <span class="tt209m-slot-idx">s${slot}</span>
+          <span class="tt209m-slot-tok">${escapeHtml(tokStr)}</span>
+          <span class="tt209m-slot-prob">${(prob * 100).toFixed(1)}%</span>
+        </div>`;
+      })
+      .join('');
+  } else if (item && armE3a) {
+    // Item #100 (paired_tag) has single-pass logits only (no T=16 iterative trajectory)
+    const top5 = armE3a.top5Predictions.slice(0, 5);
+    const maxP = Math.max(0.05, ...top5.map((p) => p.prob));
+    const topBars = top5
+      .map((pred, idx) => {
+        const bw = 72;
+        const x = 44 + idx * 96;
+        const bh = Math.max(8, (pred.prob / maxP) * 86);
+        const y = 122 - bh;
+        return `<rect x="${x}" y="${y.toFixed(1)}" width="${bw}" height="${bh.toFixed(1)}" rx="4" fill="${idx === 0 ? '#1A8A7A' : '#3861BD'}" />
+          <text x="${x + bw / 2}" y="${(y - 5).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="700" fill="#0F172A">${(pred.prob * 100).toFixed(1)}%</text>
+          <text x="${x + bw / 2}" y="138" text-anchor="middle" font-size="9.5" fill="#334155">${escapeHtml(pred.text.trim() || `#${pred.tokenId}`)}</text>`;
+      })
+      .join('');
+    unmaskSvg = `<svg data-testid="tt209m-e3a-unmask-svg" viewBox="0 0 ${curveW} ${curveH}" width="100%" height="155" role="img" aria-label="Single-Pass Item Top-5 Predictions">
+      <line x1="34" y1="122" x2="${curveW - 22}" y2="122" stroke="#CBD5E1" stroke-width="1.2" />
+      <text x="38" y="18" font-size="10.5" font-weight="600" fill="#475569">Item #${item.itemIndex} (${escapeHtml(item.category)}) · Single-Pass Top-5 Probs (no T=16 trajectory recorded)</text>
+      ${topBars}
+    </svg>`;
+    unmaskSub = `Item #${item.itemIndex} (${escapeHtml(item.category)}) has single-pass logits only — select Fact Reversal (#0) for T=16 step replay`;
+    tokenGridHtml = `<div class="tt209m-empty-note">Single-pass Tower B margin: ${formatSafeFixed(armE3a.towerBMarginNats, 3)} nats (${armE3a.towerBCorrect ? 'correct' : 'incorrect'}) vs Causal Tower A: ${formatSafeFixed(armE3a.towerACausalMarginNats, 3)} nats (${armE3a.towerACausalCorrect ? 'correct' : 'incorrect'}).</div>`;
   } else {
-    ptsMean.push('38,40', '520,115');
-    ptsMin.push('38,70', '520,125');
+    unmaskSvg = `<svg data-testid="tt209m-e3a-unmask-svg" viewBox="0 0 ${curveW} ${curveH}" width="100%" height="155" role="img" aria-label="Loading E3a Unmasking Trajectory">
+      <rect x="24" y="20" width="${curveW - 48}" height="${curveH - 40}" rx="6" fill="#F8FAFC" stroke="#CBD5E1" />
+      <line x1="38" y1="${curveH - 36}" x2="${curveW - 38}" y2="${curveH - 36}" stroke="#E2E8F0" stroke-width="1.2" />
+      <text x="${curveW / 2}" y="${curveH / 2}" text-anchor="middle" font-size="11" fill="#64748B">Loading real E3a T=16 trace from traces.json...</text>
+      <text x="${curveW / 2}" y="${curveH / 2 + 18}" text-anchor="middle" font-size="9.5" fill="#94A3B8">No synthetic fallback plotted</text>
+    </svg>`;
+    unmaskSub = 'Waiting for traces.json E3a T=16 trajectory...';
+    tokenGridHtml = '<div class="tt209m-empty-note">Loading E3a T=16 trace trajectory...</div>';
   }
-  const activeStepX =
-    steps.length > 1 ? 38 + (stepIdx / (steps.length - 1)) * (curveW - 60) : 38;
 
-  const unmaskSvg = `<svg data-testid="tt209m-e3a-unmask-svg" viewBox="0 0 ${curveW} ${curveH}" width="100%" height="155" role="img" aria-label="T=16 Iterative Unmasking Entropy Trajectory">
-    <line x1="38" y1="${curveH - 28}" x2="${curveW - 22}" y2="${curveH - 28}" stroke="#CBD5E1" stroke-width="1.2" />
-    <line x1="${activeStepX.toFixed(1)}" y1="12" x2="${activeStepX.toFixed(1)}" y2="${curveH - 28}" stroke="#D97706" stroke-width="1.5" stroke-dasharray="4 3" />
-    <polyline fill="none" stroke="#3861BD" stroke-width="2.2" points="${ptsMean.join(' ')}" />
-    <polyline fill="none" stroke="#1A8A7A" stroke-width="2.0" points="${ptsMin.join(' ')}" />
-    <text x="42" y="18" font-size="10.5" font-weight="600" fill="#3861BD">Mean H(p_B)</text>
-    <text x="132" y="18" font-size="10.5" font-weight="600" fill="#1A8A7A">Min H(p_B) (argmin pick)</text>
-    <text x="${curveW - 24}" y="${curveH - 10}" text-anchor="end" font-size="10" fill="#475569">Step ${stepIdx + 1} / ${Math.max(1, steps.length)}</text>
-  </svg>`;
-
-  const tokenGridHtml = curStep
-    ? curStep.slotTokenIds
-        .map((tid, slot) => {
-          const isMask = tid === 50257;
-          const isNew = curStep.unmaskedSlots.includes(slot);
-          const tokStr = iter?.tokenTextVocab[String(tid)] ?? (isMask ? '[MASK]' : `#${tid}`);
-          const prob = curStep.slotTop1Prob[slot] ?? 0;
-          return `<div class="tt209m-slot-pill ${isMask ? 'is-masked' : isNew ? 'is-new' : 'is-unmasked'}">
-            <span class="tt209m-slot-idx">s${slot}</span>
-            <span class="tt209m-slot-tok">${escapeHtml(tokStr)}</span>
-            <span class="tt209m-slot-prob">${(prob * 100).toFixed(1)}%</span>
-          </div>`;
-        })
-        .join('')
-    : '<div class="tt209m-empty-note">Loading E3a T=16 trace trajectory...</div>';
-
-  // 3. E3b Mini-CRB 16-slot Localization & Repair SVG
+  // 3. E3b Mini-CRB-Text 16-slot Localization & Repair SVG
   const e3b = traces?.diffusionRepairTrace.e3b.byArm[activeArm];
   const crbW = 560;
   const crbH = 165;
-  const crbBars: string[] = [];
-  const confs = e3b?.pass1SlotConf ?? Array.from({ length: 16 }, (_, i) => (i === 4 ? 0.14 : 0.92));
-  const corruptIdx = e3b?.corruptSlotIndex ?? 4;
-  const localizedIdx = e3b?.localizedSlot ?? 4;
-  confs.forEach((c, i) => {
-    const bw = 24;
-    const x = 32 + i * 32;
-    const h = Math.max(6, c * 105);
-    const y = 130 - h;
-    const fill = i === corruptIdx ? '#DC2626' : i === localizedIdx ? '#D97706' : '#3861BD';
-    crbBars.push(
-      `<rect x="${x}" y="${y.toFixed(1)}" width="${bw}" height="${h.toFixed(1)}" rx="3" fill="${fill}" />`,
-      `<text x="${x + bw / 2}" y="146" text-anchor="middle" font-size="9.5" fill="#334155">s${i}</text>`,
-    );
-  });
-
-  const e3bSvg = `<svg data-testid="tt209m-e3b-crb-svg" viewBox="0 0 ${crbW} ${crbH}" width="100%" height="165" role="img" aria-label="E3b Mini-CRB Pass 1 Confidence & Slot Localization">
-    <line x1="24" y1="130" x2="${crbW - 14}" y2="130" stroke="#CBD5E1" stroke-width="1.2" />
-    ${crbBars.join('')}
-  </svg>`;
+  const corruptIdx = e3b?.corruptSlotIndex ?? 0;
+  const localizedIdx = e3b?.localizedSlot ?? 0;
+  let e3bSvg = '';
+  if (e3b) {
+    const crbBars: string[] = [];
+    e3b.pass1SlotConf.forEach((c, i) => {
+      const bw = 24;
+      const x = 32 + i * 32;
+      const h = Math.max(6, c * 105);
+      const y = 130 - h;
+      const fill = i === corruptIdx ? '#DC2626' : i === localizedIdx ? '#D97706' : '#3861BD';
+      crbBars.push(
+        `<rect x="${x}" y="${y.toFixed(1)}" width="${bw}" height="${h.toFixed(1)}" rx="3" fill="${fill}" />`,
+        `<text x="${x + bw / 2}" y="146" text-anchor="middle" font-size="9.5" fill="#334155">s${i}</text>`,
+      );
+    });
+    e3bSvg = `<svg data-testid="tt209m-e3b-crb-svg" viewBox="0 0 ${crbW} ${crbH}" width="100%" height="165" role="img" aria-label="E3b Mini-CRB-Text Pass 1 Confidence and Slot Localization">
+      <line x1="24" y1="130" x2="${crbW - 14}" y2="130" stroke="#CBD5E1" stroke-width="1.2" />
+      ${crbBars.join('')}
+    </svg>`;
+  } else {
+    e3bSvg = `<svg data-testid="tt209m-e3b-crb-svg" viewBox="0 0 ${crbW} ${crbH}" width="100%" height="165" role="img" aria-label="Loading E3b Mini-CRB-Text Trace">
+      <rect x="24" y="20" width="${crbW - 48}" height="${crbH - 40}" rx="6" fill="#F8FAFC" stroke="#CBD5E1" />
+      <line x1="38" y1="128" x2="${crbW - 38}" y2="128" stroke="#E2E8F0" stroke-width="1.2" />
+      <text x="${crbW / 2}" y="78" text-anchor="middle" font-size="11" fill="#64748B">Loading real E3b Mini-CRB-Text Pass-1 confidence trace...</text>
+      <text x="${crbW / 2}" y="96" text-anchor="middle" font-size="9.5" fill="#94A3B8">No synthetic fallback plotted</text>
+    </svg>`;
+  }
 
   const p3Active = spec.stageDScoreboard.arms[activeArm].phase3;
   const html = `
@@ -162,7 +198,7 @@ export function buildRepairViewHtml(
         <div class="tt209m-card-head">
           <div>
             <h3>E3a Suffix-Forced Reversal · Bidirectional Tower B vs Causal Tower A</h3>
-            <p class="tt209m-card-sub">Stage D 400-pair suite + real trace item ${item?.itemIndex ?? 0} (${escapeHtml(item?.category ?? 'fact_reversal')})</p>
+            <p class="tt209m-card-sub">Stage D 400-pair suite + real trace item #${item?.itemIndex ?? 0} (${escapeHtml(item?.category ?? 'fact_reversal')})</p>
           </div>
           <span class="tt209m-badge tt209m-badge-t4">T4 MEASURED-EMPIRICAL</span>
         </div>
@@ -177,10 +213,10 @@ export function buildRepairViewHtml(
       <section class="tt209m-card">
         <div class="tt209m-card-head">
           <div>
-            <h3>T=16 Iterative Unmasking (argmin H, temp=0.9)</h3>
-            <p class="tt209m-card-sub">Step ${stepIdx + 1}: unmasked ${curStep?.unmaskedSlots.join(', ') ?? 'none'} · mean H = ${formatSafeFixed(curStep?.meanEntropy ?? 0, 3)} nats</p>
+            <h3>${iter ? 'T=16 Iterative Unmasking (argmin H, temp=0.9)' : `Item #${item?.itemIndex ?? 0} Single-Pass Reversal Logits`}</h3>
+            <p class="tt209m-card-sub">${unmaskSub}</p>
           </div>
-          <span class="tt209m-badge tt209m-badge-t4">T4 REPLAY</span>
+          <span class="tt209m-badge tt209m-badge-t4">${iter ? 'T4 REPLAY' : 'T4 SINGLE-PASS'}</span>
         </div>
         ${unmaskSvg}
         <div class="tt209m-slot-grid">${tokenGridHtml}</div>
@@ -189,8 +225,12 @@ export function buildRepairViewHtml(
       <section class="tt209m-card">
         <div class="tt209m-card-head">
           <div>
-            <h3>E3b Mini-CRB 2-Pass Detection & Repair</h3>
-            <p class="tt209m-card-sub">Corrupt slot s${corruptIdx}: "${escapeHtml(e3b?.corruptedTokenText ?? 'corrupt')}" -> localized s${localizedIdx} -> repaired "${escapeHtml(e3b?.repairedTokenText ?? 'clean')}" (orig "${escapeHtml(e3b?.originalTokenText ?? 'clean')}")</p>
+            <h3>E3b Mini-CRB-Text (Plausible Corruption Repair)</h3>
+            <p class="tt209m-card-sub">${
+              e3b
+                ? `Corrupt slot s${corruptIdx}: "${escapeHtml(e3b.corruptedTokenText)}" -> localized s${localizedIdx} -> repaired "${escapeHtml(e3b.repairedTokenText)}" (orig "${escapeHtml(e3b.originalTokenText)}")`
+                : 'Stage D 2-Pass Corruption Localization & Repair (traces loading...)'
+            }</p>
           </div>
           <span class="tt209m-badge tt209m-badge-t4">AUROC ${(p3Active.e3b_mini_crb.detection_auroc * 100).toFixed(1)}%</span>
         </div>
@@ -228,24 +268,40 @@ export function buildSamplersViewHtml(
       const run = traceSamplers?.[sk];
       const corpusMinH = stageD?.chunk_256_entropy_min_bits ?? run?.minTokenEntropyH ?? 0;
       const replayMinH = run?.minTokenEntropyH ?? corpusMinH;
-      const canaryTripped = corpusMinH < 4.0 || replayMinH < 4.0;
+      const corpusTripped = corpusMinH < 4.0;
+      const replayTripped = replayMinH < 4.0;
+      const canaryTripped = corpusTripped || replayTripped;
       const minH = Math.min(corpusMinH, replayMinH);
+      const scopeTag =
+        corpusTripped && replayTripped
+          ? '74-doc + 1-doc'
+          : corpusTripped
+            ? '74-doc'
+            : replayTripped
+              ? '1-doc'
+              : '74-doc';
       const isSelected = state.samplerKind === sk;
       return `
         <div class="tt209m-sampler-kpi ${isSelected ? 'is-selected' : ''}" data-testid="tt209m-sampler-card-${sk}">
           <div class="tt209m-sampler-title">
             <strong>${escapeHtml(run?.samplerLabel ?? sk)}</strong>
             <span class="tt209m-canary-pill ${canaryTripped ? 'is-tripped' : 'is-safe'}">
-              ${canaryTripped ? `CANARY min H=${formatSafeFixed(minH, 3)} &lt; 4.0` : `PASS min H=${formatSafeFixed(minH, 3)} bits`}
+              ${canaryTripped ? `CANARY min H=${formatSafeFixed(minH, 3)} &lt; 4.0 (${scopeTag})` : `PASS min H=${formatSafeFixed(minH, 3)} bits (${scopeTag})`}
             </span>
           </div>
-          <div class="tt209m-sampler-stats">
+          <div class="tt209m-sampler-scope-row">
+            <span class="tt209m-scope-tag">74-doc Stage D Corpus</span>
             <span>OLMo GenPPL: <b>${formatSafeFixed(stageD?.olmo_cross_family_genppl ?? 0, 2)}</b></span>
-            <span>Distinct-4: <b>${formatSafeFixed(run?.distinct4gram ?? stageD?.distinct_4gram ?? 0, 3)}</b></span>
-            <span>NFE: <b>${run?.totalNfe ?? 256}</b></span>
+            <span>min H: <b>${formatSafeFixed(corpusMinH, 3)}</b></span>
+            <span>D-4: <b>${formatSafeFixed(stageD?.distinct_4gram ?? 0, 3)}</b></span>
+          </div>
+          <div class="tt209m-sampler-scope-row">
+            <span class="tt209m-scope-tag is-replay">1-doc 256-tok Replay</span>
+            <span>NFE: <b>${run ? run.totalNfe : 'loading'}</b></span>
+            <span>D-4: <b>${run ? formatSafeFixed(run.distinct4gram, 3) : 'loading'}</b></span>
             <span>${
               sk === 'edlm_k8'
-                ? `Mean ESS: <b>${formatSafeFixed(run?.meanEss ?? stageD?.edlm_mean_ess ?? 1.0, 3)}</b>`
+                ? `ESS: <b>${formatSafeFixed(run?.meanEss ?? stageD?.edlm_mean_ess ?? 1.0, 3)}</b>`
                 : sk === 's2d2_reject_only'
                   ? `Accept: <b>${((run?.acceptRate ?? stageD?.s2d2_accept_rate ?? 0) * 100).toFixed(1)}%</b>`
                   : '16 steps/blk'
@@ -278,24 +334,29 @@ export function buildSamplersViewHtml(
         `<text x="${x + 22}" y="172" text-anchor="middle" font-size="9" fill="#64748B">logPa ${d.logPa.toFixed(1)}</text>`,
       );
     });
-  } else {
-    const nBars = Math.max(1, blockSums.length || 16);
-    for (let i = 0; i < nBars; i++) {
-      const bs = blockSums[i];
-      const ent = bs?.meanEntropy ?? 4.5;
+  } else if (blockSums.length > 0) {
+    for (let i = 0; i < blockSums.length; i++) {
+      const bs = blockSums[i]!;
+      const ent = bs.meanEntropy;
       const x = 30 + i * 35;
       const h = Math.max(6, Math.min(110, ent * 15));
       const y = 142 - h;
       const isSel = i === state.samplerBlockIdx;
-      const fill = isSel ? '#D97706' : bs && bs.rejectedCount > 0 ? '#DC2626' : '#3861BD';
+      const fill = isSel ? '#D97706' : bs.rejectedCount > 0 ? '#DC2626' : '#3861BD';
       svgShapes.push(
         `<rect x="${x}" y="${y.toFixed(1)}" width="24" height="${h.toFixed(1)}" rx="3" fill="${fill}" />`,
         `<text x="${x + 12}" y="158" text-anchor="middle" font-size="9.5" fill="#334155">B${i}</text>`,
       );
     }
+  } else {
+    svgShapes.push(
+      `<rect x="28" y="24" width="${svgW - 56}" height="114" rx="6" fill="#F8FAFC" stroke="#CBD5E1" />`,
+      `<text x="${svgW / 2}" y="76" text-anchor="middle" font-size="11" fill="#64748B">Loading 1-doc 256-token replay from traces.json...</text>`,
+      `<text x="${svgW / 2}" y="94" text-anchor="middle" font-size="9.5" fill="#94A3B8">No synthetic fallback plotted</text>`,
+    );
   }
 
-  const block0Svg = `<svg data-testid="tt209m-samplers-block0-svg" viewBox="0 0 ${svgW} ${svgH}" width="100%" height="190" role="img" aria-label="Sampler Block-0 Drafts & Per-Block Telemetry">
+  const block0Svg = `<svg data-testid="tt209m-samplers-block0-svg" viewBox="0 0 ${svgW} ${svgH}" width="100%" height="190" role="img" aria-label="Sampler Block-0 Drafts and Per-Block Telemetry">
     <line x1="24" y1="142" x2="${svgW - 18}" y2="142" stroke="#CBD5E1" stroke-width="1.2" />
     ${svgShapes.join('')}
   </svg>`;
@@ -304,12 +365,19 @@ export function buildSamplersViewHtml(
   const promptPreview = traces ? traces.samplerTrace.promptTokenTexts.slice(-18).join('') : 'Prompt loading...';
   const genText = activeRun ? activeRun.generatedText : 'Loading 256-token continuation replay...';
 
-  const miniBlockHtml = liveMiniSampler
-    ? `<div class="tt209m-mini-callout">
+  const expectedCoreArm = toCoreArmId(activeArm);
+  const miniMatchesActiveArm = liveMiniSampler != null && liveMiniSampler.armId === expectedCoreArm;
+  const miniBlockHtml = miniMatchesActiveArm
+    ? `<div class="tt209m-mini-callout" data-testid="tt209m-mini-sampler-callout">
         <span class="tt209m-badge tt209m-badge-t3">T3 LIVE MINI SAMPLER</span>
-        <span>${escapeHtml(liveMiniSampler.armId)} · ${escapeHtml(liveMiniSampler.samplerKind)}: tokens [${liveMiniSampler.tokens.join(', ')}], NFE=${liveMiniSampler.nfe}, ESS=${formatSafeFixed(liveMiniSampler.ess, 3)}</span>
+        <span>${escapeHtml(liveMiniSampler.armId)}${
+          activeArm !== expectedCoreArm ? ` (core mini regime for ${escapeHtml(activeArm)})` : ''
+        } · ${escapeHtml(liveMiniSampler.samplerKind)}: tokens [${liveMiniSampler.tokens.join(', ')}], NFE=${liveMiniSampler.nfe}, ESS=${formatSafeFixed(liveMiniSampler.ess, 3)}</span>
       </div>`
-    : '';
+    : `<div class="tt209m-mini-callout is-idle" data-testid="tt209m-mini-sampler-callout">
+        <span class="tt209m-badge tt209m-badge-t3">T3 MINI READY</span>
+        <span>Click "Run T3 Mini Sampler" to execute in-browser ${escapeHtml(state.samplerKind)} for ${escapeHtml(expectedCoreArm)}.</span>
+      </div>`;
 
   const html = `
     <div class="tt209m-2d-grid">
@@ -317,9 +385,9 @@ export function buildSamplersViewHtml(
         <div class="tt209m-card-head">
           <div>
             <h3>256-Token FineWeb-Edu Inference Superpowers · ${escapeHtml(armMeta.displayName)}</h3>
-            <p class="tt209m-card-sub">Rolling min H &lt; 4.0 bits repetition canary separates degenerate S2D2 greedy collapse from unbiased EDLM k=8</p>
+            <p class="tt209m-card-sub">74-doc Stage D min H &lt; 4.0 bits repetition canary flags S2D2 reject_only across 5/6 arms; EDLM k=8 clears &gt;= 4.0 on Core Arms 1–3 (4.31–4.78 bits) but still dips &lt; 4.0 on Case B (1.31), Arm 2 Opt2C (3.19), and Arm 3 B=32 (3.66).</p>
           </div>
-          <span class="tt209m-badge tt209m-badge-t4">T4 REPLAY + STAGE D</span>
+          <span class="tt209m-badge tt209m-badge-t4">T4 74-DOC STAGE D + 1-DOC REPLAY</span>
         </div>
         <div class="tt209m-sampler-cards">${cardsHtml}</div>
         ${miniBlockHtml}
@@ -369,9 +437,25 @@ export function buildScoreboardViewHtml(
     .map((id) => {
       const p3 = spec.stageDScoreboard.arms[id].phase3;
       const p25 = spec.stageDScoreboard.arms[id].phase25;
-      const mbeKey = Object.keys(p25.e3c_mbe_boundary_repair).find((k) => k.includes('tau050')) ??
-        Object.keys(p25.e3c_mbe_boundary_repair)[0]!;
-      const mbe = p25.e3c_mbe_boundary_repair[mbeKey];
+      const mbeMap = p25.e3c_mbe_boundary_repair;
+      const tiledMbe = mbeMap.mbe_tiled_slot_tau050;
+      const zeroRightMbe = mbeMap.mbe_zero_right_slot_tau050;
+      const native33Mbe = mbeMap.mbe_native33_slot_tau050;
+      const fmtPp = (v: number): string => `${v >= 0 ? '+' : ''}${v.toFixed(1)} pp`;
+      let mbeCellHtml = 'none';
+      if (native33Mbe) {
+        mbeCellHtml = `${fmtPp(native33Mbe.net_repair_pp)} <span class="tt209m-tbl-sub">(33-slot)</span>`;
+      } else if (tiledMbe && zeroRightMbe) {
+        mbeCellHtml = `${fmtPp(tiledMbe.net_repair_pp)} <span class="tt209m-tbl-sub">(tiled)</span><br/><span class="tt209m-tbl-sub">${fmtPp(zeroRightMbe.net_repair_pp)} (zero_right)</span>`;
+      } else if (tiledMbe) {
+        const tag = id === 'arm1_rope' ? 'RoPE' : 'tiled';
+        mbeCellHtml = `${fmtPp(tiledMbe.net_repair_pp)} <span class="tt209m-tbl-sub">(${tag})</span>`;
+      } else {
+        const firstKey = Object.keys(mbeMap)[0];
+        if (firstKey && mbeMap[firstKey]) {
+          mbeCellHtml = fmtPp(mbeMap[firstKey]!.net_repair_pp);
+        }
+      }
       const edlm = p25.decoders.edlm_k8;
       const s2d2 = p25.decoders.s2d2_reject_only;
       const isActive = id === state.activeArmId;
@@ -383,16 +467,20 @@ export function buildScoreboardViewHtml(
           <td>${formatSafeFixed(p3.e2a_single_needle.spliced_4x240.margin_mean_nats, 2)}</td>
           <td>${(p3.e3a_reversal.tower_b_acc * 100).toFixed(1)}% (+${p3.e3a_reversal.bidir_gain_over_ar_pp.toFixed(1)})</td>
           <td>${(p3.e3b_mini_crb.detection_auroc * 100).toFixed(1)}%</td>
-          <td>${mbe ? `${mbe.net_repair_pp >= 0 ? '+' : ''}${mbe.net_repair_pp.toFixed(1)} pp` : 'none'}</td>
+          <td>${mbeCellHtml}</td>
           <td>${edlm ? formatSafeFixed(edlm.olmo_cross_family_genppl, 2) : 'none'} / ${s2d2 ? formatSafeFixed(s2d2.chunk_256_entropy_min_bits, 2) : 'none'}</td>
         </tr>
       `;
     })
     .join('');
 
-  // Training curves SVG (64-pt loss)
+  // Training curves SVG (64-pt loss, dedicated top legend band + full unclipped Y-axis with ticks)
   const tcW = 560;
-  const tcH = 185;
+  const tcH = 222;
+  const plotLeft = 48;
+  const plotRight = tcW - 18;
+  const plotTop = 44;
+  const plotBottom = 194;
   const curveColors: Record<string, string> = {
     arm1_rope: '#3861BD',
     arm2_nope: '#64748B',
@@ -401,30 +489,54 @@ export function buildScoreboardViewHtml(
     arm2_nope_option2c: '#7C3AED',
     arm3_b32_mbe: '#0284C7',
   };
+  let maxObservedLoss = 8.5;
+  for (const id of armIds) {
+    const curve = spec.stageDScoreboard.trainingCurves[id];
+    if (!curve) continue;
+    for (const v of curve.loss) {
+      if (v > maxObservedLoss) maxObservedLoss = v;
+    }
+  }
+  const yMin = 3.5;
+  const yMax = Math.ceil(maxObservedLoss);
+  const yTicks = [4, 6, 8, 10, 12, 14].filter((t) => t <= yMax);
+  const gridSvg = yTicks
+    .map((tick) => {
+      const y = plotBottom - ((tick - yMin) / (yMax - yMin)) * (plotBottom - plotTop);
+      return `<line x1="${plotLeft}" y1="${y.toFixed(1)}" x2="${plotRight}" y2="${y.toFixed(1)}" stroke="#E2E8F0" stroke-width="1" />
+        <text x="${plotLeft - 6}" y="${(y + 3).toFixed(1)}" text-anchor="end" font-size="9" fill="#64748B">${tick}</text>`;
+    })
+    .join('');
+
   const polylines: string[] = [];
   const legendItems: string[] = [];
   armIds.forEach((id, idx) => {
     const curve = spec.stageDScoreboard.trainingCurves[id];
     if (!curve) return;
     const pts = curve.loss.map((loss, i) => {
-      const x = 40 + (i / Math.max(1, curve.loss.length - 1)) * (tcW - 60);
-      const clampedLoss = Math.max(3.8, Math.min(8.5, loss));
-      const y = tcH - 28 - ((clampedLoss - 3.8) / (8.5 - 3.8)) * (tcH - 48);
+      const x = plotLeft + (i / Math.max(1, curve.loss.length - 1)) * (plotRight - plotLeft);
+      const clampedLoss = Math.max(yMin, Math.min(yMax, loss));
+      const y = plotBottom - ((clampedLoss - yMin) / (yMax - yMin)) * (plotBottom - plotTop);
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     });
     const col = curveColors[id] ?? '#3861BD';
     polylines.push(
-      `<polyline fill="none" stroke="${col}" stroke-width="${id === state.activeArmId ? 2.6 : 1.5}" opacity="${id === state.activeArmId ? '1' : '0.68'}" points="${pts.join(' ')}" />`,
+      `<polyline fill="none" stroke="${col}" stroke-width="${id === state.activeArmId ? 2.4 : 1.4}" opacity="${id === state.activeArmId ? '1' : '0.72'}" points="${pts.join(' ')}" />`,
     );
     legendItems.push(
-      `<text x="${44 + (idx % 3) * 165}" y="${15 + Math.floor(idx / 3) * 14}" font-size="9.5" font-weight="700" fill="${col}">■ ${escapeHtml(armMeta[id].shortLabel)}</text>`,
+      `<text x="${plotLeft + (idx % 3) * 166}" y="${14 + Math.floor(idx / 3) * 14}" font-size="9.5" font-weight="700" fill="${col}">■ ${escapeHtml(armMeta[id].shortLabel)}</text>`,
     );
   });
 
-  const curvesSvg = `<svg data-testid="tt209m-training-curves-svg" viewBox="0 0 ${tcW} ${tcH}" width="100%" height="185" role="img" aria-label="Stage 1 64-Point Training Loss Curves">
-    <line x1="40" y1="${tcH - 28}" x2="${tcW - 20}" y2="${tcH - 28}" stroke="#CBD5E1" stroke-width="1.2" />
-    ${polylines.join('')}
+  const curvesSvg = `<svg data-testid="tt209m-training-curves-svg" viewBox="0 0 ${tcW} ${tcH}" width="100%" height="222" role="img" aria-label="Stage 1 64-Point Training Loss Curves">
     ${legendItems.join('')}
+    ${gridSvg}
+    <line x1="${plotLeft}" y1="${plotTop}" x2="${plotLeft}" y2="${plotBottom}" stroke="#CBD5E1" stroke-width="1.2" />
+    <line x1="${plotLeft}" y1="${plotBottom}" x2="${plotRight}" y2="${plotBottom}" stroke="#CBD5E1" stroke-width="1.2" />
+    ${polylines.join('')}
+    <text x="${plotLeft}" y="${tcH - 8}" font-size="9" fill="#64748B">0M tok</text>
+    <text x="${((plotLeft + plotRight) * 0.5).toFixed(1)}" y="${tcH - 8}" text-anchor="middle" font-size="9" fill="#64748B">250M tok</text>
+    <text x="${plotRight}" y="${tcH - 8}" text-anchor="end" font-size="9" fill="#64748B">500M tok</text>
   </svg>`;
 
   // EXPLORATORY WSD 1B-3B SVG & rows
@@ -481,6 +593,11 @@ export function buildScoreboardViewHtml(
     .join('');
 
   const proof = spec.zeroWeightRedistributionProof;
+  const refRollbackErr =
+    spec.stageDScoreboard.arms.arm3_dilution.phase3.cache_firewall?.mbe_rollback_max_committed_err ??
+    spec.stageDScoreboard.arms[state.activeArmId].phase3.cache_firewall
+      ?.mbe_rollback_max_committed_err ??
+    0;
 
   const html = `
     <div class="tt209m-2d-grid">
@@ -553,7 +670,7 @@ export function buildScoreboardViewHtml(
           <div class="tt209m-kpi"><span>Raw Checkpoint Weights</span><strong>${String(proof.rawCheckpointWeightsIncluded)}</strong></div>
           <div class="tt209m-kpi"><span>Exported Diagnostic Scalars</span><strong>${proof.exportedScalarTelemetryCount.toLocaleString('en-US')} / ${proof.totalUniqueCheckpointParams.toLocaleString('en-US')}</strong></div>
           <div class="tt209m-kpi"><span>Max Numeric Array</span><strong>${proof.maxNumericArrayLength} &lt;= 4096</strong></div>
-          <div class="tt209m-kpi"><span>MBE Exact Rollback Ref</span><strong>${formatRollbackDrift(3.814697265625e-6)}</strong></div>
+          <div class="tt209m-kpi"><span>MBE Exact Rollback Ref</span><strong>${formatRollbackDrift(refRollbackErr)}</strong></div>
         </div>
         <div class="tt209m-table-wrap">
           <table class="tt209m-table tt209m-table-compact">

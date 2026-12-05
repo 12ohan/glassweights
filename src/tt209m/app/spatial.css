@@ -33,8 +33,8 @@ body {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 7px 12px;
+  gap: 6px;
+  padding: 6px 10px;
   background: #FFFFFF;
   border-bottom: 1px solid #CBD5E1;
   z-index: 40;
@@ -71,17 +71,33 @@ body {
 .tt209m-arm-btn,
 .tt209m-dock-btn,
 .tt209m-chip,
-.tt209m-btn {
+.tt209m-btn,
+.tt209m-mobile-tel-toggle {
   appearance: none;
   border: 1px solid #CBD5E1;
   background: #F8FAFC;
   color: #1E293B;
   border-radius: 5px;
-  padding: 4px 8px;
+  padding: 4px 7px;
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
+}
+
+.tt209m-view-tab:focus-visible,
+.tt209m-top-btn:focus-visible,
+.tt209m-arm-btn:focus-visible,
+.tt209m-dock-btn:focus-visible,
+.tt209m-dock-select:focus-visible,
+.tt209m-chip:focus-visible,
+.tt209m-btn:focus-visible,
+.tt209m-mobile-tel-toggle:focus-visible,
+.tt209m-drawer-tabs button:focus-visible,
+.tt209m-drawer-close:focus-visible,
+.tt209m-dock-field input[type="range"]:focus-visible {
+  outline: 2px solid #2563EB;
+  outline-offset: 2px;
 }
 
 .tt209m-view-tab.is-active,
@@ -120,6 +136,15 @@ body {
   overflow: hidden;
 }
 
+.tt209m-stage-viewport {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
 .tt209m-3d-stage {
   position: relative;
   flex: 1 1 auto;
@@ -133,6 +158,7 @@ body {
 .tt209m-drawer[hidden],
 .tt209m-tour-banner[hidden],
 .tt209m-telemetry-card[hidden],
+.tt209m-mobile-tel-toggle[hidden],
 .tt209m-arm-btn[hidden],
 .tt209m-webgl-fallback[hidden] {
   display: none !important;
@@ -176,6 +202,12 @@ body {
   box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
 }
 
+.tt209m-landmark-pill[data-tier="detail"] {
+  width: 104px;
+  padding: 2px 6px;
+  text-align: center;
+}
+
 .tt209m-landmark-pill[data-tone="cyan"] {
   border-color: #0284C7;
 }
@@ -205,6 +237,16 @@ body {
   color: #F8FAFC;
   font-size: 10.5px;
   font-weight: 600;
+}
+
+.tt209m-mobile-tel-toggle {
+  display: none;
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  z-index: 20;
+  background: rgba(255, 255, 255, 0.94);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.14);
 }
 
 .tt209m-telemetry-card {
@@ -441,6 +483,49 @@ body {
   color: #334155;
 }
 
+.tt209m-sampler-scope-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 4px 0;
+  border-top: 1px solid #E2E8F0;
+  font-size: 10.5px;
+  color: #334155;
+}
+
+.tt209m-scope-tag {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: #DBEAFE;
+  color: #1E40AF;
+  font-size: 9px;
+  font-weight: 700;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.tt209m-scope-tag.is-replay {
+  background: #CCFBF1;
+  color: #0F766E;
+}
+
+.tt209m-mini-callout.is-idle {
+  background: #F8FAFC;
+  border-color: #CBD5E1;
+  color: #475569;
+}
+
+.tt209m-empty-note {
+  grid-column: 1 / -1;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #F8FAFC;
+  border: 1px solid #E2E8F0;
+  font-size: 11px;
+  color: #475569;
+}
+
 .tt209m-canary-pill {
   padding: 2px 5px;
   border-radius: 4px;
@@ -501,6 +586,11 @@ body {
   padding: 5px 7px;
   border-bottom: 1px solid #E2E8F0;
   vertical-align: top;
+}
+
+.tt209m-table-compact td,
+.tt209m-table-compact th {
+  white-space: nowrap;
 }
 
 .tt209m-table th {
@@ -590,16 +680,17 @@ body {
 }
 
 .tt209m-drawer {
-  position: fixed;
-  top: 48px;
-  right: 12px;
-  bottom: 54px;
-  width: min(460px, calc(100vw - 24px));
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  bottom: 8px;
+  width: min(460px, calc(100% - 16px));
+  max-height: calc(100% - 16px);
   background: #FFFFFF;
   border: 1px solid #CBD5E1;
   border-radius: 8px;
   box-shadow: 0 14px 36px rgba(15, 23, 42, 0.22);
-  z-index: 70;
+  z-index: 45;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -730,7 +821,22 @@ body {
   .tt209m-sampler-cards {
     grid-template-columns: 1fr;
   }
+  .tt209m-mobile-tel-toggle {
+    display: inline-flex;
+    align-items: center;
+  }
   .tt209m-telemetry-card {
     display: none;
+    bottom: 44px;
+    max-height: calc(100% - 56px);
+    overflow-y: auto;
+  }
+  .tt209m-telemetry-card.is-mobile-open {
+    display: block;
+  }
+  .tt209m-drawer {
+    left: 8px;
+    right: 8px;
+    width: auto;
   }
 }

@@ -44,8 +44,9 @@ import { createTt209mGuidedTour } from '../story/guidedTour';
 import {
   ALL_ARM_IDS,
   CORE_ARM_IDS,
-  sanitizeUiText,
+  escapeHtml,
   type Tt209mArmId,
+  type Tt209mCoreArmId,
   type Tt209mTracesBundle,
   type Tt209mViewId,
 } from '../types';
@@ -192,16 +193,33 @@ export function createTt209mSpatialApp(
   const tour = createTt209mGuidedTour();
 
   let traces: Tt209mTracesBundle | null = null;
+  let tracesError: string | null = null;
   let disposed = false;
+  let contextLost = false;
+  let mobileTelemetryOpen = false;
   let frameCount = 0;
   let glErrorCount = 0;
   let currentScene: Tt209mSpatialScene | null = null;
   let currentSceneKey = '';
+  let uploadedSceneKey = '';
   let currentSnapshot: CameraSnapshot | null = null;
   let hoverHit: PickHit | null = null;
   let activePose: CameraPose = cloneCameraPose(
     TT209M_VIEW_DESCRIPTORS.find((d) => d.id === session.getState().viewId)!.defaultCameraPose,
   );
+
+  const toCoreArmId = (armId: Tt209mArmId): Tt209mCoreArmId => {
+    if (armId === 'arm2_nope_option2c') return 'arm2_nope';
+    if (armId === 'arm3_b32_mbe') return 'arm3_dilution';
+    return armId;
+  };
+
+  const syncLiveMiniForArmChange = (): void => {
+    const st = session.getState();
+    if (st.mbeLiveSimMode && session.getActiveBranch().armId !== toCoreArmId(st.activeArmId)) {
+      session.runMiniMbeCheck();
+    }
+  };
 
   const atlasTracker = createTt209mAtlasTracker();
 
@@ -317,7 +335,15 @@ export function createTt209mSpatialApp(
 
   const overlay: Tt209mSpatialOverlayHandle = createTt209mSpatialOverlay(stage3d);
 
-  // Telemetry Card (compact bottom-left)
+  // Telemetry Card (compact bottom-left, collapsible on mobile <= 900px)
+  const mobileTelToggle = document.createElement('button');
+  mobileTelToggle.type = 'button';
+  mobileTelToggle.className = 'tt209m-mobile-tel-toggle';
+  mobileTelToggle.dataset.testid = 'tt209m-mobile-tel-toggle';
+  mobileTelToggle.textContent = 'Stats';
+  mobileTelToggle.setAttribute('aria-expanded', 'false');
+  stage3d.appendChild(mobileTelToggle);
+
   const telemetryCard = document.createElement('section');
   telemetryCard.className = 'tt209m-telemetry-card';
   telemetryCard.dataset.testid = 'tt209m-telemetry-card';
@@ -327,6 +353,11 @@ export function createTt209mSpatialApp(
   stage2d.className = 'tt209m-2d-stage';
   stage2d.dataset.testid = 'tt209m-2d-stage';
   stage2d.hidden = true;
+
+  // Stage Viewport holds 3D stage, 2D stage, and the docked Research Drawer strictly between Arm Bar and Bottom Dock/Tour
+  const stageViewport = document.createElement('div');
+  stageViewport.className = 'tt209m-stage-viewport';
+  stageViewport.append(stage3d, stage2d);
 
   // Tour Banner
   const tourBanner = document.createElement('div');
@@ -339,9 +370,9 @@ export function createTt209mSpatialApp(
   controlDock.className = 'tt209m-control-dock';
   controlDock.dataset.testid = 'tt209m-control-dock';
 
-  stageWrap.append(stage3d, stage2d, tourBanner, controlDock);
+  stageWrap.append(stageViewport, tourBanner, controlDock);
 
-  const drawer: Tt209mResearchDrawerHandle = createTt209mResearchDrawer(shell, session, {
+  const drawer: Tt209mResearchDrawerHandle = createTt209mResearchDrawer(stageViewport, session, {
     onStateChanged: () => {
       syncUi();
       scheduleRender();
@@ -363,21 +394,28 @@ export function createTt209mSpatialApp(
     readonly sheets: SheetsPass;
   } | null = null;
 
-  try {
-    device = new RenderDevice(canvas);
-    const gl = device.gl;
-    passes = {
-      solids: new SolidsPass(gl),
-      lines: new LinesPass(gl),
-      ribbons: new RibbonsPass(gl),
-      flatFlow: new FlatFlowRibbonsPass(gl),
-      sheets: new SheetsPass(gl),
-    };
-  } catch {
-    webglFallback.hidden = false;
-    device = null;
-    passes = null;
-  }
+  const initWebGl = (): void => {
+    try {
+      device = new RenderDevice(canvas);
+      const gl = device.gl;
+      passes = {
+        solids: new SolidsPass(gl),
+        lines: new LinesPass(gl),
+        ribbons: new RibbonsPass(gl),
+        flatFlow: new FlatFlowRibbonsPass(gl),
+        sheets: new SheetsPass(gl),
+      };
+      webglFallback.hidden = true;
+      uploadedSceneKey = '';
+      atlasTracker.clear();
+    } catch {
+      webglFallback.hidden = false;
+      webglFallback.textContent = 'WebGL2 context unavailable on this device.';
+      device = null;
+      passes = null;
+    }
+  };
+  initWebGl();
 
   // --- Scene Rebuild & Render Frame ---
   const ensure3DScene = (): Tt209mSpatialScene | null => {
@@ -385,6 +423,7 @@ export function createTt209mSpatialApp(
     if (!isTt209mSpatial3DView(state.viewId)) {
       currentScene = null;
       currentSceneKey = '';
+      uploadedSceneKey = '';
       atlasTracker.clear();
       return null;
     }
@@ -419,7 +458,7 @@ export function createTt209mSpatialApp(
   };
 
   const renderFrame = (): void => {
-    if (disposed) return;
+    if (disposed || contextLost) return;
     const state = session.getState();
 
     if (!isTt209mSpatial3DView(state.viewId)) {
@@ -441,11 +480,14 @@ export function createTt209mSpatialApp(
     currentSnapshot = snapshot;
 
     const fb = device.ensureSize(metrics);
-    passes.solids.upload(scene.solids, scene.solidCount);
-    passes.lines.upload(scene.lines, scene.lineCount);
-    passes.ribbons.upload(scene.ribbons, scene.ribbonCount);
-    passes.sheets.upload(scene.sheets, scene.sheetCount, scene.sheetBasis, scene.sheetReveal);
-    passes.flatFlow.upload(scene.flatFlowVertices, scene.flatFlowIndices);
+    if (uploadedSceneKey !== currentSceneKey) {
+      passes.solids.upload(scene.solids, scene.solidCount);
+      passes.lines.upload(scene.lines, scene.lineCount);
+      passes.ribbons.upload(scene.ribbons, scene.ribbonCount);
+      passes.sheets.upload(scene.sheets, scene.sheetCount, scene.sheetBasis, scene.sheetReveal);
+      passes.flatFlow.upload(scene.flatFlowVertices, scene.flatFlowIndices);
+      uploadedSceneKey = currentSceneKey;
+    }
 
     if (atlasTracker.shouldUpload(scene.atlasKey)) {
       passes.sheets.uploadValueAtlas(scene.atlas.width, scene.atlas.height, scene.atlas.data);
@@ -491,31 +533,39 @@ export function createTt209mSpatialApp(
   const renderTelemetryCard = (scene: Tt209mSpatialScene | null): void => {
     if (!scene) {
       telemetryCard.hidden = true;
+      mobileTelToggle.hidden = true;
       return;
     }
     telemetryCard.hidden = false;
+    mobileTelToggle.hidden = false;
+    telemetryCard.classList.toggle('is-mobile-open', mobileTelemetryOpen);
+    mobileTelToggle.setAttribute('aria-expanded', String(mobileTelemetryOpen));
+    mobileTelToggle.textContent = mobileTelemetryOpen ? 'Hide Stats' : 'Stats';
     const rows = scene.summaryMetrics
       .map(
         (m) =>
-          `<div class="tt209m-tel-row" data-tone="${m.tone ?? 'neutral'}"><span>${sanitizeUiText(
+          `<div class="tt209m-tel-row" data-tone="${escapeHtml(m.tone ?? 'neutral')}"><span>${escapeHtml(
             m.label,
-          )}</span><strong>${sanitizeUiText(m.value)}</strong></div>`,
+          )}</span><strong>${escapeHtml(m.value)}</strong></div>`,
       )
       .join('');
+    const traceWarnHtml = tracesError
+      ? `<div class="tt209m-tel-row" data-tone="warn"><span>Trace Load Warning</span><strong>${escapeHtml(tracesError)}</strong></div>`
+      : '';
     telemetryCard.innerHTML = `
       <div class="tt209m-tel-head">
-        <strong>${sanitizeUiText(scene.title)}</strong>
-        <span class="tt209m-badge tt209m-badge-${scene.epistemicBadge.toLowerCase()}">${scene.epistemicBadge}</span>
+        <strong>${escapeHtml(scene.title)}</strong>
+        <span class="tt209m-badge tt209m-badge-${escapeHtml(scene.epistemicBadge.toLowerCase())}">${escapeHtml(scene.epistemicBadge)}</span>
       </div>
-      <div class="tt209m-tel-sub">${sanitizeUiText(scene.subtitle)}</div>
-      <div class="tt209m-tel-rows">${rows}</div>
+      <div class="tt209m-tel-sub">${escapeHtml(scene.subtitle)}</div>
+      <div class="tt209m-tel-rows">${rows}${traceWarnHtml}</div>
     `;
   };
 
   const renderControlDock = (): void => {
     const state = session.getState();
     const visibleArms = session.getVisibleArmIds();
-    const activeBranch = session.getActiveBranch();
+    const activeCoreArm = toCoreArmId(state.activeArmId);
 
     if (state.viewId === 'macro') {
       controlDock.innerHTML = `
@@ -525,14 +575,14 @@ export function createTt209mSpatialApp(
         </label>
         <div class="tt209m-dock-group">
           <button type="button" class="tt209m-dock-btn ${state.divergenceRef === 'vsTowerA' ? 'is-active' : ''}" data-testid="tt209m-ctrl-div-towera" data-dock-act="div:vsTowerA">vs Tower A</button>
-          <button type="button" class="tt209m-dock-btn ${state.divergenceRef === 'vsTowerBInit' ? 'is-active' : ''}" data-testid="tt209m-ctrl-div-init" data-dock-act="div:vsTowerBInit">vs Case B Init (2.9× ln_2)</button>
+          <button type="button" class="tt209m-dock-btn ${state.divergenceRef === 'vsTowerBInit' ? 'is-active' : ''}" data-testid="tt209m-ctrl-div-init" data-dock-act="div:vsTowerBInit">vs Case B Init (2.88× ln_2 vs Arm 1)</button>
         </div>
       `;
     } else if (state.viewId === 'splicing') {
       const compareOptions = visibleArms
         .map(
           (id) =>
-            `<option value="${id}" ${id === state.compareArmId ? 'selected' : ''}>Compare: ${spec.architectureSpec.arms[id].shortLabel}</option>`,
+            `<option value="${escapeHtml(id)}" ${id === state.compareArmId ? 'selected' : ''}>Compare: ${escapeHtml(spec.architectureSpec.arms[id].shortLabel)}</option>`,
         )
         .join('');
       controlDock.innerHTML = `
@@ -556,16 +606,22 @@ export function createTt209mSpatialApp(
         </label>
       `;
     } else if (state.viewId === 'mbe_rollback') {
+      const tiledLabel =
+        state.activeArmId === 'arm3_b32_mbe'
+          ? 'Native 33-Slot'
+          : state.activeArmId === 'arm1_rope'
+            ? 'RoPE 2B'
+            : 'Tiled Slots';
       controlDock.innerHTML = `
         <div class="tt209m-dock-group">
-          <button type="button" class="tt209m-dock-btn ${state.mbePolicy === 'tiled' ? 'is-active' : ''}" data-testid="tt209m-ctrl-mbe-tiled" data-dock-act="mbePolicy:tiled">Tiled Slots</button>
+          <button type="button" class="tt209m-dock-btn ${state.mbePolicy === 'tiled' ? 'is-active' : ''}" data-testid="tt209m-ctrl-mbe-tiled" data-dock-act="mbePolicy:tiled">${escapeHtml(tiledLabel)}</button>
           <button type="button" class="tt209m-dock-btn ${state.mbePolicy === 'zero_right_slot' ? 'is-active' : ''}" data-testid="tt209m-ctrl-mbe-zero" data-dock-act="mbePolicy:zero_right_slot">zero_right_slot Rescue</button>
         </div>
         <div class="tt209m-dock-group">
           <button type="button" class="tt209m-dock-btn ${state.mbeRollbackMode === 'exact' ? 'is-active' : ''}" data-testid="tt209m-ctrl-rb-exact" data-dock-act="rb:exact">Exact prev_block_delta_c</button>
           <button type="button" class="tt209m-dock-btn ${state.mbeRollbackMode === 'naive' ? 'is-active' : ''}" data-testid="tt209m-ctrl-rb-naive" data-dock-act="rb:naive">Naive Truncation</button>
         </div>
-        <button type="button" class="tt209m-dock-btn ${state.mbeLiveSimMode ? 'is-active' : ''}" data-testid="tt209m-ctrl-mbe-livesim" data-dock-act="toggle:mbeLive">T3 Live Mini Rollback (${activeBranch.armId})</button>
+        <button type="button" class="tt209m-dock-btn ${state.mbeLiveSimMode ? 'is-active' : ''}" data-testid="tt209m-ctrl-mbe-livesim" data-dock-act="toggle:mbeLive">T3 Live Mini Rollback (${escapeHtml(activeCoreArm)})</button>
       `;
     } else if (state.viewId === 'repair') {
       controlDock.innerHTML = `
@@ -593,7 +649,9 @@ export function createTt209mSpatialApp(
       `;
     } else {
       controlDock.innerHTML = `
-        <span class="tt209m-dock-note">Stage D 4+2 Arm Matrix · EXPLORATORY Arm 1 WSD 1B–3B · T1 0 B-Diff Safetensors &amp; Zero-Weight Proof</span>
+        <span class="tt209m-dock-note">Stage D 4+2 Arm Matrix · EXPLORATORY Arm 1 WSD 1B–3B · T1 0 B-Diff Safetensors &amp; Zero-Weight Proof${
+          tracesError ? ` · Trace warning: ${escapeHtml(tracesError)}` : ''
+        }</span>
       `;
     }
   };
@@ -608,10 +666,10 @@ export function createTt209mSpatialApp(
     const beat = tState.currentBeat;
     tourBanner.innerHTML = `
       <div class="tt209m-tour-meta">
-        <span class="tt209m-badge tt209m-badge-${beat.badge.toLowerCase()}">${beat.badge}</span>
-        <strong>Beat ${tState.currentIndex + 1} / ${tState.totalBeats} · ${sanitizeUiText(beat.title)}</strong>
+        <span class="tt209m-badge tt209m-badge-${escapeHtml(beat.badge.toLowerCase())}">${escapeHtml(beat.badge)}</span>
+        <strong>Beat ${tState.currentIndex + 1} / ${tState.totalBeats} · ${escapeHtml(beat.title)}</strong>
       </div>
-      <p class="tt209m-tour-text">${sanitizeUiText(beat.narration)}</p>
+      <p class="tt209m-tour-text">${escapeHtml(beat.narration)}</p>
       <div class="tt209m-tour-btns">
         <button type="button" class="tt209m-dock-btn" data-testid="tt209m-tour-prev" data-tour-act="prev">Prev</button>
         <button type="button" class="tt209m-dock-btn is-active" data-testid="tt209m-tour-next" data-tour-act="next">Next</button>
@@ -661,9 +719,11 @@ export function createTt209mSpatialApp(
       atlasTracker.clear();
       currentScene = null;
       currentSceneKey = '';
+      uploadedSceneKey = '';
       stage3d.hidden = true;
       stage2d.hidden = false;
       telemetryCard.hidden = true;
+      mobileTelToggle.hidden = true;
       overlay.update({ visible: false, scene: null, snapshot: null, hoverHit: null });
       renderTt209mNative2DView(
         stage2d,
@@ -702,6 +762,7 @@ export function createTt209mSpatialApp(
       ...(beat.compareArmId ? { compareArmId: beat.compareArmId } : {}),
       ...beat.statePatch,
     });
+    syncLiveMiniForArmChange();
     if (prevView !== beat.viewId) {
       activePose = cloneCameraPose(
         TT209M_VIEW_DESCRIPTORS.find((d) => d.id === beat.viewId)!.defaultCameraPose,
@@ -735,14 +796,21 @@ export function createTt209mSpatialApp(
     const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-arm-id]');
     if (!btn || !btn.dataset.armId) return;
     session.patchState({ activeArmId: btn.dataset.armId as Tt209mArmId });
+    syncLiveMiniForArmChange();
     syncUi();
     scheduleRender();
   };
 
   const onBonusToggle = (): void => {
     session.patchState({ showBonusArms: !session.getState().showBonusArms });
+    syncLiveMiniForArmChange();
     syncUi();
     scheduleRender();
+  };
+
+  const onMobileTelToggle = (): void => {
+    mobileTelemetryOpen = !mobileTelemetryOpen;
+    syncUi();
   };
 
   const onDrawerToggle = (): void => {
@@ -932,13 +1000,107 @@ export function createTt209mSpatialApp(
     scheduleRender();
   };
 
+  const onContextMenu = (ev: MouseEvent): void => {
+    ev.preventDefault();
+  };
+
+  const onContextLost = (ev: Event): void => {
+    ev.preventDefault();
+    contextLost = true;
+    rafScheduler.stop();
+    webglFallback.hidden = false;
+    webglFallback.textContent = 'WebGL2 context lost — waiting to restore...';
+  };
+
+  const onContextRestored = (): void => {
+    passes?.solids.dispose();
+    passes?.lines.dispose();
+    passes?.ribbons.dispose();
+    passes?.flatFlow.dispose();
+    passes?.sheets.dispose();
+    device?.dispose();
+    device = null;
+    passes = null;
+    contextLost = false;
+    initWebGl();
+    syncUi();
+    scheduleRender();
+  };
+
   const onWindowKeydown = (ev: KeyboardEvent): void => {
+    if (ev.defaultPrevented || ev.metaKey || ev.ctrlKey || ev.altKey) return;
     if (isEditableShortcutTarget(ev.target as HTMLElement | null)) return;
-    if (ev.key === 'Escape' && tour.getState().active) {
+
+    if (ev.key === 'Escape') {
+      if (drawer.isOpen()) {
+        ev.preventDefault();
+        drawer.setOpen(false);
+        syncUi();
+        scheduleRender();
+      } else if (tour.getState().active) {
+        ev.preventDefault();
+        onTourToggle();
+      }
+      return;
+    }
+
+    const keyLower = ev.key.toLowerCase();
+    if (keyLower === 'i') {
+      ev.preventDefault();
+      onDrawerToggle();
+      return;
+    }
+    if (keyLower === 't') {
+      ev.preventDefault();
       onTourToggle();
-    } else if (ev.key === 'Escape' && drawer.isOpen()) {
-      drawer.setOpen(false);
-      syncUi();
+      return;
+    }
+    if (keyLower === 'r') {
+      const viewId = session.getState().viewId;
+      if (isTt209mSpatial3DView(viewId)) {
+        ev.preventDefault();
+        activePose = cloneCameraPose(
+          TT209M_VIEW_DESCRIPTORS.find((d) => d.id === viewId)!.defaultCameraPose,
+        );
+        scheduleRender();
+      }
+      return;
+    }
+
+    if (tour.getState().active) {
+      if (ev.key === 'ArrowRight') {
+        ev.preventDefault();
+        tour.next();
+        applyTourBeat();
+        return;
+      }
+      if (ev.key === 'ArrowLeft') {
+        ev.preventDefault();
+        tour.prev();
+        applyTourBeat();
+        return;
+      }
+      if (ev.key === 'Home') {
+        ev.preventDefault();
+        tour.goTo(0);
+        applyTourBeat();
+        return;
+      }
+      if (ev.key === 'End') {
+        ev.preventDefault();
+        tour.goTo(tour.getState().totalBeats - 1);
+        applyTourBeat();
+        return;
+      }
+      return;
+    }
+
+    if (/^[1-7]$/.test(ev.key)) {
+      const targetView = TT209M_VIEW_DESCRIPTORS[Number(ev.key) - 1]?.id;
+      if (targetView) {
+        ev.preventDefault();
+        applyViewChange(targetView);
+      }
     }
   };
 
@@ -950,6 +1112,7 @@ export function createTt209mSpatialApp(
   viewTablist.addEventListener('keydown', onViewTabKeydown);
   armBar.addEventListener('click', onArmBarClick);
   bonusToggleBtn.addEventListener('click', onBonusToggle);
+  mobileTelToggle.addEventListener('click', onMobileTelToggle);
   drawerToggleBtn.addEventListener('click', onDrawerToggle);
   tourBtn.addEventListener('click', onTourToggle);
   tourBanner.addEventListener('click', onTourBannerClick);
@@ -961,6 +1124,9 @@ export function createTt209mSpatialApp(
   canvas.addEventListener('pointerup', onPointerUp);
   canvas.addEventListener('pointercancel', onPointerUp);
   canvas.addEventListener('wheel', onWheel, { passive: false });
+  canvas.addEventListener('contextmenu', onContextMenu);
+  canvas.addEventListener('webglcontextlost', onContextLost);
+  canvas.addEventListener('webglcontextrestored', onContextRestored);
   if (typeof window !== 'undefined') {
     window.addEventListener('keydown', onWindowKeydown);
     window.addEventListener('resize', onResize);
@@ -1011,11 +1177,14 @@ export function createTt209mSpatialApp(
     .then((loaded) => {
       if (disposed) return;
       traces = loaded;
+      tracesError = null;
       syncUi();
       scheduleRender();
     })
-    .catch(() => {
-      // Non-fatal fallback; spec_and_telemetry.json remains rendered
+    .catch((err) => {
+      if (disposed) return;
+      tracesError = err instanceof Error ? err.message : 'Failed to load traces.json';
+      syncUi();
     });
 
   const destroy = (): void => {
@@ -1026,6 +1195,7 @@ export function createTt209mSpatialApp(
     viewTablist.removeEventListener('keydown', onViewTabKeydown);
     armBar.removeEventListener('click', onArmBarClick);
     bonusToggleBtn.removeEventListener('click', onBonusToggle);
+    mobileTelToggle.removeEventListener('click', onMobileTelToggle);
     drawerToggleBtn.removeEventListener('click', onDrawerToggle);
     tourBtn.removeEventListener('click', onTourToggle);
     tourBanner.removeEventListener('click', onTourBannerClick);
@@ -1037,6 +1207,9 @@ export function createTt209mSpatialApp(
     canvas.removeEventListener('pointerup', onPointerUp);
     canvas.removeEventListener('pointercancel', onPointerUp);
     canvas.removeEventListener('wheel', onWheel);
+    canvas.removeEventListener('contextmenu', onContextMenu);
+    canvas.removeEventListener('webglcontextlost', onContextLost);
+    canvas.removeEventListener('webglcontextrestored', onContextRestored);
     if (typeof window !== 'undefined') {
       window.removeEventListener('keydown', onWindowKeydown);
       window.removeEventListener('resize', onResize);
@@ -1063,6 +1236,7 @@ export function createTt209mSpatialApp(
     setView: applyViewChange,
     setArm: (armId) => {
       session.patchState({ activeArmId: armId });
+      syncLiveMiniForArmChange();
       syncUi();
       scheduleRender();
     },

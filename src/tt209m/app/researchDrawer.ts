@@ -3,23 +3,23 @@
  * (`src/tt209m/app/researchDrawer.ts`).
  */
 
+import { unpackFlatTensor2D } from '../dataLoader';
 import type { TwoTower209mSession } from '../session';
 import {
   CORE_ARM_IDS,
+  escapeHtml,
   formatRollbackDrift,
   formatSafeFixed,
-  sanitizeUiText,
   type Tt209mCoreArmId,
   type Tt209mTracesBundle,
 } from '../types';
 import type { Tt209mDrawerTabId } from './types';
 
-function escapeHtml(text: string): string {
-  return sanitizeUiText(text)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+function ledgerBadgeClass(primaryTag: string): string {
+  if (primaryTag === 'DIRECTLY-INSPECTED') return 'tt209m-badge-t1';
+  if (primaryTag === 'VERIFIED-CONTRACT') return 'tt209m-badge-t2';
+  if (primaryTag === 'EXPLORATORY') return 'tt209m-badge-exp';
+  return 'tt209m-badge-t4';
 }
 
 export interface Tt209mResearchDrawerHandle {
@@ -90,6 +90,16 @@ export function createTt209mResearchDrawer(
             .join('')
         : '<tr><td colspan="6">Loading traces.json Gate 0 proof...</td></tr>';
 
+      const relL2 = unpackFlatTensor2D(div.relativeL2Delta);
+      const subs = spec.learnedParameters.layerSubmodules;
+      const idxLn2 = subs.indexOf('ln_2');
+      const idxAttnV = subs.indexOf('attn_v');
+      const idxAttnO = subs.indexOf('attn_o');
+      const rowOff = Math.max(0, Math.min(relL2.rows - 1, state.selectedLayer)) * relL2.cols;
+      const ln2Layer = idxLn2 >= 0 ? (relL2.data[rowOff + idxLn2] ?? 0) : 0;
+      const attnVLayer = idxAttnV >= 0 ? (relL2.data[rowOff + idxAttnV] ?? 0) : 0;
+      const attnOLayer = idxAttnO >= 0 ? (relL2.data[rowOff + idxAttnO] ?? 0) : 0;
+
       bodyHtml = `
         <div class="tt209m-drawer-section">
           <h4>assertTt209mInvariants() Audit</h4>
@@ -104,7 +114,7 @@ export function createTt209mResearchDrawer(
 
         <div class="tt209m-drawer-section">
           <h4>Active Arm Layer L${state.selectedLayer} Telemetry (${escapeHtml(armSpec.shortLabel)})</h4>
-          <p class="tt209m-drawer-note">Divergence ref: <b>${escapeHtml(div.referenceBackboneId)}</b> · ln_2 mean=${((div.submoduleMeans.ln_2?.relL2 ?? 0) * 100).toFixed(2)}%, attn_v=${((div.submoduleMeans.attn_v?.relL2 ?? 0) * 100).toFixed(2)}%, attn_o=${((div.submoduleMeans.attn_o?.relL2 ?? 0) * 100).toFixed(2)}%</p>
+          <p class="tt209m-drawer-note" data-testid="tt209m-drawer-layer-telemetry">Divergence ref: <b>${escapeHtml(div.referenceBackboneId)}</b> · <b>L${state.selectedLayer}</b> rel-L2: ln_2=${(ln2Layer * 100).toFixed(2)}%, attn_v=${(attnVLayer * 100).toFixed(2)}%, attn_o=${(attnOLayer * 100).toFixed(2)}% (24L mean: ln_2=${((div.submoduleMeans.ln_2?.relL2 ?? 0) * 100).toFixed(2)}%, attn_v=${((div.submoduleMeans.attn_v?.relL2 ?? 0) * 100).toFixed(2)}%, attn_o=${((div.submoduleMeans.attn_o?.relL2 ?? 0) * 100).toFixed(2)}%)</p>
         </div>
 
         <div class="tt209m-drawer-section">
@@ -121,10 +131,10 @@ export function createTt209mResearchDrawer(
         </div>
       `;
     } else if (tab === 'ledger') {
-      const groups = ['all', 'core_hypothesis', 'ablation_2x2', 'case_b_bridge', 'mbe_and_slots', 'samplers_and_health', 'negative_results', 'provenance_discrepancy', 'browser_guards'];
+      const groups = ['all', ...Array.from(new Set(spec.findingsLedger.entries.map((e) => e.group)))];
       const chips = groups
         .map(
-          (g) => `<button type="button" class="tt209m-chip ${ledgerFilter === g ? 'is-active' : ''}" data-ledger-filter="${g}">${escapeHtml(g)}</button>`,
+          (g) => `<button type="button" class="tt209m-chip ${ledgerFilter === g ? 'is-active' : ''}" data-ledger-filter="${escapeHtml(g)}">${escapeHtml(g)}</button>`,
         )
         .join('');
       const entries = spec.findingsLedger.entries.filter(
@@ -135,7 +145,7 @@ export function createTt209mResearchDrawer(
           (e) => `<article class="tt209m-ledger-card" data-testid="tt209m-ledger-${escapeHtml(e.id)}">
             <div class="tt209m-ledger-head">
               <strong>${escapeHtml(e.id)} · ${escapeHtml(e.title)}</strong>
-              <span class="tt209m-badge tt209m-badge-t4">${escapeHtml(e.primaryTag)}</span>
+              <span class="tt209m-badge ${ledgerBadgeClass(e.primaryTag)}">${escapeHtml(e.primaryTag)}</span>
             </div>
             <p>${escapeHtml(e.summary)}</p>
             <div class="tt209m-ledger-meta">${escapeHtml(e.evidenceAxes.origin)} · ${escapeHtml(e.evidenceAxes.verificationMethod)} · ${escapeHtml(e.sourceCitation)}</div>
@@ -172,11 +182,12 @@ export function createTt209mResearchDrawer(
           <div class="tt209m-btn-row">
             <button type="button" class="tt209m-btn" data-testid="tt209m-mini-run-forward" data-mini-action="forward">Run Mini Forward</button>
             <button type="button" class="tt209m-btn" data-testid="tt209m-mini-run-mbe" data-mini-action="mbe">Test MBE Rollback</button>
-            <button type="button" class="tt209m-btn" data-testid="tt209m-mini-run-edlm" data-mini-action="edlm">Run EDLM k=4</button>
+            <button type="button" class="tt209m-btn" data-testid="tt209m-mini-run-edlm" data-mini-action="edlm">Run EDLM k=8</button>
             <button type="button" class="tt209m-btn" data-testid="tt209m-mini-fork" data-mini-action="fork">Fork Branch (${branches.length}/3)</button>
           </div>
           <div class="tt209m-chip-row">${branchBtns}</div>
           <div class="tt209m-mini-results" data-testid="tt209m-mini-results">
+            <div><b>Active Mini Arm:</b> <span class="tt209m-mono">${escapeHtml(activeBranch.armId)}</span></div>
             <div><b>Weights Digest:</b> <span class="tt209m-mono">${escapeHtml(activeBranch.weightsSha256.slice(0, 16))}</span></div>
             <div><b>Slot-0 Top-5 IDs:</b> [${activeBranch.lastTop5Indices.join(', ')}]</div>
             <div><b>Slot-0 Top-5 Logits:</b> [${activeBranch.lastTop5Logits.map((v) => formatSafeFixed(v, 4)).join(', ')}]</div>

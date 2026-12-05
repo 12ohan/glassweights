@@ -277,7 +277,7 @@ export interface Tt209mPhase3Record {
     readonly nll_mean_4bin: number;
     readonly nll_t1_step1: number;
     readonly e2b_tower_b_f_attn_tok0: number | null;
-    readonly e2b_tower_b_f_attn_chunk_sum3: number | null;
+    readonly e2b_tower_b_f_attn_chunk_sum3?: number | null;
   };
   readonly e1c_directionality: {
     readonly nll_l2r: number;
@@ -592,7 +592,7 @@ export interface Tt209mMbeArmTrace {
   readonly k2Accuracy: number;
   readonly boundaryDeltaPp: number;
   readonly repairedCorruptSlot: boolean;
-  readonly cleanSlotRegressions: number;
+  readonly cleanSlotRegressions: readonly number[];
   readonly prevBlockDeltaCMax: number;
   readonly maxRollbackCommittedErr: number;
   readonly maxRollbackKvErr: number;
@@ -833,4 +833,13 @@ export function sanitizeUiText(text: string): string {
     .replace(/\u221e/g, 'MAX')
     .replace(/\bNaN\b/g, '0')
     .replace(/\bundefined\b/g, 'none');
+}
+
+export function escapeHtml(text: string): string {
+  return sanitizeUiText(text)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }

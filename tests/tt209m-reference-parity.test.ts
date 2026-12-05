@@ -180,7 +180,7 @@ function maxAbsDiff(actual: ArrayLike<number>, expected: ArrayLike<number>): num
 
 const parity = JSON.parse(readFileSync(PARITY_PATH, 'utf8')) as ParityFixture;
 
-describe('TT209M Reference Math Parity (cat01..cat08 + DAG SHA-256 Locks)', () => {
+describe('TT209M Reference Math Parity (MLX-Vector Checks + Frozen-Fixture Contract & TS Self-Consistency)', () => {
   it('verifies DAG SHA-256 locks and pure-TS SHA-1 / SHA-256 parity against node:crypto', () => {
     const specBytes = readFileSync(SPEC_PATH);
     const tracesBytes = readFileSync(TRACES_PATH);
@@ -202,7 +202,9 @@ describe('TT209M Reference Math Parity (cat01..cat08 + DAG SHA-256 Locks)', () =
     expect(sha256Hex([parityBytes])).toBe(parityShaNode);
   });
 
-  it('cat01: matches TT209M_MINI_CONFIG 1:1 and produces deterministic canonical weight digests', () => {
+  it('cat01 [Contract + TS Self-Consistency]: matches TT209M_MINI_CONFIG 1:1 and produces repeatable TS canonical weight digests', () => {
+    // Frozen Step 1 fixture (Option A) checks config schema & framing; Step 1 did not export
+    // miniature weight arrays for cat01, so TS digest repeatability is verified here.
     expect(parity.schemaVersion).toBe('tt209m-glassweights-parity-v1');
     expect(TT209M_MINI_CONFIG).toEqual(parity.cat01_config_and_digest.miniConfig);
     expect(parity.cat01_config_and_digest.framingPrefix).toBe('TT209M-MINI-F32-V1\n');
@@ -214,7 +216,7 @@ describe('TT209M Reference Math Parity (cat01..cat08 + DAG SHA-256 Locks)', () =
     expect(computeCanonicalWeightsDigest(m1)).toBe(m1.weightsDigestSha256);
   });
 
-  it('cat02: DCT-II basis (4,9,16,17,33) orthonormality, E_slot parity, and MBE collision vs zero_right_slot', () => {
+  it('cat02 [MLX-Vector Parity]: DCT-II basis (4,9,16,17,33) orthonormality, phi4/eSlot4 parity & MBE tiled cosine vs MLX', () => {
     for (const n of [4, 9, 16, 17, 33]) {
       const phi = buildDct2Basis(n);
       let orthoErr = 0;
@@ -267,7 +269,7 @@ describe('TT209M Reference Math Parity (cat01..cat08 + DAG SHA-256 Locks)', () =
     }
   });
 
-  it('cat03: padding-safe Dilution Tower A prefill & exact per-block c_blk (contiguous & 2x4 spliced)', () => {
+  it('cat03 [MLX-Vector Parity]: Dilution Tower A prefill oA & per-block c_blk (contiguous & 2x4 spliced) vs MLX', () => {
     const c3 = parity.cat03_dilution_attention_cblk;
     const qA = Float32Array.from(flatten(c3.qA));
     const kA = Float32Array.from(flatten(c3.kA));
@@ -313,7 +315,7 @@ describe('TT209M Reference Math Parity (cat01..cat08 + DAG SHA-256 Locks)', () =
     expect(maxAbsDiff(spliced.cBlk, flatten(c3.spliced2x4.cBlk))).toBeLessThan(5e-4);
   });
 
-  it('cat04: Option 2C D4 additive bias (softplus/exp-clip) & D2-reg attention parity', () => {
+  it('cat04 [MLX-Vector Parity: D4 bias | TS Self-Consistency: D2-reg]: Option 2C D4 bias vs MLX & D2-reg row-sum self-check', () => {
     const c4 = parity.cat04_option2c_d4_bias;
     const uBeta = Float32Array.from(flatten(c4.uBeta));
     const uTau = Float32Array.from(flatten(c4.uTau));
@@ -335,7 +337,7 @@ describe('TT209M Reference Math Parity (cat01..cat08 + DAG SHA-256 Locks)', () =
     expect(maxAbsDiff(d4Bias, flatten(c4.d4BiasLayer0PerBlock))).toBeLessThan(1e-5);
     expect(c4.d2RegAttnRowSumMaxErr).toBeLessThan(1e-5);
 
-    // Also confirm d2RegTwoTowerAttention runs cleanly with row sums == 1.0
+    // Frozen Step 1 fixture (Option A) does not export D2-reg Q/K/V inputs; verify fixture scalar + TS row-sum self-consistency
     const zeros = new Float32Array(1 * 4 * 4 * 4);
     const c1 = new Float32Array(1 * 4 * 1 * 4);
     const bmask = new Array<boolean>(4 * 8).fill(true);
@@ -350,7 +352,7 @@ describe('TT209M Reference Math Parity (cat01..cat08 + DAG SHA-256 Locks)', () =
     }
   });
 
-  it('cat05: Case B bridge KV projection, Cross-D4 bias, split-softmax & has_prior=False NaN guard', () => {
+  it('cat05 [MLX-Vector Parity]: Case B bridge KV projection, Cross-D4 bias, split-softmax & has_prior=False guard vs MLX', () => {
     const c5 = parity.cat05_case_b_bridge_cross_d4;
     const weights = {
       gammaK: Float32Array.from(flatten(c5.weights.gamma_k)),
@@ -427,7 +429,9 @@ describe('TT209M Reference Math Parity (cat01..cat08 + DAG SHA-256 Locks)', () =
     expect(c5.noPriorGuard.maxAbsOutput).toBe(0.0);
   });
 
-  it('cat06: K=2 MBE rollback preserves SHA-1 firewall and < 1e-5 committed error vs naive gap', () => {
+  it('cat06 [Fixture Contract + TS Self-Consistency]: K=2 MBE rollback SHA-1 firewall & < 1e-5 committed error vs naive gap', () => {
+    // Frozen Step 1 fixture (Option A) records scalar rollback bounds without exporting mini weights;
+    // verify both fixture contract scalars and TS live miniature rollback self-consistency.
     const c6 = parity.cat06_mbe_k2_rollback;
     expect(c6.firewallSha1Invariant).toBe(true);
     expect(c6.max_kv_err).toBe(0.0);
@@ -442,7 +446,7 @@ describe('TT209M Reference Math Parity (cat01..cat08 + DAG SHA-256 Locks)', () =
     expect(liveRb.naiveTruncationCommittedErr).toBeGreaterThan(0.1);
   });
 
-  it('cat07: FP32 Shannon entropy, FP64 greedy/categorical sampler & FP64 EDLM ESS match golden vectors', () => {
+  it('cat07 [MLX-Vector Parity: Entropy/Greedy/EDLM Formula | TS Self-Consistency: Mini Samplers]: FP32 entropy, FP64 greedy & EDLM ESS vs MLX', () => {
     const c7 = parity.cat07_samplers_s2d2_edlm;
     const sampleLogits = Float32Array.from(flatten(c7.sampleLogits));
     const ent = exactEntropyFp32(sampleLogits, 4, 60, 0.9, 60);
@@ -459,16 +463,28 @@ describe('TT209M Reference Math Parity (cat01..cat08 + DAG SHA-256 Locks)', () =
     expect(maxAbsDiff(edlm.weights, c7.edlmFormulaVector.weights)).toBeLessThan(1e-12);
     expect(Math.abs(edlm.essExactFp64 - c7.edlmFormulaVector.essExactFp64)).toBeLessThan(1e-12);
 
-    // Live miniature block samplers across static, s2d2, edlm
+    // Frozen Step 1 fixture (Option A) omits uniform RNG draws for stochastic/edlmK4 miniBlockDecode;
+    // verify TS miniature block samplers across static_t16, s2d2_reject_only, and edlm_k8 (kDrafts=8, 1 batched Tower A pass => 8*4+1 = 33 NFEs).
+    expect(c7.miniBlockDecode.edlmK4Tokens).toHaveLength(4);
     for (const sk of ['static_t16', 's2d2_reject_only', 'edlm_k8'] as const) {
       const res = runMiniSamplerBlock('arm3_dilution', sk);
       expect(res.tokens).toHaveLength(4);
       expect(res.nfe).toBeGreaterThan(0);
       expect(Number.isFinite(res.ess)).toBe(true);
+      for (const tok of res.tokens) {
+        expect(tok).toBeGreaterThanOrEqual(0);
+        expect(tok).toBeLessThan(TT209M_MINI_CONFIG.vReal);
+      }
+      if (sk === 'edlm_k8') {
+        expect(res.nfe).toBe(8 * TT209M_MINI_CONFIG.blockSize + 1);
+        expect(res.ess).toBeGreaterThanOrEqual(1.0);
+        expect(res.ess).toBeLessThanOrEqual(8.0 + 1e-9);
+      }
     }
   });
 
-  it('cat08: executes full 2-layer dual-tower forward deterministically across all 4 core arm regimes', () => {
+  it('cat08 [Fixture Contract + TS Self-Consistency]: executes full 2-layer dual-tower TS forward deterministically across all 4 core arms', () => {
+    // Frozen Step 1 fixture (Option A) did not export miniature weights for cat08; verifies fixture finiteness + TS repeat determinism.
     const c8 = parity.cat08_mini_dual_tower_4arm_forward;
     for (const armId of CORE_ARM_IDS) {
       expect(c8.arms[armId]?.allFinite).toBe(true);
