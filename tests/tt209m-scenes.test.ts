@@ -147,5 +147,21 @@ describe('TT209M 4-View 3D WebGL2 Scenes & RG32F Atlas Budget', () => {
     session.patchState({ selectedLayer: 20 });
     const macL20 = buildTt209mSpatialScene('macro', spec, session.getState(), traces);
     expect(macL2.atlasKey).toBe(macL20.atlasKey);
+
+    // [M5] MBE traces=null never fabricates 15.972 on non-Dilution arms or claims T4 Real Trace
+    session.patchState({ activeArmId: 'arm1_rope', mbePolicy: 'tiled', mbeLiveSimMode: false });
+    const mbeNoTracesArm1 = buildTt209mSpatialScene('mbe_rollback', spec, session.getState(), null);
+    expect(mbeNoTracesArm1.epistemicBadge).toBe('T1');
+    expect(mbeNoTracesArm1.subtitle).toContain('traces loading');
+    expect(
+      mbeNoTracesArm1.summaryMetrics.find((m) => m.label === 'Naive Truncation Gap')!.value,
+    ).toBe('0.000');
+
+    session.patchState({ activeArmId: 'arm3_dilution', mbePolicy: 'tiled', mbeLiveSimMode: false });
+    const mbeNoTracesArm3 = buildTt209mSpatialScene('mbe_rollback', spec, session.getState(), null);
+    expect(mbeNoTracesArm3.epistemicBadge).toBe('T1');
+    expect(
+      mbeNoTracesArm3.summaryMetrics.find((m) => m.label === 'Naive Truncation Gap')!.value,
+    ).toBe('traces loading');
   });
 });

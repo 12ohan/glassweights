@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { collectCharts2DTextAudit } from '../src/tt209m/app/charts2d';
+import {
+  buildRepairViewHtml,
+  buildSamplersViewHtml,
+  collectCharts2DTextAudit,
+} from '../src/tt209m/app/charts2d';
 import {
   buildTt209mSwitcherEntries,
   createTt209mAtlasTracker,
@@ -167,5 +171,19 @@ describe('TT209M App Helpers, Native-2D Charts Hygiene & 16-Beat Guided Tour', (
     // [M7] View 7 shows Case B both tiled and zero_right MBE
     expect(scoreTxt).toContain('-3.0 pp');
     expect(scoreTxt).toContain('+18.0 pp');
+
+    // [M11] Trace-load failure propagates visible warning on Native-2D Views 5 & 6 with zero synthetic fallback
+    const repairErr = buildRepairViewHtml(spec, session.getState(), null, 'HTTP 503 offline').auditText;
+    const samplersErr = buildSamplersViewHtml(
+      spec,
+      session.getState(),
+      null,
+      null,
+      'HTTP 503 offline',
+    ).auditText;
+    expect(repairErr).toContain('HTTP 503 offline');
+    expect(repairErr).toContain('No synthetic fallback plotted');
+    expect(samplersErr).toContain('HTTP 503 offline');
+    expect(samplersErr).toContain('No synthetic fallback plotted');
   });
 });

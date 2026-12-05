@@ -28,7 +28,7 @@ export interface Tt209mResearchDrawerHandle {
   getTab(): Tt209mDrawerTabId;
   setOpen(open: boolean): void;
   setTab(tab: Tt209mDrawerTabId): void;
-  update(traces: Tt209mTracesBundle | null): void;
+  update(traces: Tt209mTracesBundle | null, tracesError?: string | null): void;
   destroy(): void;
 }
 
@@ -44,6 +44,9 @@ export function createTt209mResearchDrawer(
   let tab: Tt209mDrawerTabId = 'inspect';
   let ledgerFilter = 'all';
   let latestTraces: Tt209mTracesBundle | null = null;
+  let latestTracesError: string | null = null;
+  let drawerMiniArmOverride: Tt209mCoreArmId | null = null;
+  let lastSyncedActiveArm = session.getState().activeArmId;
 
   const root = document.createElement('aside');
   root.className = 'tt209m-drawer';
@@ -88,7 +91,9 @@ export function createTt209mResearchDrawer(
               </tr>`;
             })
             .join('')
-        : '<tr><td colspan="6">Loading traces.json Gate 0 proof...</td></tr>';
+        : latestTracesError
+          ? `<tr><td colspan="6">Trace Load Warning: ${escapeHtml(latestTracesError)}</td></tr>`
+          : '<tr><td colspan="6">Loading traces.json Gate 0 proof...</td></tr>';
 
       const relL2 = unpackFlatTensor2D(div.relativeL2Delta);
       const subs = spec.learnedParameters.layerSubmodules;
@@ -237,6 +242,8 @@ export function createTt209mResearchDrawer(
     const miniArmBtn = target.closest<HTMLElement>('[data-mini-arm]');
     if (miniArmBtn) {
       const arm = miniArmBtn.dataset.miniArm as Tt209mCoreArmId;
+      drawerMiniArmOverride = arm;
+      lastSyncedActiveArm = session.getState().activeArmId;
       session.runMiniForward(arm);
       render();
       callbacks.onStateChanged();
@@ -245,16 +252,24 @@ export function createTt209mResearchDrawer(
     const branchBtn = target.closest<HTMLElement>('[data-branch-id]');
     if (branchBtn && branchBtn.dataset.branchId) {
       session.switchMiniBranch(branchBtn.dataset.branchId);
+      drawerMiniArmOverride = session.getActiveBranch().armId;
+      lastSyncedActiveArm = session.getState().activeArmId;
       render();
       callbacks.onStateChanged();
       return;
     }
     const actionBtn = target.closest<HTMLElement>('[data-mini-action]');
     if (actionBtn) {
+      const curStateArm = session.getState().activeArmId;
+      if (curStateArm !== lastSyncedActiveArm) {
+        lastSyncedActiveArm = curStateArm;
+        drawerMiniArmOverride = null;
+      }
+      const armArg = drawerMiniArmOverride ?? undefined;
       const action = actionBtn.dataset.miniAction;
-      if (action === 'forward') session.runMiniForward();
-      else if (action === 'mbe') session.runMiniMbeCheck();
-      else if (action === 'edlm') session.runMiniSampler('edlm_k8');
+      if (action === 'forward') session.runMiniForward(armArg);
+      else if (action === 'mbe') session.runMiniMbeCheck(armArg);
+      else if (action === 'edlm') session.runMiniSampler('edlm_k8', armArg);
       else if (action === 'fork') session.forkMiniBranch();
       render();
       callbacks.onStateChanged();
@@ -277,8 +292,14 @@ export function createTt209mResearchDrawer(
       tab = nextTab;
       if (open) render();
     },
-    update(traces) {
+    update(traces, tracesError = null) {
       latestTraces = traces;
+      latestTracesError = tracesError;
+      const curStateArm = session.getState().activeArmId;
+      if (curStateArm !== lastSyncedActiveArm) {
+        lastSyncedActiveArm = curStateArm;
+        drawerMiniArmOverride = null;
+      }
       if (open) render();
     },
     destroy() {

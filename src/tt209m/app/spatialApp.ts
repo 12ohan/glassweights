@@ -606,16 +606,24 @@ export function createTt209mSpatialApp(
         </label>
       `;
     } else if (state.viewId === 'mbe_rollback') {
+      const hasZeroRight =
+        state.activeArmId !== 'arm1_rope' && state.activeArmId !== 'arm3_b32_mbe';
       const tiledLabel =
         state.activeArmId === 'arm3_b32_mbe'
           ? 'Native 33-Slot'
           : state.activeArmId === 'arm1_rope'
             ? 'RoPE 2B'
             : 'Tiled Slots';
+      const tiledActive = !hasZeroRight || state.mbePolicy === 'tiled';
+      const zeroActive = hasZeroRight && state.mbePolicy === 'zero_right_slot';
       controlDock.innerHTML = `
         <div class="tt209m-dock-group">
-          <button type="button" class="tt209m-dock-btn ${state.mbePolicy === 'tiled' ? 'is-active' : ''}" data-testid="tt209m-ctrl-mbe-tiled" data-dock-act="mbePolicy:tiled">${escapeHtml(tiledLabel)}</button>
-          <button type="button" class="tt209m-dock-btn ${state.mbePolicy === 'zero_right_slot' ? 'is-active' : ''}" data-testid="tt209m-ctrl-mbe-zero" data-dock-act="mbePolicy:zero_right_slot">zero_right_slot Rescue</button>
+          <button type="button" class="tt209m-dock-btn ${tiledActive ? 'is-active' : ''}" data-testid="tt209m-ctrl-mbe-tiled" data-dock-act="mbePolicy:tiled">${escapeHtml(tiledLabel)}</button>
+          <button type="button" class="tt209m-dock-btn ${zeroActive ? 'is-active' : ''}" data-testid="tt209m-ctrl-mbe-zero" data-dock-act="mbePolicy:zero_right_slot" ${
+            hasZeroRight
+              ? ''
+              : 'disabled title="Not applicable: this arm already uses native RoPE or 33-slot DCT-II without 17-slot collision"'
+          }>zero_right_slot Rescue</button>
         </div>
         <div class="tt209m-dock-group">
           <button type="button" class="tt209m-dock-btn ${state.mbeRollbackMode === 'exact' ? 'is-active' : ''}" data-testid="tt209m-ctrl-rb-exact" data-dock-act="rb:exact">Exact prev_block_delta_c</button>
@@ -624,14 +632,19 @@ export function createTt209mSpatialApp(
         <button type="button" class="tt209m-dock-btn ${state.mbeLiveSimMode ? 'is-active' : ''}" data-testid="tt209m-ctrl-mbe-livesim" data-dock-act="toggle:mbeLive">T3 Live Mini Rollback (${escapeHtml(activeCoreArm)})</button>
       `;
     } else if (state.viewId === 'repair') {
+      const hasIterTrace = state.e3aItemIdx === 0;
       controlDock.innerHTML = `
         <div class="tt209m-dock-group">
           <button type="button" class="tt209m-dock-btn ${state.e3aItemIdx === 0 ? 'is-active' : ''}" data-testid="tt209m-ctrl-e3a-item0" data-dock-act="e3aItem:0">Fact Reversal (#0)</button>
           <button type="button" class="tt209m-dock-btn ${state.e3aItemIdx === 1 ? 'is-active' : ''}" data-testid="tt209m-ctrl-e3a-item1" data-dock-act="e3aItem:1">Paired Tag (#100)</button>
         </div>
-        <label class="tt209m-dock-field">
-          <span>T=16 Step <b>${state.e3aStep + 1}</b></span>
-          <input type="range" min="0" max="15" value="${state.e3aStep}" data-testid="tt209m-ctrl-e3a-step" data-dock-range="e3aStep" />
+        <label class="tt209m-dock-field ${hasIterTrace ? '' : 'is-disabled'}" ${
+          hasIterTrace ? '' : 'title="Item #100 has single-pass logits only — select Fact Reversal (#0) for T=16 replay"'
+        }>
+          <span>${hasIterTrace ? `T=16 Step <b>${state.e3aStep + 1}</b>` : 'Single-Pass Only'}</span>
+          <input type="range" min="0" max="15" value="${state.e3aStep}" data-testid="tt209m-ctrl-e3a-step" data-dock-range="e3aStep" ${
+            hasIterTrace ? '' : 'disabled'
+          } />
         </label>
       `;
     } else if (state.viewId === 'samplers') {
@@ -678,7 +691,7 @@ export function createTt209mSpatialApp(
     `;
   };
 
-  const syncUi = (): void => {
+  const syncUi = (opts?: { readonly preserveDock?: boolean }): void => {
     const state = session.getState();
 
     // Tabs & roving tabindex
@@ -732,12 +745,15 @@ export function createTt209mSpatialApp(
         state,
         traces,
         session.getActiveBranch().samplerRun,
+        tracesError,
       );
     }
 
-    renderControlDock();
+    if (!opts?.preserveDock) {
+      renderControlDock();
+    }
     renderTourBanner();
-    drawer.update(traces);
+    drawer.update(traces, tracesError);
   };
 
   const applyViewChange = (nextView: Tt209mViewId): void => {
@@ -860,15 +876,24 @@ export function createTt209mSpatialApp(
     const target = ev.target as HTMLInputElement | HTMLSelectElement | null;
     if (!target) return;
     if (target.dataset.dockRange === 'layer') {
-      session.patchState({ selectedLayer: Number(target.value) });
-      syncUi();
+      const nextLayer = Number(target.value);
+      session.patchState({ selectedLayer: nextLayer });
+      const labelEl = target.closest('.tt209m-dock-field')?.querySelector('b');
+      if (labelEl) labelEl.textContent = `L${nextLayer}`;
+      syncUi({ preserveDock: true });
       scheduleRender();
     } else if (target.dataset.dockRange === 'e3aStep') {
-      session.patchState({ e3aStep: Number(target.value) });
-      syncUi();
+      const nextStep = Number(target.value);
+      session.patchState({ e3aStep: nextStep });
+      const labelEl = target.closest('.tt209m-dock-field')?.querySelector('b');
+      if (labelEl) labelEl.textContent = String(nextStep + 1);
+      syncUi({ preserveDock: true });
     } else if (target.dataset.dockRange === 'samplerBlock') {
-      session.patchState({ samplerBlockIdx: Number(target.value) });
-      syncUi();
+      const nextBlk = Number(target.value);
+      session.patchState({ samplerBlockIdx: nextBlk });
+      const labelEl = target.closest('.tt209m-dock-field')?.querySelector('b');
+      if (labelEl) labelEl.textContent = `B${nextBlk}`;
+      syncUi({ preserveDock: true });
     } else if (target.dataset.dockSelect === 'compare') {
       session.patchState({ compareArmId: target.value as Tt209mArmId });
       syncUi();
@@ -877,8 +902,8 @@ export function createTt209mSpatialApp(
   };
 
   const onControlDockClick = (ev: MouseEvent): void => {
-    const btn = (ev.target as HTMLElement | null)?.closest<HTMLElement>('[data-dock-act]');
-    if (!btn || !btn.dataset.dockAct) return;
+    const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-dock-act]');
+    if (!btn || !btn.dataset.dockAct || btn.disabled) return;
     const act = btn.dataset.dockAct;
     if (act === 'div:vsTowerA') session.patchState({ divergenceRef: 'vsTowerA' });
     else if (act === 'div:vsTowerBInit') session.patchState({ divergenceRef: 'vsTowerBInit' });
@@ -1008,19 +1033,17 @@ export function createTt209mSpatialApp(
     ev.preventDefault();
     contextLost = true;
     rafScheduler.stop();
+    // Do NOT invoke gl.delete*() on invalidated lost-context handles; drop references cleanly
+    device?.markLost(true);
+    device = null;
+    passes = null;
+    uploadedSceneKey = '';
+    atlasTracker.clear();
     webglFallback.hidden = false;
     webglFallback.textContent = 'WebGL2 context lost — waiting to restore...';
   };
 
   const onContextRestored = (): void => {
-    passes?.solids.dispose();
-    passes?.lines.dispose();
-    passes?.ribbons.dispose();
-    passes?.flatFlow.dispose();
-    passes?.sheets.dispose();
-    device?.dispose();
-    device = null;
-    passes = null;
     contextLost = false;
     initWebGl();
     syncUi();

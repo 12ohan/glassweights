@@ -80,6 +80,6 @@ Every arm pairs a frozen `24L` `Royer-209M` Tower A (`d=768, 12H, d_h=64, d_ff=2
 ## 4. Measured 7-Way / 42-Pair Topology A Bundle Isolation (`npm run verify:isolation`)
 
 - **`tt209m` transitive JS+CSS (`3` JS [`2` import edges], `2` CSS, all chunk sizes gzip-9 `KiB`):**
-  - Root (`/`): `967,894 B` (`945.21 KiB`) raw | **`248,702 B` (`242.87 KiB`)** gzip-9 across `21` confirmed `src/tt209m/*` modules (`tt209m-*.js` `87.52 KiB` + lazy `tracesLoader-*.js` `126.60 KiB` + `tt209m-*.css` `2.62 KiB` + shared `atlasPacker-*.js` `24.99 KiB` + `atlasPacker-*.css` `1.15 KiB`).
-  - Subpath (`/glassweights/`): `967,920 B` (`945.23 KiB`) raw | **`248,711 B` (`242.88 KiB`)** gzip-9.
+  - Root (`/`): `970,021 B` (`947.29 KiB`) raw | **`249,359 B` (`243.51 KiB`)** gzip-9 across `21` confirmed `src/tt209m/*` modules (`tt209m-*.js` `88.12 KiB` + lazy `tracesLoader-*.js` `126.60 KiB` + `tt209m-*.css` `2.66 KiB` + shared `atlasPacker-*.js` `24.99 KiB` + `atlasPacker-*.css` `1.15 KiB`).
+  - Subpath (`/glassweights/`): `970,047 B` (`947.31 KiB`) raw | **`249,367 B` (`243.52 KiB`)** gzip-9.
 - **Mutual isolation & Nano protection (`42` directional pairs):** **`0` source-map leaks**, `nanoUI = 0`, `nonHybridCore = 0`; Nano stays at **`212.31 KiB`** (`/`) / **`212.32 KiB`** (`/glassweights/`) gzip-9 vs `215.00 KiB` cap (`+2.69 KiB` / `+2.68 KiB` headroom).

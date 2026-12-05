@@ -152,6 +152,32 @@ test.describe('Small TwoTower 209M (4+2 Arms) · Chromium WebGL2 E2E Suite', () 
     expect(afterOrbit.atlasUploadCount).toBe(beforeOrbit.atlasUploadCount);
     expect(afterOrbit.rafActive).toBe(false);
 
+    // [H6] 'R' resets 3D camera without GL errors
+    await page.keyboard.press('r');
+    await waitForTt209mSettled(page);
+    expect((await getTt209mDebug(page)).glErrorCount).toBe(0);
+
+    // [M11] WEBGL_lose_context -> restoreContext recovers cleanly with 0 GL errors & non-blank canvas
+    const lostRecovery = await page.evaluate(async () => {
+      const c = document.querySelector<HTMLCanvasElement>('[data-testid="tt209m-webgl-canvas"]');
+      const gl = c?.getContext('webgl2');
+      const ext = gl?.getExtension('WEBGL_lose_context');
+      if (!ext) return { skipped: true, fbShown: true, fbHidden: true };
+      ext.loseContext();
+      await new Promise((r) => setTimeout(r, 100));
+      const fb = document.querySelector<HTMLElement>('[data-testid="tt209m-webgl-fallback"]');
+      const fbShown = Boolean(fb && !fb.hidden);
+      ext.restoreContext();
+      await new Promise((r) => setTimeout(r, 200));
+      const fbHidden = Boolean(fb && fb.hidden);
+      return { skipped: false, fbShown, fbHidden };
+    });
+    await waitForTt209mSettled(page);
+    expect(lostRecovery.fbShown).toBe(true);
+    expect(lostRecovery.fbHidden).toBe(true);
+    expect(await getAppGlErrorCount(page, 'tt209m')).toBe(0);
+    await assertCanvasNonBlank(canvas, '3D View after WEBGL_lose_context recovery');
+
     // Native 2D Views 5-7
     for (const view of VIEWS_2D) {
       await page.getByTestId(`tt209m-view-tab-${view.id}`).click();
@@ -245,9 +271,10 @@ test.describe('Small TwoTower 209M (4+2 Arms) · Chromium WebGL2 E2E Suite', () 
     });
     expect(ctxPrevented).toBe(true);
 
-    // Bonus arm toggle hides & unhides bonus arms cleanly
+    // Bonus arm toggle hides & unhides bonus arms cleanly; arm3_b32_mbe disables zero_right_slot
     await page.getByTestId('tt209m-arm-btn-arm3_b32_mbe').click();
     await waitForTt209mSettled(page);
+    await expect(page.getByTestId('tt209m-ctrl-mbe-zero')).toBeDisabled();
     await page.getByTestId('tt209m-ctrl-bonus-toggle').click();
     await waitForTt209mSettled(page);
     await expect(page.getByTestId('tt209m-arm-btn-arm3_b32_mbe')).toBeHidden();
@@ -255,6 +282,16 @@ test.describe('Small TwoTower 209M (4+2 Arms) · Chromium WebGL2 E2E Suite', () 
     await page.getByTestId('tt209m-ctrl-bonus-toggle').click();
     await waitForTt209mSettled(page);
     await expect(page.getByTestId('tt209m-arm-btn-arm3_b32_mbe')).toBeVisible();
+
+    // View 5 Repair: Item #100 shows single-pass logits and disables T=16 step slider
+    await page.getByTestId('tt209m-view-tab-repair').click();
+    await waitForTt209mSettled(page);
+    await page.getByTestId('tt209m-ctrl-e3a-item1').click();
+    await expect(page.getByTestId('tt209m-view-repair')).toContainText('Item #100');
+    await expect(page.getByTestId('tt209m-view-repair')).toContainText('Single-Pass');
+    await expect(page.getByTestId('tt209m-ctrl-e3a-step')).toBeDisabled();
+    await page.getByTestId('tt209m-ctrl-e3a-item0').click();
+    await expect(page.getByTestId('tt209m-ctrl-e3a-step')).toBeEnabled();
 
     // Samplers View 6: S2D2 Canary + Run T3 Mini Sampler
     await page.getByTestId('tt209m-view-tab-samplers').click();
@@ -292,22 +329,35 @@ test.describe('Small TwoTower 209M (4+2 Arms) · Chromium WebGL2 E2E Suite', () 
     await expect(page.getByTestId('tt209m-drawer')).toBeVisible();
     await expect(page.getByTestId('tt209m-invariant-strip')).toContainText('PASS');
 
-    // [H3] Layer scrub updates per-layer telemetry inside open drawer
+    // [H3] Layer scrub updates per-layer telemetry inside open drawer AND keeps keyboard focus on slider
     const telBeforeScrub = await page.getByTestId('tt209m-drawer-layer-telemetry').textContent();
-    await page.getByTestId('tt209m-ctrl-layer').fill('3');
-    await page.getByTestId('tt209m-ctrl-layer').dispatchEvent('input');
+    const layerSlider = page.getByTestId('tt209m-ctrl-layer');
+    await layerSlider.focus();
+    await page.keyboard.press('ArrowRight');
+    await waitForTt209mSettled(page);
+    const activeAfterArrow = await page.evaluate(() =>
+      document.activeElement?.getAttribute('data-testid'),
+    );
+    expect(activeAfterArrow).toBe('tt209m-ctrl-layer');
+    await layerSlider.fill('3');
+    await layerSlider.dispatchEvent('input');
     await waitForTt209mSettled(page);
     const telAfterScrub = await page.getByTestId('tt209m-drawer-layer-telemetry').textContent();
     expect(telAfterScrub).not.toBe(telBeforeScrub);
 
-    // [H7] Verify drawer does not overlap topbar, armbar, or control dock
+    // [H7] Verify drawer does not overlap topbar, armbar, or control dock AND Gate 0 table fits unclipped at 1440x900
     const layoutOverlap = await page.evaluate(() => {
       const dr = document.querySelector('[data-testid="tt209m-drawer"]')?.getBoundingClientRect();
       const arm = document.querySelector('[data-testid="tt209m-armbar"]')?.getBoundingClientRect();
       const dock = document.querySelector('[data-testid="tt209m-control-dock"]')?.getBoundingClientRect();
-      if (!dr || !arm || !dock) return { ok: false, drTop: 0, armBottom: 0, drBottom: 0, dockTop: 0 };
+      const wrap = document.querySelector('.tt209m-drawer .tt209m-table-wrap');
+      const tbl = wrap?.querySelector('table');
+      if (!dr || !arm || !dock || !wrap || !tbl) {
+        return { ok: false, gate0Unclipped: false, drTop: 0, armBottom: 0, drBottom: 0, dockTop: 0 };
+      }
       return {
         ok: dr.top >= arm.bottom - 1 && dr.bottom <= dock.top + 1,
+        gate0Unclipped: tbl.scrollWidth <= wrap.clientWidth + 1,
         drTop: dr.top,
         armBottom: arm.bottom,
         drBottom: dr.bottom,
@@ -315,6 +365,10 @@ test.describe('Small TwoTower 209M (4+2 Arms) · Chromium WebGL2 E2E Suite', () 
       };
     });
     expect(layoutOverlap.ok, `Drawer overlap detected: ${JSON.stringify(layoutOverlap)}`).toBe(true);
+    expect(
+      layoutOverlap.gate0Unclipped,
+      `Desktop Gate 0 table clipped: ${JSON.stringify(layoutOverlap)}`,
+    ).toBe(true);
 
     // Ledger tab: [M3] verify weight_geometry & engineering_guards filter chips exist and filter accurately
     await page.getByTestId('tt209m-drawer-tab-ledger').click();
@@ -327,8 +381,13 @@ test.describe('Small TwoTower 209M (4+2 Arms) · Chromium WebGL2 E2E Suite', () 
     await expect(page.getByTestId('tt209m-ledger-TT17')).toBeVisible();
     await page.locator('[data-ledger-filter="all"]').click();
 
-    // Mini Sim T3 tab: [H8] cross-arm MBE check must recompute digest cleanly
+    // Mini Sim T3 tab: clicking drawer arm chip sticks across MBE button, while top Arm Bar switch recomputes digest cleanly [H8]
     await page.getByTestId('tt209m-drawer-tab-sim').click();
+    await page.locator('[data-mini-arm="case_b"]').click();
+    await expect(page.getByTestId('tt209m-mini-results')).toContainText('case_b');
+    await page.getByTestId('tt209m-mini-run-mbe').click();
+    await expect(page.getByTestId('tt209m-mini-results')).toContainText('case_b');
+
     const beforeMiniText = await page.getByTestId('tt209m-mini-results').textContent();
     await page.getByTestId('tt209m-arm-btn-arm1_rope').click();
     await page.getByTestId('tt209m-mini-run-mbe').click();
@@ -467,6 +526,13 @@ test.describe('Small TwoTower 209M (4+2 Arms) · Chromium WebGL2 E2E Suite', () 
     await page.screenshot({ path: 'test-results/tt209m-drawer-390.png' });
     await page.getByTestId('tt209m-drawer-close').click();
 
+    // [M11] Mobile 390x844 Stats toggle opens & closes telemetry card cleanly
+    await expect(page.getByTestId('tt209m-telemetry-card')).toBeHidden();
+    await page.getByTestId('tt209m-mobile-tel-toggle').click();
+    await expect(page.getByTestId('tt209m-telemetry-card')).toBeVisible();
+    await page.getByTestId('tt209m-mobile-tel-toggle').click();
+    await expect(page.getByTestId('tt209m-telemetry-card')).toBeHidden();
+
     // Tour Beats 2, 6, 9, 12, 14, and 16 screenshots at 1440x900
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.getByTestId('tt209m-tour-toggle').click();
@@ -481,6 +547,26 @@ test.describe('Small TwoTower 209M (4+2 Arms) · Chromium WebGL2 E2E Suite', () 
         await page.getByTestId('tt209m-tour-next').click();
       }
     }
+    // Verify 1024x800 Beat 16 Drawer + Tour Banner non-overlap simultaneously
+    await page.setViewportSize({ width: 1024, height: 800 });
+    await waitForTt209mSettled(page);
+    const beat16At1024Ok = await page.evaluate(() => {
+      const dr = document.querySelector('[data-testid="tt209m-drawer"]')?.getBoundingClientRect();
+      const arm = document.querySelector('[data-testid="tt209m-armbar"]')?.getBoundingClientRect();
+      const banner = document.querySelector('[data-testid="tt209m-tour-banner"]')?.getBoundingClientRect();
+      const dock = document.querySelector('[data-testid="tt209m-control-dock"]')?.getBoundingClientRect();
+      return Boolean(
+        dr &&
+          arm &&
+          banner &&
+          dock &&
+          dr.top >= arm.bottom - 1 &&
+          dr.bottom <= banner.top + 1 &&
+          banner.bottom <= dock.top + 1,
+      );
+    });
+    expect(beat16At1024Ok, '1024x800 Beat 16 drawer + tour banner must not overlap').toBe(true);
+    await page.setViewportSize({ width: 1440, height: 900 });
     await page.getByTestId('tt209m-tour-exit').click();
     await waitForTt209mSettled(page);
 

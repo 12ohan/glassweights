@@ -41,6 +41,7 @@ export function buildRepairViewHtml(
   spec: Tt209mSpecBundle,
   state: Tt209mSessionState,
   traces: Tt209mTracesBundle | null,
+  tracesError?: string | null,
 ): { readonly html: string; readonly auditText: string } {
   const armIds = visibleArmsForState(state);
   const armMeta = spec.architectureSpec.arms;
@@ -148,14 +149,19 @@ export function buildRepairViewHtml(
     unmaskSub = `Item #${item.itemIndex} (${escapeHtml(item.category)}) has single-pass logits only — select Fact Reversal (#0) for T=16 step replay`;
     tokenGridHtml = `<div class="tt209m-empty-note">Single-pass Tower B margin: ${formatSafeFixed(armE3a.towerBMarginNats, 3)} nats (${armE3a.towerBCorrect ? 'correct' : 'incorrect'}) vs Causal Tower A: ${formatSafeFixed(armE3a.towerACausalMarginNats, 3)} nats (${armE3a.towerACausalCorrect ? 'correct' : 'incorrect'}).</div>`;
   } else {
+    const loadMsg = tracesError
+      ? `Trace load failed: ${escapeHtml(tracesError)}`
+      : 'Loading real E3a T=16 trace from traces.json...';
     unmaskSvg = `<svg data-testid="tt209m-e3a-unmask-svg" viewBox="0 0 ${curveW} ${curveH}" width="100%" height="155" role="img" aria-label="Loading E3a Unmasking Trajectory">
       <rect x="24" y="20" width="${curveW - 48}" height="${curveH - 40}" rx="6" fill="#F8FAFC" stroke="#CBD5E1" />
       <line x1="38" y1="${curveH - 36}" x2="${curveW - 38}" y2="${curveH - 36}" stroke="#E2E8F0" stroke-width="1.2" />
-      <text x="${curveW / 2}" y="${curveH / 2}" text-anchor="middle" font-size="11" fill="#64748B">Loading real E3a T=16 trace from traces.json...</text>
+      <text x="${curveW / 2}" y="${curveH / 2}" text-anchor="middle" font-size="11" fill="${tracesError ? '#B45309' : '#64748B'}">${loadMsg}</text>
       <text x="${curveW / 2}" y="${curveH / 2 + 18}" text-anchor="middle" font-size="9.5" fill="#94A3B8">No synthetic fallback plotted</text>
     </svg>`;
-    unmaskSub = 'Waiting for traces.json E3a T=16 trajectory...';
-    tokenGridHtml = '<div class="tt209m-empty-note">Loading E3a T=16 trace trajectory...</div>';
+    unmaskSub = tracesError
+      ? `Trace Load Warning: ${escapeHtml(tracesError)}`
+      : 'Waiting for traces.json E3a T=16 trajectory...';
+    tokenGridHtml = `<div class="tt209m-empty-note">${loadMsg}</div>`;
   }
 
   // 3. E3b Mini-CRB-Text 16-slot Localization & Repair SVG
@@ -183,10 +189,13 @@ export function buildRepairViewHtml(
       ${crbBars.join('')}
     </svg>`;
   } else {
+    const e3bMsg = tracesError
+      ? `Trace load failed: ${escapeHtml(tracesError)}`
+      : 'Loading real E3b Mini-CRB-Text Pass-1 confidence trace...';
     e3bSvg = `<svg data-testid="tt209m-e3b-crb-svg" viewBox="0 0 ${crbW} ${crbH}" width="100%" height="165" role="img" aria-label="Loading E3b Mini-CRB-Text Trace">
       <rect x="24" y="20" width="${crbW - 48}" height="${crbH - 40}" rx="6" fill="#F8FAFC" stroke="#CBD5E1" />
       <line x1="38" y1="128" x2="${crbW - 38}" y2="128" stroke="#E2E8F0" stroke-width="1.2" />
-      <text x="${crbW / 2}" y="78" text-anchor="middle" font-size="11" fill="#64748B">Loading real E3b Mini-CRB-Text Pass-1 confidence trace...</text>
+      <text x="${crbW / 2}" y="78" text-anchor="middle" font-size="11" fill="${tracesError ? '#B45309' : '#64748B'}">${e3bMsg}</text>
       <text x="${crbW / 2}" y="96" text-anchor="middle" font-size="9.5" fill="#94A3B8">No synthetic fallback plotted</text>
     </svg>`;
   }
@@ -256,6 +265,7 @@ export function buildSamplersViewHtml(
   state: Tt209mSessionState,
   traces: Tt209mTracesBundle | null,
   liveMiniSampler?: MiniSamplerRunResult | null,
+  tracesError?: string | null,
 ): { readonly html: string; readonly auditText: string } {
   const activeArm = state.activeArmId;
   const armMeta = spec.architectureSpec.arms[activeArm];
@@ -271,7 +281,7 @@ export function buildSamplersViewHtml(
       const corpusTripped = corpusMinH < 4.0;
       const replayTripped = replayMinH < 4.0;
       const canaryTripped = corpusTripped || replayTripped;
-      const minH = Math.min(corpusMinH, replayMinH);
+      const minH = canaryTripped ? Math.min(corpusMinH, replayMinH) : corpusMinH;
       const scopeTag =
         corpusTripped && replayTripped
           ? '74-doc + 1-doc'
@@ -349,9 +359,12 @@ export function buildSamplersViewHtml(
       );
     }
   } else {
+    const smpMsg = tracesError
+      ? `Trace load failed: ${escapeHtml(tracesError)}`
+      : 'Loading 1-doc 256-token replay from traces.json...';
     svgShapes.push(
       `<rect x="28" y="24" width="${svgW - 56}" height="114" rx="6" fill="#F8FAFC" stroke="#CBD5E1" />`,
-      `<text x="${svgW / 2}" y="76" text-anchor="middle" font-size="11" fill="#64748B">Loading 1-doc 256-token replay from traces.json...</text>`,
+      `<text x="${svgW / 2}" y="76" text-anchor="middle" font-size="11" fill="${tracesError ? '#B45309' : '#64748B'}">${smpMsg}</text>`,
       `<text x="${svgW / 2}" y="94" text-anchor="middle" font-size="9.5" fill="#94A3B8">No synthetic fallback plotted</text>`,
     );
   }
@@ -362,8 +375,16 @@ export function buildSamplersViewHtml(
   </svg>`;
 
   const selBlockSummary = blockSums[state.samplerBlockIdx];
-  const promptPreview = traces ? traces.samplerTrace.promptTokenTexts.slice(-18).join('') : 'Prompt loading...';
-  const genText = activeRun ? activeRun.generatedText : 'Loading 256-token continuation replay...';
+  const promptPreview = traces
+    ? traces.samplerTrace.promptTokenTexts.slice(-18).join('')
+    : tracesError
+      ? `Trace Load Warning: ${tracesError}`
+      : 'Prompt loading...';
+  const genText = activeRun
+    ? activeRun.generatedText
+    : tracesError
+      ? `Trace load failed (${tracesError}). 74-doc Stage D metrics above remain available from spec_and_telemetry.json.`
+      : 'Loading 256-token continuation replay...';
 
   const expectedCoreArm = toCoreArmId(activeArm);
   const miniMatchesActiveArm = liveMiniSampler != null && liveMiniSampler.armId === expectedCoreArm;
@@ -694,6 +715,7 @@ export function renderTt209mNative2DView(
   state: Tt209mSessionState,
   traces: Tt209mTracesBundle | null,
   liveMiniSampler?: MiniSamplerRunResult | null,
+  tracesError?: string | null,
 ): void {
   const testId =
     viewId === 'repair'
@@ -703,9 +725,9 @@ export function renderTt209mNative2DView(
         : 'tt209m-view-scoreboard';
   const built =
     viewId === 'repair'
-      ? buildRepairViewHtml(spec, state, traces)
+      ? buildRepairViewHtml(spec, state, traces, tracesError)
       : viewId === 'samplers'
-        ? buildSamplersViewHtml(spec, state, traces, liveMiniSampler)
+        ? buildSamplersViewHtml(spec, state, traces, liveMiniSampler, tracesError)
         : buildScoreboardViewHtml(spec, state);
 
   host.innerHTML = `<div class="tt209m-2d-container" data-testid="${testId}">${built.html}</div>`;

@@ -236,14 +236,14 @@ export function buildTt209mBridgeDctScene(
     b.summaryMetrics.push(
       { label: 'Case B Bridge Rank', value: `r = 256 (M_k ${formatSafeFixed(mkEffRank, 1)}, M_v ${formatSafeFixed(mvEffRank, 1)})`, tone: 'accent' },
       { label: 'Layer Selected', value: `L${layerIdx} (W_dil diag ${formatSafeFixed(wDilLayerDiag, 4)} / off ${formatSafeFixed(wDilLayerOff, 4)})` },
-      { label: 'ln_2 Drift Ratio', value: `${ln2Ratio.toFixed(2)}× vs Arm 1 (6.67% vs 2.32%)`, tone: 'warn' },
+      { label: 'ln_2 Drift Ratio', value: `${ln2Ratio.toFixed(2)}× vs Arm 1 (${(ln2Init * 100).toFixed(2)}% vs ${(ln2Base * 100).toFixed(2)}%)`, tone: 'warn' },
       { label: 'tanh(alpha) |mean|', value: formatSafeFixed(bridge.globalSummary.tanh_alpha_abs_mean ?? 0, 4) },
     );
 
     return b.build({
       viewId: 'bridge_dct',
       title: 'Case B Rank-256 Cross-Head Bridge & Split-Softmax',
-      subtitle: `Case B Bridge · Layer ${layerIdx} SVD Scree, 24×12 tanh(alpha), 12×12 W_dil & 2.88× ln_2 Drift vs Arm 1`,
+      subtitle: `Case B Bridge${state.activeArmId !== 'case_b' ? ' (sole bridged arm)' : ''} · Layer ${layerIdx} SVD Scree, 24×12 tanh(alpha), 12×12 W_dil & ${ln2Ratio.toFixed(2)}× ln_2 Drift vs Arm 1`,
       epistemicBadge: 'T4',
       atlasKey: `bridge_dct:bridge:${layerIdx}`,
       defaultCameraPose: desc.defaultCameraPose,

@@ -591,6 +591,8 @@ body {
 .tt209m-table-compact td,
 .tt209m-table-compact th {
   white-space: nowrap;
+  padding: 4px 5px;
+  font-size: 10px;
 }
 
 .tt209m-table th {
@@ -633,6 +635,15 @@ body {
   gap: 6px;
   font-size: 11px;
   color: #334155;
+}
+
+.tt209m-dock-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.tt209m-dock-field.is-disabled {
+  opacity: 0.52;
 }
 
 .tt209m-dock-select {
@@ -684,7 +695,7 @@ body {
   top: 8px;
   right: 8px;
   bottom: 8px;
-  width: min(460px, calc(100% - 16px));
+  width: min(496px, calc(100% - 16px));
   max-height: calc(100% - 16px);
   background: #FFFFFF;
   border: 1px solid #CBD5E1;

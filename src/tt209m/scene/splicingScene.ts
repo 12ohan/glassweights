@@ -61,8 +61,11 @@ export function buildTt209mSplicingScene(
         state.niahCondition === 'contiguous' ? pTrace.sinkMassPos0 : pTrace.chunkStartMass,
       ).data
     : new Float32Array(24 * 12).fill(
-        spec.stageDScoreboard.arms[state.activeArmId].phase3.e1b_spliced_4x256
-          .e2b_tower_b_f_attn_chunk_sum3 ?? 0.012,
+        (state.niahCondition === 'contiguous'
+          ? spec.stageDScoreboard.arms[state.activeArmId].phase3.e1b_spliced_4x256
+              .e2b_tower_b_f_attn_tok0
+          : spec.stageDScoreboard.arms[state.activeArmId].phase3.e1b_spliced_4x256
+              .e2b_tower_b_f_attn_chunk_sum3) ?? 0,
       );
 
   const cMatData = cTrace
@@ -70,13 +73,16 @@ export function buildTt209mSplicingScene(
         state.niahCondition === 'contiguous' ? cTrace.sinkMassPos0 : cTrace.chunkStartMass,
       ).data
     : new Float32Array(24 * 12).fill(
-        spec.stageDScoreboard.arms[state.compareArmId].phase3.e1b_spliced_4x256
-          .e2b_tower_b_f_attn_chunk_sum3 ?? 0.06,
+        (state.niahCondition === 'contiguous'
+          ? spec.stageDScoreboard.arms[state.compareArmId].phase3.e1b_spliced_4x256
+              .e2b_tower_b_f_attn_tok0
+          : spec.stageDScoreboard.arms[state.compareArmId].phase3.e1b_spliced_4x256
+              .e2b_tower_b_f_attn_chunk_sum3) ?? 0,
       );
 
   const pNeedleData = pTrace
     ? unpackFlatTensor2D(pTrace.needleAttnMass).data
-    : new Float32Array(24 * 12).fill(0.025);
+    : new Float32Array(24 * 12);
 
   const pPack = b.packMatrixToAtlas({
     id: 'primary_sink_24x12',
@@ -131,7 +137,7 @@ export function buildTt209mSplicingScene(
       );
     }
   } else {
-    const fallback = new Float32Array(12 * 8).fill(0.125);
+    const fallback = new Float32Array(12 * 8);
     for (let li = 0; li < 4; li++) {
       landmarkRects.push(
         b.packMatrixToAtlas({
@@ -362,8 +368,8 @@ export function buildTt209mSplicingScene(
     ...landmarkLayerIndices.slice(0, 4).map((layerNum, li) => ({
       id: `landmark-plate-L${layerNum}`,
       label: `L${layerNum} 12×8`,
-      sublabel: li === 2 ? 'Selected Slice' : 'Attn Bins',
-      world: [-4.5 + li * 3.0, 0.35, 3.85] as const,
+      sublabel: li === 2 ? 'Mid-Deep Attn' : 'Attn Bins',
+      world: [-4.5 + li * 3.0, 0.14, 4.18] as const,
       tone: (li === 2 ? 'cyan' : 'default') as 'cyan' | 'default',
       align: 'center' as const,
       tier: 'detail' as const,
@@ -411,7 +417,9 @@ export function buildTt209mSplicingScene(
   return b.build({
     viewId: 'splicing',
     title: 'NIAH Splicing, Reordering & 26× Sink Suppression',
-    subtitle: `${primaryArm.shortLabel} vs ${compareArm.shortLabel} · ${state.niahCondition}`,
+    subtitle: `${primaryArm.shortLabel} vs ${compareArm.shortLabel} · ${state.niahCondition}${
+      traces ? '' : ' · Stage D spec (traces loading)'
+    }`,
     epistemicBadge: traces ? 'T4' : 'T2',
     atlasKey: `splicing:${state.activeArmId}:${state.compareArmId}:${state.niahCondition}:${state.showE1bCompanion ? 1 : 0}:${traces ? 'T' : 'S'}`,
     defaultCameraPose: desc.defaultCameraPose,
