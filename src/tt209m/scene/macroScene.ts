@@ -396,7 +396,7 @@ export function buildTt209mMacroScene(
     { label: 'Tower A -> B', value: `${armSpec.towerABackboneId} -> ${armSpec.towerBInitBackboneId}` },
     { label: 'Selected Layer', value: `L${state.selectedLayer} / 23` },
     {
-      label: `Drift (${usingVsTowerBInit ? 'vs Tower B Init' : 'vs Tower A'})`,
+      label: `Drift (24L mean ${usingVsTowerBInit ? 'vs Tower B Init' : 'vs Tower A'})`,
       value: `ln_2 ${(ln2Mean * 100).toFixed(2)}% · attn.v ${(attnVMean * 100).toFixed(2)}%`,
       tone: usingVsTowerBInit ? 'warn' : 'neutral',
     },
