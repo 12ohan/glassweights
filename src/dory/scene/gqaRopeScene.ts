@@ -2315,7 +2315,7 @@ export function buildDoryGqaRopeScene(
       sublabel: 'Prod: 2,560 -> 4,096 (1.60x) · 4:1 GQA',
       worldPos: localToWorldOnFrame(sheetQPre.frame, 0, 0.72, -0.64),
       tone: 'prelude_indigo',
-      badge: '8.0x MINI · 1.60x PROD',
+      badge: '1.60x PROD',
     }),
     Object.freeze({
       id: 'anchor_gqa_rope_pedestal',

@@ -148,8 +148,8 @@ export const DORY_SPATIAL_VIEW_MODES: readonly DorySpatialViewDescriptor[] = Obj
     description:
       'SWA (theta_S=16, W=8) vs. Full (theta_F=1024) attention cutaway: Q/K/V/Gate projections (8->64 mini vs. 1.60x prod), 4-plane NeoX dual-RoPE, per-head Q/K L2Norm, Q-only sqk^2, live RG32F G-channel causal/banded masks (DR20), sigmoid output gate, and attn_sub_norm.',
     atlasBudgetBytes: 524_288,
-    defaultCameraAzimuthDeg: -24,
-    defaultCameraElevationDeg: 32,
+    defaultCameraAzimuthDeg: 8,
+    defaultCameraElevationDeg: 52,
   }),
   Object.freeze({
     id: 'swiglu',

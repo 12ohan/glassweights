@@ -841,7 +841,9 @@ export class DorySpatialOverlay implements DorySpatialOverlayHandle {
     if (cutaway && !isCloseZoom) {
       // Labels may be anchored above the far edge of a sheet. Include its
       // projected corners, particularly the front row of GQA projections.
-      for (const box of scene.pickBoxes) {
+      // GQA's outer residual path extends beyond the pickable projections.
+      const bounds = scene.viewMode === 'gqa_rope' ? [scene.fitBounds] : scene.pickBoxes;
+      for (const box of bounds) {
         for (let corner = 0; corner < 8; corner++) {
           const p = projectWorldToHostCss([
             (corner & 1 ? box.max : box.min)[0],

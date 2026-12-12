@@ -7,7 +7,7 @@ const views: Record<ModelEntryId, string[]> = {
   nano: [],
   twotower: ['view-tab-paired_gqa', 'view-tab-timestep'],
   diffusion: ['diffusion-view-gqa_rope', 'diffusion-view-mask_explorer', 'diffusion-view-spec_verify'],
-  uni: ['uni-view-tab-ball_tree'],
+  uni: ['uni-view-tab-joint_attn', 'uni-view-tab-ball_tree'],
   dory: ['dory-view-tab-hypersphere', 'dory-view-tab-gqa_rope'],
   sigma: ['sigma-view-tab-steering', 'sigma-view-tab-formation', 'sigma-view-tab-representation'],
   tt209m: [],
@@ -126,6 +126,21 @@ async function expectFits(locator: Locator) {
   expect(overflow, `${locator} clipped horizontally`).toBeLessThanOrEqual(1);
 }
 
+// A label can pass every pairwise collision check while covering the tensors.
+// Keep the central quarter of the shorter stage dimension free at overview scale.
+async function expectClearCutaway(canvas: Locator, id: 'uni' | 'dory') {
+  const covered = await canvas.evaluate((node, selector) => {
+    const stage = node.getBoundingClientRect();
+    const mid = stage.top + stage.height / 2;
+    const halfBand = Math.min(stage.width, stage.height) / 8;
+    return [...document.querySelectorAll(selector)].filter(el => {
+      const r = el.getBoundingClientRect();
+      return r.height && r.top < mid + halfBand && r.bottom > mid - halfBand;
+    }).map(el => el.textContent);
+  }, `.${id}-ov-pill`);
+  expect(covered, 'Captions encroach on the sheet cutaway').toEqual([]);
+}
+
 async function verifyView(page: Page, id: ModelEntryId, view: string, mobile: boolean) {
   const canvas = getAppCanvasLocator(page, id);
   await expect(canvas).toBeVisible();
@@ -161,7 +176,37 @@ async function verifyView(page: Page, id: ModelEntryId, view: string, mobile: bo
       await waitForAppSettled(page, id);
     }
     if (id === 'uni') await expectFits(page.getByTestId('uni-timeline-dock'));
+    if (id === 'uni' && view.endsWith('joint_attn')) {
+      const checkJoint = async () => {
+        for (const name of ['Scores Q0', 'Softmax Q0']) {
+          await expect(page.locator('.uni-ov-pill:visible').filter({ hasText: name })).toHaveCount(1);
+        }
+        await expectClearCutaway(canvas, id);
+      };
+      await checkJoint();
+      if (!mobile) {
+        const stage = (await canvas.boundingBox())!;
+        const x = stage.x + stage.width * 0.46;
+        const y = stage.y + stage.height / 2;
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        await page.mouse.move(x + 114, y - 42, { steps: 9 });
+        await page.mouse.up();
+        await page.mouse.move(2, 2);
+        await waitForAppSettled(page, id);
+        await checkJoint();
+        expect((await measure(canvas, id)).collisions).toEqual([]);
+      }
+    }
     if (id === 'dory' && view !== 'initial') {
+      if (view.endsWith('gqa_rope')) {
+        await expectClearCutaway(canvas, id);
+        if (!mobile) {
+          const expansion = layout.labels.find(text => text?.startsWith('Q / Gate Expansion'));
+          expect(expansion?.match(/8\.0x mini/gi)).toHaveLength(1);
+          expect(expansion).toContain('1.60x PROD');
+        }
+      }
       const charts = page.getByTestId('dory-charts-inset-host');
       if (mobile) await expect(charts).toBeHidden();
       else {
@@ -197,6 +242,11 @@ async function verifyView(page: Page, id: ModelEntryId, view: string, mobile: bo
     if (mobile) expect(layout.top).toBeLessThanOrEqual(160);
   } else if (id === 'diffusion') {
     await expectFits(page.locator('.df-epistemic-pill'));
+    const equation = page.locator('.df-formula-eq');
+    await expectFits(equation);
+    expect(await equation.evaluate(el =>
+      el.scrollHeight <= el.clientHeight + 1 && el.getBoundingClientRect().bottom <= innerHeight + 1
+    ), 'Formula must remain fully readable within the viewport').toBe(true);
     if (!mobile && !view.endsWith('gqa_rope')) expect(layout.top).toBeLessThanOrEqual(100);
     if (view.endsWith('mask_explorer')) {
       await expectFits(page.locator('.df-mask-tabs'));

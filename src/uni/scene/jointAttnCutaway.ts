@@ -1638,8 +1638,8 @@ export function buildUniJointAttnScene(
     flowIndices: packedFlow.flowIndices,
     pickBoxes: Object.freeze(pickBoxes),
     cameraPreset: Object.freeze({
-      azimuthDeg: 28,
-      elevationDeg: 42,
+      azimuthDeg: 14,
+      elevationDeg: 55,
       fitBounds,
     }),
     fitBounds,

@@ -13,7 +13,7 @@
  * Uses the shared projection and overlay layout math.
  */
 
-import { add3, scale3, projectWorldToHostCss, type CameraSnapshot } from '../../render/camera';
+import { aabbCorners, add3, scale3, projectWorldToHostCss, type CameraSnapshot } from '../../render/camera';
 import type { LandmarkAnchor } from '../../render/primitives';
 import { buildElbowLeaderPath, pickPopoverPlacement } from '../../shared/overlayLayout';
 import type { UniOverlayAnchor, UniPickIdentity, UniSpatialScene } from '../scene/types';
@@ -408,10 +408,23 @@ export class UniSpatialOverlay {
       }
     }
 
+    // The joint attention sheets span the width of the stage. Their anchors
+    // describe one edge only, so project the full board before placing labels.
+    let jointBoard: UniOverlayRect | null = null;
+    if (scene.viewMode === 'joint_attn') {
+      const corners = aabbCorners(scene.fitBounds).map(p => projectWorldToHostCss(p, snapshot));
+      const xs = corners.map(p => p.x);
+      const ys = corners.map(p => p.y);
+      const y0 = Math.min(...ys), y1 = Math.max(...ys);
+      // Return to local annotations when zoomed in past the exterior rows.
+      if (corners.every(p => p.visible) && y1 - y0 < maxY - minY - 100) {
+        jointBoard = { x0: Math.min(...xs), x1: Math.max(...xs), y0, y1 };
+      }
+    }
     const sheetRect = !towerRect && !cloud && hostWidth < 600 && projCount > 0
       ? { x0: projMinX - 12, y0: projMinY - 18, x1: projMaxX + 12, y1: projMaxY + 18 }
       : null;
-    const sceneRect = towerRect ?? sheetRect;
+    const sceneRect = towerRect ?? jointBoard ?? sheetRect;
 
     // Place the live callout first so lower-priority labels yield to it.
     const callout = formatCalloutLines(input.hoveredCell, input.selectedPartId);
@@ -481,8 +494,9 @@ export class UniSpatialOverlay {
 
       const display = badge ? `${label} · ${badge}` : label;
 
-      // Deduplicate near-identical overlapping pill labels (e.g., landmark + overlayAnchor on same plate)
-      if (!isActive) {
+      // Joint landmarks are distinct tensors even when their head and shape
+      // tokens match (e.g. Scores and Softmax). Only deduplicate extra anchors.
+      if (!isActive && (!jointBoard || preferSideFlank)) {
         for (let i = 0; i < placedLabels.length; i++) {
           const prev = placedLabels[i]!;
           if (
@@ -531,6 +545,16 @@ export class UniSpatialOverlay {
           idealY = y;
           break;
         }
+      } else if (jointBoard) {
+        // Keep each leader vertical. Falling back to the opposite corner
+        // would draw long diagonals through unrelated operations after orbit.
+        const middle = projectWorldToHostCss([worldPos[0], 0, 0], snapshot);
+        const below = pt.y > middle.y;
+        idealY = below ? jointBoard.y1 + gap : jointBoard.y0 - h - gap;
+        idealX = clamp(idealX, 8, maxX);
+        if (overlapsAny(occupied, idealX, idealY, idealX + w, idealY + h)) {
+          idealY += (below ? 1 : -1) * (h + 5);
+        }
       } else if (sheetRect) {
         idealY = preferSideFlank ? sheetRect.y1 + gap : sheetRect.y0 - h - gap;
       } else if (preferSideFlank && !isActive) {
@@ -551,6 +575,7 @@ export class UniSpatialOverlay {
       let ly = clamp(idealY, minY, maxTopY);
 
       if (overlapsAny(occupied, lx, ly, lx + w, ly + h)) {
+        if (jointBoard) return;
         const candidate = pickPopoverPlacement({
           anchorX: pt.x, anchorY: pt.y, width: w, height: h,
           hostWidth, minY, maxY, occupied, targetSheetRect: sceneRect,
@@ -577,14 +602,16 @@ export class UniSpatialOverlay {
     };
 
     // 1. Project scene landmarks (primary first)
-    const landmarks = [...scene.landmarks].sort((a, b) => {
-      const aAct = a.partId && a.partId === activePart ? 2 : a.tier === 'detail' ? 0 : 1;
-      const bAct = b.partId && b.partId === activePart ? 2 : b.tier === 'detail' ? 0 : 1;
-      return bAct - aAct;
-    });
+    const priority = (lm: LandmarkAnchor) => {
+      if (lm.partId && lm.partId === activePart) return 3;
+      if (jointBoard && (lm.partId === 'scores_selected' || lm.partId === 'softmax_selected')) return 2;
+      return lm.tier === 'detail' ? 0 : 1;
+    };
+    const landmarks = [...scene.landmarks].sort((a, b) => priority(b) - priority(a));
     for (let i = 0; i < landmarks.length; i++) {
       const lm = landmarks[i]!;
       const isAct = Boolean(lm.partId && lm.partId === activePart);
+      if (jointBoard && lm.tier === 'detail' && !isAct) continue;
       if (towerRect && hostWidth < 600 && !isAct) {
         // Narrow stages have room for the shorter, color-coded anchors below.
         continue;
@@ -674,7 +701,8 @@ export class UniSpatialOverlay {
       const w = estimateTextWidth(text, 6.0) + 8;
       const h = 14;
       const lx = clamp(pt.x + 3, 8, Math.max(8, hostWidth - w - 8));
-      const ly = clamp(pt.y - h * 0.5, minY, Math.max(minY, maxY - h));
+      // At overview scale the numbers would completely cover the KV slots.
+      const ly = clamp(pt.y + (jointBoard ? 6 : -h * 0.5), minY, Math.max(minY, maxY - h));
       if (overlapsAny(occupied, lx, ly, lx + w, ly + h)) {
         continue;
       }
