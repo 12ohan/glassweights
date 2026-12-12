@@ -27,6 +27,15 @@ export default defineConfig({
     // raising the advisory limit suppresses spurious Vite 8 >500 kB chunk warnings without adding waterfalls.
     chunkSizeWarningLimit: 950,
     rollupOptions: {
+      // Keep Nano’s existing shared chunk stable when an entry opts out of matte passes.
+      output: {
+        codeSplitting: {
+          groups: [{
+            name: 'overlayLayout',
+            test: /modulepreload-polyfill|\/src\/(?:render\/(?:camera|device|linePacking|lines|sheetFrame|pick|ribbons|sheets|solids)|scene\/atlasPacker|shared\/(?:a11y|modelRegistry|modelSwitcher|overlayLayout))\.ts$/,
+          }],
+        },
+      },
       input: {
         nano: resolve(__dirname, 'index.html'),
         twotower: resolve(__dirname, 'twotower/index.html'),

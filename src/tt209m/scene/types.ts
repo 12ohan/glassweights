@@ -6,6 +6,7 @@
  */
 
 import type { AABB, CameraPose } from '../../render/camera';
+import type { GlassManifold, GlassSlab, StudioFloor } from '../../render/glassPasses';
 import type { PickBox } from '../../render/pick';
 import type { DimensionCaliper, LandmarkAnchor, Vec3 } from '../../render/primitives';
 import type { Rg32fValueAtlas, TexRect } from '../../scene/atlasPacker';
@@ -60,8 +61,8 @@ export const TT209M_VIEW_DESCRIPTORS: readonly Tt209mViewDescriptor[] = Object.f
     atlasBudgetBytes: 128 * 128 * 8,
     defaultCameraPose: {
       target: [0, 4.9, 0.2],
-      azimuthDeg: 28,
-      elevationDeg: 17,
+      azimuthDeg: 21,
+      elevationDeg: 14,
       distance: 25.0,
       fovDeg: 35,
     },
@@ -78,8 +79,8 @@ export const TT209M_VIEW_DESCRIPTORS: readonly Tt209mViewDescriptor[] = Object.f
     atlasBudgetBytes: 128 * 128 * 8,
     defaultCameraPose: {
       target: [0, 1.5, 0.2],
-      azimuthDeg: 20,
-      elevationDeg: 27,
+      azimuthDeg: -18,
+      elevationDeg: 29,
       distance: 21.0,
       fovDeg: 34,
     },
@@ -96,7 +97,7 @@ export const TT209M_VIEW_DESCRIPTORS: readonly Tt209mViewDescriptor[] = Object.f
     atlasBudgetBytes: 128 * 64 * 8,
     defaultCameraPose: {
       target: [0, 2.2, 0],
-      azimuthDeg: 26,
+      azimuthDeg: 18,
       elevationDeg: 24,
       distance: 18.5,
       fovDeg: 34,
@@ -114,7 +115,7 @@ export const TT209M_VIEW_DESCRIPTORS: readonly Tt209mViewDescriptor[] = Object.f
     atlasBudgetBytes: 128 * 64 * 8,
     defaultCameraPose: {
       target: [0, 1.8, 0],
-      azimuthDeg: 22,
+      azimuthDeg: -18,
       elevationDeg: 25,
       distance: 18.5,
       fovDeg: 34,
@@ -208,18 +209,12 @@ export interface Tt209mSpatialScene {
   readonly title: string;
   readonly subtitle: string;
   readonly epistemicBadge: Tt209mEpistemicBadge;
-  readonly solids: Float32Array;
+  readonly solids: readonly GlassSlab[];
   readonly solidCount: number;
-  readonly lines: Float32Array;
-  readonly lineCount: number;
-  readonly ribbons: Float32Array;
-  readonly ribbonCount: number;
-  readonly flatFlowVertices: Float32Array;
-  readonly flatFlowIndices: Uint32Array;
-  readonly sheets: Float32Array;
-  readonly sheetBasis: Float32Array;
-  readonly sheetReveal: Float32Array;
+  readonly sheets: readonly GlassSlab[];
   readonly sheetCount: number;
+  readonly paths: readonly GlassManifold[];
+  readonly floor: StudioFloor;
   readonly atlas: Rg32fValueAtlas;
   readonly atlasKey: string;
   readonly atlasRects: readonly Tt209mSceneAtlasRect[];

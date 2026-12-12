@@ -23,6 +23,67 @@ import {
   type Tt209mTracesBundle,
 } from '../types';
 
+// Keep the stored numeric precision in the accessible name. The chart itself
+// uses rounded labels to fit small screens. One tab stop per series.
+function metric(index: number, ...lines: string[]): string {
+  return `tabindex="${index === 0 ? 0 : -1}" data-metric aria-label="${escapeHtml(lines.join('\n'))}"`;
+}
+
+function sampleBands(left: number, right: number, top: number, bottom: number, labels: string[][]): string {
+  const dx = (right - left) / Math.max(1, labels.length - 1);
+  return labels.map((lines, i) =>
+    `<rect ${metric(i, ...lines)} x="${left + (i - 0.5) * dx}" y="${top}" width="${dx}" height="${bottom - top}" fill="transparent" />`
+  ).join('');
+}
+
+function attachMetrics(host: HTMLElement, root: HTMLElement): void {
+  const tip = document.createElement('div');
+  tip.className = 'tt209m-metric-tip';
+  tip.setAttribute('role', 'tooltip');
+  tip.hidden = true;
+  root.append(tip);
+
+  const hide = () => { tip.hidden = true; };
+  const target = (e: Event) => e.target instanceof Element
+    ? e.target.closest<HTMLElement | SVGElement>('[data-metric]') : null;
+  function show(e: Event) {
+    const mark = target(e);
+    if (!mark) return hide();
+    const rect = mark.getBoundingClientRect();
+    tip.textContent = mark.getAttribute('aria-label');
+    tip.hidden = false;
+    const gap = 10;
+    const x = e instanceof PointerEvent ? e.clientX : rect.left + rect.width / 2;
+    const y = rect.top > tip.offsetHeight + gap * 2 ? rect.top - tip.offsetHeight - gap : rect.bottom + gap;
+    tip.style.left = Math.max(gap, Math.min(innerWidth - tip.offsetWidth - gap, x - tip.offsetWidth / 2)) + 'px';
+    tip.style.top = Math.max(gap, Math.min(innerHeight - tip.offsetHeight - gap, y)) + 'px';
+  }
+  root.addEventListener('pointerover', show);
+  root.addEventListener('pointerleave', hide);
+  root.addEventListener('focusin', show);
+  root.addEventListener('focusout', hide);
+  host.onscroll = hide;
+  root.addEventListener('scroll', hide, true);
+  root.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !tip.hidden) {
+      e.stopPropagation();
+      return hide();
+    }
+    const mark = target(e);
+    const direction = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
+    if (!direction || !mark?.parentElement) return;
+    e.stopPropagation();
+    const series = Array.from(mark.parentElement.querySelectorAll<HTMLElement | SVGElement>('[data-metric]'));
+    const next = series[series.indexOf(mark) + direction];
+    if (next) {
+      e.preventDefault();
+      mark.tabIndex = -1;
+      next.tabIndex = 0;
+      next.focus();
+    }
+  });
+}
+
 function toCoreArmId(armId: Tt209mArmId): Tt209mCoreArmId {
   if (armId === 'arm2_nope_option2c') return 'arm2_nope';
   if (armId === 'arm3_b32_mbe') return 'arm3_dilution';
@@ -63,14 +124,15 @@ export function buildRepairViewHtml(
     const y = baseLineY - barH;
     const fill = id === activeArm ? '#1A8A7A' : id === 'arm1_rope' ? '#3861BD' : '#64748B';
     barsSvg.push(
-      `<rect x="${x}" y="${y.toFixed(1)}" width="${barW}" height="${barH.toFixed(1)}" rx="4" fill="${fill}" opacity="${id === activeArm ? '1' : '0.78'}" />`,
+      `<rect ${metric(idx, armMeta[id].shortLabel, `Causal A · ${p3.e3a_reversal.tower_a_causal_acc}`,
+          `Bidirectional B · ${p3.e3a_reversal.tower_b_acc}`, `Gain · ${gain} pp`)} x="${x}" y="${y.toFixed(1)}" width="${barW}" height="${barH.toFixed(1)}" rx="4" fill="${fill}" opacity="${id === activeArm ? '1' : '0.78'}" />`,
       `<text x="${x + barW / 2}" y="${(y - 6).toFixed(1)}" text-anchor="middle" font-size="11" font-weight="700" fill="#0F172A">+${gain.toFixed(1)} pp</text>`,
       `<text x="${x + barW / 2}" y="${baseLineY + 16}" text-anchor="middle" font-size="10" font-weight="600" fill="#334155">${escapeHtml(armMeta[id].shortLabel)}</text>`,
       `<text x="${x + barW / 2}" y="${baseLineY + 30}" text-anchor="middle" font-size="9.5" fill="#475569">B ${(p3.e3a_reversal.tower_b_acc * 100).toFixed(1)}% vs A ${(p3.e3a_reversal.tower_a_causal_acc * 100).toFixed(1)}%</text>`,
     );
   });
 
-  const e3aMarginSvg = `<svg data-testid="tt209m-e3a-margins-svg" viewBox="0 0 ${svgW} ${svgH}" width="100%" height="210" role="img" aria-label="E3a Bidirectional Reversal Gain over Causal Tower A">
+  const e3aMarginSvg = `<svg data-testid="tt209m-e3a-margins-svg" viewBox="0 0 ${svgW} ${svgH}" width="100%" height="210" role="group" aria-label="E3a Bidirectional Reversal Gain over Causal Tower A">
     <line x1="28" y1="${baseLineY}" x2="${svgW - 18}" y2="${baseLineY}" stroke="#CBD5E1" stroke-width="1.5" />
     ${barsSvg.join('')}
   </svg>`;
@@ -103,7 +165,7 @@ export function buildRepairViewHtml(
     });
     const activeStepX =
       steps.length > 1 ? 38 + (stepIdx / (steps.length - 1)) * (curveW - 60) : 38;
-    unmaskSvg = `<svg data-testid="tt209m-e3a-unmask-svg" viewBox="0 0 ${curveW} ${curveH}" width="100%" height="155" role="img" aria-label="T=16 Iterative Unmasking Entropy Trajectory">
+    unmaskSvg = `<svg data-testid="tt209m-e3a-unmask-svg" viewBox="0 0 ${curveW} ${curveH}" width="100%" height="155" role="group" aria-label="T=16 Iterative Unmasking Entropy Trajectory">
       <line x1="38" y1="${curveH - 28}" x2="${curveW - 22}" y2="${curveH - 28}" stroke="#CBD5E1" stroke-width="1.2" />
       <line x1="${activeStepX.toFixed(1)}" y1="12" x2="${activeStepX.toFixed(1)}" y2="${curveH - 28}" stroke="#D97706" stroke-width="1.5" stroke-dasharray="4 3" />
       <polyline fill="none" stroke="#3861BD" stroke-width="2.2" points="${ptsMean.join(' ')}" />
@@ -111,6 +173,9 @@ export function buildRepairViewHtml(
       <text x="42" y="18" font-size="10.5" font-weight="600" fill="#3861BD">Mean H(p_B)</text>
       <text x="132" y="18" font-size="10.5" font-weight="600" fill="#1A8A7A">Min H(p_B) (argmin pick)</text>
       <text x="${curveW - 24}" y="${curveH - 10}" text-anchor="end" font-size="10" fill="#475569">Item #${item?.itemIndex ?? 0} · Step ${stepIdx + 1} / ${steps.length}</text>
+      ${sampleBands(38, curveW - 22, 16, curveH - 28, steps.map((s, i) => [
+        `${armMeta[activeArm].shortLabel} · Step ${i + 1}`, `Mean H · ${s.meanEntropy}`, `Min H · ${s.minEntropy}`
+      ]))}
     </svg>`;
     unmaskSub = `Item #${item?.itemIndex ?? 0} · Step ${stepIdx + 1}: unmasked ${curStep.unmaskedSlots.join(', ') || 'none'} · mean H = ${formatSafeFixed(curStep.meanEntropy, 3)} nats`;
     tokenGridHtml = curStep.slotTokenIds
@@ -136,12 +201,13 @@ export function buildRepairViewHtml(
         const x = 44 + idx * 96;
         const bh = Math.max(8, (pred.prob / maxP) * 86);
         const y = 122 - bh;
-        return `<rect x="${x}" y="${y.toFixed(1)}" width="${bw}" height="${bh.toFixed(1)}" rx="4" fill="${idx === 0 ? '#1A8A7A' : '#3861BD'}" />
+        return `<rect ${metric(idx, `${armMeta[activeArm].shortLabel} · #${pred.tokenId} ${pred.text}`,
+          `Probability · ${pred.prob}`, `Logit · ${pred.logit}`)} x="${x}" y="${y.toFixed(1)}" width="${bw}" height="${bh.toFixed(1)}" rx="4" fill="${idx === 0 ? '#1A8A7A' : '#3861BD'}" />
           <text x="${x + bw / 2}" y="${(y - 5).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="700" fill="#0F172A">${(pred.prob * 100).toFixed(1)}%</text>
           <text x="${x + bw / 2}" y="138" text-anchor="middle" font-size="9.5" fill="#334155">${escapeHtml(pred.text.trim() || `#${pred.tokenId}`)}</text>`;
       })
       .join('');
-    unmaskSvg = `<svg data-testid="tt209m-e3a-unmask-svg" viewBox="0 0 ${curveW} ${curveH}" width="100%" height="155" role="img" aria-label="Single-Pass Item Top-5 Predictions">
+    unmaskSvg = `<svg data-testid="tt209m-e3a-unmask-svg" viewBox="0 0 ${curveW} ${curveH}" width="100%" height="155" role="group" aria-label="Single-Pass Item Top-5 Predictions">
       <line x1="34" y1="122" x2="${curveW - 22}" y2="122" stroke="#CBD5E1" stroke-width="1.2" />
       <text x="38" y="18" font-size="10.5" font-weight="600" fill="#475569">Item #${item.itemIndex} (${escapeHtml(item.category)}) · Single-Pass Top-5 Probs (no T=16 trajectory recorded)</text>
       ${topBars}
@@ -152,7 +218,7 @@ export function buildRepairViewHtml(
     const loadMsg = tracesError
       ? `Trace load failed: ${escapeHtml(tracesError)}`
       : 'Loading real E3a T=16 trace from traces.json...';
-    unmaskSvg = `<svg data-testid="tt209m-e3a-unmask-svg" viewBox="0 0 ${curveW} ${curveH}" width="100%" height="155" role="img" aria-label="Loading E3a Unmasking Trajectory">
+    unmaskSvg = `<svg data-testid="tt209m-e3a-unmask-svg" viewBox="0 0 ${curveW} ${curveH}" width="100%" height="155" role="group" aria-label="Loading E3a Unmasking Trajectory">
       <rect x="24" y="20" width="${curveW - 48}" height="${curveH - 40}" rx="6" fill="#F8FAFC" stroke="#CBD5E1" />
       <line x1="38" y1="${curveH - 36}" x2="${curveW - 38}" y2="${curveH - 36}" stroke="#E2E8F0" stroke-width="1.2" />
       <text x="${curveW / 2}" y="${curveH / 2}" text-anchor="middle" font-size="11" fill="${tracesError ? '#B45309' : '#64748B'}">${loadMsg}</text>
@@ -180,11 +246,12 @@ export function buildRepairViewHtml(
       const y = 130 - h;
       const fill = i === corruptIdx ? '#DC2626' : i === localizedIdx ? '#D97706' : '#3861BD';
       crbBars.push(
-        `<rect x="${x}" y="${y.toFixed(1)}" width="${bw}" height="${h.toFixed(1)}" rx="3" fill="${fill}" />`,
+        `<rect ${metric(i, `${armMeta[activeArm].shortLabel} · s${i}`, `Confidence · ${c}`,
+          `Entropy · ${e3b.pass1SlotEntropy[i]}`)} x="${x}" y="${y.toFixed(1)}" width="${bw}" height="${h.toFixed(1)}" rx="3" fill="${fill}" />`,
         `<text x="${x + bw / 2}" y="146" text-anchor="middle" font-size="9.5" fill="#334155">s${i}</text>`,
       );
     });
-    e3bSvg = `<svg data-testid="tt209m-e3b-crb-svg" viewBox="0 0 ${crbW} ${crbH}" width="100%" height="165" role="img" aria-label="E3b Mini-CRB-Text Pass 1 Confidence and Slot Localization">
+    e3bSvg = `<svg data-testid="tt209m-e3b-crb-svg" viewBox="0 0 ${crbW} ${crbH}" width="100%" height="165" role="group" aria-label="E3b Mini-CRB-Text Pass 1 Confidence and Slot Localization">
       <line x1="24" y1="130" x2="${crbW - 14}" y2="130" stroke="#CBD5E1" stroke-width="1.2" />
       ${crbBars.join('')}
     </svg>`;
@@ -192,7 +259,7 @@ export function buildRepairViewHtml(
     const e3bMsg = tracesError
       ? `Trace load failed: ${escapeHtml(tracesError)}`
       : 'Loading real E3b Mini-CRB-Text Pass-1 confidence trace...';
-    e3bSvg = `<svg data-testid="tt209m-e3b-crb-svg" viewBox="0 0 ${crbW} ${crbH}" width="100%" height="165" role="img" aria-label="Loading E3b Mini-CRB-Text Trace">
+    e3bSvg = `<svg data-testid="tt209m-e3b-crb-svg" viewBox="0 0 ${crbW} ${crbH}" width="100%" height="165" role="group" aria-label="Loading E3b Mini-CRB-Text Trace">
       <rect x="24" y="20" width="${crbW - 48}" height="${crbH - 40}" rx="6" fill="#F8FAFC" stroke="#CBD5E1" />
       <line x1="38" y1="128" x2="${crbW - 38}" y2="128" stroke="#E2E8F0" stroke-width="1.2" />
       <text x="${crbW / 2}" y="78" text-anchor="middle" font-size="11" fill="${tracesError ? '#B45309' : '#64748B'}">${e3bMsg}</text>
@@ -338,7 +405,8 @@ export function buildSamplersViewHtml(
       const y = 142 - h;
       const fill = d.selected ? '#1A8A7A' : '#3861BD';
       svgShapes.push(
-        `<rect x="${x}" y="${y.toFixed(1)}" width="44" height="${h.toFixed(1)}" rx="4" fill="${fill}" opacity="${d.selected ? '1' : '0.72'}" />`,
+        `<rect ${metric(idx, `${armMeta.shortLabel} · Draft ${d.draftIndex}`, `Weight · ${d.importanceWeight}`,
+          `log P(A) · ${d.logPa}`, `log P(B) · ${d.logPb}`)} x="${x}" y="${y.toFixed(1)}" width="44" height="${h.toFixed(1)}" rx="4" fill="${fill}" opacity="${d.selected ? '1' : '0.72'}" />`,
         `<text x="${x + 22}" y="${(y - 6).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="700" fill="#0F172A">w=${formatSafeFixed(d.importanceWeight, 3)}</text>`,
         `<text x="${x + 22}" y="158" text-anchor="middle" font-size="10" fill="#334155">Draft ${d.draftIndex}${d.selected ? ' *' : ''}</text>`,
         `<text x="${x + 22}" y="172" text-anchor="middle" font-size="9" fill="#64748B">logPa ${d.logPa.toFixed(1)}</text>`,
@@ -354,7 +422,8 @@ export function buildSamplersViewHtml(
       const isSel = i === state.samplerBlockIdx;
       const fill = isSel ? '#D97706' : bs.rejectedCount > 0 ? '#DC2626' : '#3861BD';
       svgShapes.push(
-        `<rect x="${x}" y="${y.toFixed(1)}" width="24" height="${h.toFixed(1)}" rx="3" fill="${fill}" />`,
+        `<rect ${metric(i, `${armMeta.shortLabel} · Block ${bs.blockIndex}`, `Mean H · ${ent}`, `Min H · ${bs.minEntropy}`,
+          `Accepted · ${bs.acceptedCount}   Rejected · ${bs.rejectedCount}`)} x="${x}" y="${y.toFixed(1)}" width="24" height="${h.toFixed(1)}" rx="3" fill="${fill}" />`,
         `<text x="${x + 12}" y="158" text-anchor="middle" font-size="9.5" fill="#334155">B${i}</text>`,
       );
     }
@@ -369,7 +438,7 @@ export function buildSamplersViewHtml(
     );
   }
 
-  const block0Svg = `<svg data-testid="tt209m-samplers-block0-svg" viewBox="0 0 ${svgW} ${svgH}" width="100%" height="190" role="img" aria-label="Sampler Block-0 Drafts and Per-Block Telemetry">
+  const block0Svg = `<svg data-testid="tt209m-samplers-block0-svg" viewBox="0 0 ${svgW} ${svgH}" width="100%" height="190" role="group" aria-label="Sampler Block-0 Drafts and Per-Block Telemetry">
     <line x1="24" y1="142" x2="${svgW - 18}" y2="142" stroke="#CBD5E1" stroke-width="1.2" />
     ${svgShapes.join('')}
   </svg>`;
@@ -481,7 +550,14 @@ export function buildScoreboardViewHtml(
       const s2d2 = p25.decoders.s2d2_reject_only;
       const isActive = id === state.activeArmId;
       return `
-        <tr class="${isActive ? 'is-active-row' : ''}">
+        <tr ${metric(armIds.indexOf(id), armMeta[id].shortLabel,
+          `Contiguous NLL · ${p3.e1b_contiguous.nll_mean_4bin}`,
+          `Spliced NLL · ${p3.e1b_spliced_4x256.nll_mean_4bin}`,
+          `Needle margin · ${p3.e2a_single_needle.spliced_4x240.margin_mean_nats} nats`,
+          `Reversal · ${p3.e3a_reversal.tower_b_acc}`, `AUROC · ${p3.e3b_mini_crb.detection_auroc}`,
+          ...Object.entries(mbeMap).map(([key, m]) => `${key} · ${m.net_repair_pp} pp`),
+          `EDLM GenPPL · ${edlm?.olmo_cross_family_genppl ?? 'none'}`,
+          `S2D2 min H · ${s2d2?.chunk_256_entropy_min_bits ?? 'none'}`)} class="${isActive ? 'is-active-row' : ''}">
           <td><strong>${escapeHtml(armMeta[id].shortLabel)}</strong><br/><span class="tt209m-tbl-sub">${escapeHtml(armMeta[id].tier)}</span></td>
           <td>${formatSafeFixed(p3.e1b_contiguous.nll_mean_4bin, 3)}</td>
           <td>${formatSafeFixed(p3.e1b_spliced_4x256.nll_mean_4bin, 3)}</td>
@@ -549,15 +625,25 @@ export function buildScoreboardViewHtml(
     );
   });
 
-  const curvesSvg = `<svg data-testid="tt209m-training-curves-svg" viewBox="0 0 ${tcW} ${tcH}" width="100%" height="222" role="img" aria-label="Stage 1 64-Point Training Loss Curves">
+  // These runs have different token budgets. Each x coordinate compares the
+  // same logged sample index, with per-arm steps and token counts on inspection.
+  const samples = spec.stageDScoreboard.trainingCurves[state.activeArmId].loss.map((_, i) => [
+    `Sample ${i + 1} · Step / tokens / loss`,
+    ...armIds.map(id => {
+      const curve = spec.stageDScoreboard.trainingCurves[id];
+      return `${armMeta[id].shortLabel} · ${curve.steps[i]} / ${curve.denTokensM[i]}M / ${curve.loss[i]}`;
+    }),
+  ]);
+  const curvesSvg = `<svg data-testid="tt209m-training-curves-svg" viewBox="0 0 ${tcW} ${tcH}" width="100%" height="222" role="group" aria-label="Stage 1 64-Point Training Loss Curves">
     ${legendItems.join('')}
     ${gridSvg}
     <line x1="${plotLeft}" y1="${plotTop}" x2="${plotLeft}" y2="${plotBottom}" stroke="#CBD5E1" stroke-width="1.2" />
     <line x1="${plotLeft}" y1="${plotBottom}" x2="${plotRight}" y2="${plotBottom}" stroke="#CBD5E1" stroke-width="1.2" />
     ${polylines.join('')}
-    <text x="${plotLeft}" y="${tcH - 8}" font-size="9" fill="#64748B">0M tok</text>
-    <text x="${((plotLeft + plotRight) * 0.5).toFixed(1)}" y="${tcH - 8}" text-anchor="middle" font-size="9" fill="#64748B">250M tok</text>
-    <text x="${plotRight}" y="${tcH - 8}" text-anchor="end" font-size="9" fill="#64748B">500M tok</text>
+    ${sampleBands(plotLeft, plotRight, plotTop, plotBottom, samples)}
+    <text x="${plotLeft}" y="${tcH - 8}" font-size="9" fill="#64748B">Sample 1</text>
+    <text x="${((plotLeft + plotRight) * 0.5).toFixed(1)}" y="${tcH - 8}" text-anchor="middle" font-size="9" fill="#64748B">Logged samples</text>
+    <text x="${plotRight}" y="${tcH - 8}" text-anchor="end" font-size="9" fill="#64748B">Sample ${samples.length}</text>
   </svg>`;
 
   // EXPLORATORY WSD 1B-3B SVG & rows
@@ -569,7 +655,7 @@ export function buildScoreboardViewHtml(
     const y = wsdH - 32 - ((m.e1bSplicedNll - 3.4) / (4.2 - 3.4)) * (wsdH - 56);
     return `${x.toFixed(1)},${Math.max(18, Math.min(wsdH - 32, y)).toFixed(1)}`;
   });
-  const wsdSvg = `<svg data-testid="tt209m-wsd-scaling-svg" viewBox="0 0 ${wsdW} ${wsdH}" width="100%" height="165" role="img" aria-label="EXPLORATORY Arm 1 WSD 1B-3B Scaling Scout">
+  const wsdSvg = `<svg data-testid="tt209m-wsd-scaling-svg" viewBox="0 0 ${wsdW} ${wsdH}" width="100%" height="165" role="group" aria-label="EXPLORATORY Arm 1 WSD 1B-3B Scaling Scout">
     <line x1="36" y1="${wsdH - 32}" x2="${wsdW - 24}" y2="${wsdH - 32}" stroke="#CBD5E1" stroke-width="1.2" />
     <polyline fill="none" stroke="#3861BD" stroke-width="2.4" points="${wsdPtsNll.join(' ')}" />
     ${wsdList
@@ -577,7 +663,8 @@ export function buildScoreboardViewHtml(
         const x = 44 + (idx / Math.max(1, wsdList.length - 1)) * (wsdW - 88);
         const y = wsdH - 32 - ((m.e1bSplicedNll - 3.4) / (4.2 - 3.4)) * (wsdH - 56);
         const cy = Math.max(18, Math.min(wsdH - 32, y));
-        return `<circle cx="${x.toFixed(1)}" cy="${cy.toFixed(1)}" r="4" fill="#1A8A7A" />
+        return `<circle ${metric(idx, `${m.milestone} · Step ${m.steps}`, `Spliced NLL · ${m.e1bSplicedNll}`,
+          `Contiguous NLL · ${m.e1bContigNll}`, `Reversal · ${m.e3aReversalAcc}`)} cx="${x.toFixed(1)}" cy="${cy.toFixed(1)}" r="4" fill="#1A8A7A" />
           <text x="${x.toFixed(1)}" y="${(cy - 8).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0F172A">${m.e1bSplicedNll.toFixed(3)}</text>
           <text x="${x.toFixed(1)}" y="${wsdH - 12}" text-anchor="middle" font-size="10" fill="#334155">${escapeHtml(m.milestone)} (${m.steps})</text>`;
       })
@@ -731,6 +818,7 @@ export function renderTt209mNative2DView(
         : buildScoreboardViewHtml(spec, state);
 
   host.innerHTML = `<div class="tt209m-2d-container" data-testid="${testId}">${built.html}</div>`;
+  attachMetrics(host, host.querySelector<HTMLElement>('.tt209m-2d-container')!);
 }
 
 export function collectCharts2DTextAudit(

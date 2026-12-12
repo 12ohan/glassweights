@@ -1,45 +1,10 @@
-/**
- * View 2: Real-Checkpoint NIAH Splicing, Reordering & 26× Sink Suppression Scene
- * (`src/tt209m/scene/splicingScene.ts`).
- *
- * 128×128 RG32F Atlas (131,072 B = 128 KiB).
- * Strictly zero DOM, zero WebGL, zero Node built-ins.
- */
-
-import {
-  CELL_ACTIVATION_GREEN,
-  CELL_MOE_AMBER,
-  CELL_NEUTRAL,
-  CELL_WEIGHT_BLUE,
-  RIBBON_COLOR_AMBER,
-  RIBBON_COLOR_CYAN,
-  RIBBON_KIND_ARROW_POS_X,
-} from '../../render/primitives';
-import { FRAME_XY_AXES, FRAME_XZ_AXES } from '../../render/sheetFrame';
-import {
-  SHEET_HL_ACTIVE,
-  SHEET_HL_BF16_GOLD,
-  SHEET_HL_NORMAL,
-  SHEET_ROLE_ACTIVATION,
-  SHEET_ROLE_SCORES,
-  SHEET_ROLE_SOFTMAX,
-} from '../../render/sheets';
-import { unpackFlatTensor2D, unpackFlatTensor3D } from '../dataLoader';
+/** Paired layer profiles on one scale, with the observed 960-token prefix below. */
+import { arcPoints, GLASS } from '../../render/glassPasses';
+import { unpackFlatTensor2D } from '../dataLoader';
 import type { Tt209mSessionState } from '../session';
-import {
-  formatSafeFixed,
-  type Tt209mSpecBundle,
-  type Tt209mTracesBundle,
-} from '../types';
-import { createTt209mSceneBuilder } from './provenance';
+import { formatSafeFixed, type Tt209mSpecBundle, type Tt209mTracesBundle } from '../types';
+import { createTt209mSceneBuilder, meanRow } from './provenance';
 import { getTt209mViewDescriptor, type Tt209mSpatialScene } from './types';
-
-function meanFlat(data: Float32Array): number {
-  if (data.length === 0) return 0;
-  let sum = 0;
-  for (let i = 0; i < data.length; i++) sum += data[i]!;
-  return sum / data.length;
-}
 
 export function buildTt209mSplicingScene(
   spec: Tt209mSpecBundle,
@@ -48,380 +13,135 @@ export function buildTt209mSplicingScene(
 ): Tt209mSpatialScene {
   const desc = getTt209mViewDescriptor('splicing');
   const b = createTt209mSceneBuilder(desc.atlasWidth, desc.atlasHeight);
-
-  const primaryArm = spec.architectureSpec.arms[state.activeArmId];
-  const compareArm = spec.architectureSpec.arms[state.compareArmId];
-
-  const condTrace = traces?.niahTrace.conditions[state.niahCondition];
-  const pTrace = condTrace?.byArm[state.activeArmId];
-  const cTrace = condTrace?.byArm[state.compareArmId];
-
-  const pMatData = pTrace
-    ? unpackFlatTensor2D(
-        state.niahCondition === 'contiguous' ? pTrace.sinkMassPos0 : pTrace.chunkStartMass,
-      ).data
-    : new Float32Array(24 * 12).fill(
-        (state.niahCondition === 'contiguous'
-          ? spec.stageDScoreboard.arms[state.activeArmId].phase3.e1b_spliced_4x256
-              .e2b_tower_b_f_attn_tok0
-          : spec.stageDScoreboard.arms[state.activeArmId].phase3.e1b_spliced_4x256
-              .e2b_tower_b_f_attn_chunk_sum3) ?? 0,
-      );
-
-  const cMatData = cTrace
-    ? unpackFlatTensor2D(
-        state.niahCondition === 'contiguous' ? cTrace.sinkMassPos0 : cTrace.chunkStartMass,
-      ).data
-    : new Float32Array(24 * 12).fill(
-        (state.niahCondition === 'contiguous'
-          ? spec.stageDScoreboard.arms[state.compareArmId].phase3.e1b_spliced_4x256
-              .e2b_tower_b_f_attn_tok0
-          : spec.stageDScoreboard.arms[state.compareArmId].phase3.e1b_spliced_4x256
-              .e2b_tower_b_f_attn_chunk_sum3) ?? 0,
-      );
-
-  const pNeedleData = pTrace
-    ? unpackFlatTensor2D(pTrace.needleAttnMass).data
-    : new Float32Array(24 * 12);
-
-  const pPack = b.packMatrixToAtlas({
-    id: 'primary_sink_24x12',
-    x0: 0,
-    y0: 0,
-    cols: 12,
-    rows: 24,
-    values: pMatData,
-    mode: 1,
-    minScaleFloor: 0.02,
+  const niah = traces?.niahTrace, condition = niah?.conditions[state.niahCondition];
+  const contiguous = state.niahCondition === 'contiguous';
+  const arms = [state.activeArmId, state.compareArmId];
+  const banks = arms.map((id, i) => {
+    const trace = condition?.byArm[id];
+    const tensor = trace && (contiguous ? trace.sinkMassPos0 : trace.chunkStartMass);
+    const data = tensor && unpackFlatTensor2D(tensor).data;
+    const means = data ? Array.from({ length: 24 }, (_, l) => meanRow(data, l, 12)) : [];
+    const needle = trace && meanRow(trace.needleAttnMass.values, 0, 24 * 12);
+    return { id, trace, data, means, needle, label: spec.architectureSpec.arms[id].shortLabel,
+      x: i ? 3.55 : -3.55, pct: data ? meanRow(means, 0, 24) * 100 : 0 };
   });
-  const cPack = b.packMatrixToAtlas({
-    id: 'compare_sink_24x12',
-    x0: 16,
-    y0: 0,
-    cols: 12,
-    rows: 24,
-    values: cMatData,
-    mode: 1,
-    minScaleFloor: 0.02,
-  });
-  const needlePack = b.packMatrixToAtlas({
-    id: 'primary_needle_24x12',
-    x0: 32,
-    y0: 0,
-    cols: 12,
-    rows: 24,
-    values: pNeedleData,
-    mode: 1,
-    minScaleFloor: 0.02,
-  });
-
-  // 4 Landmark layer slices (each 12 rows x 8 cols) packed cleanly at y0 = 32
-  const landmarkLayerIndices = pTrace?.keyLandmarkAttnSlices.layerIndices ?? [0, 7, 15, 23];
-  const landmarkRects: { readonly texRect: readonly [number, number, number, number]; readonly scale: number }[] = [];
-  if (pTrace) {
-    const lm3d = unpackFlatTensor3D(pTrace.keyLandmarkAttnSlices.attnMass);
-    const sliceLen = lm3d.d1 * lm3d.d2; // 12 * 8 = 96
-    for (let li = 0; li < Math.min(4, lm3d.d0); li++) {
-      const sub = lm3d.data.subarray(li * sliceLen, (li + 1) * sliceLen);
-      landmarkRects.push(
-        b.packMatrixToAtlas({
-          id: `landmark_L${landmarkLayerIndices[li] ?? li}`,
-          x0: li * 16,
-          y0: 32,
-          cols: lm3d.d2,
-          rows: lm3d.d1,
-          values: sub,
-          mode: 1,
-          minScaleFloor: 0.02,
-        }),
-      );
+  const [primary, compare] = banks;
+  const peak = Math.max(...banks.flatMap(bank => bank.means), 1e-6);
+  const ratio = compare.pct / Math.max(primary.pct, 1e-8);
+  const comparison = ratio === 0 ? 'No measured sink' : ratio < 0.995
+    ? `${(1 / ratio).toFixed(1)}× lower vs Primary` : `${ratio.toFixed(1)}× vs Primary`;
+  const peakHead = Math.max(...banks.flatMap(bank => Array.from(bank.data ?? [])), 1e-6);
+  for (const [i, bank] of banks.entries()) {
+    const { x, data, pct, means, trace, needle, label } = bank;
+    const tint = pct > banks[1 - i].pct ? GLASS.coral : GLASS.cyan;
+    b.contacts.push([x, -1.7, 6.35, 1.54]);
+    if (!trace || !data || needle === undefined) continue;
+    const x0 = 16 * i;
+    b.packMatrixToAtlas({
+      id: i ? 'compare_sink_24x12' : 'primary_sink_24x12',
+      x0, y0: 0, cols: 12, rows: 24, values: data, mode: 1,
+    });
+    for (const [layer, value] of means.entries()) {
+      const signal = value / peak, height = 0.055 + signal * 4.5;
+      b.addSolid({
+        center: [x + (layer - 11.5) * 0.264, height / 2, -1.7],
+        extent: [0.215, height, 1.42], signal, tint, opacity: 0.76,
+        texRect: b.atlasWriter.makeRect(x0, layer, 12, 1), valueScale: 1 / peakHead,
+      }, { bayId: i * 100 + layer, partId: `bank${i}_L${layer}`,
+        semanticTag: `${label} · L${layer} · ${(value * 100).toFixed(4)}% across 12 heads` });
     }
-  } else {
-    const fallback = new Float32Array(12 * 8);
-    for (let li = 0; li < 4; li++) {
-      landmarkRects.push(
-        b.packMatrixToAtlas({
-          id: `landmark_fallback_${li}`,
-          x0: li * 16,
-          y0: 32,
-          cols: 8,
-          rows: 12,
-          values: fallback,
-          mode: 1,
-          minScaleFloor: 0.05,
-        }),
-      );
+    const plate = b.packMatrixToAtlas({ id: `needle_${i}`, x0: i * 24, y0: 32,
+      cols: 24, rows: 12, mode: 1,
+      values: Array.from({ length: 288 }, (_, j) => trace.needleAttnMass.values[(j % 24) * 12 + Math.floor(j / 24)]) });
+    b.addSheet({
+      center: [x, 0.064, -0.28], extent: [6.3, 0.128, 1.06], tint: GLASS.sapphire,
+      signal: needle / Math.max(primary.needle ?? 0, compare.needle ?? 0, 1e-8), texRect: plate.texRect, valueScale: plate.scale,
+    });
+    b.landmarks.push({
+      id: i ? 'compare-sink' : 'primary-sink', label: `${label.replace('Dilution+D4', 'D4')} · ${pct.toFixed(2)}%`,
+      sublabel: i ? comparison : contiguous ? 'Token 0 · 24 × 12 heads' : 'Chunk starts · 24L × 12',
+      world: [x, 0.95 + 4.5 * Math.max(...means) / peak, -1.65], tone: tint === GLASS.coral ? 'gold' : 'default',
+    });
+  }
+
+  if (condition && niah && primary.trace && compare.trace) {
+    const needleIndex = Math.floor(condition.needleSpan[0] / niah.chunkLength);
+    const order = state.niahCondition === 'reordered_0to2' ? [1, 2, 0, 3] : [0, 1, 2, 3];
+    // These are the four exported layer slices. Aggregate each observed bin
+    // across the four slices and twelve heads, without inventing intermediate layers.
+    const binMass = (i: number, label: string) => {
+      const slices = banks[i].trace!.keyLandmarkAttnSlices;
+      const k = slices.binLabels.indexOf(label), stride = slices.binLabels.length;
+      if (k < 0) throw new Error('Missing landmark bin ' + label);
+      const values = slices.attnMass.values;
+      let sum = 0;
+      for (let j = k; j < values.length; j += stride) sum += values[j];
+      return sum * stride / values.length;
+    };
+    const queryX = 6.1, z = 2.56;
+    const mass = banks.map((_, j) => [
+      ...Array.from({ length: niah.nChunks }, (_, i) => binMass(j, i === 0 ? 'bos' : 'cs' + i)),
+      binMass(j, 'needle'),
+    ]);
+    const maxMass = Math.max(...mass.flat(), 1e-7);
+    for (let i = 0; i < niah.nChunks; i++) {
+      const x = -5.5 + 2.87 * i, isNeedle = i === needleIndex;
+      const signal = Math.sqrt(mass[0][isNeedle ? niah.nChunks : i] / maxMass);
+      const h = 0.18 + signal * 0.59;
+      b.contacts.push([x, z, 2.6, 1.25]);
+      b.addSolid({
+        center: [x, h / 2, z], extent: [2.6, h, 1.25],
+        tint: isNeedle ? GLASS.amber : GLASS.sapphire, signal,
+      }, { bayId: 200 + i, partId: 'chunk_' + i,
+        semanticTag: `C${order[i]} · ${niah.chunkBoundaries[i]}–${niah.chunkBoundaries[i + 1] - 1}${isNeedle ? ' · Needle' : ''}` });
+      for (const bin of isNeedle ? [i, niah.nChunks] : [i]) {
+        const toNeedle = bin === niah.nChunks;
+        for (const j of [0, 1]) {
+          const weight = Math.sqrt(mass[j][bin] / maxMass);
+          if (!weight) continue;
+          const offset = j === 0 ? 0.32 : -0.32;
+          b.paths.push({ kind: 'tube', signal: weight, opacity: 0.92,
+            radius: 0.014 + 0.082 * weight, flow: true, arrow: toNeedle,
+            tint: toNeedle ? GLASS.amber : banks[j].pct > banks[1 - j].pct ? GLASS.coral : GLASS.cyan,
+            points: arcPoints([x - (toNeedle ? 0 : 1.16), h, z + offset],
+              [(queryX + x) / 2, 1.04 + weight * 4.35, z + 3 * offset], [queryX, 0.65, z + offset]) });
+        }
+      }
     }
+    b.addSolid({ center: [queryX, 0.35, z], extent: [1.25, 0.7, 1.25], tint: GLASS.teal,
+      signal: primary.trace.targetSlot0Prob });
+    b.contacts.push([queryX, z, 1.25, 1.25]);
+    b.landmarks.push({ id: 'needle-mass',
+      label: `Needle · tokens ${condition.needleSpan[0]}–${condition.needleSpan[1] - 1}`,
+      sublabel: `${(primary.needle! * 100).toFixed(2)}% · ${formatSafeFixed(primary.trace.logitMarginNats, 2)} nats`,
+      world: [-5.5 + 2.87 * needleIndex, 0, 3.3], tier: 'detail', tone: 'gold' });
   }
 
-  // E1b 4x256 companion curve (4 x 16 c_blk on Dilution arms; 24 x 12 E1b sink on non-Dilution arms)
-  const e1b = traces?.niahTrace.e1b4x256Companion.byArm[state.activeArmId];
-  const cBlkTensor =
-    state.niahCondition === 'contiguous'
-      ? e1b?.cBlkPos0ByBlock_contiguous?.values
-      : e1b?.cBlkPos0ByBlock_spliced_4x256?.values;
-  const hasCBlk = Boolean(cBlkTensor);
-  const cBlkVals = cBlkTensor
-    ? unpackFlatTensor2D(cBlkTensor).data
-    : new Float32Array(4 * 16);
-  const cBlkPack = b.packMatrixToAtlas({
-    id: 'e1b_cblk_4x16',
-    x0: 0,
-    y0: 56,
-    cols: 16,
-    rows: 4,
-    values: cBlkVals,
-    mode: 1,
-    minScaleFloor: 1.0,
-  });
-
-  // Stage Floor
-  b.addSolid({
-    center: [0, -0.25, 0],
-    extent: [15.8, 0.22, 9.4],
-    cellFamily: CELL_NEUTRAL,
-    bayId: -1,
-    wireAlpha: 0.24,
-  });
-
-  // Back Row: Side-by-side 24x12 RG32F Heat Plates (Backdrop so foreground chunks stay unobstructed)
-  b.addSheet({
-    center: [-3.9, 2.15, -2.5],
-    extent: [2.5, 0.07, 3.8],
-    cols: 12,
-    rows: 24,
-    axes: FRAME_XY_AXES,
-    role: SHEET_ROLE_SOFTMAX,
-    texRect: pPack.texRect,
-    valueScale: pPack.scale,
-    paletteMode: 1,
-    highlight: SHEET_HL_BF16_GOLD,
-  });
-
-  b.addSheet({
-    center: [0.0, 2.15, -2.5],
-    extent: [2.5, 0.07, 3.8],
-    cols: 12,
-    rows: 24,
-    axes: FRAME_XY_AXES,
-    role: SHEET_ROLE_SCORES,
-    texRect: cPack.texRect,
-    valueScale: cPack.scale,
-    paletteMode: 1,
-    highlight: SHEET_HL_ACTIVE,
-  });
-
-  b.addSheet({
-    center: [3.9, 2.15, -2.5],
-    extent: [2.5, 0.07, 3.8],
-    cols: 12,
-    rows: 24,
-    axes: FRAME_XY_AXES,
-    role: SHEET_ROLE_ACTIVATION,
-    texRect: needlePack.texRect,
-    valueScale: needlePack.scale,
-    paletteMode: 1,
-    highlight: SHEET_HL_NORMAL,
-  });
-
-  b.addRibbon({
-    center: [-1.95, 2.15, -2.35],
-    extent: [0.95, 0.2, 0.2],
-    kind: RIBBON_KIND_ARROW_POS_X,
-    colorId: RIBBON_COLOR_CYAN,
-    alpha: 0.78,
-  });
-  b.addRibbon({
-    center: [1.95, 2.15, -2.35],
-    extent: [0.95, 0.2, 0.2],
-    kind: RIBBON_KIND_ARROW_POS_X,
-    colorId: RIBBON_COLOR_AMBER,
-    alpha: 0.78,
-  });
-
-  // Midground: 4 Unobstructed Prefix Chunks + Denoiser Query Block
-  const chunkOrder = condTrace?.chunkOrder ?? [0, 1, 2, 3];
-  const needleChunk = condTrace?.needleChunkIndex ?? 0;
-  const chunkXs = [-5.4, -2.4, 0.6, 3.6];
-  const queryX = 6.4;
-  const chunkZ = 0.45;
-
-  for (let i = 0; i < 4; i++) {
-    const cx = chunkXs[i]!;
-    const origIdx = chunkOrder[i] ?? i;
-    const isNeedle = origIdx === needleChunk;
-    const h = isNeedle ? 0.56 : 0.36;
-    b.addSolid({
-      center: [cx, -0.14 + h * 0.5, chunkZ],
-      extent: [2.2, h, 1.4],
-      cellFamily: isNeedle ? CELL_ACTIVATION_GREEN : CELL_WEIGHT_BLUE,
-      bayId: i,
-      highlight: isNeedle ? 1 : 0,
-    });
-    b.pickBoxes.push({
-      bayId: i,
-      partId: `chunk_${i}`,
-      semanticTag: `Chunk Slot ${i} (Orig C${origIdx}${isNeedle ? ' · NEEDLE' : ''})`,
-      min: [cx - 1.1, -0.14, chunkZ - 0.7],
-      max: [cx + 1.1, -0.14 + h, chunkZ + 0.7],
-    });
-
-    // Flow arc from chunk to Denoiser Query block
-    b.flow.addCubicXZ(
-      { x: cx, z: chunkZ + 0.65 },
-      { x: cx + 1.1, z: chunkZ + 1.35 },
-      { x: queryX - 1.2, z: chunkZ + 1.35 },
-      { x: queryX, z: chunkZ + 0.65 },
-      0.34 + (isNeedle ? 0.14 : 0),
-      isNeedle ? 0.22 : 0.12,
-      isNeedle
-        ? { r: 0.29, g: 0.87, b: 0.5, a: 0.88 }
-        : { r: 0.39, g: 0.48, b: 0.96, a: 0.56 },
-      true,
-    );
-  }
-
-  // Denoiser Query Block
-  b.addSolid({
-    center: [queryX, -0.14 + 0.26, chunkZ],
-    extent: [1.9, 0.52, 1.4],
-    cellFamily: CELL_MOE_AMBER,
-    bayId: 10,
-    highlight: 2,
-  });
-
-  // E1b 4x256 c_blk companion ribbon strip if enabled (between backdrop and chunks)
-  if (state.showE1bCompanion && hasCBlk) {
-    b.addSheet({
-      center: [0, -0.08, -1.1],
-      extent: [11.0, 0.07, 1.0],
-      cols: 16,
-      rows: 4,
-      axes: FRAME_XZ_AXES,
-      role: SHEET_ROLE_ACTIVATION,
-      texRect: cBlkPack.texRect,
-      valueScale: cBlkPack.scale,
-      paletteMode: 1,
-      highlight: SHEET_HL_BF16_GOLD,
-    });
-  }
-
-  // 4 Landmark Layer Plates along front table edge
-  for (let li = 0; li < landmarkRects.length; li++) {
-    const lx = -4.5 + li * 3.0;
-    const rect = landmarkRects[li]!;
-    b.addSheet({
-      center: [lx, -0.09, 3.15],
-      extent: [2.2, 0.06, 1.4],
-      cols: 8,
-      rows: 12,
-      axes: FRAME_XZ_AXES,
-      role: SHEET_ROLE_SOFTMAX,
-      texRect: rect.texRect,
-      valueScale: rect.scale,
-      paletteMode: 1,
-      highlight: li === 2 ? SHEET_HL_ACTIVE : SHEET_HL_NORMAL,
-    });
-  }
-
-  // Compute exact headline sink percentages for landmarks & telemetry
-  const pSinkPct = meanFlat(pMatData) * 100;
-  const cSinkPct = meanFlat(cMatData) * 100;
-  const pNeedlePct = meanFlat(pNeedleData) * 100;
-  const compareSublabel = (() => {
-    if (pSinkPct <= 1e-6 && cSinkPct <= 1e-6) return 'Equal (~0.00%)';
-    if (pSinkPct <= 1e-6) return 'Higher vs Primary';
-    const ratio = cSinkPct / pSinkPct;
-    if (ratio >= 0.995) return `${ratio.toFixed(1)}× vs Primary`;
-    if (ratio > 1e-6) return `${(1 / ratio).toFixed(1)}× lower vs Primary`;
-    return 'Suppressed vs Primary';
-  })();
-
-  b.landmarks.push(
-    {
-      id: 'primary-sink',
-      label: `${primaryArm.shortLabel}: ${pSinkPct.toFixed(2)}%`,
-      sublabel: `${state.niahCondition === 'contiguous' ? 'Tok-0 Sink' : 'Chunk-Start Hijack'} (24×12)`,
-      world: [-3.9, 4.35, -2.5],
-      tone: 'cyan',
-      align: 'center',
-      tier: 'primary',
-    },
-    {
-      id: 'compare-sink',
-      label: `${compareArm.shortLabel}: ${cSinkPct.toFixed(2)}%`,
-      sublabel: compareSublabel,
-      world: [0.0, 4.35, -2.5],
-      tone: 'gold',
-      align: 'center',
-      tier: 'primary',
-    },
-    {
-      id: 'needle-mass',
-      label: `Needle Attn: ${pNeedlePct.toFixed(2)}%`,
-      sublabel: pTrace ? `Margin ${formatSafeFixed(pTrace.logitMarginNats, 2)} nats` : 'Stage D NIAH',
-      world: [3.9, 4.35, -2.5],
-      tone: 'default',
-      align: 'center',
-      tier: 'primary',
-    },
-    ...landmarkLayerIndices.slice(0, 4).map((layerNum, li) => ({
-      id: `landmark-plate-L${layerNum}`,
-      label: `L${layerNum} 12×8`,
-      sublabel: li === 2 ? 'Mid-Deep Attn' : 'Attn Bins',
-      world: [-4.5 + li * 3.0, 0.14, 4.18] as const,
-      tone: (li === 2 ? 'cyan' : 'default') as 'cyan' | 'default',
-      align: 'center' as const,
-      tier: 'detail' as const,
-    })),
-  );
-
-  const stageDP3 = spec.stageDScoreboard.arms[state.activeArmId].phase3;
-  const e1bMetricVal = e1b
-    ? meanFlat(
-        unpackFlatTensor2D(
-          state.niahCondition === 'contiguous'
-            ? e1b.towerBSinkPos0_contiguous
-            : e1b.towerBChunkStartSum_spliced_4x256,
-        ).data,
-      ) * 100
-    : null;
-
+  const task = spec.stageDScoreboard.arms[state.activeArmId].phase3.e2a_single_needle[state.niahCondition];
   b.summaryMetrics.push(
-    { label: 'Condition', value: `${state.niahCondition} (chunkLen=240 × 4)` },
-    {
-      label: `${primaryArm.shortLabel} Sink/CS`,
-      value: `${pSinkPct.toFixed(2)}% (vs ${compareArm.shortLabel} ${cSinkPct.toFixed(2)}%)`,
-      tone: pSinkPct < cSinkPct ? 'good' : 'warn',
-    },
-    {
-      label: 'Needle Mass & Margin',
-      value: `${pNeedlePct.toFixed(2)}% · ${formatSafeFixed(
-        pTrace?.logitMarginNats ?? stageDP3.e2a_single_needle[state.niahCondition].margin_mean_nats,
-        2,
-      )} nats`,
-      tone: 'accent',
-    },
-    {
-      label: 'E2a 200-Prompt Acc',
-      value: `${(stageDP3.e2a_single_needle[state.niahCondition].acc_4way * 100).toFixed(1)}% (4-way)`,
-    },
+    { label: 'Condition', value: contiguous ? 'Contiguous · 960 tokens' : state.niahCondition === 'reordered_0to2' ? '4×240 · C0 → slot 2' : '4×240 · 960 tokens' },
+    { label: contiguous ? 'Token 0' : 'Chunk starts', value: condition ? `${primary.pct.toFixed(2)}% vs ${compare.pct.toFixed(2)}%` : 'Waiting for trace', tone: primary.pct < compare.pct ? 'good' : 'warn' },
+    { label: 'Needle mass', value: condition ? banks.map(bank => `${(bank.needle! * 100).toFixed(2)}%`).join(' vs ') : 'Waiting for trace', tone: 'accent' },
+    { label: '200-prompt accuracy', value: `${(task.acc_4way * 100).toFixed(1)}% (4-way)` },
   );
-  if (state.showE1bCompanion && e1bMetricVal !== null) {
-    b.summaryMetrics.push({
-      label: state.niahCondition === 'contiguous' ? 'E1b 4×256 Contig Tok0' : 'E1b 4×256 CS Sum',
-      value: `${e1bMetricVal.toFixed(2)}% (${hasCBlk ? 'c_blk active' : 'Stage D companion'})`,
-    });
+  const e1b = niah?.e1b4x256Companion.byArm[state.activeArmId];
+  if (state.showE1bCompanion && e1b) {
+    const values = contiguous ? e1b.towerBSinkPos0_contiguous : e1b.towerBChunkStartSum_spliced_4x256;
+    const byBlock = contiguous ? e1b.cBlkPos0ByBlock_contiguous : e1b.cBlkPos0ByBlock_spliced_4x256;
+    const tensor = byBlock?.values ?? values;
+    const plate = b.packMatrixToAtlas({ id: 'e1b_companion', x0: 0, y0: 56,
+      cols: tensor.shape[1], rows: tensor.shape[0], values: tensor.values, mode: 1 });
+    const value = meanRow(values.values, 0, values.values.length);
+    b.addSheet({ center: [0, 0.08, 0.95], extent: [13, 0.16, 0.85], signal: Math.sqrt(value),
+      tint: GLASS.violet, texRect: plate.texRect, valueScale: plate.scale });
+    b.summaryMetrics.push({ label: contiguous ? 'E1b 4×256 Contig Tok0' : 'E1b 4×256 CS Sum',
+      value: `${(value * 100).toFixed(2)}% (${byBlock ? 'c_blk active' : 'Stage D companion'})` });
   }
-
   return b.build({
-    viewId: 'splicing',
-    title: 'NIAH Splicing, Reordering & 26× Sink Suppression',
-    subtitle: `${primaryArm.shortLabel} vs ${compareArm.shortLabel} · ${state.niahCondition}${
-      traces ? '' : ' · Stage D spec (traces loading)'
-    }`,
-    epistemicBadge: traces ? 'T4' : 'T2',
-    atlasKey: `splicing:${state.activeArmId}:${state.compareArmId}:${state.niahCondition}:${state.showE1bCompanion ? 1 : 0}:${traces ? 'T' : 'S'}`,
+    viewId: 'splicing', title: 'Needle retrieval and attention sinks',
+    subtitle: `${primary.label} vs ${compare.label} · ${condition ? 'Columns show head means by layer' : 'Loading trace'}`,
+    epistemicBadge: condition ? 'T4' : 'T2',
+    atlasKey: `splicing:${arms.join(':')}:${state.niahCondition}:${state.showE1bCompanion}:${!!condition}`,
     defaultCameraPose: desc.defaultCameraPose,
   });
 }

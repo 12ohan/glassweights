@@ -1,36 +1,12 @@
-/**
- * Full 7-View Hybrid C+ Browser App Shell for Small TwoTower 209M (4+2 Arms)
- * (`src/tt209m/app/spatialApp.ts`).
- *
- * Uses ONLY the 5 frozen `src/render/*` passes (`RenderDevice`, `SolidsPass`,
- * `LinesPass`, `RibbonsPass`, `FlatFlowRibbonsPass`, `SheetsPass`) on the
- * `#F7F8FA` editorial drafting-table canvas, plus Native-2D SVG instruments
- * for Views 5–7 (`repair`, `samplers`, `scoreboard`).
- *
- * Zero runtime npm deps, zero `Math.random()`, zero sibling-app imports,
- * zero edits to `src/render/*`, `src/scene/*`, or `src/shared/*`.
- */
-
-import { bindCanvasGestures } from '../../shared/pinchZoom';
+/** TT209M glass scenes (1–4) and native SVG instruments (5–7). */
+import { GlassCameraController } from '../../render/glassCamera';
+import { GlassSlabPass, StudioFloorPass } from '../../render/glassPasses';
 import {
-  buildCameraSnapshot,
-  cloneCameraPose,
-  fitPerspectiveToBounds,
-  makeViewportMetrics,
-  MAX_CAMERA_DISTANCE,
-  MIN_CAMERA_DISTANCE,
-  orbitCameraByCssDelta,
-  panCameraByCssDelta,
-  zoomPerspectiveDistance,
-  type CameraPose,
-  type CameraSnapshot,
+  buildCameraSnapshot, fitPerspectiveToBounds, makeViewportMetrics,
+  type CameraPose, type CameraSnapshot,
 } from '../../render/camera';
 import { RenderDevice } from '../../render/device';
-import { LinesPass } from '../../render/lines';
 import { clientPointToRay, pickMacroBay, type PickHit } from '../../render/pick';
-import { FlatFlowRibbonsPass, RibbonsPass } from '../../render/ribbons';
-import { SheetsPass } from '../../render/sheets';
-import { SolidsPass } from '../../render/solids';
 import {
   handleTablistKeydown,
   isEditableShortcutTarget,
@@ -206,9 +182,11 @@ export function createTt209mSpatialApp(
   let uploadedSceneKey = '';
   let currentSnapshot: CameraSnapshot | null = null;
   let hoverHit: PickHit | null = null;
-  let activePose: CameraPose = cloneCameraPose(
-    TT209M_VIEW_DESCRIPTORS.find((d) => d.id === session.getState().viewId)!.defaultCameraPose,
-  );
+  const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const camera = new GlassCameraController(TT209M_VIEW_DESCRIPTORS[0].defaultCameraPose, motion.matches);
+  let frameTime = 0, flowStart: number | null = null;
+  let homeKey = '', homeWidth = 0, homeHeight = 0;
+  let home: CameraPose | null = null, restorePose: CameraPose | null = null;
 
   const toCoreArmId = (armId: Tt209mArmId): Tt209mCoreArmId => {
     if (armId === 'arm2_nope_option2c') return 'arm2_nope';
@@ -240,8 +218,8 @@ export function createTt209mSpatialApp(
   const brand = document.createElement('div');
   brand.className = 'tt209m-brand';
   brand.innerHTML = `
-    <span class="tt209m-brand-title">Small TwoTower 209M</span>
-    <span class="tt209m-brand-sub">4+2 Arms · 500M · T1–T4 Audited</span>
+    <span class="tt209m-brand-title">Royer · TwoTower 209M</span>
+    <span class="tt209m-brand-sub">4+2 arms · 500M tokens</span>
   `;
 
   const viewTablist = document.createElement('div');
@@ -323,6 +301,10 @@ export function createTt209mSpatialApp(
     armBar.appendChild(btn);
     armButtons.set(id, btn);
   }
+  const hint = document.createElement('span');
+  hint.className = 'tt209m-orbit-hint';
+  hint.textContent = 'Drag to orbit   ·   Shift + drag to pan   ·   Scroll to zoom';
+  armBar.appendChild(hint);
   shell.appendChild(armBar);
 
   // Stage Area
@@ -398,31 +380,19 @@ export function createTt209mSpatialApp(
     },
   });
 
-  // --- WebGL2 Device & 5 Frozen Passes ---
   let device: RenderDevice | null = null;
-  let passes: {
-    readonly solids: SolidsPass;
-    readonly lines: LinesPass;
-    readonly ribbons: RibbonsPass;
-    readonly flatFlow: FlatFlowRibbonsPass;
-    readonly sheets: SheetsPass;
-  } | null = null;
+  let passes: { glass: GlassSlabPass; floor: StudioFloorPass } | null = null;
 
   const initWebGl = (): void => {
     try {
       device = new RenderDevice(canvas);
       const gl = device.gl;
-      passes = {
-        solids: new SolidsPass(gl),
-        lines: new LinesPass(gl),
-        ribbons: new RibbonsPass(gl),
-        flatFlow: new FlatFlowRibbonsPass(gl),
-        sheets: new SheetsPass(gl),
-      };
+      passes = { glass: new GlassSlabPass(gl), floor: new StudioFloorPass(gl) };
       webglFallback.hidden = true;
       uploadedSceneKey = '';
       atlasTracker.clear();
-    } catch {
+    } catch (error) {
+      console.warn('TT209M renderer unavailable', error);
       webglFallback.hidden = false;
       webglFallback.textContent = 'WebGL2 context unavailable on this device.';
       device = null;
@@ -490,40 +460,54 @@ export function createTt209mSpatialApp(
     const hostH = Math.max(1, Math.round(rect.height || host.clientHeight || 720));
     const dpr = typeof window !== 'undefined' ? Math.min(2, window.devicePixelRatio || 1) : 1;
     const metrics = makeViewportMetrics(rect.left || 0, rect.top || 0, hostW, hostH, dpr, 0, 0);
-    // Keep the user's orbit and relative zoom when switching to a narrow canvas.
-    const home = scene.defaultCameraPose;
-    const fit = fitPerspectiveToBounds(
-      scene.bounds, home.azimuthDeg, home.elevationDeg, hostW, hostH, home.fovDeg, 0.94,
-    );
-    const snapshot = buildCameraSnapshot(
-      { ...activePose, distance: activePose.distance * Math.max(1, fit.distance / home.distance) },
-      scene.bounds,
-      metrics,
-    );
+    const now = performance.now();
+    const nextKey = state.viewId === 'bridge_dct' ? state.bridgeSubmode : state.viewId;
+    if (homeKey !== nextKey || hostW !== homeWidth || hostH !== homeHeight || restorePose) {
+      const preset = scene.defaultCameraPose;
+      const bounds = scene.bounds;
+      camera.fitOrbit = (azimuth, elevation) => fitPerspectiveToBounds(
+        bounds, azimuth, elevation, hostW, hostH, preset.fovDeg,
+        hostW < hostH ? 0.91 : 0.765, { x: hostW > 900 ? 0.115 : 0, y: 0.035 },
+      );
+      const fit = camera.fitOrbit(preset.azimuthDeg, preset.elevationDeg);
+      if (restorePose) camera.snap(restorePose);
+      else if (!home) camera.snap(fit);
+      else if (nextKey !== homeKey) camera.preset(fit);
+      else {
+        // Resize without discarding the user's orbit, pan or relative dolly.
+        const goal = camera.destination;
+        camera.snap({ ...goal, distance: goal.distance * fit.distance / home.distance,
+          target: [goal.target[0] + fit.target[0] - home.target[0],
+            goal.target[1] + fit.target[1] - home.target[1], goal.target[2] + fit.target[2] - home.target[2]] });
+      }
+      home = fit;
+      homeKey = nextKey;
+      homeWidth = hostW;
+      homeHeight = hostH;
+      restorePose = null;
+    }
+    camera.advance(frameTime ? (now - frameTime) / 1000 : 1 / 60);
+    const snapshot = buildCameraSnapshot(camera.pose, scene.bounds, metrics);
     currentSnapshot = snapshot;
-
     const fb = device.ensureSize(metrics);
     if (uploadedSceneKey !== currentSceneKey) {
-      passes.solids.upload(scene.solids, scene.solidCount);
-      passes.lines.upload(scene.lines, scene.lineCount);
-      passes.ribbons.upload(scene.ribbons, scene.ribbonCount);
-      passes.sheets.upload(scene.sheets, scene.sheetCount, scene.sheetBasis, scene.sheetReveal);
-      passes.flatFlow.upload(scene.flatFlowVertices, scene.flatFlowIndices);
+      passes.glass.uploadSlabs([...scene.solids, ...scene.sheets], scene.paths);
       uploadedSceneKey = currentSceneKey;
+      flowStart = motion.matches || !traces ? null : now;
     }
-
     if (atlasTracker.shouldUpload(scene.atlasKey)) {
-      passes.sheets.uploadValueAtlas(scene.atlas.width, scene.atlas.height, scene.atlas.data);
+      passes.glass.uploadValueAtlas(scene.atlas);
       atlasTracker.recordUpload(scene.atlasKey, scene.atlas.data.byteLength);
     }
 
+    if (motion.matches || (flowStart !== null && now - flowStart >= 950)) flowStart = null;
+    const pulse = flowStart === null ? -1 : 1.24 * (now - flowStart) / 950 - 0.12;
     device.beginFrame(fb);
-    passes.solids.draw(snapshot.viewProj);
-    passes.sheets.draw(snapshot.viewProj);
-    passes.lines.draw(snapshot.viewProj, fb.vpWidth, fb.vpHeight, metrics.dpr, snapshot.eye);
-    passes.ribbons.draw(snapshot.viewProj);
-    passes.flatFlow.draw(snapshot.viewProj, -1);
+    passes.floor.draw(snapshot, scene.floor);
+    passes.glass.draw(snapshot, pulse);
     device.endFrame(fb);
+    frameTime = camera.moving || flowStart !== null ? now : 0;
+    if (frameTime) rafScheduler.requestOneShot();
 
     const err = device.gl.getError();
     if (err !== device.gl.NO_ERROR) {
@@ -690,6 +674,13 @@ export function createTt209mSpatialApp(
         }</span>
       `;
     }
+    if (isTt209mSpatial3DView(state.viewId)) {
+      controlDock.insertAdjacentHTML('beforeend', `
+        <div class="tt209m-dock-group tt209m-camera-tools">
+          <button type="button" class="tt209m-dock-btn" data-dock-act="flow">Replay flow</button>
+          <button type="button" class="tt209m-dock-btn" data-dock-act="home">Reset view (R)</button>
+        </div>`);
+    }
   };
 
   const renderTourBanner = (): void => {
@@ -751,16 +742,20 @@ export function createTt209mSpatialApp(
     armSelect.value = state.activeArmId;
 
     if (isTt209mSpatial3DView(state.viewId)) {
+      hint.hidden = false;
       stage3d.hidden = false;
       stage2d.hidden = true;
       const scene = ensure3DScene();
       renderTelemetryCard(scene);
     } else {
       rafScheduler.stop();
+      homeKey = '';
+      frameTime = 0;
       atlasTracker.clear();
       currentScene = null;
       currentSceneKey = '';
       uploadedSceneKey = '';
+      hint.hidden = true;
       stage3d.hidden = true;
       stage2d.hidden = false;
       telemetryCard.hidden = true;
@@ -789,9 +784,6 @@ export function createTt209mSpatialApp(
     session.patchState({ viewId: nextView });
     if (prevView !== nextView) {
       hoverHit = null;
-      activePose = cloneCameraPose(
-        TT209M_VIEW_DESCRIPTORS.find((d) => d.id === nextView)!.defaultCameraPose,
-      );
     }
     syncUi();
     scheduleRender();
@@ -808,9 +800,7 @@ export function createTt209mSpatialApp(
     });
     syncLiveMiniForArmChange();
     if (prevView !== beat.viewId) {
-      activePose = cloneCameraPose(
-        TT209M_VIEW_DESCRIPTORS.find((d) => d.id === beat.viewId)!.defaultCameraPose,
-      );
+      hoverHit = null;
     }
     if (beat.openDrawerTab) {
       drawer.setTab(beat.openDrawerTab);
@@ -860,6 +850,7 @@ export function createTt209mSpatialApp(
   const onMobileTelToggle = (): void => {
     mobileTelemetryOpen = !mobileTelemetryOpen;
     syncUi();
+    scheduleRender();
   };
 
   const onDrawerToggle = (): void => {
@@ -875,7 +866,7 @@ export function createTt209mSpatialApp(
         session.patchState(restore.sessionState);
         drawer.setTab(restore.drawerTab);
         drawer.setOpen(restore.drawerOpen);
-        if (restore.cameraPose) activePose = cloneCameraPose(restore.cameraPose);
+        restorePose = restore.cameraPose ?? null;
       }
       syncUi();
       scheduleRender();
@@ -884,7 +875,7 @@ export function createTt209mSpatialApp(
         sessionState: session.getState(),
         drawerOpen: drawer.isOpen(),
         drawerTab: drawer.getTab(),
-        cameraPose: cloneCameraPose(activePose),
+        cameraPose: camera.destination,
       });
       applyTourBeat();
     }
@@ -938,6 +929,12 @@ export function createTt209mSpatialApp(
     const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-dock-act]');
     if (!btn || !btn.dataset.dockAct || btn.disabled) return;
     const act = btn.dataset.dockAct;
+    if (act === 'flow' || act === 'home') {
+      if (act === 'flow' && !motion.matches) flowStart = performance.now();
+      if (act === 'home' && home) camera.preset(home);
+      scheduleRender();
+      return;
+    }
     if (act === 'div:vsTowerA') session.patchState({ divergenceRef: 'vsTowerA' });
     else if (act === 'div:vsTowerBInit') session.patchState({ divergenceRef: 'vsTowerBInit' });
     else if (act.startsWith('cond:')) {
@@ -969,93 +966,14 @@ export function createTt209mSpatialApp(
     scheduleRender();
   };
 
-  // Pointer Orbit / Pan / Wheel / Pick
-  let dragMode: 'none' | 'orbit' | 'pan' = 'none';
-  let lastX = 0;
-  let lastY = 0;
-  let downX = 0;
-  let downY = 0;
+  const hitAt = (point: { clientX: number; clientY: number } | null) =>
+    point && currentSnapshot && currentScene
+      ? pickMacroBay(clientPointToRay(point.clientX, point.clientY, currentSnapshot), currentScene.pickBoxes, [])
+      : null;
 
-  const onPointerDown = (ev: PointerEvent): void => {
-    if (ev.button === 2 || ev.shiftKey) dragMode = 'pan';
-    else dragMode = 'orbit';
-    lastX = ev.clientX;
-    lastY = ev.clientY;
-    downX = ev.clientX;
-    downY = ev.clientY;
-  };
-
-  const onPointerMove = (ev: PointerEvent): void => {
-    if (dragMode !== 'none') {
-      const dx = ev.clientX - lastX;
-      const dy = ev.clientY - lastY;
-      lastX = ev.clientX;
-      lastY = ev.clientY;
-      if (dragMode === 'orbit') {
-        activePose = orbitCameraByCssDelta(activePose, dx, dy);
-      } else if (currentSnapshot) {
-        activePose = panCameraByCssDelta(activePose, currentSnapshot, dx, dy);
-      }
-      scheduleRender();
-      return;
-    }
-
-    if (currentScene && currentSnapshot && currentScene.pickBoxes.length > 0) {
-      const ray = clientPointToRay(ev.clientX, ev.clientY, currentSnapshot);
-      const hit = pickMacroBay(ray, currentScene.pickBoxes, []);
-      if (hit?.partId !== hoverHit?.partId) {
-        hoverHit = hit;
-        overlay.update({
-          visible: isTt209mSpatial3DView(session.getState().viewId),
-          scene: currentScene,
-          snapshot: currentSnapshot,
-          hoverHit,
-        });
-      }
-    }
-  };
-
-  const onPointerUp = (ev: PointerEvent): void => {
-    const moved = Math.hypot(ev.clientX - downX, ev.clientY - downY);
-    const wasOrbit = dragMode === 'orbit';
-    dragMode = 'none';
-    if (
-      wasOrbit &&
-      moved < 4 &&
-      session.getState().viewId === 'macro' &&
-      currentScene &&
-      currentSnapshot &&
-      currentScene.pickBoxes.length > 0
-    ) {
-      const ray = clientPointToRay(ev.clientX, ev.clientY, currentSnapshot);
-      const hit = pickMacroBay(ray, currentScene.pickBoxes, []);
-      if (hit && hit.bayId >= 0) {
-        const layer = hit.bayId % 100;
-        if (layer >= 0 && layer < 24) {
-          session.patchState({ selectedLayer: layer });
-          syncUi();
-          scheduleRender();
-        }
-      }
-    }
-  };
-
-  const zoom = (factor: number): void => {
-    const nextDist = Math.max(
-      MIN_CAMERA_DISTANCE,
-      Math.min(MAX_CAMERA_DISTANCE, activePose.distance * factor),
-    );
-    activePose = zoomPerspectiveDistance(activePose, nextDist / Math.max(1e-4, activePose.distance));
+  const onMotionChange = () => {
+    camera.setReducedMotion(motion.matches);
     scheduleRender();
-  };
-
-  const onWheel = (ev: WheelEvent): void => {
-    ev.preventDefault();
-    zoom(Math.exp(ev.deltaY * 0.0012));
-  };
-
-  const onContextMenu = (ev: MouseEvent): void => {
-    ev.preventDefault();
   };
 
   const onContextLost = (ev: Event): void => {
@@ -1111,9 +1029,7 @@ export function createTt209mSpatialApp(
       const viewId = session.getState().viewId;
       if (isTt209mSpatial3DView(viewId)) {
         ev.preventDefault();
-        activePose = cloneCameraPose(
-          TT209M_VIEW_DESCRIPTORS.find((d) => d.id === viewId)!.defaultCameraPose,
-        );
+        if (home) camera.preset(home);
         scheduleRender();
       }
       return;
@@ -1173,17 +1089,25 @@ export function createTt209mSpatialApp(
   controlDock.addEventListener('input', onControlDockInput);
   controlDock.addEventListener('change', onControlDockInput);
   controlDock.addEventListener('click', onControlDockClick);
-  const unbindGestures = bindCanvasGestures(canvas, {
-    onPointerDown,
-    onPointerMove,
-    onPointerUp,
-    cancelDrag() {
-      dragMode = 'none';
+  motion.addEventListener('change', onMotionChange);
+  const unbindGestures = camera.bind(canvas, {
+    metrics: () => currentSnapshot?.metrics,
+    invalidate: scheduleRender,
+    hover(point) {
+      const hit = hitAt(point);
+      if (hit?.partId === hoverHit?.partId) return;
+      hoverHit = hit;
+      overlay.update({ visible: true, scene: currentScene, snapshot: currentSnapshot, hoverHit });
     },
-    zoom,
+    pick(point) {
+      if (currentScene?.viewId !== 'macro') return;
+      const hit = hitAt(point);
+      if (!hit?.towerRole) return;
+      session.patchState({ selectedLayer: hit.bayId % 100 });
+      syncUi();
+      scheduleRender();
+    },
   });
-  canvas.addEventListener('wheel', onWheel, { passive: false });
-  canvas.addEventListener('contextmenu', onContextMenu);
   canvas.addEventListener('webglcontextlost', onContextLost);
   canvas.addEventListener('webglcontextrestored', onContextRestored);
   if (typeof window !== 'undefined') {
@@ -1236,6 +1160,7 @@ export function createTt209mSpatialApp(
     .then((loaded) => {
       if (disposed) return;
       traces = loaded;
+      if (currentScene?.viewId === 'splicing' || currentScene?.viewId === 'mbe_rollback') home = null;
       tracesError = null;
       syncUi();
       scheduleRender();
@@ -1264,8 +1189,7 @@ export function createTt209mSpatialApp(
     controlDock.removeEventListener('change', onControlDockInput);
     controlDock.removeEventListener('click', onControlDockClick);
     unbindGestures();
-    canvas.removeEventListener('wheel', onWheel);
-    canvas.removeEventListener('contextmenu', onContextMenu);
+    motion.removeEventListener('change', onMotionChange);
     canvas.removeEventListener('webglcontextlost', onContextLost);
     canvas.removeEventListener('webglcontextrestored', onContextRestored);
     if (typeof window !== 'undefined') {
@@ -1275,11 +1199,8 @@ export function createTt209mSpatialApp(
         delete window.__tt209mSpatialDebug;
       }
     }
-    passes?.solids.dispose();
-    passes?.lines.dispose();
-    passes?.ribbons.dispose();
-    passes?.flatFlow.dispose();
-    passes?.sheets.dispose();
+    passes?.glass.dispose();
+    passes?.floor.dispose();
     device?.dispose();
     overlay.destroy();
     drawer.destroy();

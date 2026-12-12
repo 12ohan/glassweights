@@ -105,6 +105,13 @@ export function createTt209mSpatialOverlay(host: HTMLElement): Tt209mSpatialOver
         el, anchorX: x, anchorY: y, width: el.offsetWidth, height: el.offsetHeight,
       }));
       const occupied: OverlayRect[] = [];
+      const hostRect = host.getBoundingClientRect();
+      for (const panel of host.querySelectorAll('.tt209m-telemetry-card, .tt209m-mobile-tel-toggle')) {
+        const r = panel.getBoundingClientRect();
+        if (r.width > 0) occupied.push({
+          x0: r.left - hostRect.left, y0: r.top - hostRect.top, x1: r.right - hostRect.left, y1: r.bottom - hostRect.top,
+        });
+      }
       const corners = aabbCorners(scene.bounds).map((point) => projectWorldToHostCss(point, snapshot));
       const stage = {
         x0: 0, x1: w,
@@ -113,21 +120,28 @@ export function createTt209mSpatialOverlay(host: HTMLElement): Tt209mSpatialOver
       };
       for (const { el, anchorX, anchorY, width, height } of measured) {
         const minY = 8;
-        const maxY = h - 44;
+        const maxY = h - 8;
         const collides = (x: number, y: number): boolean =>
           occupied.some((r) =>
             x < r.x1 + 4 && x + width > r.x0 - 4 && y < r.y1 + 4 && y + height > r.y0 - 4,
           );
         let x = Math.round(Math.max(8, Math.min(w - width - 8, anchorX - width / 2)));
-        let y = Math.round(Math.max(minY, Math.min(maxY - height, anchorY - height - 10)));
+        const below = el.dataset.tier === 'detail';
+        let y = Math.round(below ? anchorY + 22 : anchorY - height - 32);
+        y = Math.max(minY, Math.min(maxY - height, y));
         // In portrait use the clear space above/below the scene. Keep the outer
         // tower labels on their respective sides, even with long arm names.
         const portrait = w < h && el !== hoverEl;
         if (portrait) {
           if (anchorX < w * 0.4) x = 8;
           if (anchorX > w * 0.6) x = w - width - 8;
-          const below = el.dataset.tier === 'detail' || anchorY > h / 2;
+
           y = Math.round(below ? stage.y1 + 10 : stage.y0 - height - 10);
+        }
+        if (below && collides(x, y)) {
+          const openX = occupied.map(r => Math.round(r.x1 + 12)).find(left =>
+            left + width < w - 8 && !collides(left, y));
+          if (openX !== undefined) x = openX;
         }
         if (el === hoverEl || collides(x, y) || y < minY || y + height > maxY) {
           const placement = pickPopoverPlacement({

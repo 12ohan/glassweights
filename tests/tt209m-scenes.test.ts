@@ -164,4 +164,30 @@ describe('TT209M 4-View 3D WebGL2 Scenes & RG32F Atlas Budget', () => {
       mbeNoTracesArm3.summaryMetrics.find((m) => m.label === 'Naive Truncation Gap')!.value,
     ).toBe('traces loading');
   });
+  it('shares one measured sink scale and uses corpus rates separately from replay confidence', async () => {
+    const traces = await loadTt209mTraces();
+    const session = createTt209mSession();
+    session.patchState({
+      activeArmId: 'arm3_dilution', compareArmId: 'arm1_rope', niahCondition: 'spliced_4x240',
+      mbePolicy: 'tiled', mbeLiveSimMode: false,
+    });
+    const scene = (view: 'splicing' | 'mbe_rollback') =>
+      buildTt209mSpatialScene(view, session.getSpec(), session.getState(), traces);
+    const banks = scene('splicing').solids.slice(0, 48);
+    const sum = (start: number) => banks.slice(start, start + 24).reduce((s, b) => s + b.signal, 0);
+    const mass = traces.niahTrace.conditions.spliced_4x240.byArm;
+    const total = (values: readonly number[]) => values.reduce((a, b) => a + b, 0);
+    expect(sum(24) / sum(0)).toBeCloseTo(
+      total(mass.arm1_rope.chunkStartMass.values) / total(mass.arm3_dilution.chunkStartMass.values), 5);
+    expect(sum(24) / sum(0)).toBeGreaterThan(26);
+    for (const arm of ['arm3_dilution', 'arm3_b32_mbe'] as const) {
+      session.patchState({ activeArmId: arm });
+      const rail = scene('mbe_rollback');
+      const replay = traces.mbeBoundaryTrace.byArm[arm];
+      expect(rail.solids.slice(0, 32).map(s => s.signal)).toEqual(replay.k2SlotConfidence);
+      const label = rail.landmarks.find(l => l.id === 'mbe-window')!;
+      expect(label.label).toContain(arm === 'arm3_dilution' ? '-89.0 pp' : '+19.0 pp');
+      expect(rail.landmarks.find(l => l.id === 'mbe-rollback-vault')!.sublabel).toContain('KV drift · 0.0');
+    }
+  });
 });

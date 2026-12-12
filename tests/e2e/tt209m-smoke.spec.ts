@@ -587,3 +587,25 @@ test.describe('Small TwoTower 209M (4+2 Arms) · Chromium WebGL2 E2E Suite', () 
     guards.assertClean();
   });
 });
+
+test('TT209M exact values are available by hover and keyboard with reduced motion', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto(`${ROOT_BASE_URL}/tt209m/`, { waitUntil: 'networkidle' });
+  await waitForTt209mSettled(page);
+  await page.getByTestId('tt209m-view-tab-repair').click();
+  const bar = page.getByTestId('tt209m-e3a-margins-svg').locator('[data-metric]').first();
+  await bar.hover();
+  const tip = page.getByRole('tooltip');
+  await expect(tip).toContainText('Bidirectional B · 0.555');
+  await bar.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(tip).toContainText('Bidirectional B · 0.5225');
+  await page.keyboard.press('Escape');
+  await expect(tip).toBeHidden();
+  await page.getByTestId('tt209m-view-tab-scoreboard').click();
+  const samples = page.getByTestId('tt209m-training-curves-svg').locator('[data-metric]');
+  await expect(samples).toHaveCount(64);
+  await samples.first().hover();
+  await expect(tip).toContainText('13.851');
+  await expect(tip).toContainText('7.016');
+});

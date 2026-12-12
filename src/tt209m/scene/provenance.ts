@@ -6,35 +6,10 @@
  */
 
 import type { AABB, CameraPose } from '../../render/camera';
-import {
-  LINE_INSTANCE_FLOATS,
-  LINE_STYLE_GUIDE,
-  LINE_STYLE_NEUTRAL,
-  pushFreeGuideLine,
-} from '../../render/linePacking';
+import type { GlassSlab, GlassManifold, StudioFloor } from '../../render/glassPasses';
 import type { PickBox } from '../../render/pick';
-import {
-  RIBBON_INSTANCE_FLOATS,
-  SOLID_INSTANCE_FLOATS,
-  type DimensionCaliper,
-  type LandmarkAnchor,
-  type Vec3,
-} from '../../render/primitives';
-import { FlowRibbonBuilder } from '../../render/ribbons';
-import {
-  FRAME_XZ_AXES,
-  makeSheetFrame3D,
-  type SheetBasisAxes,
-} from '../../render/sheetFrame';
-import {
-  SHEET_BASIS_FLOATS,
-  SHEET_HL_NORMAL,
-  SHEET_INSTANCE_FLOATS,
-  SHEET_KIND_STANDARD,
-  SHEET_REVEAL_FLOATS,
-  SHEET_REVEAL_NONE,
-  SHEET_ROLE_NEUTRAL,
-} from '../../render/sheets';
+import type { DimensionCaliper, LandmarkAnchor, Vec3 } from '../../render/primitives';
+import { makeSheetFrame3D, sheetFrameWorldAabb } from '../../render/sheetFrame';
 import {
   computeMaxAbs,
   createRg32fAtlas,
@@ -51,59 +26,24 @@ import {
   type Tt209mSpatialScene,
 } from './types';
 
+export function meanRow(data: ArrayLike<number>, row: number, width: number): number {
+  let sum = 0;
+  for (let i = 0; i < width; i++) sum += Math.abs(data[row * width + i]);
+  return sum / width;
+}
+
+type PickInfo = Pick<PickBox, 'bayId' | 'partId' | 'semanticTag' | 'towerRole'>;
 export interface Tt209mSceneBuilder {
-  readonly solids: number[];
-  readonly lines: number[];
-  readonly ribbons: number[];
-  readonly sheets: number[];
-  readonly sheetBasis: number[];
-  readonly sheetReveal: number[];
-  readonly flow: FlowRibbonBuilder;
   readonly atlasWriter: Rg32fAtlasWriter;
   readonly atlasRects: Tt209mSceneAtlasRect[];
   readonly pickBoxes: PickBox[];
   readonly landmarks: LandmarkAnchor[];
   readonly calipers: DimensionCaliper[];
   readonly summaryMetrics: Tt209mSceneMetricLine[];
-  includePoint(p: Vec3): void;
-  includeBox(center: Vec3, extent: Vec3): void;
-  addSolid(opts: {
-    readonly center: Vec3;
-    readonly extent: Vec3;
-    readonly cellFamily: number;
-    readonly fp8?: number;
-    readonly phase?: number;
-    readonly bayId?: number;
-    readonly cellScale?: number;
-    readonly highlight?: number;
-    readonly withWireframe?: boolean;
-    readonly wireAlpha?: number;
-  }): void;
-  addRibbon(opts: {
-    readonly center: Vec3;
-    readonly extent: Vec3;
-    readonly kind: number;
-    readonly colorId: number;
-    readonly alpha?: number;
-  }): void;
-  addSheet(opts: {
-    readonly center: Vec3;
-    readonly extent: Vec3;
-    readonly cols: number;
-    readonly rows: number;
-    readonly axes?: SheetBasisAxes;
-    readonly sheetKind?: number;
-    readonly role?: number;
-    readonly fp8?: number;
-    readonly highlight?: number;
-    readonly seed?: number;
-    readonly texRect?: TexRect;
-    readonly valueScale?: number;
-    readonly paletteMode?: 0 | 1;
-    readonly revealMode?: number;
-    readonly colFrontier?: number;
-    readonly rowFrontier?: number;
-  }): void;
+  readonly paths: GlassManifold[];
+  readonly contacts: StudioFloor['contacts'][number][];
+  addSolid(slab: GlassSlab, pick?: PickInfo): void;
+  addSheet(slab: GlassSlab & { texRect: TexRect }): void;
   packMatrixToAtlas(opts: {
     readonly id: string;
     readonly x0: number;
@@ -128,13 +68,9 @@ export function createTt209mSceneBuilder(
   atlasWidth: number,
   atlasHeight: number,
 ): Tt209mSceneBuilder {
-  const solids: number[] = [];
-  const lines: number[] = [];
-  const ribbons: number[] = [];
-  const sheets: number[] = [];
-  const sheetBasis: number[] = [];
-  const sheetReveal: number[] = [];
-  const flow = new FlowRibbonBuilder();
+  const solids: GlassSlab[] = [], sheets: GlassSlab[] = [];
+  const paths: GlassManifold[] = [];
+  const contacts: StudioFloor['contacts'][number][] = [];
   const atlasWriter = createRg32fAtlas(atlasWidth, atlasHeight);
   const atlasRects: Tt209mSceneAtlasRect[] = [];
   const pickBoxes: PickBox[] = [];
@@ -159,195 +95,23 @@ export function createTt209mSceneBuilder(
     if (p[2] > maxZ) maxZ = p[2];
   };
 
-  const includeBox = (center: Vec3, extent: Vec3): void => {
-    const hx = Math.abs(extent[0]) * 0.5;
-    const hy = Math.abs(extent[1]) * 0.5;
-    const hz = Math.abs(extent[2]) * 0.5;
-    includePoint([center[0] - hx, center[1] - hy, center[2] - hz]);
-    includePoint([center[0] + hx, center[1] + hy, center[2] + hz]);
-  };
-
-  const addBoxEdges = (
-    c: Vec3,
-    e: Vec3,
-    cssWidth: number,
-    style: number,
-    alpha: number,
-  ): void => {
-    const hx = e[0] * 0.5;
-    const hy = e[1] * 0.5;
-    const hz = e[2] * 0.5;
-    const x0 = c[0] - hx;
-    const x1 = c[0] + hx;
-    const y0 = c[1] - hy;
-    const y1 = c[1] + hy;
-    const z0 = c[2] - hz;
-    const z1 = c[2] + hz;
-    const segs: readonly [Vec3, Vec3][] = [
-      [[x0, y0, z0], [x1, y0, z0]],
-      [[x1, y0, z0], [x1, y0, z1]],
-      [[x1, y0, z1], [x0, y0, z1]],
-      [[x0, y0, z1], [x0, y0, z0]],
-      [[x0, y1, z0], [x1, y1, z0]],
-      [[x1, y1, z0], [x1, y1, z1]],
-      [[x1, y1, z1], [x0, y1, z1]],
-      [[x0, y1, z1], [x0, y1, z0]],
-      [[x0, y0, z0], [x0, y1, z0]],
-      [[x1, y0, z0], [x1, y1, z0]],
-      [[x1, y0, z1], [x1, y1, z1]],
-      [[x0, y0, z1], [x0, y1, z1]],
-    ];
-    for (const [a, b] of segs) {
-      pushFreeGuideLine(lines, a[0], a[1], a[2], b[0], b[1], b[2], cssWidth, style, alpha);
-    }
-  };
+  function includeSlab(slab: GlassSlab, pick?: PickInfo) {
+    const frame = makeSheetFrame3D(slab.center, slab.extent, slab.axes?.[0], slab.axes?.[1]);
+    const { min, max } = sheetFrameWorldAabb(frame);
+    includePoint(min);
+    includePoint(max);
+    if (pick) pickBoxes.push({ ...pick, frame, min, max });
+  }
 
   return {
-    solids,
-    lines,
-    ribbons,
-    sheets,
-    sheetBasis,
-    sheetReveal,
-    flow,
-    atlasWriter,
-    atlasRects,
-    pickBoxes,
-    landmarks,
-    calipers,
-    summaryMetrics,
-    includePoint,
-    includeBox,
-    addSolid(opts) {
-      const {
-        center,
-        extent,
-        cellFamily,
-        fp8 = 0,
-        phase = 0,
-        bayId = 0,
-        cellScale = 1,
-        highlight = 0,
-        withWireframe = true,
-        wireAlpha = highlight === 1 ? 0.92 : 0.48,
-      } = opts;
-      solids.push(
-        center[0],
-        center[1],
-        center[2],
-        extent[0],
-        extent[1],
-        extent[2],
-        cellFamily,
-        fp8,
-        phase,
-        bayId,
-        cellScale,
-        highlight,
-      );
-      includeBox(center, extent);
-      if (withWireframe) {
-        addBoxEdges(
-          center,
-          extent,
-          highlight === 1 ? 1.8 : 0.95,
-          highlight === 1 ? 1 : LINE_STYLE_NEUTRAL,
-          wireAlpha,
-        );
-      }
+    atlasWriter, atlasRects, pickBoxes, landmarks, calipers, summaryMetrics, paths, contacts,
+    addSolid(slab, pick) {
+      includeSlab(slab, pick);
+      solids.push(slab);
     },
-    addRibbon(opts) {
-      const { center, extent, kind, colorId, alpha = 0.72 } = opts;
-      ribbons.push(
-        center[0],
-        center[1],
-        center[2],
-        extent[0],
-        extent[1],
-        extent[2],
-        kind,
-        colorId,
-        alpha,
-        0,
-        0,
-        0,
-      );
-      includeBox(center, extent);
-    },
-    addSheet(opts) {
-      const {
-        center,
-        extent,
-        cols,
-        rows,
-        axes = FRAME_XZ_AXES,
-        sheetKind = SHEET_KIND_STANDARD,
-        role = SHEET_ROLE_NEUTRAL,
-        fp8 = 0,
-        highlight = SHEET_HL_NORMAL,
-        seed = 0.25,
-        texRect = [0, 0, 0, 0],
-        valueScale = 1.0,
-        paletteMode = 0,
-        revealMode = SHEET_REVEAL_NONE,
-        colFrontier = 0,
-        rowFrontier = 0,
-      } = opts;
-      const frame = makeSheetFrame3D(center, extent, axes.axisU, axes.axisN);
-      sheets.push(
-        frame.center[0],
-        frame.center[1],
-        frame.center[2],
-        frame.extent[0],
-        frame.extent[1],
-        frame.extent[2],
-        cols,
-        rows,
-        sheetKind,
-        role,
-        fp8,
-        highlight,
-        seed,
-        texRect[0],
-        texRect[1],
-        texRect[2],
-        texRect[3],
-        valueScale,
-        paletteMode,
-        0,
-      );
-      sheetBasis.push(
-        frame.axisU[0],
-        frame.axisU[1],
-        frame.axisU[2],
-        frame.axisN[0],
-        frame.axisN[1],
-        frame.axisN[2],
-      );
-      sheetReveal.push(revealMode, colFrontier, rowFrontier, 0);
-      includeBox(frame.center, [
-        Math.abs(frame.axisU[0]) * frame.extent[0] +
-          Math.abs(frame.axisN[0]) * frame.extent[1] +
-          Math.abs(frame.axisV[0]) * frame.extent[2],
-        Math.abs(frame.axisU[1]) * frame.extent[0] +
-          Math.abs(frame.axisN[1]) * frame.extent[1] +
-          Math.abs(frame.axisV[1]) * frame.extent[2],
-        Math.abs(frame.axisU[2]) * frame.extent[0] +
-          Math.abs(frame.axisN[2]) * frame.extent[1] +
-          Math.abs(frame.axisV[2]) * frame.extent[2],
-      ]);
-      pushFreeGuideLine(
-        lines,
-        frame.center[0] - frame.extent[0] * 0.5 * frame.axisU[0] - frame.extent[2] * 0.5 * frame.axisV[0],
-        frame.center[1] - frame.extent[0] * 0.5 * frame.axisU[1] - frame.extent[2] * 0.5 * frame.axisV[1],
-        frame.center[2] - frame.extent[0] * 0.5 * frame.axisU[2] - frame.extent[2] * 0.5 * frame.axisV[2],
-        frame.center[0] + frame.extent[0] * 0.5 * frame.axisU[0] - frame.extent[2] * 0.5 * frame.axisV[0],
-        frame.center[1] + frame.extent[0] * 0.5 * frame.axisU[1] - frame.extent[2] * 0.5 * frame.axisV[1],
-        frame.center[2] + frame.extent[0] * 0.5 * frame.axisU[2] - frame.extent[2] * 0.5 * frame.axisV[2],
-        0.9,
-        LINE_STYLE_GUIDE,
-        0.55,
-      );
+    addSheet(slab) {
+      includeSlab(slab);
+      sheets.push(slab);
     },
     packMatrixToAtlas(opts) {
       const { id, x0, y0, cols, rows, values, mode, minScaleFloor = 0.05 } = opts;
@@ -377,7 +141,15 @@ export function createTt209mSceneBuilder(
       return { texRect, scale };
     },
     build(meta) {
-      const packedFlow = flow.pack();
+      for (const path of paths) {
+        const points = path.kind === 'sphere' ? [path.center]
+          : path.kind === 'tube' ? path.points : [path.start, path.end];
+        const r = path.kind === 'frustum' ? Math.max(path.radius, path.endRadius) : path.radius;
+        for (const [x, y, z] of points) {
+          includePoint([x - r, y - r, z - r]);
+          includePoint([x + r, y + r, z + r]);
+        }
+      }
       const bounds: AABB = Number.isFinite(minX)
         ? { min: [minX, minY, minZ], max: [maxX, maxY, maxZ] }
         : { min: [-6, -1, -6], max: [6, 8, 6] };
@@ -386,18 +158,9 @@ export function createTt209mSceneBuilder(
         title: meta.title,
         subtitle: meta.subtitle,
         epistemicBadge: meta.epistemicBadge,
-        solids: Float32Array.from(solids),
-        solidCount: solids.length / SOLID_INSTANCE_FLOATS,
-        lines: Float32Array.from(lines),
-        lineCount: lines.length / LINE_INSTANCE_FLOATS,
-        ribbons: Float32Array.from(ribbons),
-        ribbonCount: ribbons.length / RIBBON_INSTANCE_FLOATS,
-        flatFlowVertices: packedFlow.vertices,
-        flatFlowIndices: packedFlow.indices,
-        sheets: Float32Array.from(sheets),
-        sheetBasis: Float32Array.from(sheetBasis),
-        sheetReveal: Float32Array.from(sheetReveal),
-        sheetCount: sheets.length / SHEET_INSTANCE_FLOATS,
+        solids, solidCount: solids.length,
+        sheets, sheetCount: sheets.length,
+        paths, floor: { y: 0, contacts },
         atlas: {
           width: atlasWriter.width,
           height: atlasWriter.height,
@@ -428,32 +191,19 @@ function checkFiniteBuffer(name: string, buf: Float32Array, errors: string[]): v
 export function validateTt209mSceneGeometry(scene: Tt209mSpatialScene): Tt209mSceneValidationResult {
   const errors: string[] = [];
 
-  if (scene.solids.length !== scene.solidCount * SOLID_INSTANCE_FLOATS) {
-    errors.push(`solids buffer length mismatch: ${scene.solids.length} vs ${scene.solidCount} * ${SOLID_INSTANCE_FLOATS}`);
+  if (scene.solids.length !== scene.solidCount || scene.sheets.length !== scene.sheetCount) {
+    errors.push('Glass instance count mismatch');
   }
-  if (scene.lines.length !== scene.lineCount * LINE_INSTANCE_FLOATS) {
-    errors.push(`lines buffer length mismatch: ${scene.lines.length} vs ${scene.lineCount} * ${LINE_INSTANCE_FLOATS}`);
+  for (const slab of [...scene.solids, ...scene.sheets]) {
+    const values = [...slab.center, ...slab.extent, ...slab.tint, slab.signal, slab.opacity ?? 1,
+      ...slab.axes?.flat() ?? [], ...slab.texRect ?? [], slab.valueScale ?? 1];
+    if (!values.every(Number.isFinite) || slab.extent.some(x => x <= 0)) errors.push('Invalid slab');
   }
-  if (scene.ribbons.length !== scene.ribbonCount * RIBBON_INSTANCE_FLOATS) {
-    errors.push(`ribbons buffer length mismatch`);
+  for (const path of scene.paths) {
+    const points = path.kind === 'sphere' ? path.center
+      : path.kind === 'tube' ? path.points.flat() : [...path.start, ...path.end, path.endRadius];
+    if (![...points, path.radius, path.signal, ...path.tint].every(Number.isFinite)) errors.push('Invalid path');
   }
-  if (scene.sheets.length !== scene.sheetCount * SHEET_INSTANCE_FLOATS) {
-    errors.push(`sheets buffer length mismatch`);
-  }
-  if (scene.sheetBasis.length !== scene.sheetCount * SHEET_BASIS_FLOATS) {
-    errors.push(`sheetBasis buffer length mismatch`);
-  }
-  if (scene.sheetReveal.length !== scene.sheetCount * SHEET_REVEAL_FLOATS) {
-    errors.push(`sheetReveal buffer length mismatch`);
-  }
-
-  checkFiniteBuffer('solids', scene.solids, errors);
-  checkFiniteBuffer('lines', scene.lines, errors);
-  checkFiniteBuffer('ribbons', scene.ribbons, errors);
-  checkFiniteBuffer('flatFlowVertices', scene.flatFlowVertices, errors);
-  checkFiniteBuffer('sheets', scene.sheets, errors);
-  checkFiniteBuffer('sheetBasis', scene.sheetBasis, errors);
-  checkFiniteBuffer('sheetReveal', scene.sheetReveal, errors);
   checkFiniteBuffer('atlas.data', scene.atlas.data, errors);
 
   const atlasBytes = scene.atlas.data.byteLength;

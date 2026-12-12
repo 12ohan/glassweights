@@ -703,10 +703,8 @@ export interface Tt209mTracesBundle {
     readonly conditions: Record<
       Tt209mNiahCondition,
       {
-        readonly conditionId: string;
-        readonly chunkOrder: readonly number[];
-        readonly needleChunkIndex: number;
-        readonly needlePositionRange: readonly [number, number];
+        readonly needleSpan: readonly [number, number];
+        readonly querySpan: readonly [number, number];
         readonly byArm: Record<Tt209mArmId, Tt209mNiahArmCondition>;
       }
     >;

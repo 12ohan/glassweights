@@ -6,25 +6,9 @@
  * Strictly zero DOM, zero WebGL, zero Node built-ins.
  */
 
-import {
-  CELL_EMBED_SLATE,
-  CELL_MOE_AMBER,
-  CELL_NEUTRAL,
-  CELL_SSM_CYAN,
-  CELL_WEIGHT_BLUE,
-  RIBBON_COLOR_AMBER,
-  RIBBON_COLOR_CYAN,
-  RIBBON_KIND_ARROW_POS_X,
-} from '../../render/primitives';
-import { FRAME_XY_AXES, FRAME_XZ_AXES } from '../../render/sheetFrame';
-import {
-  SHEET_HL_ACTIVE,
-  SHEET_HL_BF16_GOLD,
-  SHEET_HL_NORMAL,
-  SHEET_ROLE_ACTIVATION,
-  SHEET_ROLE_SOFTMAX,
-  SHEET_ROLE_WEIGHT,
-} from '../../render/sheets';
+import { GLASS } from '../../render/glassPasses';
+import type { Vec3 } from '../../render/primitives';
+import { buildDct2Basis } from '../operators';
 import { unpackFlatTensor2D, unpackFlatTensor3D, unpackSymMatrix } from '../dataLoader';
 import type { Tt209mSessionState } from '../session';
 import {
@@ -32,7 +16,7 @@ import {
   type Tt209mArmId,
   type Tt209mSpecBundle,
 } from '../types';
-import { createTt209mSceneBuilder } from './provenance';
+import { createTt209mSceneBuilder, meanRow } from './provenance';
 import { getTt209mViewDescriptor, type Tt209mSpatialScene } from './types';
 
 function pickDctArm(spec: Tt209mSpecBundle, armId: Tt209mArmId): Tt209mArmId {
@@ -51,14 +35,7 @@ export function buildTt209mBridgeDctScene(
   const b = createTt209mSceneBuilder(desc.atlasWidth, desc.atlasHeight);
   const layerIdx = state.selectedLayer;
 
-  // Stage Floor
-  b.addSolid({
-    center: [0, -0.25, 0],
-    extent: [15.2, 0.22, 8.2],
-    cellFamily: CELL_NEUTRAL,
-    bayId: -1,
-    wireAlpha: 0.25,
-  });
+  const upright = [[1, 0, 0], [0, 0.12, 1]] as const;
 
   if (state.bridgeSubmode === 'bridge') {
     const bridge = spec.learnedParameters.byArm.case_b.bridges!;
@@ -108,129 +85,61 @@ export function buildTt209mBridgeDctScene(
     const mkEffRank = mkOp.effectiveRank[layerIdx] ?? mkOp.effectiveRank[0] ?? 0;
     const mvEffRank = mvOp.effectiveRank[layerIdx] ?? mvOp.effectiveRank[0] ?? 0;
 
-    // Left: pre_head_rms + Rank-256 M_K / M_V top-16 singular value scree bars
-    b.addSolid({
-      center: [-5.5, 0.1, -1.4],
-      extent: [1.6, 0.48, 3.6],
-      cellFamily: CELL_SSM_CYAN,
-      bayId: 1,
-    });
-
-    const topN = Math.min(16, mkTop16.length);
-    const sMax = Math.max(mkTop16[0] ?? 1, mvTop16[0] ?? 1, 0.1);
-    for (let i = 0; i < topN; i++) {
-      const z = -2.2 + i * 0.28;
-      const hK = Math.max(0.1, ((mkTop16[i] ?? 0) / sMax) * 2.05);
-      const hV = Math.max(0.1, ((mvTop16[i] ?? 0) / sMax) * 2.05);
-      b.addSolid({
-        center: [-3.4, -0.14 + hK * 0.5, z],
-        extent: [0.32, hK, 0.18],
-        cellFamily: CELL_WEIGHT_BLUE,
-        bayId: 10 + i,
+    // The checkpoint publishes the first 16 singular values, not the unseen tail.
+    const peak = Math.max(mkTop16[0], mvTop16[0]);
+    for (const [row, values] of [mkTop16, mvTop16].entries()) {
+      const z = row ? 1.18 : -1.58, tint = row ? GLASS.amber : GLASS.sapphire;
+      const crest: Vec3[] = [];
+      b.contacts.push([-2.9, z, 8.48, 1.45]);
+      values.forEach((sigma, i) => {
+        const x = -6.87 + i * 0.53, signal = sigma / peak, height = 5.25 * signal;
+        b.addSolid({ center: [x, height / 2, z], extent: [0.41, height, 1.44],
+          tint, signal, opacity: 0.75 }, { bayId: row * 16 + i, partId: `svd_${row}_${i}`,
+          semanticTag: `M_${row ? 'v' : 'k'} · σ${i + 1} = ${sigma.toFixed(3)}` });
+        crest.push([x, height + 0.07, z]);
       });
-      b.addSolid({
-        center: [-2.7, -0.14 + hV * 0.5, z],
-        extent: [0.32, hV, 0.18],
-        cellFamily: CELL_MOE_AMBER,
-        bayId: 30 + i,
-      });
+      b.paths.push({ kind: 'tube', points: crest, radius: 0.036 + 0.05 * values[0] / peak,
+        tint, signal: values[0] / peak, opacity: 0.98, flow: true });
     }
-
-    // Center: 24x12 tanh(alpha) louver wall
+    const taSignal = meanRow(tanhAlpha.data, layerIdx, 12) * taPack.scale;
     b.addSheet({
-      center: [0.2, 2.3, 0.0],
-      extent: [2.8, 0.07, 4.1],
-      cols: 12,
-      rows: 24,
-      axes: FRAME_XY_AXES,
-      role: SHEET_ROLE_ACTIVATION,
-      texRect: taPack.texRect,
-      valueScale: taPack.scale,
-      paletteMode: 0,
-      highlight: SHEET_HL_BF16_GOLD,
+      center: [3.12, 2.23, -1.65], extent: [2.24, 0.14, 4.48], axes: upright,
+      tint: GLASS.cyan, signal: taSignal, opacity: 0.91,
+      texRect: taPack.texRect, valueScale: taPack.scale,
     });
-
-    // Right: Selected-Layer 12x12 W_dil cross-head dilution plate + 2.9x ln_2 drift pillars
     b.addSheet({
-      center: [4.1, 1.8, -0.5],
-      extent: [2.8, 0.07, 2.8],
-      cols: 12,
-      rows: 12,
-      axes: FRAME_XY_AXES,
-      role: SHEET_ROLE_SOFTMAX,
-      texRect: wDilPack.texRect,
-      valueScale: wDilPack.scale,
-      paletteMode: 1,
-      highlight: SHEET_HL_ACTIVE,
+      center: [5.98, 1.34, -1.65], extent: [2.64, 0.14, 2.68], axes: upright,
+      tint: GLASS.sapphire, signal: wDilLayerDiag * wDilPack.scale, opacity: 0.9,
+      texRect: wDilPack.texRect, valueScale: wDilPack.scale,
     });
+    b.contacts.push([3.12, -1.4, 2.24, 0.5], [5.98, -1.5, 2.64, 0.5]);
+    const gateY = 4.45 * (1 - (layerIdx + 0.5) / 24);
+    b.paths.push({ kind: 'tube', signal: taSignal, tint: GLASS.amber, opacity: 1, radius: 0.048,
+      points: [[1.95, gateY, -1.25 - gateY * 0.12], [4.29, gateY, -1.25 - gateY * 0.12]] });
 
     const divBase = spec.learnedParameters.byArm.arm1_rope.crossTowerDivergence.vsTowerA.submoduleMeans;
     const divInit =
       spec.learnedParameters.byArm.case_b.crossTowerDivergence.vsTowerBInit?.submoduleMeans ??
       spec.learnedParameters.byArm.case_b.crossTowerDivergence.vsTowerA.submoduleMeans;
-    const ln2Base = divBase.ln_2?.relL2 ?? 0.0232;
-    const ln2Init = divInit.ln_2?.relL2 ?? 0.0667;
-    const hBase = Math.max(0.25, ln2Base * 32);
-    const hCaseB = Math.max(0.25, ln2Init * 32);
-    b.addSolid({
-      center: [3.4, -0.14 + hBase * 0.5, 2.2],
-      extent: [0.85, hBase, 0.85],
-      cellFamily: CELL_WEIGHT_BLUE,
-      bayId: 60,
-    });
-    b.addSolid({
-      center: [4.8, -0.14 + hCaseB * 0.5, 2.2],
-      extent: [0.85, hCaseB, 0.85],
-      cellFamily: CELL_MOE_AMBER,
-      bayId: 61,
-      highlight: 1,
-    });
-
-    b.addRibbon({
-      center: [-1.4, 1.5, 0.0],
-      extent: [1.4, 0.2, 0.2],
-      kind: RIBBON_KIND_ARROW_POS_X,
-      colorId: RIBBON_COLOR_AMBER,
-      alpha: 0.82,
-    });
-    b.addRibbon({
-      center: [2.1, 1.5, 0.0],
-      extent: [1.2, 0.2, 0.2],
-      kind: RIBBON_KIND_ARROW_POS_X,
-      colorId: RIBBON_COLOR_CYAN,
-      alpha: 0.82,
-    });
+    const ln2Base = divBase.ln_2.relL2, ln2Init = divInit.ln_2.relL2;
+    for (const [i, drift] of [ln2Base, ln2Init].entries()) {
+      const x = 3.55 + i * 2.08, h = drift * 34;
+      b.addSolid({ center: [x, h / 2, 1.8], extent: [1.45, h, 1.45], tint: i ? GLASS.coral : GLASS.ice,
+        signal: drift / ln2Init }, { bayId: 60 + i, partId: 'drift' + i,
+        semanticTag: `${i ? 'Case B' : 'Arm 1'} · ln_2 drift ${(drift * 100).toFixed(3)}%` });
+      b.contacts.push([x, 1.8, 1.45, 1.45]);
+    }
 
     const ln2Ratio = ln2Base > 1e-6 ? ln2Init / ln2Base : 1.0;
 
     b.landmarks.push(
-      {
-        id: 'bridge-svd',
-        label: `M_k Eff. Rank ${formatSafeFixed(mkEffRank, 1)}/256`,
-        sublabel: `M_v ${formatSafeFixed(mvEffRank, 1)}/256 (L${layerIdx} top-16 scree)`,
-        world: [-3.1, 3.45, -2.0],
-        tone: 'cyan',
-        align: 'center',
-        tier: 'primary',
-      },
-      {
-        id: 'bridge-tanh-alpha',
-        label: `tanh(alpha) 24×12 Gate`,
-        sublabel: `Mean |tanh(alpha)| = ${formatSafeFixed(bridge.globalSummary.tanh_alpha_abs_mean ?? 0, 4)}`,
-        world: [0.2, 4.65, 0],
-        tone: 'gold',
-        align: 'center',
-        tier: 'primary',
-      },
-      {
-        id: 'bridge-ln2-drift',
-        label: `ln_2 Drift: ${ln2Ratio.toFixed(2)}× vs Arm 1 (${(ln2Init * 100).toFixed(2)}% vs ${(ln2Base * 100).toFixed(2)}%)`,
-        sublabel: `L${layerIdx} W_dil 12×12 · diag ${formatSafeFixed(wDilLayerDiag, 4)} / off ${formatSafeFixed(wDilLayerOff, 4)}`,
-        world: [4.35, 4.05, -0.5],
-        tone: 'default',
-        align: 'center',
-        tier: 'primary',
-      },
+      { id: 'bridge-svd', label: 'Case B · Rank 256', sublabel: `L${layerIdx} · Top 16 σ`,
+        world: [-4.92, 5.35, -1.58], tone: 'cyan' },
+      { id: 'bridge-tanh-alpha', label: 'Head mixing', sublabel: 'tanh(α) 24×12 · W_dil 12×12',
+        world: [4.55, 4.85, -1.65], tone: 'default' },
+      { id: 'bridge-ln2-drift', label: `ln_2 drift · ${ln2Ratio.toFixed(2)}×`,
+        sublabel: `Arm 1 ${(ln2Base * 100).toFixed(2)}% → Case B ${(ln2Init * 100).toFixed(2)}%`,
+        world: [4.55, 0, 2.55], tier: 'detail', tone: 'gold' },
     );
 
     b.summaryMetrics.push(
@@ -242,8 +151,8 @@ export function buildTt209mBridgeDctScene(
 
     return b.build({
       viewId: 'bridge_dct',
-      title: 'Case B Rank-256 Cross-Head Bridge & Split-Softmax',
-      subtitle: `Case B Bridge${state.activeArmId !== 'case_b' ? ' (sole bridged arm)' : ''} · Layer ${layerIdx} SVD Scree, 24×12 tanh(alpha), 12×12 W_dil & ${ln2Ratio.toFixed(2)}× ln_2 Drift vs Arm 1`,
+      title: 'Case B · Cross-head bridge',
+      subtitle: 'Sapphire · M_k     /     Amber · M_v     /     Shared σ scale',
       epistemicBadge: 'T4',
       atlasKey: `bridge_dct:bridge:${layerIdx}`,
       defaultCameraPose: desc.defaultCameraPose,
@@ -301,99 +210,58 @@ export function buildTt209mBridgeDctScene(
   const lBetaMean = lBetaSum / 12;
   const lTauMean = lTauSum / 12;
 
-  // Left: Full DCT-II mode norm pillars (all 16, 17, or 33 slots; w_slot vs delta)
-  const nBars = dct.wSlotModeNorms.length;
-  const maxNorm = Math.max(...dct.wSlotModeNorms, ...dct.deltaSlotNorms, 0.1);
-  const spanZ = 5.4;
-  const stepZ = nBars > 1 ? spanZ / (nBars - 1) : 0;
-  const barDepth = Math.min(0.18, Math.max(0.08, stepZ * 0.62));
-  for (let i = 0; i < nBars; i++) {
-    const z = -spanZ * 0.5 + i * stepZ;
-    const hw = Math.max(0.1, ((dct.wSlotModeNorms[i] ?? 0) / maxNorm) * 2.2);
-    const hd = Math.max(0.1, ((dct.deltaSlotNorms[i] ?? 0) / maxNorm) * 2.2);
-    b.addSolid({
-      center: [-5.2, -0.14 + hw * 0.5, z],
-      extent: [0.3, hw, barDepth],
-      cellFamily: CELL_WEIGHT_BLUE,
-      bayId: i,
-    });
-    b.addSolid({
-      center: [-4.5, -0.14 + hd * 0.5, z],
-      extent: [0.3, hd, barDepth],
-      cellFamily: CELL_EMBED_SLATE,
-      bayId: 40 + i,
+  // Two full norm rows share a glass support. Phi is the analytic basis,
+  // deliberately separate from the learned E_slot cosine matrix on the right.
+  const n = dct.numSlots;
+  const maxNorm = Math.max(...dct.wSlotModeNorms, ...dct.deltaSlotNorms);
+  const barStep = 8.8 / n;
+  b.addSolid({ center: [-2.95, 0.085, 1.4], extent: [9.05, 0.17, 2.45],
+    tint: GLASS.slate, signal: dct.deltaToPhiRatio, frost: 0.6 });
+  b.contacts.push([-2.95, 1.4, 9.05, 2.45]);
+  for (const [row, values] of [dct.wSlotModeNorms, dct.deltaSlotNorms].entries()) {
+    values.forEach((norm, i) => {
+      const x = -2.95 + barStep * (i - (n - 1) / 2);
+      const signal = norm / maxNorm, height = signal * 1.68;
+      b.addSolid({ center: [x, 0.17 + height / 2, 0.84 + row * 1.09],
+        extent: [barStep * 0.76, height, 0.86], tint: row ? GLASS.amber : GLASS.sapphire, signal },
+        { bayId: i + row * 40, partId: `norm_${row}_${i}`,
+          semanticTag: `${row ? 'Δ slot' : 'W mode'} ${i} · norm ${norm}` });
     });
   }
-
-  // Center: SxS E_slot Cosine Matrix
-  b.addSheet({
-    center: [-0.8, -0.09, 0],
-    extent: [3.8, 0.08, 3.8],
-    cols: cosMat.order,
-    rows: cosMat.order,
-    axes: FRAME_XZ_AXES,
-    role: SHEET_ROLE_WEIGHT,
-    texRect: cosPack.texRect,
-    valueScale: cosPack.scale,
-    paletteMode: 0,
-    highlight: SHEET_HL_BF16_GOLD,
-  });
-
-  // Right: 24x12 D4 beta and tau walls + selected-layer L{layerIdx} indicator bar
-  b.addSheet({
-    center: [3.2, 2.2, -0.4],
-    extent: [2.4, 0.07, 4.0],
-    cols: 12,
-    rows: 24,
-    axes: FRAME_XY_AXES,
-    role: SHEET_ROLE_ACTIVATION,
-    texRect: betaPack.texRect,
-    valueScale: betaPack.scale,
-    paletteMode: 1,
-    highlight: SHEET_HL_ACTIVE,
-  });
-  b.addSheet({
-    center: [5.9, 2.2, -0.4],
-    extent: [2.4, 0.07, 4.0],
-    cols: 12,
-    rows: 24,
-    axes: FRAME_XY_AXES,
-    role: SHEET_ROLE_SOFTMAX,
-    texRect: tauPack.texRect,
-    valueScale: tauPack.scale,
-    paletteMode: 1,
-    highlight: SHEET_HL_NORMAL,
-  });
-
-  // Selected layer highlight bar across the two 24x12 D4 walls (row 0 at top -> row 23 at bottom)
-  const layerWallY = 2.2 + 2.0 - ((layerIdx + 0.5) / 24) * 4.0;
-  b.addRibbon({
-    center: [4.55, layerWallY, -0.2],
-    extent: [5.2, 0.14, 0.14],
-    kind: RIBBON_KIND_ARROW_POS_X,
-    colorId: RIBBON_COLOR_AMBER,
-    alpha: 0.85,
-  });
-
+  const phi = buildDct2Basis(n);
+  const amplitude = Math.sqrt(2 / n);
+  for (const k of [1, 2, 3, 4]) {
+    const signal = dct.wSlotModeNorms[k] / maxNorm;
+    const points: Vec3[] = [];
+    for (let j = 0; j <= (n - 1) * 4; j++) {
+      const slot = j / 4;
+      const value = j % 4 === 0 ? phi[slot * n + k] : amplitude * Math.cos(Math.PI * (slot + 0.5) * k / n);
+      points.push([-2.95 + barStep * (slot - (n - 1) / 2), 1.50 + k * 0.79 + value * 0.42 / amplitude, 0.5 - k * 0.71]);
+    }
+    b.paths.push({ kind: 'tube', points, radius: 0.034 + 0.047 * signal, signal,
+      tint: [GLASS.sapphire, GLASS.cyan, GLASS.amber, GLASS.coral][k - 1], opacity: 1, flow: true });
+  }
+  for (const [index, plate] of [betaPack, tauPack].entries()) {
+    const x = 3.25 + index * 2.88;
+    const signal = (index ? lTauMean : lBetaMean) * plate.scale;
+    b.addSheet({ center: [x, 2.36, -1.68], extent: [2.53, 0.14, 4.73], axes: upright,
+      tint: index ? GLASS.cyan : GLASS.sapphire, signal, opacity: 0.88,
+      texRect: plate.texRect, valueScale: plate.scale });
+    b.contacts.push([x, -1.4, 2.53, 0.48]);
+    const y = 4.69 * (1 - (layerIdx + 0.5) / 24);
+    b.paths.push({ kind: 'tube', points: [[x - 1.32, y, -1.29 - y * 0.12], [x + 1.32, y, -1.29 - y * 0.12]],
+      tint: GLASS.amber, signal, radius: 0.04 + signal * 0.04, opacity: 1 });
+  }
+  b.addSheet({ center: [4.66, 0.08, 1.36], extent: [4.34, 0.16, 4.34], tint: GLASS.violet,
+    signal: dct.deltaToPhiRatio, texRect: cosPack.texRect, valueScale: cosPack.scale });
+  b.contacts.push([4.66, 1.36, 4.34, 4.34]);
   b.landmarks.push(
-    {
-      id: 'dct-spectrum',
-      label: `DCT-II (${dct.numSlots} Slots, cond=1.0)`,
-      sublabel: `Eff. Rank ${formatSafeFixed(dct.effectiveRank, 2)} · delta/Phi ${formatSafeFixed(dct.deltaToPhiRatio, 3)}`,
-      world: [-2.6, 2.95, -0.6],
-      tone: 'gold',
-      align: 'center',
-      tier: 'primary',
-    },
-    {
-      id: 'd4-beta-tau',
-      label: `D4 L${layerIdx} beta ${formatSafeFixed(lBetaMean, 3)} / tau ${formatSafeFixed(lTauMean, 4)}`,
-      sublabel: `${d4ArmId} · 24L mean ${formatSafeFixed(d4.globalSummary.beta_mean ?? 0, 3)} / ${formatSafeFixed(d4.globalSummary.tau_mean ?? 0, 4)} · 0% dead`,
-      world: [4.55, 4.6, -0.4],
-      tone: 'cyan',
-      align: 'center',
-      tier: 'primary',
-    },
+    { id: 'dct-spectrum', label: `DCT-II · ${n} slots`, sublabel: 'Φ modes 1–4 · unit norm',
+      world: [-3, 5.25, -2.25], tone: 'gold' },
+    { id: 'd4-beta-tau', label: `D4 · Layer ${layerIdx}`,
+      sublabel: `β ${lBetaMean.toFixed(3)}   /   τ ${lTauMean.toFixed(4)}`, world: [4.6, 5, -1.68], tone: 'cyan' },
+    { id: 'dct-cos', label: 'Slot cosine', sublabel: `E_slot · ${n} × ${n}`,
+      world: [4.65, 0, 3.5], tier: 'detail' },
   );
 
   b.summaryMetrics.push(
@@ -405,8 +273,8 @@ export function buildTt209mBridgeDctScene(
 
   return b.build({
     viewId: 'bridge_dct',
-    title: 'DCT-II Orthonormal Slots & D4 Depth Suppression',
-    subtitle: `${dctArmId} (${dct.numSlots}-slot DCT-II) · ${d4ArmId} (L${layerIdx} of 24×12 beta & tau)`,
+    title: 'DCT-II slots and D4 suppression',
+    subtitle: 'Sapphire · W mode norm     /     Amber · Δ slot norm',
     epistemicBadge: 'T4',
     atlasKey: `bridge_dct:dct_d4:${dctArmId}:${d4ArmId}`,
     defaultCameraPose: desc.defaultCameraPose,
