@@ -723,6 +723,22 @@ body {
   overflow: hidden;
 }
 
+/* Leave both towers visible while inspecting a layer. The camera fits the resized stage. */
+@media (min-width: 1280px) {
+  .tt209m-stage-viewport:has(> .tt209m-3d-stage:not([hidden])) {
+    flex-direction: row;
+  }
+  .tt209m-3d-stage {
+    flex: 1;
+    min-width: 0;
+  }
+  .tt209m-3d-stage:not([hidden]) ~ .tt209m-drawer {
+    position: static;
+    margin: 8px;
+    flex-shrink: 0;
+  }
+}
+
 .tt209m-drawer-header {
   display: flex;
   align-items: center;

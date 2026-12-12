@@ -345,18 +345,21 @@ test.describe('Small TwoTower 209M (4+2 Arms) · Chromium WebGL2 E2E Suite', () 
     const telAfterScrub = await page.getByTestId('tt209m-drawer-layer-telemetry').textContent();
     expect(telAfterScrub).not.toBe(telBeforeScrub);
 
-    // [H7] Verify drawer does not overlap topbar, armbar, or control dock AND Gate 0 table fits unclipped at 1440x900
+    // [H7] The desktop inspector must leave both towers visible and fit the Gate 0 table.
     const layoutOverlap = await page.evaluate(() => {
       const dr = document.querySelector('[data-testid="tt209m-drawer"]')?.getBoundingClientRect();
+      const canvas = document.querySelector('[data-testid="tt209m-webgl-canvas"]')?.getBoundingClientRect();
       const arm = document.querySelector('[data-testid="tt209m-armbar"]')?.getBoundingClientRect();
       const dock = document.querySelector('[data-testid="tt209m-control-dock"]')?.getBoundingClientRect();
       const wrap = document.querySelector('.tt209m-drawer .tt209m-table-wrap');
       const tbl = wrap?.querySelector('table');
-      if (!dr || !arm || !dock || !wrap || !tbl) {
+      if (!dr || !canvas || !arm || !dock || !wrap || !tbl) {
         return { ok: false, gate0Unclipped: false, drTop: 0, armBottom: 0, drBottom: 0, dockTop: 0 };
       }
       return {
-        ok: dr.top >= arm.bottom - 1 && dr.bottom <= dock.top + 1,
+        ok: dr.top >= arm.bottom - 1 && dr.bottom <= dock.top + 1 && canvas.width > 0 && canvas.right <= dr.left,
+        canvasRight: canvas.right,
+        drLeft: dr.left,
         gate0Unclipped: tbl.scrollWidth <= wrap.clientWidth + 1,
         drTop: dr.top,
         armBottom: arm.bottom,
