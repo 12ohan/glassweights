@@ -462,7 +462,7 @@ export function createTt209mSpatialApp(
     const metrics = makeViewportMetrics(rect.left || 0, rect.top || 0, hostW, hostH, dpr, 0, 0);
     const now = performance.now();
     const nextKey = state.viewId === 'bridge_dct' ? state.bridgeSubmode : state.viewId;
-    if (homeKey !== nextKey || hostW !== homeWidth || hostH !== homeHeight || restorePose) {
+    if (!home || homeKey !== nextKey || hostW !== homeWidth || hostH !== homeHeight || restorePose) {
       const preset = scene.defaultCameraPose;
       const bounds = scene.bounds;
       camera.fitOrbit = (azimuth, elevation) => fitPerspectiveToBounds(
@@ -875,7 +875,7 @@ export function createTt209mSpatialApp(
         sessionState: session.getState(),
         drawerOpen: drawer.isOpen(),
         drawerTab: drawer.getTab(),
-        cameraPose: camera.destination,
+        cameraPose: isTt209mSpatial3DView(session.getState().viewId) ? camera.destination : null,
       });
       applyTourBeat();
     }

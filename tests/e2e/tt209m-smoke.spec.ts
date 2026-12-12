@@ -609,3 +609,48 @@ test('TT209M exact values are available by hover and keyboard with reduced motio
   await expect(tip).toContainText('13.851');
   await expect(tip).toContainText('7.016');
 });
+
+test('Rollback keeps the same framing after a delayed trace or a tour from a chart', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/assets/tracesLoader-*.js', async route => {
+    await gate;
+    await route.continue();
+  });
+  const openRollback = async () => {
+    await page.getByTestId('tt209m-view-tab-mbe_rollback').click();
+    await waitFrames(page, 3);
+  };
+  const projectedLabels = () => page.locator('.tt209m-landmark-pill:visible').evaluateAll(labels =>
+    labels.map(el => {
+      const { x, y } = el.getBoundingClientRect();
+      return [Math.round(x), Math.round(y)];
+    }),
+  );
+  try {
+    await page.goto(`${ROOT_BASE_URL}/tt209m/`, { waitUntil: 'domcontentloaded' });
+    await openRollback();
+    expect((await getTt209mDebug(page)).tracesLoaded).toBe(false);
+  } finally {
+    release();
+  }
+  await expect.poll(async () => (await getTt209mDebug(page)).tracesLoaded).toBe(true);
+  await waitForTt209mSettled(page);
+  const late = await projectedLabels();
+  await page.getByTestId('tt209m-view-tab-macro').click();
+  await waitFrames(page, 3);
+  await openRollback();
+  const ready = await projectedLabels();
+  expect(ready.length).toBeGreaterThan(1);
+  expect(late).toEqual(ready);
+
+  // A chart has no camera. Leaving its tour must not restore a stale macro pose.
+  await page.getByTestId('tt209m-view-tab-macro').click();
+  await waitFrames(page, 3);
+  await page.getByTestId('tt209m-view-tab-repair').click();
+  await page.getByTestId('tt209m-tour-toggle').click();
+  await page.getByTestId('tt209m-tour-exit').click();
+  await openRollback();
+  expect(await projectedLabels()).toEqual(ready);
+});
