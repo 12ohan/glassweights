@@ -2426,6 +2426,7 @@ describe('Static architectural isolation & clean-room guardrails across all src/
     const allowedExternalModules = new Set<string>([
       'src/render/device',
       'src/render/camera',
+      'src/render/glassPasses',
       'src/render/primitives',
       'src/render/solids',
       'src/render/lines',

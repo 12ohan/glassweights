@@ -23,6 +23,7 @@
  *   - Zero forbidden literal tokens in any landmark, badge, callout, plaque, disclosure, tooltip, or pick string.
  */
 
+import type { GlassManifold, StudioFloor } from '../../render/glassPasses';
 import type { AABB } from '../../render/camera';
 import type { PickBox, PickHit } from '../../render/pick';
 import type {
@@ -764,9 +765,11 @@ export type SigmaViewSpecificTelemetry =
 /**
  * Frozen 5-pass headless WebGL2 spatial scene payload produced by Views 1-4 and consumed
  * directly by the 5 frozen shared passes (`SolidsPass`, `LinesPass`, `RibbonsPass`,
- * `SheetsPass`, `FlatFlowRibbonsPass`) with zero custom shaders or new WebGL passes.
+ * `SheetsPass`, `FlatFlowRibbonsPass`) and optional instanced glass geometry.
  */
 export interface SigmaSpatialScene {
+  readonly glass?: readonly GlassManifold[];
+  readonly floor?: StudioFloor;
   readonly viewId: SigmaSpatial3DViewId;
   readonly coord: SigmaExecutionCoord;
   readonly bounds: AABB;

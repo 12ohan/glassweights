@@ -28,11 +28,20 @@ export interface GlassSlab extends Material {
   readonly valueScale?: number;
 }
 
-export type GlassManifold = Material & (
+export interface GlassTube extends Material {
+  readonly kind: 'tube';
+  readonly points: readonly Vec3[];
+  readonly radius: number;
+  readonly arrow?: boolean;
+  readonly flow?: boolean;
+  readonly closed?: boolean;
+}
+
+export type GlassManifold = GlassTube | (Material & (
   | { kind: 'sphere'; center: Vec3; radius: number }
   | { kind: 'frustum'; start: Vec3; end: Vec3; radius: number; endRadius: number }
-  | { kind: 'tube'; points: readonly Vec3[]; radius: number; arrow?: boolean; flow?: boolean; closed?: boolean }
-);
+  | { kind: 'sector'; apex: Vec3; rim: readonly Vec3[]; thickness: number }
+));
 
 export interface StudioFloor {
   readonly y: number;
@@ -131,7 +140,27 @@ export function arcPoints(a: Vec3, control: Vec3, b: Vec3, steps = 36): Vec3[] {
   });
 }
 
-type Shape = 'box' | 'ball' | 'cone' | 'span';
+// A rank-two cone is a planar sector, not a solid of revolution. Extrude
+// each sample interval normal to its plane. Only the outer two cuts get caps.
+export function sectorMesh(): GlassMesh {
+  const vertices: number[] = [], indices: number[] = [];
+  const face = (normal: Vec3, ...corners: Vec3[]) => {
+    const start = vertices.length / 6;
+    for (const v of corners) vertices.push(...v, ...normal);
+    indices.push(start, start + 1, start + 2);
+    if (corners.length === 4) indices.push(start, start + 2, start + 3);
+  };
+  const a: Vec3 = [0, 0, 0.5], b: Vec3 = [1, 0, 0.5], c: Vec3 = [0, 1, 0.5];
+  const d = sub3(a, Z), e = sub3(b, Z), f = sub3(c, Z);
+  face(Z, a, b, c);
+  face([0, 0, -1], d, f, e);
+  face([1, 1, 0], e, f, c, b);
+  face([0, -1, 0], d, e, b, a);
+  face([-1, 0, 0], f, d, a, c);
+  return { vertices: Float32Array.from(vertices), indices: Uint16Array.from(indices) };
+}
+
+type Shape = 'box' | 'ball' | 'cone' | 'span' | 'sector' | 'shell';
 export const GLASS_STRIDE = 32;
 interface Instance {
   kind: Shape;
@@ -162,9 +191,27 @@ function lateral(tangent: Vec3): Vec3 {
 }
 
 export function manifoldInstances(m: GlassManifold): Instance[] {
+  if (m.kind === 'sector') {
+    const facets: Instance[] = [];
+    for (let i = 1; i < m.rim.length; i++) {
+      const x = sub3(m.rim[i - 1], m.apex), y = sub3(m.rim[i], m.apex);
+      const normal = cross3(x, y);
+      if (Math.hypot(...normal) < 1e-10) continue;
+      const z = scale3(normalize3(normal), m.thickness);
+      const part = instance('sector', m, m.apex, x, y, z, [0, 0, 0]);
+      part.center = add3(m.apex, scale3(add3(x, y), 1 / 3));
+      facets.push(part);
+    }
+    if (facets.length) {
+      facets[0].data[12] = 1;
+      facets[facets.length - 1].data[13] = 1;
+    }
+    return facets;
+  }
   const r = m.radius;
+  if (r <= 0 && (m.kind !== 'frustum' || m.endRadius <= 0)) return [];
   if (m.kind === 'sphere') {
-    return [instance('ball', m, m.center, scale3(X, r), scale3(Y, r), scale3(Z, r))];
+    return [instance(m.radial ? 'shell' : 'ball', m, m.center, scale3(X, r), scale3(Y, r), scale3(Z, r))];
   }
   if (m.kind === 'frustum') {
     const y = sub3(m.end, m.start);
@@ -234,7 +281,11 @@ void main(){
   travel=mix(h.z,h.w,p.y);
   n=normal;
   toLocal=mat3(1.);
-  if(kind<=1){
+  if(kind==4){
+    world=a.xyz+mat3(x,y,z)*p;
+    if((normal.y<0. && d.x==0.) || (normal.x<0. && d.y==0.)) world=a.xyz;
+    n=normalize(mat3(cross(y,z),cross(z,x),cross(x,y))*normal);
+  } else if(kind<=1){
     toLocal=transpose(mat3(x/dot(x,x),y/dot(y,y),z/dot(z,z)));
     world=a.xyz+mat3(x,y,z)*p;
     n=mat3(normalize(x),normalize(y),normalize(z))*normal;
@@ -329,6 +380,34 @@ void main(){
     base=mix(base,vec3(.86,.99,1.),clamp(.46*interior+.17*softbox+.15*key,0.,.9));
     alpha=optics.x*(.64+.36*signal)+fresnel*.34+interior*.15;
   }
+  if(kind==1 && optics.z>0.){
+    // The chord length through a sphere is 2r cos(theta). Attenuate
+    // along that chord and reflect two rectangular studio lights at the rim.
+    float chord=1.-exp(-2.*facing*optics.z);
+    float shoulder=pow(1.-facing,1.55);
+    // Reflect a pair of long strip lights. Their apparent width narrows
+    // at grazing angles, with a sharper inner line on the clear glass.
+    float pane=dot(R,normalize(vec3(-.69,.60,-.40)));
+    float strip=1.-smoothstep(.006,.038,abs(pane-.885));
+    float upper=smoothstep(.25,.65,N.y);
+    float box=smoothstep(.86,.96,pane)*upper;
+    float highlight=upper*(.6*strip+.47*box);
+    float hoop=1.-smoothstep(.008,.105,abs(facing-.36));
+    float ring=hoop*(.24+.79*max(0.,dot(N,normalize(vec3(-.52,.85,.02)))));
+    float foot=pow(max(-N.y,0.),4.)*chord;
+    base=mix(tint*.87,tint*1.12+.06,chord);
+    base=mix(base,vec3(.66,.96,1.),.31*interior+.43*foot);
+    base=mix(base,tint*.46,shoulder);
+    glint=highlight+.93*ring+.8*foot+.53*rim;
+    alpha=optics.x*(.33+.26*signal+.22*chord)+.57*shoulder+.58*highlight+.39*foot+.2*ring;
+    window=0.;
+    streak=0.;
+    edge=smoothstep(.61,.99,shoulder);
+  }
+  if(kind==4){
+    base=mix(base,tint*.74,.25+.45*local.y);
+    alpha*=.6+.4*(local.x+local.y);
+  }
   float light=.84*spec+.76*glint+.91*beam+.37*grid;
   light+=kind==0 ? (.19*window+.36*streak)*(1.-heat) : .15*rim;
   base=mix(base,vec3(1.),clamp(light,0.,.97));
@@ -389,7 +468,7 @@ function texture(gl: WebGL2RenderingContext): WebGLTexture {
   return tex;
 }
 
-const shapes: Shape[] = ['box', 'ball', 'cone', 'span'];
+const shapes: Shape[] = ['box', 'ball', 'cone', 'span', 'sector', 'shell'];
 
 /** One global depth order across mesh types. The instancing table is eight
  * RGBA32F texels per instance. Only a camera rotation or new geometry reorders it. */
@@ -409,7 +488,7 @@ export class GlassManifoldPass {
     const loc = (name: string) => gl.getUniformLocation(this.shader, name);
     this.u = { vp: loc('vp'), eye: loc('eye'), distance: loc('distanceToTarget'), dpr: loc('dpr'),
       pulse: loc('pulse'), kind: loc('kind'), first: loc('first'), atlas: loc('atlas'), table: loc('instances') };
-    this.mesh = [slabMesh(), icosphereMesh(), ringMesh(64, true), ringMesh(12, false)].map(m => createMesh(gl, m));
+    this.mesh = [slabMesh(), icosphereMesh(), ringMesh(64, true), ringMesh(12, false), sectorMesh(), icosphereMesh(4)].map(m => createMesh(gl, m));
     this.table = texture(gl);
     this.atlas = texture(gl);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG32F, 1, 1, 0, gl.RG, gl.FLOAT, null);
@@ -475,7 +554,8 @@ export class GlassManifoldPass {
       for (const { shape, first, size } of this.batches) {
         const { vao, count } = this.mesh[shape];
         gl.bindVertexArray(vao);
-        gl.uniform1i(u.kind, shape);
+        // Large optical shells use a finer sphere than capsule end points.
+        gl.uniform1i(u.kind, shapes[shape] === 'shell' ? 1 : shape);
         gl.uniform1i(u.first, first);
         gl.drawElementsInstanced(gl.TRIANGLES, count, gl.UNSIGNED_SHORT, 0, size);
       }

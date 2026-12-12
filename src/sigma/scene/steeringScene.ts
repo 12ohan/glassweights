@@ -36,6 +36,7 @@
  *   - NEVER calls the cone a "reflex cone" and NEVER claims it is universally exterior to `B^16`.
  */
 
+import { GLASS, type GlassManifold } from '../../render/glassPasses';
 import {
   add3,
   dot3,
@@ -1188,6 +1189,7 @@ export function buildSigmaSteeringScene(
   const ribbons = new SigmaRibbonBufferBuilder();
   const sheets = new SigmaSheetBufferBuilder(atlasPacker);
   const flow = new SigmaFlatFlowBufferBuilder();
+  const glass: GlassManifold[] = [];
 
   const pickBoxes: PickBox[] = [];
   const pickMetaByPartId: Record<string, SigmaPickBoxMeta> = {};
@@ -1222,19 +1224,8 @@ export function buildSigmaSteeringScene(
   const rmsR = RMS_PROJECTED_RADIUS_16D * S;
   const clipWorldR = rClip * S;
 
-  // Translucent Unit Sphere `S^15` (`R = 1.0`, gentle editorial alpha `0.09`, back-to-front sorted)
-  flow.pushSphereShell3D(
-    origin,
-    S,
-    withSigmaAlpha(SIGMA_COLORS.unitSphereShell, isSamplerFocus ? 0.07 : 0.095),
-    14,
-    28,
-    1,
-  );
-  // Clean equatorial & meridian wireframes on `S^15`
-  lines.pushRing3D(origin, [1, 0, 0], [0, 0, 1], S, 56, 1.15, LINE_STYLE_NEUTRAL, 0.56);
-  lines.pushRing3D(origin, [1, 0, 0], [0, 1, 0], S, 56, 0.9, LINE_STYLE_GUIDE, 0.38);
-  lines.pushRing3D(origin, [0, 0, 1], [0, 1, 0], S, 56, 0.85, LINE_STYLE_GUIDE, 0.3);
+  glass.push({ kind: 'sphere', center: origin, radius: S, tint: GLASS.ice,
+    signal: disk.rSec, radial: 0.48, opacity: isSamplerFocus ? 0.18 : 0.29 });
 
   // Subtle orthonormal `Q_3` axes inside the sphere
   lines.pushSegment([origin[0] - S * 1.1, origin[1], origin[2]], [origin[0] + S * 1.1, origin[1], origin[2]], 0.85, LINE_STYLE_GUIDE, 0.36);
@@ -1342,7 +1333,7 @@ export function buildSigmaSteeringScene(
     const vUnit3: readonly [number, number, number] =
       v3Norm > 1e-10 ? [v3D[0] / v3Norm, v3D[1] / v3Norm, v3D[2] / v3Norm] : [0, 1, 0];
 
-    const fanSteps = 18;
+    const fanSteps = 64;
     const outerRimWorld: Vec3[] = [];
     for (let i = 0; i <= fanSteps; i += 1) {
       const frac = i / fanSteps;
@@ -1359,38 +1350,16 @@ export function buildSigmaSteeringScene(
       }
     }
 
-    // Push unbounded mathematical cone fan via `FlatFlowRibbonsPass` (`pushConeFan3D`)
-    flow.pushConeFan3D(
-      ecWorld,
-      outerRimWorld,
-      withSigmaAlpha(SIGMA_COLORS.steeringConeFill, 0.28 * coneEmphasis),
-      3,
-      false,
-    );
-
-    // Outer mathematical cone ray borders (CFG ray `u` & Score-Temp ray `v`) + clip arc
-    lines.pushSegment(
-      ecWorld,
-      outerRimWorld[0]!,
-      isCfgFocus ? 2.3 : 1.55,
-      LINE_STYLE_ACTIVE,
-      0.94 * coneEmphasis,
-    );
-    lines.pushSegment(
-      ecWorld,
-      outerRimWorld[outerRimWorld.length - 1]!,
-      isStFocus ? 2.3 : 1.55,
-      LINE_STYLE_BF16_GOLD,
-      0.94 * coneEmphasis,
-    );
-    for (let i = 0; i < outerRimWorld.length - 1; i += 2) {
-      lines.pushSegment(
-        outerRimWorld[i]!,
-        outerRimWorld[i + 1]!,
-        1.45,
-        LINE_STYLE_BF16_GOLD,
-        0.78 * coneEmphasis,
-      );
+    // Extrude the clipped two-ray cone along q3 for legibility. All ray,
+    // drag and sphere-intersection coordinates stay on its mid-plane.
+    glass.push({ kind: 'sector', apex: ecWorld, rim: outerRimWorld, thickness: 0.065,
+      tint: GLASS.amber, signal: eHatRho3, opacity: 0.5 * coneEmphasis });
+    glass.push({ kind: 'tube', points: outerRimWorld, radius: 0.024, tint: GLASS.amber,
+      signal: eHatRho3, opacity: coneEmphasis });
+    for (const [i, point] of [outerRimWorld[0], outerRimWorld[fanSteps]].entries()) {
+      const active = i === 0 ? isCfgFocus : isStFocus;
+      glass.push({ kind: 'tube', points: [ecWorld, point], tint: i ? GLASS.amber : GLASS.sapphire,
+        radius: active ? 0.042 : 0.027, signal: eHatRho3, opacity: coneEmphasis });
     }
 
     // Distinct Inner Bounded UI Slider Box (`w in [1, w_max], tau in [tau_min, 1]`)
@@ -1433,22 +1402,11 @@ export function buildSigmaSteeringScene(
       boundedRimWorld.push(toWorldOnSphere(origin, S, clipped.point));
     }
 
-    // Distinct inner translucent wedge + crisp gold wire perimeter for UI-bounded box
-    flow.pushConeFan3D(
-      ecWorld,
-      boundedRimWorld,
-      withSigmaAlpha(SIGMA_COLORS.steeringBoundedFill, 0.36 * coneEmphasis),
-      4,
-      false,
-    );
-    const boundedOutline: Vec3[] = [ecWorld, ...boundedRimWorld];
-    lines.pushPolyline3D(
-      boundedOutline,
-      2.0,
-      LINE_STYLE_BF16_GOLD,
-      0.96 * coneEmphasis,
-      true,
-    );
+    // A separate clipped volume shows the finite slider region.
+    glass.push({ kind: 'sector', apex: ecWorld, rim: boundedRimWorld, thickness: 0.1,
+      tint: GLASS.coral, signal: eHatRho3, opacity: 0.43 * coneEmphasis });
+    glass.push({ kind: 'tube', points: boundedRimWorld, tint: GLASS.coral,
+      radius: 0.032, signal: eHatRho3, opacity: coneEmphasis });
 
     if (boundedCornerWorld !== null) {
       const boundedPick = encodeSigmaPickMetadata({
@@ -1557,24 +1515,13 @@ export function buildSigmaSteeringScene(
 
     // Distinct interior segment `e_c -> x_exit` vs. exterior overshoot segment `x_exit -> e_hat`
     if (cone.escapesUnitBall) {
-      lines.pushSegment(ecWorld, exitWorld, 1.7, LINE_STYLE_ACTIVE, 0.88);
-      flow.pushRibbonStrip3D(
-        [exitWorld, eHatWorld],
-        0.044,
-        [0, 1, 0],
-        withSigmaAlpha(SIGMA_COLORS.stream2Oxide, 0.92),
-        true,
-        6,
-      );
+      glass.push({ kind: 'tube', points: [ecWorld, exitWorld], radius: 0.037,
+        signal: eHatRho3, tint: GLASS.teal, opacity: 0.98 });
+      glass.push({ kind: 'tube', points: [exitWorld, eHatWorld], radius: 0.045, tint: GLASS.coral,
+        arrow: true, signal: eHatRho3, opacity: 0.96 });
     } else {
-      flow.pushRibbonStrip3D(
-        [ecWorld, eHatWorld],
-        0.044,
-        [0, 1, 0],
-        withSigmaAlpha(SIGMA_COLORS.emeraldSelfCond, 0.9),
-        true,
-        6,
-      );
+      glass.push({ kind: 'tube', points: [ecWorld, eHatWorld], radius: 0.042,
+        tint: GLASS.teal, arrow: true, opacity: 1, signal: eHatRho3 });
       lines.pushDashedSegment(eHatWorld, exitWorld, 0.08, 0.06, 1.25, LINE_STYLE_BF16_GOLD, 0.78);
     }
 
@@ -1628,14 +1575,8 @@ export function buildSigmaSteeringScene(
       },
     );
   } else if (Math.hypot(eHatWorld[0] - ecWorld[0], eHatWorld[1] - ecWorld[1], eHatWorld[2] - ecWorld[2]) > 1e-4) {
-    flow.pushRibbonStrip3D(
-      [ecWorld, eHatWorld],
-      0.044,
-      [0, 1, 0],
-      withSigmaAlpha(SIGMA_COLORS.stream2Oxide, 0.9),
-      true,
-      6,
-    );
+    glass.push({ kind: 'tube', points: [ecWorld, eHatWorld], radius: 0.042,
+        tint: GLASS.coral, arrow: true, opacity: 1, signal: eHatRho3 });
   }
 
   // Cone plane PickBox: thin oriented SheetFrame3D (`thickness = 0.06`) in the `q_1-q_2` XY plane
@@ -1699,25 +1640,11 @@ export function buildSigmaSteeringScene(
   // ============================================================================
 
   // 1. Unnormalized Conditional Expectation Apex `e_c in B^16` (Emerald)
-  solids.push({
-    cx: ecWorld[0],
-    cy: ecWorld[1],
-    cz: ecWorld[2],
-    ex: 0.21,
-    ey: 0.21,
-    ez: 0.21,
-    cellFamily: CELL_ACTIVATION_GREEN,
-    bayId: 1,
-    highlight: hovered === SIGMA_STEERING_PART_IDS.pointEc || isScFocus ? 1 : 0,
+  glass.push({ kind: 'sphere', center: ecWorld, radius: 0.118, signal: ecRho3,
+    tint: hovered === SIGMA_STEERING_PART_IDS.pointEc || isScFocus ? GLASS.amber : GLASS.teal, opacity: 1,
   });
-  flow.pushRibbonStrip3D(
-    [origin, ecWorld],
-    0.036,
-    [0, 1, 0],
-    withSigmaAlpha(SIGMA_COLORS.emeraldSelfCond, 0.86),
-    true,
-    5,
-  );
+  glass.push({ kind: 'tube', points: [origin, ecWorld], radius: 0.034, tint: GLASS.teal,
+    arrow: true, signal: ecRho3, opacity: 0.96 });
   const ecPick = encodeSigmaPickMetadata({
     viewId: 'steering',
     role: 'sphere_ec',
@@ -1755,26 +1682,14 @@ export function buildSigmaSteeringScene(
   );
 
   // 2. Unconditional Expectation `e_u in B^16` (Violet quarantine branch)
-  solids.push({
-    cx: euWorld[0],
-    cy: euWorld[1],
-    cz: euWorld[2],
-    ex: 0.17,
-    ey: 0.17,
-    ez: 0.17,
-    cellFamily: CELL_WEIGHT_BLUE,
-    bayId: 1,
-    highlight: hovered === SIGMA_STEERING_PART_IDS.pointEu || isCfgFocus ? 1 : 0,
+  glass.push({ kind: 'sphere', center: euWorld, radius: 0.101, signal: ecRho3,
+    tint: hovered === SIGMA_STEERING_PART_IDS.pointEu || isCfgFocus ? GLASS.amber : GLASS.violet, opacity: 1,
   });
-  flow.pushRibbonStrip3D(
-    [euWorld, ecWorld],
-    0.032,
-    [0, 1, 0],
-    withSigmaAlpha(SIGMA_COLORS.violetQuarantine, isCfgFocus ? 0.9 : 0.56),
-    true,
-    5,
-  );
-  lines.pushDashedSegment(origin, euWorld, 0.08, 0.06, 0.95, LINE_STYLE_GUIDE, 0.45);
+  glass.push({ kind: 'tube', points: [euWorld, ecWorld], radius: 0.025, tint: GLASS.violet,
+    arrow: true, signal: ecRho3, opacity: isCfgFocus ? 0.95 : 0.59 });
+  // Project the focused source back to the origin in the same coordinate system.
+  lines.pushDashedSegment(origin, euWorld, 0.08, 0.06, isCfgFocus ? 1.55 : 0.95, LINE_STYLE_GUIDE, isCfgFocus ? 0.8 : 0.38);
+  lines.pushDashedSegment(origin, zAlphaWorld, 0.08, 0.06, isStFocus ? 1.55 : 0.95, LINE_STYLE_BF16_GOLD, isStFocus ? 0.8 : 0.38);
   const euPick = encodeSigmaPickMetadata({
     viewId: 'steering',
     role: 'u_quarantine_lane',
@@ -1811,25 +1726,11 @@ export function buildSigmaSteeringScene(
   );
 
   // 3. Rescaled Noisy State `z_t / alpha_t` (Oxide-Red)
-  solids.push({
-    cx: zAlphaWorld[0],
-    cy: zAlphaWorld[1],
-    cz: zAlphaWorld[2],
-    ex: 0.18,
-    ey: 0.18,
-    ez: 0.18,
-    cellFamily: CELL_MOE_AMBER,
-    bayId: 1,
-    highlight: hovered === SIGMA_STEERING_PART_IDS.pointZOverAlpha || isStFocus ? 1 : 0,
+  glass.push({ kind: 'sphere', center: zAlphaWorld, radius: 0.102, signal: eHatRho3,
+    tint: hovered === SIGMA_STEERING_PART_IDS.pointZOverAlpha || isStFocus ? GLASS.amber : GLASS.coral, opacity: 1,
   });
-  flow.pushRibbonStrip3D(
-    [zAlphaWorld, ecWorld],
-    0.032,
-    [0, 1, 0],
-    withSigmaAlpha(SIGMA_COLORS.stream2Oxide, isStFocus ? 0.9 : 0.56),
-    true,
-    5,
-  );
+  glass.push({ kind: 'tube', points: [zAlphaWorld, ecWorld], radius: 0.026, tint: GLASS.coral,
+    arrow: true, signal: eHatRho3, opacity: isStFocus ? 0.95 : 0.59 });
   const zAlphaPick = encodeSigmaPickMetadata({
     viewId: 'steering',
     role: 'sphere_zt',
@@ -1867,16 +1768,8 @@ export function buildSigmaSteeringScene(
   );
 
   // 4. Live Steered Target `e_hat(w, tau)` (High-Contrast Active Beacon)
-  solids.push({
-    cx: eHatWorld[0],
-    cy: eHatWorld[1],
-    cz: eHatWorld[2],
-    ex: 0.22,
-    ey: 0.22,
-    ez: 0.22,
-    cellFamily: cone.escapesUnitBall ? CELL_MOE_AMBER : CELL_SSM_CYAN,
-    bayId: 2,
-    highlight: hovered === SIGMA_STEERING_PART_IDS.pointEHat || isCfgFocus || isStFocus ? 1 : 0,
+  glass.push({ kind: 'sphere', center: eHatWorld, radius: 0.145, signal: eHatRho3,
+    tint: hovered === SIGMA_STEERING_PART_IDS.pointEHat || isCfgFocus || isStFocus ? GLASS.amber : GLASS.coral, opacity: 1,
   });
   lines.pushRing3D(eHatWorld, [1, 0, 0], [0, 1, 0], 0.24, 28, 1.5, LINE_STYLE_ACTIVE, 0.9);
   boundPoints.push(eHatWorld, zAlphaWorld, ecWorld, euWorld);
@@ -1926,15 +1819,8 @@ export function buildSigmaSteeringScene(
   const siphonPath: Vec3[] = [ecWorld, siphonLiftPt, siphonMidPt, siphonEntryPt];
 
   // Elevated piecewise-linear emerald siphon ribbon leaving UNSTEERED `e_c` BEFORE CFG/ST!
-  flow.pushRibbonStrip3D(
-    siphonPath,
-    isScFocus ? 0.082 : 0.056,
-    [0, 0, 1],
-    withSigmaAlpha(SIGMA_COLORS.emeraldSelfCond, 0.92 * siphonEmphasis),
-    true,
-    7,
-  );
-  lines.pushPolyline3D(siphonPath, isScFocus ? 1.85 : 1.15, LINE_STYLE_ACTIVE, 0.82 * siphonEmphasis);
+  glass.push({ kind: 'tube', points: siphonPath, radius: isScFocus ? 0.073 : 0.052, tint: GLASS.teal,
+    arrow: true, signal: ecRho3, opacity: siphonEmphasis });
 
   // Companion `RibbonsPass` emerald direction arrow right at the siphon receiver
   ribbons.push({
@@ -2455,35 +2341,8 @@ export function buildSigmaSteeringScene(
   };
 
   // Airy reference unit sphere (`R = 1.0`) & subtle drafting base for `A-41` comparator stage
-  flow.pushSphereShell3D(
-    SAMPLER_STAGE_ORIGIN,
-    SAMPLER_STAGE_SCALE,
-    withSigmaAlpha(SIGMA_COLORS.ambientShell, isSamplerFocus ? 0.085 : 0.045),
-    10,
-    20,
-    0,
-  );
-  lines.pushRing3D(
-    SAMPLER_STAGE_ORIGIN,
-    [1, 0, 0],
-    [0, 0, 1],
-    SAMPLER_STAGE_SCALE,
-    40,
-    isSamplerFocus ? 1.1 : 0.85,
-    LINE_STYLE_NEUTRAL,
-    0.55 * samplerEmphasis,
-  );
-  pushDashedRing3D(
-    lines,
-    SAMPLER_STAGE_ORIGIN,
-    [1, 0, 0],
-    [0, 1, 0],
-    SAMPLER_STAGE_SCALE,
-    28,
-    0.85,
-    LINE_STYLE_GUIDE,
-    0.34 * samplerEmphasis,
-  );
+  glass.push({ kind: 'sphere', center: SAMPLER_STAGE_ORIGIN, radius: SAMPLER_STAGE_SCALE,
+    tint: GLASS.ice, signal: samplerEmphasis, radial: 0.36, opacity: isSamplerFocus ? 0.3 : 0.18 });
   lines.pushRing3D(
     SAMPLER_STAGE_ORIGIN,
     [1, 0, 0],
@@ -2538,19 +2397,11 @@ export function buildSigmaSteeringScene(
     const width = isActive && isSamplerFocus ? 0.044 : 0.028;
 
     // Strictly piecewise-linear consecutive segments (ZERO cubic splines!)
-    lines.pushPolyline3D(
-      ptsW,
-      isActive && isSamplerFocus ? 1.85 : 1.15,
-      isActive ? LINE_STYLE_ACTIVE : LINE_STYLE_GUIDE,
-      alpha,
-      false,
-    );
     for (let i = 0; i < ptsW.length - 1; i += 1) {
-      const segFlipped = stepFlipped[i] === true;
-      const segColor = segFlipped
-        ? withSigmaAlpha(SIGMA_COLORS.crimsonFault, Math.min(0.96, alpha + 0.12))
-        : withSigmaAlpha(color, alpha);
-      flow.pushRibbonStrip3D([ptsW[i]!, ptsW[i + 1]!], width, [0, 1, 0], segColor, i === ptsW.length - 2, 5);
+      const flipped = stepFlipped[i] === true;
+      glass.push({ kind: 'tube', points: [ptsW[i], ptsW[i + 1]], radius: width,
+        tint: flipped ? GLASS.coral : [color.r, color.g, color.b], opacity: alpha,
+        arrow: i === ptsW.length - 2, signal: 1 - i / ptsW.length });
     }
 
     // Crisp vertex beads at every discrete timestep `z_k`
@@ -2668,14 +2519,8 @@ export function buildSigmaSteeringScene(
     const zNext = u3PtsW[j + 1]!;
 
     // 1. Clean prediction jump stem (`z_j -> e_hat_j` into `B^3`)
-    flow.pushRibbonStrip3D(
-      [zCur, ePred],
-      u3Active && isSamplerFocus ? 0.042 : 0.026,
-      [0, 1, 0],
-      withSigmaAlpha(SIGMA_COLORS.violetQuarantine, u3Alpha),
-      true,
-      6,
-    );
+    glass.push({ kind: 'tube', points: [zCur, ePred], radius: u3Active && isSamplerFocus ? 0.042 : 0.026, tint: GLASS.violet,
+      arrow: true, signal: 1 - j / u3PredsW.length, opacity: u3Alpha });
     // 2. Stochastic fresh re-noising jump stem (`e_hat_j -> alpha_s * e_hat_j + sigma_s * eps`)
     lines.pushDashedSegment(
       ePred,
@@ -2917,7 +2762,7 @@ export function buildSigmaSteeringScene(
   // FINALIZE BOUNDS, CAMERA PRESET, BACK-TO-FRONT SORTER, ATLAS & TELEMETRY
   // ============================================================================
   const bounds: AABB = computeSigmaBoundsFromPoints(boundPoints, 0.42);
-  const cameraPreset = buildDefaultSigmaCameraPreset('steering', bounds, 0.93);
+  const cameraPreset = buildDefaultSigmaCameraPreset('steering', bounds, 0.85);
   const defaultCamPos = computeDefaultCameraPosFromPreset(cameraPreset);
 
   let initialCamPos: Vec3 = defaultCamPos;
@@ -3113,6 +2958,11 @@ export function buildSigmaSteeringScene(
     lineCount,
     ribbons: ribbonsBuf,
     ribbonCount,
+    glass,
+    floor: { y: -0.035, contacts: [
+      [inputX, 3.55, 4.05, 1.85], [outputX, 3.55, 4.05, 0.88],
+      [SAMPLER_STAGE_ORIGIN[0], SAMPLER_STAGE_ORIGIN[2], 2.55, 2.35],
+    ] as const },
     flatFlowVertices: flowMesh.vertices,
     flatFlowIndices: flowMesh.indices,
     sheets: sheetsBuf,

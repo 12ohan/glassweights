@@ -736,3 +736,20 @@ test.describe('NVIDIA Nemotron-Labs-Dory1.0-4B · Full Chromium WebGL2 E2E Suite
     guards.assertClean();
   });
 });
+
+test('Dory sphere detail follows the live layer and clears on reset', async ({ page }) => {
+  await page.goto(`${ROOT_BASE_URL}/dory/`, { waitUntil: 'networkidle' });
+  await page.getByTestId('dory-view-tab-hypersphere').click();
+  await waitForDorySettled(page);
+  await page.getByTestId('dory-sphere-detail').click();
+  await waitForDorySettled(page);
+  const legend = page.locator('.dory-sphere-legend');
+  await expect(legend).toContainText('Overshoot · ch 6, 7');
+  await page.getByRole('button', { name: 'P17 Rec MLP' }).click();
+  await expect(legend).toContainText('L17');
+  await expect(legend.locator('.is-excess')).toBeHidden();
+  await page.getByTestId('dory-reset-camera-btn').click();
+  await waitForDorySettled(page);
+  await expect(legend).toBeHidden();
+  expect((await getDoryDebug(page)).glErrorCount).toBe(0);
+});

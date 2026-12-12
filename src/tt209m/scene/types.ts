@@ -6,7 +6,7 @@
  */
 
 import type { AABB, CameraPose } from '../../render/camera';
-import type { GlassManifold, GlassSlab, StudioFloor } from '../../render/glassPasses';
+import type { GlassTube, GlassSlab, StudioFloor } from '../../render/glassPasses';
 import type { PickBox } from '../../render/pick';
 import type { DimensionCaliper, LandmarkAnchor, Vec3 } from '../../render/primitives';
 import type { Rg32fValueAtlas, TexRect } from '../../scene/atlasPacker';
@@ -213,7 +213,7 @@ export interface Tt209mSpatialScene {
   readonly solidCount: number;
   readonly sheets: readonly GlassSlab[];
   readonly sheetCount: number;
-  readonly paths: readonly GlassManifold[];
+  readonly paths: readonly GlassTube[];
   readonly floor: StudioFloor;
   readonly atlas: Rg32fValueAtlas;
   readonly atlasKey: string;

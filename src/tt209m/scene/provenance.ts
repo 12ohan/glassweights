@@ -6,7 +6,7 @@
  */
 
 import type { AABB, CameraPose } from '../../render/camera';
-import type { GlassSlab, GlassManifold, StudioFloor } from '../../render/glassPasses';
+import type { GlassSlab, GlassTube, StudioFloor } from '../../render/glassPasses';
 import type { PickBox } from '../../render/pick';
 import type { DimensionCaliper, LandmarkAnchor, Vec3 } from '../../render/primitives';
 import { makeSheetFrame3D, sheetFrameWorldAabb } from '../../render/sheetFrame';
@@ -40,7 +40,7 @@ export interface Tt209mSceneBuilder {
   readonly landmarks: LandmarkAnchor[];
   readonly calipers: DimensionCaliper[];
   readonly summaryMetrics: Tt209mSceneMetricLine[];
-  readonly paths: GlassManifold[];
+  readonly paths: GlassTube[];
   readonly contacts: StudioFloor['contacts'][number][];
   addSolid(slab: GlassSlab, pick?: PickInfo): void;
   addSheet(slab: GlassSlab & { texRect: TexRect }): void;
@@ -69,7 +69,7 @@ export function createTt209mSceneBuilder(
   atlasHeight: number,
 ): Tt209mSceneBuilder {
   const solids: GlassSlab[] = [], sheets: GlassSlab[] = [];
-  const paths: GlassManifold[] = [];
+  const paths: GlassTube[] = [];
   const contacts: StudioFloor['contacts'][number][] = [];
   const atlasWriter = createRg32fAtlas(atlasWidth, atlasHeight);
   const atlasRects: Tt209mSceneAtlasRect[] = [];
@@ -142,10 +142,8 @@ export function createTt209mSceneBuilder(
     },
     build(meta) {
       for (const path of paths) {
-        const points = path.kind === 'sphere' ? [path.center]
-          : path.kind === 'tube' ? path.points : [path.start, path.end];
-        const r = path.kind === 'frustum' ? Math.max(path.radius, path.endRadius) : path.radius;
-        for (const [x, y, z] of points) {
+        const r = path.radius;
+        for (const [x, y, z] of path.points) {
           includePoint([x - r, y - r, z - r]);
           includePoint([x + r, y + r, z + r]);
         }
@@ -200,9 +198,9 @@ export function validateTt209mSceneGeometry(scene: Tt209mSpatialScene): Tt209mSc
     if (!values.every(Number.isFinite) || slab.extent.some(x => x <= 0)) errors.push('Invalid slab');
   }
   for (const path of scene.paths) {
-    const points = path.kind === 'sphere' ? path.center
-      : path.kind === 'tube' ? path.points.flat() : [...path.start, ...path.end, path.endRadius];
-    if (![...points, path.radius, path.signal, ...path.tint].every(Number.isFinite)) errors.push('Invalid path');
+    if (![...path.points.flat(), path.radius, path.signal, ...path.tint].every(Number.isFinite)) {
+      errors.push('Invalid path');
+    }
   }
   checkFiniteBuffer('atlas.data', scene.atlas.data, errors);
 

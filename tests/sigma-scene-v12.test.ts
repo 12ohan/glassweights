@@ -1398,6 +1398,11 @@ describe('3. View 2 `Representation` Scene Tests & §12 Scientific Invariants (r
       }
     }
 
+    const shells = sceneTraj.glass!.filter(item => item.kind === 'sphere').filter(item => item.radial);
+    expect(shells).toHaveLength(2);
+    expect(shells[0].center).toEqual(shells[1].center);
+    expect(shells[1].radius / shells[0].radius).toBeCloseTo(vdTraj.projectedEc.exact16dNorm, 6);
+
     // Dynamic proof: trajectory basis aligns with e_c & z_t so rho_3(e_c) >> 0.1875 (NOT hardcoded 1 - 0.8125!)
     expect(Math.abs(vdTraj.ecRetainedEnergyRho3 - (1 - 0.8125))).toBeGreaterThan(0.15);
     expect(vdTraj.ecRetainedEnergyRho3).toBeGreaterThan(0.5);

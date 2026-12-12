@@ -44,13 +44,13 @@
  * 100% clean-room original TypeScript — zero DOM, WebGL execution, Node built-ins, or ambient RNG.
  */
 
+import { GLASS, type GlassManifold } from '../../render/glassPasses';
 import type { AABB } from '../../render/camera';
 import type { PickBox } from '../../render/pick';
 import {
   CELL_ACTIVATION_GREEN,
   CELL_MOE_AMBER,
   CELL_SSM_CYAN,
-  CELL_WEIGHT_BLUE,
   RIBBON_COLOR_AMBER,
   RIBBON_COLOR_EMERALD,
   RIBBON_KIND_ARROW_POS_X,
@@ -1874,7 +1874,7 @@ export function buildDoryHypersphereScene(
   });
 
   // --- RIGHT STAGE: 8D LATENT TRAJECTORY, EXPLORATORY 2D PCA DISK, EXACT 2D SUBSPACE & COUNTERFACTUAL ---
-  lines.addBoxFrameXZ(4.6, -leftFrameZSpan, 16.2, leftFrameZSpan, -0.06, 1.0, LINE_STYLE_GUIDE, 0.36);
+  lines.addBoxFrameXZ(4.6, -leftFrameZSpan, 17.65, leftFrameZSpan, -0.06, 1.0, LINE_STYLE_GUIDE, 0.36);
 
   // Sheet: Full 8D Latent Trajectory Matrix [1 + 2k, 8]
   const sheetTrajectory = registerSheet({
@@ -1883,7 +1883,7 @@ export function buildDoryHypersphereScene(
     label: `8D Latent Trace {x, u_1..s_${ctx.kLoops}}`,
     cx: 6.7,
     cy: 0.0,
-    cz: -2.15,
+    cz: -1.11,
     ex: dEx,
     ey: sheetH,
     ez: trajEz,
@@ -1966,9 +1966,9 @@ export function buildDoryHypersphereScene(
   }
 
   // --- PEDESTAL (b): EXPLORATORY 2D PCA UNIT DISK (PROJECTED NORMS <= 1; ALL METRICS IN 8D) ---
-  const pcaCenterX = 12.6;
-  const pcaCenterZ = -2.35;
-  const pcaRadius = 2.15;
+  const pcaCenterX = 7.05;
+  const pcaCenterZ = -4.5;
+  const pcaRadius = 1.62;
   const pcaPlaneY = 0.02;
 
   const drawUnitDiskWireframe = (
@@ -2089,93 +2089,74 @@ export function buildDoryHypersphereScene(
     );
   }
 
-  // --- PEDESTAL (a): EXACT 2D SPANNING-SUBSPACE DIAGRAM span(a, b) ---
-  const spanCenterX = 12.6;
-  const spanCenterZ = 2.65;
-  const spanRadius = 1.95;
-  const spanPlaneY = 0.02;
-
-  drawUnitDiskWireframe(spanCenterX, spanCenterZ, spanRadius, spanPlaneY, LINE_STYLE_ACTIVE);
-
-  // Draw uniform-scalar NLERP interpolation curve (emerald) & >1 extrapolation curve (coral)
-  const interpCurvePts: Vec3[] = [];
-  const extrapCurvePts: Vec3[] = [];
-  for (let i = 0; i < spanningSubspace.uniformAlphaCurve.length; i += 1) {
-    const pt = spanningSubspace.uniformAlphaCurve[i]!;
-    const wPos: Vec3 = [
-      spanCenterX + pt.x * spanRadius,
-      spanPlaneY + 0.08,
-      spanCenterZ - pt.y * spanRadius,
+  // Exact 3D section through a, b and the per-channel update. The drawing
+  // plane is span(a,b), rotated to put the angle bisector vertically. The
+  // third coordinate is the residual length, not an arbitrary display offset.
+  const glass: GlassManifold[] = [];
+  const spanCenterX = 13.5, spanCenterZ = 2.1, spanRadius = 3.65;
+  const center: Vec3 = [spanCenterX, spanRadius, spanCenterZ];
+  const sphereBounds: AABB = {
+    min: [spanCenterX - spanRadius, 0, spanCenterZ - spanRadius],
+    max: [spanCenterX + spanRadius, 2 * spanRadius, spanCenterZ + spanRadius],
+  };
+  aabbs.push(sphereBounds);
+  const span = spanningSubspace;
+  const sin = Math.sin(span.omegaRadians / 2), cos = Math.cos(span.omegaRadians / 2);
+  // Incline the entire orthonormal frame, keeping the short chord off
+  // the silhouette in the default view. All angles and lengths are preserved.
+  const tilt = 0.53, up = Math.cos(tilt), forward = Math.sin(tilt);
+  const world = (u: number, v: number, normal = 0): Vec3 => {
+    const axial = u * cos + v * sin;
+    return [
+      center[0] + (v * cos - u * sin) * spanRadius,
+      center[1] + (axial * up - normal * forward) * spanRadius,
+      center[2] + (axial * forward + normal * up) * spanRadius,
     ];
-    if (!pt.isExtrapolation) {
-      interpCurvePts.push(wPos);
-    } else {
-      if (extrapCurvePts.length === 0 && interpCurvePts.length > 0) {
-        extrapCurvePts.push(interpCurvePts[interpCurvePts.length - 1]!);
-      }
-      extrapCurvePts.push(wPos);
-    }
+  };
+  const a = world(...span.a2d), b = world(...span.b2d);
+  const projected = world(...span.projectedOutput2d);
+  const output = world(...span.projectedOutput2d, span.outOfPlaneNorm);
+  const maxRate = span.maxEffectiveAlpha;
+  const excess = Math.max(0, maxRate - 1);
+  glass.push({ kind: 'sphere', center, radius: spanRadius, signal: span.outOfPlaneNorm,
+    tint: GLASS.ice, radial: 0.55, opacity: 0.31 });
+
+  // The scalar construction lies in span(a,b). The amber chord and its
+  // coral extension are unnormalized. The surface samples use the actual
+  // normalized linear interpolation curve from the paired 2D instrument.
+  const stroke = (points: Vec3[], radius: number, tint: Vec3, signal: number, arrow = false) =>
+    glass.push({ kind: 'tube', points, radius, tint, signal, opacity: 0.98, arrow });
+  stroke([center, a], 0.032, GLASS.sapphire, 1);
+  stroke([center, b], 0.032, GLASS.cyan, 1);
+  stroke([a, b], 0.044, GLASS.amber, 1);
+  const arc: Vec3[] = [], extrapolation: Vec3[] = [];
+  for (const p of span.uniformAlphaCurve) {
+    (p.isExtrapolation ? extrapolation : arc).push(world(p.x, p.y));
   }
-  if (interpCurvePts.length >= 2) {
-    flatFlow.addPolyline3D(
-      interpCurvePts,
-      [0, 1, 0],
-      0.075,
-      DORY_FLOW_COLORS.nlerpEmerald,
-      false,
-      0.18,
-      0.16,
-      true,
-    );
-  }
-  if (extrapCurvePts.length >= 2) {
-    flatFlow.addPolyline3D(
-      extrapCurvePts,
-      [0, 1, 0],
-      0.085,
-      DORY_FLOW_COLORS.extrapolationCoral,
-      true,
-      0.2,
-      0.18,
-      true,
-    );
+  stroke(arc, 0.052, GLASS.teal, 1);
+  if (extrapolation.length) {
+    const beyond = world(span.a2d[0] + maxRate * (span.b2d[0] - span.a2d[0]),
+      span.a2d[1] + maxRate * (span.b2d[1] - span.a2d[1]));
+    stroke([b, beyond], 0.044, GLASS.coral, excess);
+    stroke([b, ...extrapolation], 0.054, GLASS.coral, excess);
+    glass.push({ kind: 'sphere', center: beyond, radius: 0.09, tint: GLASS.coral, signal: excess, opacity: 1 });
+    aabbs.push(computeBoundsFromPoints([beyond], 0.1));
   }
 
-  // Exact basis vectors a2d, b2d and chord line a2d -> b2d
-  const aWorldX = spanCenterX + spanningSubspace.a2d[0] * spanRadius;
-  const aWorldZ = spanCenterZ - spanningSubspace.a2d[1] * spanRadius;
-  const bWorldX = spanCenterX + spanningSubspace.b2d[0] * spanRadius;
-  const bWorldZ = spanCenterZ - spanningSubspace.b2d[1] * spanRadius;
+  // Per-channel update. The pre-normalization vector and the final output
+  // are collinear so they share the third axis in this orthogonal section.
+  const blend = nlerp.blendedPreNorm.subarray(selectedTokenOffset * d, (selectedTokenOffset + 1) * d);
+  const pre = world(...span.projectedBlendedPreNorm2d, span.outOfPlaneNorm * Math.hypot(...blend));
+  stroke([center, pre, output], 0.048, GLASS.violet, span.meanEffectiveAlpha);
+  stroke([projected, output], 0.026, GLASS.violet, span.outOfPlaneNorm);
+  glass.push({ kind: 'sphere', center: pre, radius: 0.084, tint: GLASS.violet,
+    signal: span.meanEffectiveAlpha, opacity: 1 });
 
-  // Radial vectors from origin & straight chord a -> b (shows NLERP chord vs unit arc)
-  lines.addSegment(spanCenterX, spanPlaneY + 0.04, spanCenterZ, aWorldX, spanPlaneY + 0.04, aWorldZ, 1.35, LINE_STYLE_NEUTRAL, 0.8);
-  lines.addSegment(spanCenterX, spanPlaneY + 0.04, spanCenterZ, bWorldX, spanPlaneY + 0.04, bWorldZ, 1.35, LINE_STYLE_NEUTRAL, 0.8);
-  lines.addSegment(aWorldX, spanPlaneY + 0.06, aWorldZ, bWorldX, spanPlaneY + 0.06, bWorldZ, 1.15, LINE_STYLE_BF16_GOLD, 0.72);
-
-  // Solid markers for a, b, projected pre-norm blend, and projected 8D NLERP output (+ out-of-plane stem)
-  const pushSpanNode = (
-    partId: string,
-    wx: number,
-    wy: number,
-    wz: number,
-    size: number,
-    cellFamily: number,
-    highlight: number,
-    extraTags: Readonly<Record<string, string | number | boolean>>,
-  ): void => {
-    solids.push({
-      cx: wx,
-      cy: wy,
-      cz: wz,
-      ex: size,
-      ey: size,
-      ez: size,
-      cellFamily,
-      bayId: selectedPhysicalLayerIdx + 1,
-      cellScale: 0.14,
-      highlight,
-    });
-    lines.addBoxEdges(wx, wy, wz, size, size, size, selectedPhysicalLayerIdx + 1, 1.05, highlight === 1 ? LINE_STYLE_ACTIVE : LINE_STYLE_NEUTRAL, 0.82);
+  const node = (partId: string, point: Vec3, tint: Vec3, vec: string) => {
+    const result = partId === 'span_nlerp_out';
+    const size = result ? 0.3 : 0.24;
+    glass.push({ kind: 'sphere', center: point, radius: size / 2, signal: result ? span.outOfPlaneNorm : 1,
+      tint, opacity: 1 });
     const meta = encodeDoryPickMetadata({
       physicalLayerIdx: selectedPhysicalLayerIdx,
       executedLayerIdx: sublayerRecord.executedLayerIdx,
@@ -2184,43 +2165,13 @@ export function buildDoryHypersphereScene(
       tensorKey: 'spanning_subspace_2d',
       absTokenPos: selectedAbsTokenPos,
       modelWeightId: ctx.params.modelWeightId,
-      extraTags,
+      extraTags: result ? { vec, nlerpMarker: DORY_NLERP_MARKER } : { vec },
     });
-    pickBoxes.push(packPickBoxFromAabb(wx, wy, wz, size + 0.06, size + 0.06, size + 0.06, meta));
-    aabbs.push({
-      min: [wx - size, wy - size, wz - size],
-      max: [wx + size, wy + size, wz + size],
-    });
+    pickBoxes.push(packPickBoxFromAabb(...point, size + 0.06, size + 0.06, size + 0.06, meta));
   };
-
-  pushSpanNode('span_vec_a', aWorldX, spanPlaneY + 0.14, aWorldZ, 0.2, CELL_WEIGHT_BLUE, 0, { vec: 'a' });
-  pushSpanNode('span_vec_b', bWorldX, spanPlaneY + 0.14, bWorldZ, 0.2, CELL_SSM_CYAN, 0, { vec: 'b' });
-
-  const outProjX = spanCenterX + spanningSubspace.projectedOutput2d[0] * spanRadius;
-  const outProjZ = spanCenterZ - spanningSubspace.projectedOutput2d[1] * spanRadius;
-  const outOfPlaneLift = 0.16 + Math.min(1.4, spanningSubspace.outOfPlaneNorm * 1.35);
-  pushSpanNode(
-    'span_nlerp_out',
-    outProjX,
-    spanPlaneY + outOfPlaneLift,
-    outProjZ,
-    0.22,
-    CELL_ACTIVATION_GREEN,
-    1,
-    { vec: 'nlerp_out', nlerpMarker: DORY_NLERP_MARKER },
-  );
-  // Stem illustrating out-of-plane displacement caused by per-channel |alpha_hat_c|
-  lines.addSegment(
-    outProjX,
-    spanPlaneY,
-    outProjZ,
-    outProjX,
-    spanPlaneY + outOfPlaneLift - 0.11,
-    outProjZ,
-    1.3,
-    LINE_STYLE_ACTIVE,
-    0.85,
-  );
+  node('span_vec_a', a, GLASS.sapphire, 'a');
+  node('span_vec_b', b, GLASS.teal, 'b');
+  node('span_nlerp_out', output, GLASS.violet, 'nlerp_out');
 
   // Connect Left Stage output to Right Stage trajectory & spanning subspace pedestals
   flatFlow.addRoundedRouteXZ(
@@ -2336,11 +2287,11 @@ export function buildDoryHypersphereScene(
     }),
     Object.freeze({
       id: 'lm_span_pedestal',
-      label: 'Exact 2D Spanning Subspace span(a, b)',
+      label: hasExtrapolation ? `NLERP · |α̂| up to ${maxRate.toFixed(2)}×` : 'NLERP · Unit sphere',
       sublabel: hasExtrapolation
         ? `Extrap ch [${spanningSubspace.extrapolatedChannels.join(',')}] > 1`
         : 'Chord NLERP vs Unit Circle',
-      world: Object.freeze([spanCenterX, 0.9, spanCenterZ + spanRadius + 0.4] as const),
+      world: Object.freeze([spanCenterX, 2 * spanRadius, spanCenterZ] as const),
       tone: 'gold',
       tier: 'primary',
     }),
@@ -2501,7 +2452,7 @@ export function buildDoryHypersphereScene(
   const stageBoundaryAabb = computeBoundsFromPoints(
     [
       [-12.6, -0.1, -leftFrameZSpan],
-      [16.2, 1.4, leftFrameZSpan],
+      [17.65, 1.4, leftFrameZSpan],
     ],
     0.4,
   );
@@ -2514,6 +2465,8 @@ export function buildDoryHypersphereScene(
   const packedFlow = flatFlow.pack();
 
   const hypersphereMetadata: DoryHypersphereViewMetadata = Object.freeze({
+    sphereBounds,
+    sphereFloor: { y: 0, contacts: [[center[0], center[2], 0.1, 0.1]], radius: 42, spacing: 0.75 } as const,
     antiSlerpPlaque: DORY_ANTI_SLERP_PLAQUE,
     antiSlerpMarker: DORY_NLERP_MARKER,
     anchorMapCaveatBadge: DORY_ANCHOR_MAP_CAVEAT_BADGE,
@@ -2557,6 +2510,7 @@ export function buildDoryHypersphereScene(
     sheetBasisData: packedSheets.sheetBasisData,
     sheetRevealData: packedSheets.sheetRevealData,
     sheetCount: packedSheets.sheetCount,
+    glass,
     flowVertices: packedFlow.flowVertices,
     flowIndices: packedFlow.flowIndices,
     pickBoxes: Object.freeze(pickBoxes),

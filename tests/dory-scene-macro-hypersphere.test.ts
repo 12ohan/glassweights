@@ -39,7 +39,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-import { normalize3, sub3 } from '../src/render/camera';
+import { cross3, dot3, normalize3, sub3 } from '../src/render/camera';
 import { pickMacroBay, type PickBox, type Ray } from '../src/render/pick';
 import type { Vec3 } from '../src/render/primitives';
 import { localToWorldOnFrame } from '../src/render/sheetFrame';
@@ -570,6 +570,20 @@ describe('Gate 3 View 2 (hypersphere) — Anti-SLERP, Exploratory 2D PCA (8D Met
     expect(span.b2d[0]).toBeCloseTo(Math.cos(span.omegaRadians), 12);
     expect(span.b2d[1]).toBeCloseTo(Math.sin(span.omegaRadians), 12);
     expect(span.omegaDegrees).toBeCloseTo((span.omegaRadians * 180) / Math.PI, 10);
+
+    // The orthogonal section retains the exact angle and component
+    // perpendicular to span(a,b), independent of the display rotation.
+    const shell = sceneP16.glass!.find(m => m.kind === 'sphere' && m.radial)!;
+    if (shell.kind !== 'sphere') throw new Error('Missing unit sphere');
+    const unit = (id: string): Vec3 => {
+      const box = sceneP16.pickBoxes.find(b => b.partId === id)!;
+      const component = (i: number) => ((box.min[i] + box.max[i]) / 2 - shell.center[i]) / shell.radius;
+      return [component(0), component(1), component(2)];
+    };
+    const a = unit('span_vec_a'), b = unit('span_vec_b'), output = unit('span_nlerp_out');
+    expect(dot3(a, b)).toBeCloseTo(span.cosineAB, 7);
+    expect(Math.hypot(...output)).toBeCloseTo(1, 5);
+    expect(Math.abs(dot3(normalize3(cross3(a, b)), output))).toBeCloseTo(span.outOfPlaneNorm, 7);
 
     // Planted unclamped extrapolation channels [6, 7] verified against raw -> effective formula
     const expectedEffAlpha = effectiveResidualAlpha(span.rawAlpha, PARAMS.config);

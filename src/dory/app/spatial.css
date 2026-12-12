@@ -2319,3 +2319,37 @@ input {
     max-width: 136px;
   }
 }
+
+.dory-sphere-detail {
+  pointer-events: auto;
+  padding: 6px 10px;
+  border-radius: 16px;
+  color: #1856a2;
+  background: white;
+}
+.dory-sphere-detail[hidden] { display: none; }
+.dory-sphere-legend:not([hidden]) {
+  position: absolute;
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  width: min(96%, 540px);
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  border: 1px solid var(--dory-border);
+  border-radius: 10px;
+  background: #ffffffed;
+  pointer-events: none;
+  padding: 9px;
+  gap: 6px 16px;
+  font-size: 11px;
+  font-weight: 600;
+  z-index: 5;
+}
+.dory-sphere-legend strong { flex: 1 0 100%; text-align: center; }
+.dory-sphere-legend span::before { content: '●  '; }
+.dory-sphere-legend .is-arc { color: #027065; }
+.dory-sphere-legend .is-chord { color: #a45604; }
+.dory-sphere-legend .is-result { color: #5842ae; }
+.dory-sphere-legend .is-excess { color: #bd3815; }

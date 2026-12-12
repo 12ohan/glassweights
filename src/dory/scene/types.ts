@@ -27,6 +27,7 @@
  * 100% clean-room original TypeScript — zero DOM, WebGL execution, Node built-ins, or ambient RNG.
  */
 
+import type { GlassManifold, StudioFloor } from '../../render/glassPasses';
 import type { AABB } from '../../render/camera';
 import type { PickBox } from '../../render/pick';
 import type {
@@ -531,6 +532,8 @@ export interface DoryCounterfactualCodaPreview {
 }
 
 export interface DoryHypersphereViewMetadata {
+  readonly sphereBounds: AABB;
+  readonly sphereFloor: StudioFloor;
   readonly antiSlerpPlaque: typeof DORY_ANTI_SLERP_PLAQUE;
   readonly antiSlerpMarker: typeof DORY_NLERP_MARKER;
   readonly anchorMapCaveatBadge: typeof DORY_ANCHOR_MAP_CAVEAT_BADGE;
@@ -835,6 +838,7 @@ export interface DoryBookendsViewMetadata {
 // ============================================================================
 
 export interface DorySpatialScene {
+  readonly glass?: readonly GlassManifold[];
   readonly viewMode: DorySpatialViewMode;
   readonly title: string;
   readonly subtitle: string;

@@ -54,6 +54,7 @@
  *     `../../shared/format`, and `../...`.
  */
 
+import { GLASS, type GlassManifold, type StudioFloor } from '../../render/glassPasses';
 import {
   add3,
   normalize3,
@@ -872,6 +873,8 @@ interface StageBuildContext {
   readonly ribbons: SigmaRibbonBufferBuilder;
   readonly sheets: SigmaSheetBufferBuilder;
   readonly flow: SigmaFlatFlowBufferBuilder;
+  readonly glass: GlassManifold[];
+  readonly contacts: StudioFloor['contacts'][number][];
   readonly pickBoxes: PickBox[];
   readonly pickMetaByPartId: Record<string, SigmaPickBoxMeta>;
   readonly landmarks: LandmarkAnchor[];
@@ -978,6 +981,7 @@ function buildReadoutStage(ctx: StageBuildContext): void {
     ribbons,
     sheets,
     flow,
+    glass,
     landmarks,
     calipers,
     activeCellGrids,
@@ -998,6 +1002,7 @@ function buildReadoutStage(ctx: StageBuildContext): void {
   // -------------------------------------------------------------------------
   const plinthACenter: Vec3 = [-7.35, 0.08, 0.0];
   const plinthAExt: Vec3 = [2.75, 0.16, 2.15];
+  ctx.contacts.push([plinthACenter[0], plinthACenter[2], plinthAExt[0], plinthAExt[2]]);
   solids.push({
     cx: plinthACenter[0],
     cy: plinthACenter[1],
@@ -1103,6 +1108,7 @@ function buildReadoutStage(ctx: StageBuildContext): void {
   // -------------------------------------------------------------------------
   const plinthBCenter: Vec3 = [-3.4, 0.08, 0.0];
   const plinthBExt: Vec3 = [3.2, 0.16, 3.85];
+  ctx.contacts.push([plinthBCenter[0], plinthBCenter[2], plinthBExt[0], plinthBExt[2]]);
   solids.push({
     cx: plinthBCenter[0],
     cy: plinthBCenter[1],
@@ -1410,6 +1416,7 @@ function buildReadoutStage(ctx: StageBuildContext): void {
   // -------------------------------------------------------------------------
   const plinthCCenter: Vec3 = [2.25, 0.08, 0.0];
   const plinthCExt: Vec3 = [4.0, 0.16, 3.85];
+  ctx.contacts.push([plinthCCenter[0], plinthCCenter[2], plinthCExt[0], plinthCExt[2]]);
   solids.push({
     cx: plinthCCenter[0],
     cy: plinthCCenter[1],
@@ -1564,6 +1571,7 @@ function buildReadoutStage(ctx: StageBuildContext): void {
   // -------------------------------------------------------------------------
   const plinthDCenter: Vec3 = [6.9, 0.08, 0.0];
   const plinthDExt: Vec3 = [3.85, 0.16, 4.1];
+  ctx.contacts.push([plinthDCenter[0], plinthDCenter[2], plinthDExt[0], plinthDExt[2]]);
   solids.push({
     cx: plinthDCenter[0],
     cy: plinthDCenter[1],
@@ -1659,16 +1667,8 @@ function buildReadoutStage(ctx: StageBuildContext): void {
   // Mini unit-ball showcase floating above Plinth D
   const ballOrigin = READOUT_MINI_BALL_ORIGIN;
   const ballScale = READOUT_MINI_BALL_SCALE;
-  flow.pushSphereShell3D(
-    ballOrigin,
-    ballScale,
-    withSigmaAlpha(SIGMA_COLORS.unitSphereShell, 0.09),
-    10,
-    20,
-    1,
-  );
-  lines.pushRing3D(ballOrigin, [1, 0, 0], [0, 0, 1], ballScale, 44, 1.0, LINE_STYLE_GUIDE, 0.52);
-  lines.pushRing3D(ballOrigin, [1, 0, 0], [0, 1, 0], ballScale, 44, 0.85, LINE_STYLE_GUIDE, 0.34);
+  glass.push({ kind: 'sphere', center: ballOrigin, radius: ballScale, tint: GLASS.ice,
+    signal: ctx.projectedEc.retainedEnergyRho3, radial: 0.44, opacity: 0.26 });
 
   // `A-12` / `A-09` Un-Renormalized Progressive Top-K Accumulation polyline + dashed `+ m_tail` closure
   const accumPts: Vec3[] = [ballOrigin];
@@ -1689,28 +1689,15 @@ function buildReadoutStage(ctx: StageBuildContext): void {
       highlight: hovered === 'repr_a12_progressive_accum' ? 1 : 0,
     });
   }
-  lines.pushPolyline3D(accumPts, 1.6, LINE_STYLE_ACTIVE, 0.88);
-  flow.pushRibbonStrip3D(
-    accumPts,
-    0.032,
-    [0, 1, 0],
-    withSigmaAlpha(SIGMA_COLORS.stream1Cobalt, 0.72),
-    false,
-    3,
-  );
+  glass.push({ kind: 'tube', points: accumPts, radius: 0.025, tint: GLASS.sapphire,
+    signal: ctx.projectedEc.retainedEnergyRho3, opacity: 0.96 });
 
   // Dashed exact residual tail closure vector `+ m_tail` from partial_topK -> exact e_c
   const lastPartialWorld = accumPts[accumPts.length - 1]!;
   const ecBallWorld = toWorldOnSphere(ballOrigin, ballScale, ctx.projectedEc.projected3D);
   lines.pushDashedSegment(lastPartialWorld, ecBallWorld, 0.09, 0.06, 1.5, LINE_STYLE_BF16_GOLD, 0.9);
-  flow.pushRibbonStrip3D(
-    [lastPartialWorld, ecBallWorld],
-    0.028,
-    [0, 1, 0],
-    withSigmaAlpha(SIGMA_COLORS.ochreWeir, 0.82),
-    true,
-    4,
-  );
+  glass.push({ kind: 'tube', points: [lastPartialWorld, ecBallWorld], radius: 0.023, tint: GLASS.amber,
+    arrow: true, signal: ctx.projectedEc.retainedEnergyRho3, opacity: 0.96 });
 
   // Exact final e_c marker inside the Plinth D unit ball
   solids.push({
@@ -1802,28 +1789,15 @@ function buildReadoutStage(ctx: StageBuildContext): void {
     }
 
     // Curved nonlinear locus e_c(c) strictly inside B^16 (emerald ribbon + crisp polyline)
-    lines.pushPolyline3D(nonlinearPts, 1.9, LINE_STYLE_ACTIVE, 0.94);
-    flow.pushRibbonStrip3D(
-      nonlinearPts,
-      0.04,
-      [0, 1, 0],
-      withSigmaAlpha(SIGMA_COLORS.emeraldSelfCond, 0.88),
-      true,
-      5,
-    );
+    glass.push({ kind: 'tube', points: nonlinearPts, radius: 0.038, tint: GLASS.teal,
+      arrow: true, signal: ctx.projectedEc.retainedEnergyRho3, opacity: 0.96 });
 
     // Straight linear-collapse ray c * e_c(1) punching straight OUT of unit sphere boundary (oxide red)
     const rayStart = linearPts[0]!;
     const rayEnd = linearPts[linearPts.length - 1]!;
     lines.pushDashedSegment(rayStart, rayEnd, 0.11, 0.06, 1.8, LINE_STYLE_BF16_GOLD, 0.92);
-    flow.pushRibbonStrip3D(
-      [rayStart, rayEnd],
-      0.036,
-      [0, 1, 0],
-      withSigmaAlpha(SIGMA_COLORS.stream2Oxide, 0.85),
-      true,
-      5,
-    );
+    glass.push({ kind: 'tube', points: [rayStart, rayEnd], radius: 0.031, tint: GLASS.coral,
+      arrow: true, signal: ctx.projectedEc.retainedEnergyRho3, opacity: 0.96 });
 
     // Puncture marker at exact unit-sphere exit (`||c * e_c(1)|| = 1`) and outer ray escape tip
     const rayDir = [
@@ -2007,6 +1981,7 @@ function buildUnfoldStage(ctx: StageBuildContext): void {
     lines,
     sheets,
     flow,
+    glass,
     landmarks,
     calipers,
     activeCellGrids,
@@ -2243,18 +2218,9 @@ function buildUnfoldStage(ctx: StageBuildContext): void {
   // -------------------------------------------------------------------------
   const frameOrigin = UNFOLD_FRAME_ORIGIN;
   const frameScale = UNFOLD_FRAME_SCALE;
-  const shellAlpha = lerp(0.06, 0.11, ease);
-
-  flow.pushSphereShell3D(
-    frameOrigin,
-    frameScale,
-    withSigmaAlpha(SIGMA_COLORS.unitSphereShell, shellAlpha),
-    12,
-    24,
-    1,
-  );
-  lines.pushRing3D(frameOrigin, [1, 0, 0], [0, 0, 1], frameScale, 52, 1.05, LINE_STYLE_GUIDE, 0.52);
-  lines.pushRing3D(frameOrigin, [1, 0, 0], [0, 1, 0], frameScale, 52, 0.85, LINE_STYLE_GUIDE, 0.34);
+  ctx.contacts.push([stripCenterX, 0, stripLenX + 0.5, 3.1], [frameOrigin[0], frameOrigin[2], 0, 0]);
+  glass.push({ kind: 'sphere', center: frameOrigin, radius: frameScale, tint: GLASS.ice,
+    signal: projectedEc.retainedEnergyRho3, radial: 0.46, opacity: lerp(0.12, 0.32, ease) });
   // RMS projected radius reference ring (`sqrt(3/16) = 0.4330`)
   lines.pushRing3D(
     frameOrigin,
@@ -2361,14 +2327,8 @@ function buildUnfoldStage(ctx: StageBuildContext): void {
   }
 
   // Emerging 3D vectors inside the projection frame (`Q_3^T e_c` emerald, `Q_3^T z_t` oxide-red)
-  flow.pushRibbonStrip3D(
-    [frameOrigin, ecTargetWorld],
-    0.042,
-    [0, 1, 0],
-    withSigmaAlpha(SIGMA_COLORS.emeraldSelfCond, lerp(0.45, 0.92, ease)),
-    true,
-    5,
-  );
+  glass.push({ kind: 'tube', points: [frameOrigin, ecTargetWorld], radius: 0.034, tint: GLASS.teal,
+    arrow: true, signal: projectedEc.retainedEnergyRho3, opacity: lerp(0.45, 0.96, ease) });
   solids.push({
     cx: ecTargetWorld[0],
     cy: ecTargetWorld[1],
@@ -2381,14 +2341,8 @@ function buildUnfoldStage(ctx: StageBuildContext): void {
     highlight: hovered === 'repr_unfold_ec_3d' ? 1 : 0,
   });
 
-  flow.pushRibbonStrip3D(
-    [frameOrigin, ztTargetWorld],
-    0.042,
-    [0, 1, 0],
-    withSigmaAlpha(SIGMA_COLORS.stream2Oxide, lerp(0.45, 0.9, ease)),
-    true,
-    5,
-  );
+  glass.push({ kind: 'tube', points: [frameOrigin, ztTargetWorld], radius: 0.034, tint: GLASS.coral,
+    arrow: true, signal: projectedZt.retainedEnergyRho3, opacity: lerp(0.45, 0.96, ease) });
   solids.push({
     cx: ztTargetWorld[0],
     cy: ztTargetWorld[1],
@@ -2682,6 +2636,7 @@ function buildGeometryStage(ctx: StageBuildContext): void {
     lines,
     sheets,
     flow,
+    glass,
     landmarks,
     calipers,
     activeCellGrids,
@@ -2714,18 +2669,10 @@ function buildGeometryStage(ctx: StageBuildContext): void {
   pushDashedRing3D(lines, origin, [1, 0, 0], [0, 0, 1], ambientR, 48, 1.35, LINE_STYLE_NEUTRAL, 0.64);
   pushDashedRing3D(lines, origin, [1, 0, 0], [0, 1, 0], ambientR, 40, 1.1, LINE_STYLE_NEUTRAL, 0.44);
 
-  // Zone 2: Unit Sphere S^15 Translucent Shell (`R = 1.0`, gentle alpha `0.10`) + Orthogonal Wireframes
-  flow.pushSphereShell3D(
-    origin,
-    S,
-    withSigmaAlpha(SIGMA_COLORS.unitSphereShell, 0.1),
-    14,
-    28,
-    1,
-  );
-  lines.pushRing3D(origin, [1, 0, 0], [0, 0, 1], S, 56, 1.2, LINE_STYLE_NEUTRAL, 0.56);
-  lines.pushRing3D(origin, [1, 0, 0], [0, 1, 0], S, 56, 0.9, LINE_STYLE_GUIDE, 0.36);
-  lines.pushRing3D(origin, [0, 0, 1], [0, 1, 0], S, 56, 0.9, LINE_STYLE_GUIDE, 0.34);
+  // The 3D section of the unit ball is a reference. Projected anchors retain
+  // their actual lengths, including those well inside its surface.
+  glass.push({ kind: 'sphere', center: origin, radius: S, tint: GLASS.ice,
+    signal: projectedEc.retainedEnergyRho3, radial: 0.54, opacity: 0.3 });
 
   // Subtle orthonormal Q_3 axes inside unit sphere
   lines.pushSegment([origin[0] - S * 1.08, origin[1], origin[2]], [origin[0] + S * 1.08, origin[1], origin[2]], 0.9, LINE_STYLE_GUIDE, 0.42);
@@ -2733,19 +2680,17 @@ function buildGeometryStage(ctx: StageBuildContext): void {
   lines.pushSegment([origin[0], origin[1], origin[2] - S * 1.08], [origin[0], origin[1], origin[2] + S * 1.08], 0.9, LINE_STYLE_GUIDE, 0.42);
 
   // RMS Projected Radius Reference Ring (`R = sqrt(3/16) = 0.4330` — NEVER arithmetic expected radius!)
-  lines.pushRing3D(origin, [1, 0, 0], [0, 0, 1], rmsR, 44, 1.45, LINE_STYLE_BF16_GOLD, 0.82);
-  pushDashedRing3D(lines, origin, [1, 0, 0], [0, 1, 0], rmsR, 28, 1.0, LINE_STYLE_BF16_GOLD, 0.52);
+  glass.push({ kind: 'tube', closed: true, radius: 0.018, tint: GLASS.amber,
+    signal: RMS_PROJECTED_RADIUS_16D, opacity: 0.94,
+    points: Array.from({ length: 96 }, (_, i): Vec3 => {
+      const angle = i * Math.PI / 48;
+      return [origin[0] + rmsR * Math.cos(angle), origin[1], origin[2] + rmsR * Math.sin(angle)];
+    }) });
 
-  // Zone 3: Unnormalized Expectation Hull Ball (`||e_c||_2 <= 1`, gentle emerald alpha `0.11`)
-  const ecBallRadius = Math.max(0.08, Math.min(1.0, state.expectedEmbed16dNorm)) * S;
-  flow.pushSphereShell3D(
-    origin,
-    ecBallRadius,
-    withSigmaAlpha(SIGMA_COLORS.expectationBallShell, 0.11),
-    10,
-    20,
-    2,
-  );
+  // Zone 3: the measured full-space norm of the unnormalized expectation.
+  const ecBallRadius = Math.min(1, state.expectedEmbed16dNorm) * S;
+  if (ecBallRadius > 1e-6) glass.push({ kind: 'sphere', center: origin, radius: ecBallRadius,
+    tint: GLASS.teal, signal: state.expectedEmbed16dNorm, radial: 0.78, opacity: 0.25 });
 
   // -------------------------------------------------------------------------
   // ZONE 2 ANCHORS: Strictly Honest Interior B^3 Projected Anchors `Q_3^T E_tilde_v`
@@ -2771,17 +2716,8 @@ function buildGeometryStage(ctx: StageBuildContext): void {
     const aWorld = toWorldOnSphere(origin, S, anchor.projected3D);
     const size = lerp(0.095, 0.155, Math.min(1.0, prob * 3.5));
 
-    solids.push({
-      cx: aWorld[0],
-      cy: aWorld[1],
-      cz: aWorld[2],
-      ex: size,
-      ey: size,
-      ez: size,
-      cellFamily: isArgmax ? CELL_SSM_CYAN : CELL_WEIGHT_BLUE,
-      bayId: 1,
-      highlight: hovered === partId || isArgmax ? 1 : 0,
-    });
+    glass.push({ kind: 'sphere', center: aWorld, radius: size * 0.62, signal: prob,
+      tint: hovered === partId ? GLASS.coral : isArgmax ? GLASS.teal : GLASS.sapphire, opacity: 1 });
 
     // Subtle vertical depth drop-line to equatorial plane `Y = origin[1]` for spatial legibility
     lines.pushSegment(aWorld, [aWorld[0], origin[1], aWorld[2]], 0.75, LINE_STYLE_GUIDE, 0.28);
@@ -2845,24 +2781,12 @@ function buildGeometryStage(ctx: StageBuildContext): void {
   // -------------------------------------------------------------------------
   // ZONE 3 VECTOR: Emerald `e_c = Q_3^T (p E_tilde)` + `+ m_tail` Closure Arrow
   // -------------------------------------------------------------------------
-  flow.pushRibbonStrip3D(
-    [origin, ecWorld],
-    0.048,
-    [0, 1, 0],
-    withSigmaAlpha(SIGMA_COLORS.emeraldSelfCond, 0.92),
-    true,
-    5,
-  );
-  solids.push({
-    cx: ecWorld[0],
-    cy: ecWorld[1],
-    cz: ecWorld[2],
-    ex: 0.18,
-    ey: 0.18,
-    ez: 0.18,
-    cellFamily: CELL_ACTIVATION_GREEN,
-    bayId: 2,
-    highlight: hovered === 'repr_sphere_ec' ? 1 : 0,
+  glass.push({ kind: 'tube', points: [origin, ecWorld], radius: 0.038, tint: GLASS.teal,
+    arrow: true, signal: projectedEc.retainedEnergyRho3, opacity: 0.96 });
+  glass.push({
+    kind: 'sphere', center: ecWorld, radius: 0.108,
+    signal: projectedEc.retainedEnergyRho3, opacity: 1,
+    tint: hovered === 'repr_sphere_ec' ? GLASS.amber : GLASS.teal,
   });
 
   // `+ m_tail` residual closure arrow from Top-K partial sum -> exact `e_c`
@@ -2870,14 +2794,8 @@ function buildGeometryStage(ctx: StageBuildContext): void {
     const partialSum = progressiveAccum.steps[progressiveAccum.steps.length - 1]!.partialSum;
     const partialWorld = toWorldOnSphere(origin, S, projectTo3D(partialSum, basis));
     lines.pushDashedSegment(partialWorld, ecWorld, 0.09, 0.06, 1.4, LINE_STYLE_BF16_GOLD, 0.88);
-    flow.pushRibbonStrip3D(
-      [partialWorld, ecWorld],
-      0.03,
-      [0, 1, 0],
-      withSigmaAlpha(SIGMA_COLORS.ochreWeir, 0.84),
-      true,
-      5,
-    );
+    glass.push({ kind: 'tube', points: [partialWorld, ecWorld], radius: 0.021, tint: GLASS.amber,
+      arrow: true, signal: projectedEc.retainedEnergyRho3, opacity: 0.96 });
   }
 
   const ecSpherePick = encodeSigmaPickMetadata({
@@ -2924,24 +2842,12 @@ function buildGeometryStage(ctx: StageBuildContext): void {
   // -------------------------------------------------------------------------
   const ztWorld = toWorldOnSphere(origin, S, projectedZt.projected3D);
   boundPoints.push(ztWorld);
-  flow.pushRibbonStrip3D(
-    [origin, ztWorld],
-    0.048,
-    [0, 1, 0],
-    withSigmaAlpha(SIGMA_COLORS.stream2Oxide, 0.9),
-    true,
-    5,
-  );
-  solids.push({
-    cx: ztWorld[0],
-    cy: ztWorld[1],
-    cz: ztWorld[2],
-    ex: 0.19,
-    ey: 0.19,
-    ez: 0.19,
-    cellFamily: CELL_MOE_AMBER,
-    bayId: 0,
-    highlight: hovered === 'repr_sphere_zt' ? 1 : 0,
+  glass.push({ kind: 'tube', points: [origin, ztWorld], radius: 0.035, tint: GLASS.coral,
+    arrow: true, signal: projectedZt.retainedEnergyRho3, opacity: 0.96 });
+  glass.push({
+    kind: 'sphere', center: ztWorld, radius: 0.108,
+    signal: projectedZt.retainedEnergyRho3, opacity: 1,
+    tint: hovered === 'repr_sphere_zt' ? GLASS.amber : GLASS.coral,
   });
 
   // Split projected RMS noise shell: EXACT `sigma_step * sqrt(3)` (NEVER `sigma_step * sqrt(16)`!)
@@ -3253,6 +3159,7 @@ function buildGeometryStage(ctx: StageBuildContext): void {
   // `A-04` FULL-16D NORM STRIP RAIL BENEATH THE SPHERE (`Y = 0.14, Z = +3.55`)
   // -------------------------------------------------------------------------
   const railCenter: Vec3 = [0.0, 0.14, 3.55];
+  ctx.contacts.push([origin[0], origin[2], 0, 0], [railCenter[0], railCenter[2], 5.5, 1.05]);
   const top1TokId = projectedAnchors[0]?.tokenId ?? state.argmaxTokenId;
   const top1AnchorNorm = l2NormArray(weights.eTilde, top1TokId * dE, dE);
 
@@ -3714,6 +3621,7 @@ export function buildSigmaRepresentationScene(
   const ribbons = new SigmaRibbonBufferBuilder();
   const sheets = new SigmaSheetBufferBuilder(atlasPacker);
   const flow = new SigmaFlatFlowBufferBuilder();
+  const glass: GlassManifold[] = [];
 
   const ctx: StageBuildContext = {
     state,
@@ -3737,6 +3645,8 @@ export function buildSigmaRepresentationScene(
     ribbons,
     sheets,
     flow,
+    glass,
+    contacts: [],
     pickBoxes: [],
     pickMetaByPartId: {},
     landmarks: [],
@@ -3760,7 +3670,7 @@ export function buildSigmaRepresentationScene(
 
   // Finalize geometry bounds, camera preset, and back-to-front translucent depth sorting
   const bounds: AABB = computeSigmaBoundsFromPoints(ctx.boundPoints, 0.45);
-  const stageDistanceScale = stage === 'readout' ? 1.05 : stage === 'unfold' ? 1.0 : 0.90;
+  const stageDistanceScale = stage === 'readout' ? 0.89 : stage === 'unfold' ? 0.86 : 0.74;
   const cameraPreset = buildDefaultSigmaCameraPreset('representation', bounds, stageDistanceScale);
   const defaultCamPos = computeDefaultCameraPosFromPreset(cameraPreset);
 
@@ -3988,6 +3898,8 @@ export function buildSigmaRepresentationScene(
     lineCount,
     ribbons: ribbonsBuf,
     ribbonCount,
+    glass,
+    floor: { y: -0.035, contacts: ctx.contacts },
     flatFlowVertices: flowMesh.vertices,
     flatFlowIndices: flowMesh.indices,
     sheets: sheetsBuf,

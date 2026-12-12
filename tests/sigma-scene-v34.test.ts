@@ -557,6 +557,13 @@ describe('1. View 3 (Steering & Samplers) — 4 Subtabs, Rank 2|1|0, U1/U2/U3, S
 
       // Switching subtabs genuinely changes rendered emphasis (lines/sheets/flow) while preserving continuous landmarks
       const cfgScene = scenesBySubtab.get('cfg')!;
+      const sectors = cfgScene.glass!.filter(item => item.kind === 'sector');
+      expect(sectors).toHaveLength(2);
+      expect(sectors[0].apex).toEqual(sectors[1].apex);
+      for (const point of sectors[0].rim) {
+        const offset = point.map((v, i) => v - SIGMA_STEERING_SPHERE_ORIGIN[i]);
+        expect(Math.hypot(...offset) / SIGMA_STEERING_WORLD_SCALE).toBeCloseTo(SIGMA_STEERING_DEFAULT_R_CLIP, 6);
+      }
       const stScene = scenesBySubtab.get('score_temp')!;
       const scScene = scenesBySubtab.get('self_cond')!;
       const smpScene = scenesBySubtab.get('sampler')!;
@@ -731,6 +738,9 @@ describe('1. View 3 (Steering & Samplers) — 4 Subtabs, Rank 2|1|0, U1/U2/U3, S
     expect(antiScene.summaryMetrics[0]?.value).toBe('Rank 1 (1D fallback)');
     // Single-ray rank-1 has fewer cone segments than antiparallel dual-ray rank-1
     expect(antiScene.lineCount).toBeGreaterThan(rank0Scene.lineCount);
+    for (const scene of [rank0Scene, rank1Scene, antiScene]) {
+      expect(scene.glass!.some(item => item.kind === 'sector')).toBe(false);
+    }
   });
 
   it('isolates CRN comparator cache across sessions with equal prefixLen & crnSeed but distinct prompt tokens', () => {

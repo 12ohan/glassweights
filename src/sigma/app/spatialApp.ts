@@ -5,7 +5,7 @@
  * Authoritative Specification: `SIGMA0_ARCHITECTURE_AUDIT.md` (§9.2, §11.1, §11.2, §13.2, §13.3).
  *
  * Architecture:
- *   - 4 True-3D WebGL2 Hero Stages (Views 1–4) using ONLY the 5 unchanged frozen `src/render/*`
+ *   - 4 True-3D WebGL2 Hero Stages (Views 1–4) using the optional glass manifold pass plus the five shared
  *     passes (`RenderDevice`, `SolidsPass`, `LinesPass`, `RibbonsPass`, `FlatFlowRibbonsPass`,
  *     `SheetsPass`) on Sigma's `#F7F8FA` editorial drafting-table canvas:
  *       1. `macro`          — 26L/34L Focus-Stack spine, Layer-0 Cast Weir, Layer-N_L Click Ablation
@@ -46,6 +46,7 @@ import {
   type CameraSnapshot,
   type ViewportMetrics,
 } from '../../render/camera';
+import { GlassManifoldPass, StudioFloorPass } from '../../render/glassPasses';
 import { RenderDevice } from '../../render/device';
 import { LinesPass } from '../../render/lines';
 import { clientPointToRay, pickMacroBay } from '../../render/pick';
@@ -471,6 +472,8 @@ interface GlPassesBundle {
   readonly solids: SolidsPass;
   readonly lines: LinesPass;
   readonly ribbons: RibbonsPass;
+  glass?: GlassManifoldPass;
+  floor?: StudioFloorPass;
   readonly flatFlow: FlatFlowRibbonsPass;
   readonly sheets: SheetsPass;
 }
@@ -2017,6 +2020,10 @@ export function createSigmaSpatialApp(
     const scene = currentScene3D;
 
     if (sceneDirtyForGl) {
+      if (scene.glass?.length) {
+        glBundle.glass ??= new GlassManifoldPass(gl);
+        glBundle.glass.upload(scene.glass);
+      }
       solids.upload(scene.solids, scene.solidCount);
       lines.upload(scene.lines, scene.lineCount);
       ribbons.upload(scene.ribbons, scene.ribbonCount);
@@ -2050,12 +2057,17 @@ export function createSigmaSpatialApp(
     gl.clearColor(CLEAR_RGBA[0], CLEAR_RGBA[1], CLEAR_RGBA[2], CLEAR_RGBA[3]);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
-    // 5-pass frozen draw order: solids -> RG32F sheets -> lines -> arrows -> depth-sorted translucent flow
+    // Opaque surfaces write depth after the floor. The glass respects those writes.
+    if (scene.floor) {
+      glBundle.floor ??= new StudioFloorPass(gl);
+      glBundle.floor.draw(snapshot, scene.floor);
+    }
     solids.draw(snapshot.viewProj);
     sheets.draw(snapshot.viewProj);
     lines.draw(snapshot.viewProj, fb.vpWidth, fb.vpHeight, metrics.dpr, snapshot.eye);
     ribbons.draw(snapshot.viewProj);
     flatFlow.draw(snapshot.viewProj, -1);
+    if (scene.glass?.length) glBundle.glass?.draw(snapshot);
 
     device.endFrame(fb);
     drainGlErrors();
@@ -4642,6 +4654,8 @@ export function createSigmaSpatialApp(
       glBundle.solids.dispose();
       glBundle.lines.dispose();
       glBundle.ribbons.dispose();
+      glBundle.glass?.dispose();
+      glBundle.floor?.dispose();
       glBundle.flatFlow.dispose();
       glBundle.sheets.dispose();
       glBundle = null;

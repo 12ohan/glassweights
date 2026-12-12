@@ -2,7 +2,7 @@
  * Interactive 5-Pass WebGL2 Spatial App Shell for NVIDIA Nemotron-Labs-Dory1.0-4B
  * (`src/dory/app/spatialApp.ts`).
  *
- * Hosts all 5 unchanged shared WebGL2 passes (`RenderDevice`, `SolidsPass`, `LinesPass`,
+ * Hosts the optional glass manifold pass and five shared WebGL2 passes (`RenderDevice`, `SolidsPass`, `LinesPass`,
  * `RibbonsPass`, `FlatFlowRibbonsPass`, `SheetsPass`) across all 7 `D7` editorial views:
  *   1. `macro`       — Folded 72L vs. Unrolled `32 + 40k` + Parallel KV-Bank Rail
  *   2. `hypersphere` — Channel-Wise nGPT NLERP (`DR7` anti-SLERP), Exact 2D `span(a,b)`,
@@ -49,6 +49,7 @@ import {
   type CameraSnapshot,
   type ViewportMetrics,
 } from '../../render/camera';
+import { GlassManifoldPass, StudioFloorPass } from '../../render/glassPasses';
 import { RenderDevice } from '../../render/device';
 import { LinesPass } from '../../render/lines';
 import { clientPointToRay, pickMacroBay } from '../../render/pick';
@@ -782,6 +783,8 @@ interface GlPassesBundle {
   readonly solids: SolidsPass;
   readonly lines: LinesPass;
   readonly ribbons: RibbonsPass;
+  glass?: GlassManifoldPass;
+  floor?: StudioFloorPass;
   readonly flatFlow: FlatFlowRibbonsPass;
   readonly sheets: SheetsPass;
 }
@@ -1079,7 +1082,21 @@ export function createDorySpatialApp(
   readOnlyBanner.dataset.testid = 'dory-readonly-banner';
   readOnlyBanner.hidden = true;
 
-  stageHudRow.append(stageTitleCard, selfSpecBanner, readOnlyBanner);
+  const sphereDetail = el('button', 'dory-chip-btn dory-sphere-detail', 'Focus sphere');
+  sphereDetail.type = 'button';
+  sphereDetail.dataset.testid = 'dory-sphere-detail';
+  sphereDetail.addEventListener('click', () => flyToCurrentScenePreset(true, !sphereFocused));
+  let sphereFocused = false;
+  let restoreSphereFocus = false;
+  const sphereLegend = el('div', 'dory-sphere-legend');
+  const sphereData = el('strong');
+  sphereLegend.append(sphereData, el('span', 'is-chord', 'Chord a → b'),
+    el('span', 'is-arc', 'Scalar NLERP'), el('span', 'is-result', 'Channel-wise output'));
+  const overshootLabel = el('span', 'is-excess');
+  sphereLegend.append(overshootLabel);
+  sphereLegend.hidden = true;
+  viewportHost.append(sphereLegend);
+  stageHudRow.append(stageTitleCard, sphereDetail, selfSpecBanner, readOnlyBanner);
   stageHud.appendChild(stageHudRow);
   viewportHost.appendChild(stageHud);
 
@@ -1383,16 +1400,28 @@ export function createDorySpatialApp(
     const isTour = tour.isActive();
     const camOverride = isTour ? tour.getState().currentBeat.cameraOverride : null;
     const topInsetPx = isTour ? 116 : 56;
+    if (sphereFocused && scene.hypersphereMetadata && !isTour) {
+      return fitOpBoundsCamera(scene.hypersphereMetadata.sphereBounds, metrics, {
+        azimuthDeg: -12, elevationDeg: 12, topInsetPx: 64, bottomInsetPx: 78, fillFraction: 1,
+      });
+    }
     return fitOpBoundsCamera(scene.cameraPreset.fitBounds, metrics, {
       azimuthDeg: camOverride?.azimuthDeg ?? scene.cameraPreset.azimuthDeg,
       elevationDeg: camOverride?.elevationDeg ?? scene.cameraPreset.elevationDeg,
       topInsetPx,
       bottomInsetPx: 38,
-      fillFraction: 0.82,
+      fillFraction: scene.hypersphereMetadata ? 0.91 : 0.82,
     });
   }
 
-  function flyToCurrentScenePreset(animate: boolean): void {
+  function setSphereFocus(detail: boolean): void {
+    sphereFocused = detail;
+    sphereLegend.hidden = !sphereFocused;
+    sphereDetail.textContent = sphereFocused ? 'Full view' : 'Focus sphere';
+  }
+
+  function flyToCurrentScenePreset(animate: boolean, detail = false): void {
+    setSphereFocus(detail && !!currentScene.hypersphereMetadata && !tour.isActive());
     const targetPose = computePresetPose(currentScene);
     reducedMotion = isReducedMotionPreferred();
     if (!animate || reducedMotion || !cameraPose) {
@@ -1423,6 +1452,11 @@ export function createDorySpatialApp(
     if (!glBundle || glBundle.device.isLost || !sceneDirtyForGl) return;
     const scene = currentScene;
 
+    if (scene.glass?.length) {
+      glBundle.glass ??= new GlassManifoldPass(glBundle.device.gl);
+      glBundle.floor ??= new StudioFloorPass(glBundle.device.gl);
+      glBundle.glass.upload(scene.glass);
+    }
     glBundle.solids.upload(scene.solidData, scene.solidCount);
     glBundle.lines.upload(scene.lineData, scene.lineCount);
     glBundle.ribbons.upload(scene.ribbonData, scene.ribbonCount);
@@ -1465,6 +1499,8 @@ export function createDorySpatialApp(
     };
 
     addRect(stageTitleCard);
+    addRect(sphereDetail);
+    addRect(sphereLegend);
     if (!selfSpecBanner.hidden) addRect(selfSpecBanner);
     if (!readOnlyBanner.hidden) addRect(readOnlyBanner);
     if (!tourHud.hidden) addRect(tourHud);
@@ -1485,17 +1521,26 @@ export function createDorySpatialApp(
       uploadSceneToGpuIfNeeded();
       const fb = glBundle.device.ensureSize(metrics);
       glBundle.device.beginFrame(fb);
-      glBundle.solids.draw(snapshot.viewProj);
-      glBundle.sheets.draw(snapshot.viewProj);
-      glBundle.lines.draw(snapshot.viewProj, fb.vpWidth, fb.vpHeight, metrics.dpr, snapshot.eye);
-      glBundle.ribbons.draw(snapshot.viewProj);
-      glBundle.flatFlow.draw(snapshot.viewProj, -1);
+      if (currentScene.hypersphereMetadata) {
+        glBundle.floor?.draw(snapshot, currentScene.hypersphereMetadata.sphereFloor);
+      }
+      if (!sphereFocused) {
+        glBundle.solids.draw(snapshot.viewProj);
+        glBundle.sheets.draw(snapshot.viewProj);
+        glBundle.lines.draw(snapshot.viewProj, fb.vpWidth, fb.vpHeight, metrics.dpr, snapshot.eye);
+        glBundle.ribbons.draw(snapshot.viewProj);
+        glBundle.flatFlow.draw(snapshot.viewProj, -1);
+      }
+      if (currentScene.glass?.length) glBundle.glass?.draw(snapshot);
       glBundle.device.endFrame(fb);
       drainGlErrors();
     }
 
     overlay.update({
-      scene: currentScene,
+      scene: sphereFocused ? {
+        ...currentScene, landmarks: [], overlayAnchors: [], activeCellGrids: [], calipers: [],
+        activeCellPopover: null, pickBoxes: [],
+      } : currentScene,
       snapshot,
       hoveredCell,
       bakedPopoverCell,
@@ -1585,7 +1630,7 @@ export function createDorySpatialApp(
   function refreshStageHud(): void {
     if (stageTitleEl.textContent !== currentScene.title) stageTitleCard.open = false;
     stageTitleEl.textContent = currentScene.title;
-    compactTitle.textContent = currentScene.title.replace(/^View [0-9]+ · /, '').split(' (')[0]!;
+    compactTitle.textContent = currentScene.hypersphereMetadata ? 'nGPT sphere' : currentScene.title.replace(/^View [0-9]+ · /, '').split(' (')[0]!;
     stageNoteCount.textContent = `${currentScene.provenanceBadges.length} notes`;
     stageSubtitleEl.textContent = currentScene.subtitle;
 
@@ -1600,6 +1645,13 @@ export function createDorySpatialApp(
       currentScene.viewMode === 'self_spec' || sessionConfig.executionMode === 'self_spec';
     const showReadOnlyBanner = currentScene.viewMode === 'bookends';
 
+    const span = currentScene.hypersphereMetadata?.spanningSubspace;
+    sphereDetail.hidden = !span || tour.isActive();
+    if (span) {
+      sphereData.textContent = `L${span.physicalLayerIdx} · θ ${span.omegaDegrees.toFixed(1)}° · ‖⊥‖ ${span.outOfPlaneNorm.toFixed(4)}`;
+      overshootLabel.hidden = !span.extrapolatedChannels.length;
+      overshootLabel.textContent = `Overshoot · ch ${span.extrapolatedChannels.join(', ')} · ${span.maxEffectiveAlpha.toFixed(2)}×`;
+    }
     selfSpecBanner.hidden = !showSpecBanner;
     readOnlyBanner.hidden = !showReadOnlyBanner;
     tourHud.classList.toggle('has-top-banner', showSpecBanner || showReadOnlyBanner);
@@ -2252,6 +2304,7 @@ export function createDorySpatialApp(
 
   function startTourInternal(beatIndex = 0, syncRender = false): void {
     stopPlayback();
+    restoreSphereFocus = sphereFocused;
     const restore: DoryFreeExploreRestoreState = {
       viewMode,
       focus: { ...focus },
@@ -2344,6 +2397,7 @@ export function createDorySpatialApp(
       }
       if (restoreFreeExplore && restored.cameraPose) {
         cameraPose = cloneCameraPose(restored.cameraPose);
+        setSphereFocus(restoreSphereFocus);
       }
     }
 
@@ -3720,7 +3774,8 @@ export function createDorySpatialApp(
   function pickAtClientPoint(clientX: number, clientY: number): DoryPickIdentity | null {
     if (!cameraSnapshot || currentScene.pickBoxes.length === 0) return null;
     const ray = clientPointToRay(clientX, clientY, cameraSnapshot);
-    const hit = pickMacroBay(ray, currentScene.pickBoxes, []);
+    const boxes = sphereFocused ? currentScene.pickBoxes.filter(box => box.partId?.startsWith('span_')) : currentScene.pickBoxes;
+    const hit = pickMacroBay(ray, boxes, []);
     return pickHitToDoryCell(hit, currentScene.viewMode);
   }
 
@@ -3929,7 +3984,8 @@ export function createDorySpatialApp(
   let resizeObserver: ResizeObserver | null = null;
   if (typeof ResizeObserver === 'function') {
     resizeObserver = new ResizeObserver(() => {
-      scheduler.requestFrame();
+      if (sphereFocused) flyToCurrentScenePreset(false, true);
+      else scheduler.requestFrame();
     });
     resizeObserver.observe(viewportHost);
   }
@@ -4275,6 +4331,8 @@ export function createDorySpatialApp(
       glBundle.solids.dispose();
       glBundle.lines.dispose();
       glBundle.ribbons.dispose();
+      glBundle.glass?.dispose();
+      glBundle.floor?.dispose();
       glBundle.flatFlow.dispose();
       glBundle.sheets.dispose();
       glBundle.device.dispose();

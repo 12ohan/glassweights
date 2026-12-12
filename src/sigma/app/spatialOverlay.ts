@@ -1503,10 +1503,14 @@ export function createSigmaSpatialOverlay(
       placedLandmarkRects,
     );
 
+    // On wide stages, keep dimension labels out of the glass as well.
+    const caliperAvoid = metrics.hostWidth >= 600 && scene.glass?.length
+      ? avoidRects.concat(collectHeroKeepOutZones(scene, snapshot).filter(z => z.weight > 80).map(z => z.rect))
+      : avoidRects;
     const renderedCalipers = layoutCalipers(
       scene.calipers,
       snapshot,
-      avoidRects,
+      caliperAvoid,
       placedLandmarkRects,
       minX,
       minY,

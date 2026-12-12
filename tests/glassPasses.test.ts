@@ -1,9 +1,9 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { cross3, dot3, sub3 } from '../src/render/camera';
 import {
-  arcPoints, GLASS, GLASS_STRIDE, icosphereMesh, manifoldInstances, ringMesh,
+  arcPoints, GLASS, GLASS_STRIDE, icosphereMesh, manifoldInstances, ringMesh, sectorMesh,
   slabInstance, slabMesh, type GlassMesh,
 } from '../src/render/glassPasses';
 import type { Vec3 } from '../src/render/primitives';
@@ -28,8 +28,21 @@ describe('instanced glass', () => {
     expect(ball.indices).toHaveLength(60 * 4 ** 3);
     expect(ball.vertices).toHaveLength((10 * 4 ** 3 + 2) * 6);
     expect(cone.indices).toHaveLength(64 * 12);
-    for (const mesh of [box, ball, cone, ringMesh(12, false)]) checkWinding(mesh);
+    for (const mesh of [box, ball, cone, sectorMesh(), ringMesh(12, false)]) checkWinding(mesh);
     expect(() => icosphereMesh(7)).toThrow(RangeError);
+  });
+
+  it('closes only the outer cuts of a clipped affine sector, skipping collapsed rays', () => {
+    const facets = manifoldInstances({ kind: 'sector', apex: [0, 0, 3],
+      rim: [[2, 0, 3], [2, 0, 3], [1, 1, 3], [0, 2, 3]], thickness: 0.07,
+      tint: GLASS.amber, signal: 1 });
+    expect(facets).toHaveLength(2);
+    expect(facets[0].data.slice(12, 14)).toEqual([1, 0]);
+    expect(facets[1].data.slice(12, 14)).toEqual([0, 1]);
+    for (const { data, center } of facets) {
+      expect(data.slice(9, 12)).toEqual([0, 0, 0.07]);
+      expect(center[2]).toBe(3);
+    }
   });
 
   it('packs a right-handed prism with its own scalar and full extents', () => {
@@ -55,6 +68,18 @@ describe('instanced glass', () => {
       expect(prev.slice(12, 15)).toEqual(next.slice(3, 6));
       expect(prev.slice(15, 18)).toEqual(next.slice(9, 12));
       expect(prev[31]).toBe(next[30]);
+    }
+  });
+
+  it('allows glass passes only in the three glass apps and the spring camera only in TT209M', () => {
+    for (const file of readdirSync('src', { recursive: true, encoding: 'utf8' })) {
+      if (!file.endsWith('.ts')) continue;
+      const source = readFileSync(resolve('src', file), 'utf8');
+      const app = file.split(/[\\/]/)[0];
+      if (/['"][^'"]*\bglassPasses(?:\.ts)?['"]/.test(source)) {
+        expect(['tt209m', 'sigma', 'dory'], file).toContain(app);
+      }
+      if (/['"][^'"]*\bglassCamera(?:\.ts)?['"]/.test(source)) expect(app, file).toBe('tt209m');
     }
   });
 
