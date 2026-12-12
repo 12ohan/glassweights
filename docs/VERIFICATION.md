@@ -1,12 +1,14 @@
-# Verification & Reproducibility Runbook — Nemotron 3 Nano, TwoTower, Diffusion-14B, NLD-Uni & Dory1.0-4B
+# Glassweights verification and reproducibility
 
-This runbook documents how to reproduce and verify mathematical parity, unit/contract invariants, 5-way Topology A MPA bundle isolation (`20` directional pairs), real-browser WebGL2 rendering (software SwiftShader and hardware Metal/GPU), accessibility, static artifact checksums, and CI/Pages workflows across all five applications:
+The automated checks cover numerical parity, application contracts, bundle isolation and WebGL2 rendering across seven independent Vite entries. Each entry also runs under the GitHub Pages base path.
 
 - **Nemotron 3 Nano 30B-A3B** (`/` & `/glassweights/` · `v1.0.0` preserved)
 - **Nemotron-Labs-TwoTower 30B-A3B** (`/twotower/` & `/glassweights/twotower/` · `twotower-v1.0.0`)
 - **Nemotron-Labs-Diffusion-14B** (`/diffusion/` & `/glassweights/diffusion/` · `diffusion-v1.0.0`)
 - **Nemotron-Labs-Diffusion-Uni (NLD-Uni)** (`/uni/` & `/glassweights/uni/` · `uni-v1.0.0`)
 - **Nemotron-Labs-Dory1.0-4B (`Dory1.0-4B`)** (`/dory/` & `/glassweights/dory/` · `dory-v1.0.0`)
+- **Nemotron-Labs-Sigma** (`/sigma/` and `/glassweights/sigma/`)
+- **Small TwoTower 209M** (`/tt209m/` and `/glassweights/tt209m/`)
 
 ---
 
@@ -28,7 +30,7 @@ npm ci
 # 2. Strict TypeScript verification
 npm run typecheck
 
-# 3. Full Vitest unit, contract & PyTorch-parity suite (731 tests across 85 files; zero Python needed)
+# 3. Full Vitest unit, contract & PyTorch-parity suite (922 tests across 98 files, zero Python needed)
 npm test
 
 # 4. (Optional) Regenerate independent PyTorch 2.15.0 parity fixtures
@@ -51,24 +53,24 @@ uv run scripts/reference/generate_dory_pytorch_fixtures.py
 uv run scripts/reference/generate_dory_spec_fixtures.py
 npm test
 
-# 5. Root production build (`/` + `/twotower/` + `/diffusion/` + `/uni/` + `/dory/`) & 5-way 20-pair isolation check
+# 5. Root production build and 42-pair isolation check
 VITE_BASE_PATH=/ npm run build
 npm run verify:isolation
 
-# 6. GitHub Pages subpath build (`/glassweights/` + `/glassweights/twotower/` + `/glassweights/diffusion/` + `/glassweights/uni/` + `/glassweights/dory/`) & 5-way isolation check
+# 6. GitHub Pages subpath build and 42-pair isolation check
 VITE_BASE_PATH=/glassweights/ npx vite build --outDir test-results/dist-pages
 node scripts/verify_bundle_isolation.mjs --dir test-results/dist-pages
 
-# 7. Real Chromium WebGL2 E2E smoke suite across all 5 apps & both base paths
+# 7. Chromium WebGL2 smoke and layout tests across all seven apps
 #    (first time: npx playwright install chromium)
 npm run test:e2e
 ```
 
 ---
 
-## 2. Vitest Unit, Contract & PyTorch `2.15.0` Parity Suite (`731` Tests Across `85` Files)
+## 2. Vitest Unit, Contract & PyTorch `2.15.0` Parity Suite (`922` Tests Across `98` Files)
 
-The Node regression suite runs `85` test files (`33` Nano files + `13` TwoTower files + `11` Diffusion files + `18` NLD-Uni files + `9` Dory1.0-4B files + `1` shared navigation switcher contract file `tests/navigation-switcher-contract.test.ts` [`4` tests]) totaling **`731` tests** (`236` Nano + `133` TwoTower + `70` Diffusion + `188` NLD-Uni + `100` Dory1.0-4B + `4` shared switcher):
+The suite covers all seven apps and shared navigation. See the [Sigma parity tests](../tests/sigma-pytorch-parity.test.ts) and [Small TwoTower 209M guide](TT209M_ARCHITECTURE.md) for additional numerical checks.
 
 ### A. Nano `v1.0.0` Core Suite (`236` Tests Across `33` Files)
 
@@ -159,49 +161,34 @@ TypeScript accumulates inner dot products in JS `float64` prior to binary32 writ
 
 ---
 
-## 3. Topology A 5-Way Multi-Entry MPA Build & Bundle-Isolation Gate
+## 3. Seven-entry bundle isolation
 
-Run the automated 7-gate N-way verifier (`scripts/verify_bundle_isolation.mjs`) against **both** root (`/`) and GitHub Pages (`/glassweights/`) builds:
-
-```bash
-# Root build (`/` + `/twotower/` + `/diffusion/` + `/uni/` + `/dory/`)
-VITE_BASE_PATH=/ npm run build
-npm run verify:isolation
-
-# GitHub Pages subpath build (`/glassweights/` + `/glassweights/twotower/` + `/glassweights/diffusion/` + `/glassweights/uni/` + `/glassweights/dory/`)
-VITE_BASE_PATH=/glassweights/ npx vite build --outDir test-results/dist-pages
-node scripts/verify_bundle_isolation.mjs --dir test-results/dist-pages
-```
-
-Enforced hard gates across all configured entries (non-zero exit on any failure):
-
-1. All 5 HTML entries exist: `index.html` (Nano), `twotower/index.html` (TwoTower), `diffusion/index.html` (Diffusion), `uni/index.html` (Uni), and `dory/index.html` (Dory).
-2. Every `<script src>`, `<link rel="modulepreload" href>`, and `<link rel="stylesheet" href>` resolves cleanly under `/` or `/glassweights/`.
-3. TypeScript ECMAScript AST walks every transitive static `import`/`export ... from` and literal dynamic `import(...)` edge across all graphs.
-4. Strict 5-way sourcemap mutual isolation across all **`20` directional pairs** plus **Gate 4b** (zero Nano UI/controller/walkthrough/cutaway-exclusive sources in any non-Nano entry, generalizing `D4`) and **Gate 4c** (zero Nano/TwoTower hybrid core sources in any non-hybrid entry: Diffusion, Uni, and Dory).
-5. Strict 5-way payload marker mutual isolation across all **`20` directional pairs**.
-6. Positive presence: Nano (`2`), TwoTower (`22`), Diffusion (`31`), Uni (`36`), and Dory (`32`) transitive JS sourcemaps positively contain their own exclusive sources (`0` runtime dependencies).
-7. Nano payload budget gate (`<= 215.00 KiB` / `220,160 B` gzip, verified on both `/` and `/glassweights/`):
-   - **Nano (5 JS, 2 CSS):** `774,270 B` (`/`) / `774,278 B` (`/glassweights/`) raw | **`216,915 B` (`211.83 KiB`)** `/` / **`216,926 B` (`211.84 KiB`)** `/glassweights/` gzip (**`+3.17 KiB` / `+3,245 B` headroom**, `0` leaks).
-   - **TwoTower (5 JS, 2 CSS):** `1,129,331 B` (`/`) / `1,129,339 B` (`/glassweights/`) raw | **`321,265 B` (`313.74 KiB`)** `/` / **`321,274 B` (`313.74 KiB`)** `/glassweights/` gzip (`22` `src/twotower/*` sources, `0` leaks, `nanoUI=0`).
-   - **Diffusion (4 JS, 2 CSS):** `492,139 B` (`/`) / `492,147 B` (`/glassweights/`) raw | **`147,294 B` (`143.84 KiB`)** `/` / **`147,301 B` (`143.85 KiB`)** `/glassweights/` gzip (`31` `src/diffusion/*` sources, `0` leaks, `nanoUI=0`, `nonHybridCore=0`).
-   - **NLD-Uni (2 JS, 2 CSS):** `578,473 B` (`/`) / `578,481 B` (`/glassweights/`) raw | **`169,458 B` (`165.49 KiB`)** `/` / **`169,464 B` (`165.49 KiB`)** `/glassweights/` gzip (`36` `src/uni/*` sources, `0` leaks, `nanoUI=0`, `nonHybridCore=0`).
-   - **Dory1.0-4B (3 JS, 2 CSS):** `753,226 B` (`/`) / `753,242 B` (`/glassweights/`) raw | **`217,516 B` (`212.42 KiB`)** `/` / **`217,531 B` (`212.43 KiB`)** `/glassweights/` gzip (`32` `src/dory/*` sources, `0` leaks, `nanoUI=0`, `nonHybridCore=0`).
-   - **Shared Chunks (4 JS, 1 CSS):** `assets/atlasPacker-*.js` (`shared(all5)`, `25,767 B` gzip) + `assets/atlasPacker-*.css` (`shared(all5)`, `1,178 B` gzip) + `assets/moeCutaway-*.js` (`shared(n+tt)`, `94,962 B` gzip) + `assets/overlayLayout-*.js` (`shared(n+tt+df+dory)`, `2,548 B` gzip) + `assets/sheetInspector-*.js` (`shared(n+tt+df)`, `2,102 B` gzip) = `424,128 B` (`414.19 KiB`) raw / **`126,557 B` (`123.59 KiB`)** gzip.
+Run steps 5 and 6 above. Both builds must pass `scripts/verify_bundle_isolation.mjs`. The verifier checks the seven HTML entries, resolves asset references under each base path, and follows transitive JS imports. It checks source maps and payload markers across all 42 directional pairs, enforces the Nano UI and hybrid-core boundaries, and confirms the expected app sources are present. Nano's total JS and CSS must stay at or below **220,160 B (215.00 KiB) gzip**. See the [measured sizes](../README.md#measured-production-bundle-sizes) for both builds.
 
 ---
 
-## 4. Playwright / Chromium WebGL2 E2E Smoke Suite (`43` Tests Across `6` Files)
+## 4. Playwright and Chromium WebGL2
 
-`playwright.config.ts` starts two isolated preview servers (`127.0.0.1:4173` for root `/` and `127.0.0.1:4174/glassweights/` for GitHub Pages subpath) and runs all six E2E suites:
+The [Playwright configuration](../playwright.config.ts) builds and serves the root at `127.0.0.1:4173` and the Pages preview at `127.0.0.1:4174/glassweights/`.
 
 ```bash
-# First-time local browser setup
 npx playwright install chromium
-
-# Run all Nano + TwoTower + Diffusion + NLD-Uni + Dory1.0-4B WebGL2 E2E tests (SwiftShader headless Chromium)
 npm run test:e2e
 ```
+
+### Visual layout gate
+
+Run the gate with automatic builds from a clean checkout, or reuse both fresh builds from steps 5 and 6.
+
+```bash
+npx playwright test tests/e2e/visual-layout-gate.spec.ts
+# With dist/ and test-results/dist-pages/ already built from the same sources
+PLAYWRIGHT_SKIP_BUILD=1 npx playwright test tests/e2e/visual-layout-gate.spec.ts
+```
+
+The gate visits every root route at 1440×900 and 390×844. It checks the initial views, TwoTower GQA, Diffusion GQA and Masks, Dory Sphere and GQA, and Sigma Steering, Formation and Representation. It checks for console and page errors, horizontal overflow, clipped controls, overlapping callouts and duplicate mask controls. On phones, Chromium sends two touch points to each of the five canvases using the shared pinch handler and verifies that reversing the gesture restores the rendered scene.
+
+For each view the gate intersects the canvas with the viewport, then subtracts the union of overlapping panels. Panels may cover at most 25% of the visible canvas on desktop and 50% on mobile. Dory must leave at least 65% of the desktop viewport for the canvas. Projected labels are checked separately for collisions. Inspect the PNGs and matching JSON measurements in `.local/visual-qa/after/` for typography and placement relative to 3D objects. To compare revisions, save that folder as `.local/visual-qa/before/` before running the gate again.
 
 ### Headless CI Software WebGL2 Flags (`playwright.config.ts`)
 
@@ -229,7 +216,7 @@ npx vite preview --outDir dist --base / --port 4173 --strictPort --host 127.0.0.
 #    Verify in DevTools / telemetry:
 #    - WebGL2 renderer reports hardware GPU (not SwiftShader)
 #    - Continuous orbit/fly enters idle RAF sleep cleanly when stationary (rafActive === false)
-#    - High-DPI crispness (devicePixelRatio >= 2) across all 5 apps (Nano, TwoTower, Diffusion, NLD-Uni & Dory1.0-4B) + 5-way switcher links
+#    - High-DPI crispness (devicePixelRatio >= 2) across all seven apps and switcher links
 #    - Zero console errors, zero WebGL errors, zero layout clipping at 1440×900, 1024×800, and 390×844
 ```
 
@@ -239,7 +226,7 @@ npx vite preview --outDir dist --base / --port 4173 --strictPort --host 127.0.0.
 > **Application-Side JS Callback Time vs. Full GPU Execution Latency**
 > Measurements captured with `performance.now()` around `drawFrame()` (`lastFrameMs` / `JS cb`) quantify **application-side main-thread CPU processing and WebGL command submission time** — they do **NOT** measure full asynchronous GPU rasterization, fragment shading, or display compositor latency. Observed smoothness during active camera flies or replay is tracked separately via continuous **observed RAF interval cadence (`RAF Δ`)**, measured strictly between consecutive animating frames (excluding idle-sleep pauses).
 
-### Covered E2E Scenarios (`43` Tests Across `6` Files, Shared Helpers in `tests/e2e/helpers.ts`)
+### Covered E2E Scenarios (`70` Tests Across `9` Files, Shared Helpers in `tests/e2e/helpers.ts`)
 
 #### Nano E2E Suite (`tests/e2e/smoke.spec.ts` — `9` Tests, hardened with observable `waitForProjectedOverlaySettled`)
 1. **52-Layer Tower Boot** — Clean initial WebGL2 frame, zero console/page errors, `#webgl-fallback` hidden.
@@ -266,7 +253,7 @@ npx vite preview --outDir dist --base / --port 4173 --strictPort --host 127.0.0.
 11. **GitHub Pages `/glassweights/twotower/` Subpath Parity (Tour, Timeline, Sampler & Architecture)**.
 
 #### Diffusion-14B E2E Suite (`tests/e2e/diffusion-smoke.spec.ts` — `5` Tests)
-1. **Root `/diffusion/` Boot, All 7 Spatial Views, 5 Mask Tabs & 2D RoPE Phasor Inset** — Verifies non-blank WebGL2 and `glErrorCount === 0` across all 7 views (`macro`, `gqa_rope`, `swiglu`, `mask_explorer`, `spec_verify`, `embedding`, `output`), scrubs `p = 17` across the `p = 16` Llama-4 boundary (`1.0693`), switches rotary planes `0..3`, and sweeps all 5 Mask Explorer tabs.
+1. **Root `/diffusion/` Boot, All 7 Spatial Views, 5 Mask Tabs & 2D RoPE Phasor Dock** — Verifies non-blank WebGL2 and `glErrorCount === 0` across all 7 views (`macro`, `gqa_rope`, `swiglu`, `mask_explorer`, `spec_verify`, `embedding`, `output`), scrubs `p = 17` across the `p = 16` Llama-4 boundary (`1.0693`), switches rotary planes `0..3`, and sweeps all 5 Mask Explorer tabs.
 2. **All 4 Live Execution Modes, Graceful Re-Prefill Flow & Unified Timeline Branching** — Steps in `ar` and `dlm_causal`, triggers `KvProvenanceMismatchError` re-prefill banner on `dlm_bidir`, confirms re-prefill, rewinds via timeline click, forks `linear_spec` and `linear_spec_lora` (`loraActiveOnDraft === true`), and verifies non-blank `spec_verify`.
 3. **Guided 4-Act / 26-Beat Tour, Exact Free-Explore Restoration, 3-Tab Inspector & WAI-ARIA + Idle-RAF** — Visits Acts 1–4, asserts exact Free-Explore restoration on exit, inspects `Inspect`, `Architecture` (`25.16 GiB`, `180.00 MiB`, `16,384`, `12.00 MiB`), and `Ledger (D1–D24)` + `D19` search with zero `Infinity`/`NaN`/`undefined`, checks roving `tabindex` (`Home`/`ArrowRight`/`End`) + `Escape`, and verifies strict idle-RAF sleep (`frameDelta === 0`, `rafActive === false`).
 4. **Responsive Viewports (`1440×900`, `1024×800`, `390×844`)** — Verifies non-blank WebGL2, accessible controls/switcher, zero horizontal overflow, and `glErrorCount === 0` across all 3 viewports.
@@ -289,12 +276,15 @@ npx vite preview --outDir dist --base / --port 4173 --strictPort --host 127.0.0.
 4. **Contract A Paper §6.2 Self-Speculative View (`104` Banks) & View 7 Read-Only Bookends/Readouts/Ledger** — Verifies `Reconstructed from Paper §6.2` banner, live `104`-bank Contract A activation & `γ = 4` cycle, View 7 `READ-ONLY · NO GRADIENTS` banner & zero fake quant toggles, `0 B` diff 4-checkpoint Readouts table, and `DR23` Ledger search.
 5. **In-Place Slider DOM Identity & Hover Controls-Slot Preservation** — Verifies exact DOM node & focus identity across sequential inputs on `dory-layer-slider`, `dory-gqa-layer-slider`, `dory-swiglu-reveal-slider`, and `dory-dock-temp-slider`, plus hover controls-slot preservation across the WebGL2 canvas.
 6. **4-Act / 14-Beat Guided Tour + Tour Lock + `Escape` Deferral + Free-Explore Isolation** — Verifies representative beats across all 4 Acts & 7 views, live 8-tuple `DoryExecutionCoord`, dock/inspector lock during tour, Ledger ref chips, `Escape` deferral inside search, and identical Free-Explore restoration on exit.
-7. **GitHub Pages Subpath `/glassweights/dory/` Parity** — Verifies `/glassweights/assets/*` HTTP `200`, non-blank WebGL2 render, all 5 subpath switcher hrefs (`aria-current="page"` on `nav-to-dory`), View 2 `<svg>` insets, and live `104`-bank Contract A activation under `/glassweights/dory/`.
+7. **GitHub Pages Subpath `/glassweights/dory/` Parity** — Verifies `/glassweights/assets/*` HTTP `200`, non-blank WebGL2 render, all seven subpath switcher hrefs (`aria-current="page"` on `nav-to-dory`), View 2 SVG charts, and live `104`-bank Contract A activation under `/glassweights/dory/`.
 
-#### Unified 5-Model Switcher & Containment E2E Suite (`tests/e2e/navigation.spec.ts` — `3` Tests)
-1. **Root `/` 5-Way Switcher Navigation (Click & Keyboard `ArrowDown`/`Enter`)** — Full cycle across all 5 apps (`Nano → TwoTower → Diffusion → Uni → Dory → Nano`) verifying non-blank WebGL2 canvases and `glErrorCount === 0`.
-2. **GitHub Pages `/glassweights/` Subpath 5-Way Switcher Navigation (Click & Keyboard)** — Full 5-app cycle verifying `/glassweights/assets/*` HTTP `200`, subpath hrefs, non-blank WebGL2, and `glErrorCount === 0`.
-3. **5 Apps × 4 Viewports Popover Non-Clipping (`1440×900`, `1280×800`, `1024×800`, `390×844`)** — Verifies the top-bar model switcher popover never clips horizontally or vertically, introduces `0` horizontal overflow, marks `aria-current="page"`, and restores focus on `Escape` across all `20` app × viewport combinations.
+#### Sigma and Small TwoTower 209M
+
+The [seven Sigma tests](../tests/e2e/sigma-smoke.spec.ts) cover the 3D and chart views, interactive controls, asynchronous cancellation, research drawer and guided tour. The [six Small TwoTower tests](../tests/e2e/tt209m-smoke.spec.ts) also verify checkpoint highlights, mobile view and arm selection, and restoration of the selected state on desktop.
+
+#### Shared navigation and layout
+
+The [three navigation tests](../tests/e2e/navigation.spec.ts) check all seven entries on both base paths, switcher containment at four viewport sizes, current-page semantics and keyboard focus restoration. The [14 layout cases](../tests/e2e/visual-layout-gate.spec.ts) cover the two viewports described in the [visual layout gate](#visual-layout-gate).
 
 ---
 

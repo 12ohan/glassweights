@@ -32,6 +32,18 @@ const assertCanvasNonBlank = (canvas: Locator, label: string) =>
     minNonBgRatio: 0.012,
   });
 
+async function openInspector(page: Page): Promise<void> {
+  const toggle = page.getByTestId('btn-toggle-inspector');
+  const inspector = page.getByTestId('sp-inspector');
+  await expect(inspector).toBeHidden();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await toggle.click();
+  await expect(inspector).toBeVisible();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.getByTestId('sidebar-tab-inspect')).toBeFocused();
+  await waitForTwoTowerSettled(page);
+}
+
 async function getTelemetry(page: Page): Promise<TwoTowerTelemetrySnapshot> {
   const tel = await page.evaluate(() => window.__TWOTOWER_TELEMETRY__);
   expect(tel, 'window.__TWOTOWER_TELEMETRY__ must be populated').toBeDefined();
@@ -123,6 +135,7 @@ test.describe('Nemotron-Labs-TwoTower Stage TT3 · Interactive WebGL2 Spatial Sm
 
     await page.goto(`${ROOT_BASE_URL}/twotower/`, { waitUntil: 'networkidle' });
     await waitFrames(page, 4);
+    await openInspector(page);
 
     // Init Block -> Context remains 8 / 24 and Commit Block is disabled
     await page.getByTestId('sp-btn-init').click();
@@ -375,6 +388,8 @@ test.describe('Nemotron-Labs-TwoTower Stage TT3 · Interactive WebGL2 Spatial Sm
     await expect(gqaTab).toHaveAttribute('aria-selected', 'true');
     await expect(gqaTab).toHaveAttribute('tabindex', '0');
     await expect(macroTab).toHaveAttribute('tabindex', '-1');
+    await expect(page.locator('.tt-ov-sheet-label').filter({ hasText: 'Denoiser preview' })).toBeVisible();
+    await expect(page.locator('.tt-ov-sheet-label').filter({ hasText: '4 pending slots' })).toBeVisible();
 
     // Native Space & Enter activation on focused buttons without hijacking
     const initBtn = page.getByTestId('sp-btn-init');
@@ -386,6 +401,7 @@ test.describe('Nemotron-Labs-TwoTower Stage TT3 · Interactive WebGL2 Spatial Sm
     await refineBtn.focus();
     await page.keyboard.press('Enter');
     await expect(page.getByTestId('sp-phase-badge')).toHaveText('refinement_denoised');
+    await expect(page.locator('.tt-ov-sheet-label').filter({ hasText: 'Denoiser preview' })).toBeHidden();
 
     // Mobile 430×932 layout hygiene + inspector drawer focus entry & Escape focus restoration
     await page.setViewportSize({ width: 430, height: 932 });
@@ -595,6 +611,7 @@ test.describe('Nemotron-Labs-TwoTower Stage TT4 · Walkthrough, Timeline, Sample
 
     await page.goto(`${ROOT_BASE_URL}/twotower/`, { waitUntil: 'networkidle' });
     await waitFrames(page, 4);
+    await openInspector(page);
 
     // Prefill node renders & active-branch delete protection starts disabled
     await expect(page.getByTestId('tt-timeline-dock')).toBeVisible();
@@ -706,6 +723,7 @@ test.describe('Nemotron-Labs-TwoTower Stage TT4 · Walkthrough, Timeline, Sample
 
     await page.goto(`${ROOT_BASE_URL}/twotower/`, { waitUntil: 'networkidle' });
     await waitFrames(page, 4);
+    await openInspector(page);
 
     // Open Sampler sidebar tab
     await page.getByTestId('sidebar-tab-sampler').click();
@@ -814,6 +832,7 @@ test.describe('Nemotron-Labs-TwoTower Stage TT4 · Walkthrough, Timeline, Sample
 
     await page.goto(`${ROOT_BASE_URL}/twotower/`, { waitUntil: 'networkidle' });
     await waitFrames(page, 4);
+    await openInspector(page);
 
     await page.getByTestId('sidebar-tab-architecture').click();
     const archPanel = page.getByTestId('sidebar-panel-architecture');
@@ -1022,6 +1041,7 @@ test.describe('Nemotron-Labs-TwoTower Stage TT4 · Walkthrough, Timeline, Sample
 
     await page.goto(`${PAGES_BASE_URL}twotower/`, { waitUntil: 'networkidle' });
     await waitFrames(page, 5);
+    await openInspector(page);
 
     const subpathJs = guards.loadedJsAssets.filter((u) => u.includes(`${PAGES_BASE_PATH}assets/`));
     const subpathCss = guards.loadedCssAssets.filter((u) => u.includes(`${PAGES_BASE_PATH}assets/`));

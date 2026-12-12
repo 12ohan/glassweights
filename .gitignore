@@ -5,6 +5,7 @@
 /coverage
 playwright-report/
 test-results/
+/.local/
 
 # Production build outputs
 /build

@@ -491,8 +491,22 @@ test.describe('Small TwoTower 209M (4+2 Arms) · Chromium WebGL2 E2E Suite', () 
       expect(overflow, `Overflow at ${vp.width}x${vp.height}`).toBeLessThanOrEqual(1);
     }
 
+    // Compact portrait controls must drive the same session as the desktop bars.
+    const viewPicker = page.getByTestId('tt209m-view-select');
+    const armPicker = page.getByTestId('tt209m-arm-select');
+    await expect(viewPicker).toHaveValue('macro');
+    await expect(armPicker).toHaveValue('arm3_dilution');
+    await viewPicker.selectOption('splicing');
+    await armPicker.selectOption('case_b');
+    await waitForTt209mSettled(page);
+    expect(await getTt209mDebug(page)).toMatchObject({ viewId: 'splicing', activeArmId: 'case_b' });
+    await armPicker.selectOption('arm3_dilution');
+
     // Capture all 7 views at 1440x900
     await page.setViewportSize({ width: 1440, height: 900 });
+    await expect(viewPicker).toBeHidden();
+    await expect(page.getByTestId('tt209m-view-tab-splicing')).toHaveAttribute('aria-selected', 'true');
+    await expect(page.getByTestId('tt209m-arm-btn-arm3_dilution')).toHaveAttribute('aria-pressed', 'true');
     for (const v of [
       'macro',
       'splicing',

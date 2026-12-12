@@ -10,11 +10,12 @@
  *     `UNI_MAX_OVERLAY_CELL_NUM_NODES`)
  *
  * Strictly isolated from `src/ui/controls.ts` and `src/ui/overlay.ts` (D4).
- * Imports only pure projection math from `../../render/camera`.
+ * Uses the shared projection and overlay layout math.
  */
 
 import { projectWorldToHostCss, type CameraSnapshot } from '../../render/camera';
 import type { LandmarkAnchor } from '../../render/primitives';
+import { buildElbowLeaderPath, pickPopoverPlacement } from '../../shared/overlayLayout';
 import type { UniOverlayAnchor, UniPickIdentity, UniSpatialScene } from '../scene/types';
 import type {
   UniOverlayRect,
@@ -69,6 +70,17 @@ function estimateTextWidth(text: string, pxPerChar = 6.0): number {
   return Math.ceil(text.length * pxPerChar);
 }
 
+function compactMacroLabel(anchor: UniOverlayAnchor): string {
+  switch (anchor.id) {
+    case 'anchor-u-tower': return 'U · Understand';
+    case 'anchor-g-tower': return 'G · Generate';
+    case 'anchor-joint-band': return '18 joint layers';
+    case 'anchor-split-divider': return 'L17 | L18 split';
+    case 'anchor-d5-comparison': return anchor.badge?.split(' · ')[0] ?? anchor.label;
+    default: return anchor.label;
+  }
+}
+
 function tokenizeOverlayLabel(text: string): readonly string[] {
   const cleaned = text.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
   if (!cleaned) return [];
@@ -95,26 +107,6 @@ function areOverlayLabelsRedundant(a: string, b: string): boolean {
   return shared >= 3 && shared / minLen >= 0.7;
 }
 
-function rectOverlapArea(
-  rects: readonly UniOverlayRect[],
-  x0: number,
-  y0: number,
-  x1: number,
-  y1: number,
-  pad = 3,
-): number {
-  let area = 0;
-  for (let i = 0; i < rects.length; i++) {
-    const r = rects[i]!;
-    const ox = Math.min(x1 + pad, r.x1 + pad) - Math.max(x0 - pad, r.x0 - pad);
-    const oy = Math.min(y1 + pad, r.y1 + pad) - Math.max(y0 - pad, r.y0 - pad);
-    if (ox > 0 && oy > 0) {
-      area += ox * oy;
-    }
-  }
-  return area;
-}
-
 function pointInsideRects(
   rects: readonly UniOverlayRect[],
   x: number,
@@ -128,32 +120,6 @@ function pointInsideRects(
     }
   }
   return false;
-}
-
-function buildElbowPath(
-  anchorX: number,
-  anchorY: number,
-  rect: UniOverlayRect,
-): string {
-  const cy = (rect.y0 + rect.y1) * 0.5;
-  // Side-attached leader when pill sits cleanly left or right of its 3D anchor
-  if (rect.x1 + 4 < anchorX) {
-    const midX = rect.x1 + Math.min(18, (anchorX - rect.x1) * 0.45);
-    if (Math.hypot(rect.x1 - anchorX, cy - anchorY) < 4) return '';
-    return `M${anchorX.toFixed(1)},${anchorY.toFixed(1)}L${midX.toFixed(1)},${cy.toFixed(1)}L${rect.x1.toFixed(1)},${cy.toFixed(1)}`;
-  }
-  if (rect.x0 - 4 > anchorX) {
-    const midX = rect.x0 - Math.min(18, (rect.x0 - anchorX) * 0.45);
-    if (Math.hypot(rect.x0 - anchorX, cy - anchorY) < 4) return '';
-    return `M${anchorX.toFixed(1)},${anchorY.toFixed(1)}L${midX.toFixed(1)},${cy.toFixed(1)}L${rect.x0.toFixed(1)},${cy.toFixed(1)}`;
-  }
-  const edgeX = clamp(anchorX, rect.x0 + 4, rect.x1 - 4);
-  const edgeY = anchorY <= cy ? rect.y0 : rect.y1;
-  const midY = (anchorY + edgeY) * 0.5;
-  if (Math.hypot(edgeX - anchorX, edgeY - anchorY) < 4) {
-    return '';
-  }
-  return `M${anchorX.toFixed(1)},${anchorY.toFixed(1)}L${anchorX.toFixed(1)},${midY.toFixed(1)}L${edgeX.toFixed(1)},${edgeY.toFixed(1)}`;
 }
 
 function formatCalloutLines(
@@ -388,12 +354,16 @@ export class UniSpatialOverlay {
     // Pre-scan visible anchor horizontal span so side-flanked labels clear central 3D RG32F plates
     let projMinX = hostWidth;
     let projMaxX = 0;
+    let projMinY = hostHeight;
+    let projMaxY = 0;
     let projCount = 0;
     for (let i = 0; i < scene.landmarks.length; i++) {
       const p = projectWorldToHostCss(scene.landmarks[i]!.world, snapshot);
       if (p.visible && p.x >= 0 && p.x <= hostWidth && p.y >= minY - 24 && p.y <= maxY + 24) {
         if (p.x < projMinX) projMinX = p.x;
         if (p.x > projMaxX) projMaxX = p.x;
+        if (p.y < projMinY) projMinY = p.y;
+        if (p.y > projMaxY) projMaxY = p.y;
         projCount += 1;
       }
     }
@@ -403,11 +373,70 @@ export class UniSpatialOverlay {
       if (p.visible && p.x >= 0 && p.x <= hostWidth && p.y >= minY - 24 && p.y <= maxY + 24) {
         if (p.x < projMinX) projMinX = p.x;
         if (p.x > projMaxX) projMaxX = p.x;
+        if (p.y < projMinY) projMinY = p.y;
+        if (p.y > projMaxY) projMaxY = p.y;
         projCount += 1;
       }
     }
     const sceneMidX = projCount > 0 ? (projMinX + projMaxX) * 0.5 : hostWidth * 0.5;
     const plateHalfClearance = projCount > 0 ? clamp((projMaxX - projMinX) * 0.24, 34, 96) : 52;
+
+    // Reserve the projected spine, including the outer edges of the bookends.
+    // The same rectangle guides leader placement and blocks caliper text.
+    const towerRect = scene.viewMode === 'macro' && projCount > 0
+      ? { x0: projMinX - 20, y0: projMinY - 10, x1: projMaxX + 20, y1: projMaxY + 12 }
+      : null;
+
+    const sheetRect = !towerRect && hostWidth < 600 && projCount > 0
+      ? { x0: projMinX - 12, y0: projMinY - 18, x1: projMaxX + 12, y1: projMaxY + 18 }
+      : null;
+    const sceneRect = towerRect ?? sheetRect;
+
+    // Place the live callout first so lower-priority labels yield to it.
+    const callout = formatCalloutLines(input.hoveredCell, input.selectedPartId);
+    if (callout) {
+      const isHoverActive = Boolean(input.hoveredCell);
+      const worldTarget = findCalloutWorldPos(scene, callout.partId);
+      const pt = worldTarget
+        ? projectWorldToHostCss([worldTarget[0], worldTarget[1], worldTarget[2]], snapshot)
+        : null;
+      const titleW = estimateTextWidth(callout.title, 6.6);
+      const detailW = estimateTextWidth(callout.detail, 6.0);
+      const cardW = clamp(Math.max(titleW, detailW) + 22, 132, Math.max(160, hostWidth - 24));
+      const cardH = callout.detail ? 44 : 28;
+
+      const anchorX = pt && pt.visible ? clamp(pt.x, 12, hostWidth - 12) : hostWidth - 24;
+      const anchorY = pt && pt.visible ? clamp(pt.y, minY, maxY) : minY + 12;
+
+      const anchorHiddenByHud =
+        !isHoverActive && pt && pt.visible && pointInsideRects(hudAvoidRects, anchorX, anchorY, 4);
+      if (!anchorHiddenByHud) {
+        const { x: cx, y: cy } = pickPopoverPlacement({
+          anchorX, anchorY, width: cardW, height: cardH, hostWidth, minY, maxY,
+          avoidRects: hudAvoidRects, targetSheetRect: sceneRect,
+        });
+        if (isHoverActive || !overlapsAny(occupied, cx, cy, cx + cardW, cy + cardH)) {
+          this.calloutTitleEl.textContent = callout.title;
+          this.calloutDetailEl.textContent = callout.detail;
+          this.calloutDetailEl.style.display = callout.detail ? 'inline' : 'none';
+          this.calloutPill.style.display = 'flex';
+          this.calloutPill.style.transform = `translate3d(${cx.toFixed(1)}px, ${cy.toFixed(1)}px, 0)`;
+
+          const calloutRect: UniOverlayRect = { x0: cx, y0: cy, x1: cx + cardW, y1: cy + cardH };
+          occupied.push(calloutRect);
+
+          if (pt && pt.visible) {
+            const seg = buildElbowLeaderPath(anchorX, anchorY, calloutRect);
+            if (seg) this.calloutLeaderPath.setAttribute('d', seg);
+            this.calloutAnchorDot.setAttribute('cx', anchorX.toFixed(1));
+            this.calloutAnchorDot.setAttribute('cy', anchorY.toFixed(1));
+            this.calloutAnchorDot.style.display = 'inline';
+          }
+        }
+      }
+    }
+
+    if (sceneRect) occupied.push(sceneRect);
 
     const placedLabels: { readonly label: string; readonly ax: number; readonly ay: number }[] = [];
     let pillCursor = 0;
@@ -444,7 +473,8 @@ export class UniSpatialOverlay {
         }
       }
 
-      const w = Math.min(Math.max(110, hostWidth - 24), estimateTextWidth(display, 6.0) + 14);
+      const w = estimateTextWidth(display, 6.1) + 16;
+      if (w > hostWidth - 16) return;
       const h = 18;
       const gap = 10;
 
@@ -458,22 +488,25 @@ export class UniSpatialOverlay {
         sideToggle += 1;
       }
 
-      const leftFlankX = clamp(
-        Math.min(pt.x - w - gap - 10, projMinX - w - 12),
-        8,
-        maxX,
-      );
-      const rightFlankX = clamp(
-        Math.max(pt.x + gap + 10, projMaxX + 12),
-        8,
-        maxX,
-      );
       const nearLeftX = clamp(pt.x - w - plateHalfClearance, 8, maxX);
       const nearRightX = clamp(pt.x + plateHalfClearance, 8, maxX);
 
       let idealX = pt.x - w * 0.5;
       let idealY = pt.y - h - gap;
-      if (preferSideFlank && !isActive) {
+      if (towerRect) {
+        // Keep leaders on the same side as their projected tower. If several
+        // bookends share a row, stack captions before trying the opposite side.
+        idealX = flankLeft ? towerRect.x0 - w - gap : towerRect.x1 + gap;
+        idealY = pt.y - h * 0.5;
+        for (const dy of [0, -24, 24, -48, 48]) {
+          const y = idealY + dy;
+          if (y < minY || y > maxTopY || overlapsAny(occupied, idealX, y, idealX + w, y + h)) continue;
+          idealY = y;
+          break;
+        }
+      } else if (sheetRect) {
+        idealY = preferSideFlank ? sheetRect.y1 + gap : sheetRect.y0 - h - gap;
+      } else if (preferSideFlank && !isActive) {
         idealX = flankLeft ? nearLeftX : nearRightX;
         idealY = pt.y - h * 0.5;
       } else if (align === 'left') {
@@ -491,34 +524,14 @@ export class UniSpatialOverlay {
       let ly = clamp(idealY, minY, maxTopY);
 
       if (overlapsAny(occupied, lx, ly, lx + w, ly + h)) {
-        const primaryFlankX = flankLeft ? leftFlankX : rightFlankX;
-        const secondaryFlankX = flankLeft ? rightFlankX : leftFlankX;
-        const primaryNearX = flankLeft ? nearLeftX : nearRightX;
-        const secondaryNearX = flankLeft ? nearRightX : nearLeftX;
-        const candidates: readonly (readonly [number, number])[] = [
-          [primaryFlankX, clamp(pt.y - h * 0.5, minY, maxTopY)],
-          [primaryNearX, clamp(pt.y - h * 0.5, minY, maxTopY)],
-          [secondaryFlankX, clamp(pt.y - h * 0.5, minY, maxTopY)],
-          [secondaryNearX, clamp(pt.y - h * 0.5, minY, maxTopY)],
-          [primaryFlankX, clamp(pt.y - h - 6, minY, maxTopY)],
-          [primaryFlankX, clamp(pt.y + 6, minY, maxTopY)],
-          [secondaryFlankX, clamp(pt.y - h - 6, minY, maxTopY)],
-          [secondaryFlankX, clamp(pt.y + 6, minY, maxTopY)],
-          [lx, clamp(ly - (h + 5), minY, maxTopY)],
-          [lx, clamp(ly + (h + 5), minY, maxTopY)],
-          [clamp(pt.x - w * 0.5, 8, maxX), clamp(pt.y - h - gap - 4, minY, maxTopY)],
-          [clamp(pt.x - w * 0.5, 8, maxX), clamp(pt.y + gap + 4, minY, maxTopY)],
-        ];
-        let placed = false;
-        for (const [cx, cy] of candidates) {
-          if (!overlapsAny(occupied, cx, cy, cx + w, cy + h)) {
-            lx = cx;
-            ly = cy;
-            placed = true;
-            break;
-          }
-        }
-        if (!placed && !isActive) return;
+        const candidate = pickPopoverPlacement({
+          anchorX: pt.x, anchorY: pt.y, width: w, height: h,
+          hostWidth, minY, maxY, occupied, targetSheetRect: sceneRect,
+        });
+        lx = candidate.x;
+        ly = candidate.y;
+        if (overlapsAny(occupied, lx, ly, lx + w, ly + h)) return;
+        if (towerRect && Math.abs(ly - pt.y) > 100) return;
       }
 
       const el = this.pillPool[pillCursor++]!;
@@ -532,7 +545,7 @@ export class UniSpatialOverlay {
       occupied.push(rect);
       placedLabels.push({ label: display, ax: pt.x, ay: pt.y });
 
-      const seg = buildElbowPath(clamp(pt.x, 4, hostWidth - 4), clamp(pt.y, minY, maxY), rect);
+      const seg = buildElbowLeaderPath(clamp(pt.x, 4, hostWidth - 4), clamp(pt.y, minY, maxY), rect);
       if (seg) leaderSegs.push(seg);
     };
 
@@ -545,6 +558,10 @@ export class UniSpatialOverlay {
     for (let i = 0; i < landmarks.length; i++) {
       const lm = landmarks[i]!;
       const isAct = Boolean(lm.partId && lm.partId === activePart);
+      if (towerRect && hostWidth < 600 && !isAct) {
+        // Narrow stages have room for the shorter, color-coded anchors below.
+        continue;
+      }
       const toneClass = lm.tone ? `uni-ov-tone--${lm.tone}` : 'uni-ov-tone--default';
       placePill(lm.label, lm.sublabel, lm.world, toneClass, lm.align, isAct);
     }
@@ -553,110 +570,25 @@ export class UniSpatialOverlay {
     for (let i = 0; i < scene.overlayAnchors.length; i++) {
       const anchor: UniOverlayAnchor = scene.overlayAnchors[i]!;
       const isAct = anchor.id === activePart;
+      if (towerRect && hostWidth >= 600 && !isAct && anchor.id !== 'anchor-joint-band') {
+        // The primary tower, split and D5 landmarks already describe these anchors.
+        continue;
+      }
       const toneClass = anchor.tone ? `uni-ov-tone--${anchor.tone}` : 'uni-ov-tone--default';
+      const compact = towerRect && hostWidth < 600;
       placePill(
-        anchor.label,
+        compact ? compactMacroLabel(anchor) : anchor.label,
         anchor.sublabel,
         anchor.worldPos,
         toneClass,
         'top',
         isAct,
-        anchor.badge,
+        compact ? undefined : anchor.badge,
         true,
       );
     }
 
-    // 3. Project callout / hover badge pill (strict HUD + pill collision avoidance)
-    const callout = formatCalloutLines(input.hoveredCell, input.selectedPartId);
-    if (callout) {
-      const isHoverActive = Boolean(input.hoveredCell);
-      const worldTarget = findCalloutWorldPos(scene, callout.partId);
-      const pt = worldTarget
-        ? projectWorldToHostCss([worldTarget[0], worldTarget[1], worldTarget[2]], snapshot)
-        : null;
-      const titleW = estimateTextWidth(callout.title, 6.6);
-      const detailW = estimateTextWidth(callout.detail, 6.0);
-      const cardW = clamp(Math.max(titleW, detailW) + 22, 132, Math.max(160, hostWidth - 24));
-      const cardH = callout.detail ? 36 : 22;
-
-      const anchorX = pt && pt.visible ? clamp(pt.x, 12, hostWidth - 12) : hostWidth - 24;
-      const anchorY = pt && pt.visible ? clamp(pt.y, minY, maxY) : minY + 12;
-
-      const maxCardX = Math.max(10, hostWidth - cardW - 10);
-      const maxCardY = Math.max(minY, maxY - cardH);
-
-      // Suppress static "Selected" callout if its anchor itself is occluded under a HUD panel (e.g. Tour HUD)
-      const anchorHiddenByHud =
-        !isHoverActive && pt && pt.visible && pointInsideRects(hudAvoidRects, anchorX, anchorY, 4);
-
-      if (!anchorHiddenByHud) {
-        const candidates: readonly (readonly [number, number])[] = [
-          // Left of anchor
-          [clamp(anchorX - cardW - 14, 10, maxCardX), clamp(anchorY - cardH * 0.5, minY, maxCardY)],
-          [clamp(anchorX - cardW - 14, 10, maxCardX), clamp(anchorY - cardH - 10, minY, maxCardY)],
-          // Below anchor
-          [clamp(anchorX - cardW * 0.5, 10, maxCardX), clamp(anchorY + 14, minY, maxCardY)],
-          [clamp(anchorX - cardW - 10, 10, maxCardX), clamp(anchorY + 14, minY, maxCardY)],
-          // Above anchor
-          [clamp(anchorX - cardW * 0.5, 10, maxCardX), clamp(anchorY - cardH - 14, minY, maxCardY)],
-          // Right of anchor
-          [clamp(anchorX + 14, 10, maxCardX), clamp(anchorY - cardH - 12, minY, maxCardY)],
-          [clamp(anchorX + 14, 10, maxCardX), clamp(anchorY - cardH * 0.5, minY, maxCardY)],
-          [clamp(anchorX + 14, 10, maxCardX), clamp(anchorY + 14, minY, maxCardY)],
-        ];
-
-        let chosen: readonly [number, number] | null = null;
-        // Pass 1: zero overlap with ALL occupied rects (HUD panels + placed pills)
-        for (const [tx, ty] of candidates) {
-          if (!overlapsAny(occupied, tx, ty, tx + cardW, ty + cardH, 4)) {
-            chosen = [tx, ty];
-            break;
-          }
-        }
-        // Pass 2: zero overlap with HUD avoidRects (acceptable to touch a pill only when user hovers, or fallback)
-        if (!chosen && isHoverActive) {
-          for (const [tx, ty] of candidates) {
-            if (!overlapsAny(hudAvoidRects, tx, ty, tx + cardW, ty + cardH, 4)) {
-              chosen = [tx, ty];
-              break;
-            }
-          }
-        }
-        // Pass 3: live hover always renders at minimum HUD-overlap spot; static "Selected" suppresses cleanly
-        if (!chosen && isHoverActive) {
-          let bestArea = Infinity;
-          for (const [tx, ty] of candidates) {
-            const area = rectOverlapArea(hudAvoidRects, tx, ty, tx + cardW, ty + cardH, 4);
-            if (area < bestArea) {
-              bestArea = area;
-              chosen = [tx, ty];
-            }
-          }
-        }
-
-        if (chosen) {
-          const [cx, cy] = chosen;
-          this.calloutTitleEl.textContent = callout.title;
-          this.calloutDetailEl.textContent = callout.detail;
-          this.calloutDetailEl.style.display = callout.detail ? 'inline' : 'none';
-          this.calloutPill.style.display = 'flex';
-          this.calloutPill.style.transform = `translate3d(${cx.toFixed(1)}px, ${cy.toFixed(1)}px, 0)`;
-
-          const calloutRect: UniOverlayRect = { x0: cx, y0: cy, x1: cx + cardW, y1: cy + cardH };
-          occupied.push(calloutRect);
-
-          if (pt && pt.visible) {
-            const seg = buildElbowPath(anchorX, anchorY, calloutRect);
-            if (seg) this.calloutLeaderPath.setAttribute('d', seg);
-            this.calloutAnchorDot.setAttribute('cx', anchorX.toFixed(1));
-            this.calloutAnchorDot.setAttribute('cy', anchorY.toFixed(1));
-            this.calloutAnchorDot.style.display = 'inline';
-          }
-        }
-      }
-    }
-
-    // 4. Project dimension calipers
+    // 3. Project dimension calipers
     let caliperCursor = 0;
     for (let i = 0; i < scene.calipers.length; i++) {
       const cal = scene.calipers[i]!;
@@ -692,7 +624,9 @@ export class UniSpatialOverlay {
       }
     }
 
-    // 5. Project bounded cell-number / KV-tick readout nodes (strictly <= 64)
+    if (sceneRect) occupied.splice(occupied.indexOf(sceneRect), 1);
+
+    // 4. Project bounded cell-number / KV-tick readout nodes (strictly <= 64)
     const maxBudget = computeOverlayCellNumBudget(
       scene.kvDepthTicks.length,
       this.cellNumPool.length,
@@ -710,7 +644,7 @@ export class UniSpatialOverlay {
       const h = 14;
       const lx = clamp(pt.x + 3, 8, Math.max(8, hostWidth - w - 8));
       const ly = clamp(pt.y - h * 0.5, minY, Math.max(minY, maxY - h));
-      if (!isBoundary && overlapsAny(occupied, lx, ly, lx + w, ly + h)) {
+      if (overlapsAny(occupied, lx, ly, lx + w, ly + h)) {
         continue;
       }
       const cellEl = this.cellNumPool[cellNumCursor++]!;

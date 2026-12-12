@@ -12,6 +12,7 @@
 
 import type { Vec3 } from '../../render/primitives';
 import {
+  aabbCorners,
   dot3,
   projectWorldToHostCss,
   sub3,
@@ -71,6 +72,31 @@ const OPERAND_SWATCH_HEX: Readonly<Record<'indigo' | 'teal' | 'red', string>> = 
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
+}
+
+// The tower has free space on either side, while the sheet cutaways have it
+// above and below. Reserve the projected silhouette only at overview scale.
+function projectLabelExclusion(scene: DiffusionSpatialScene, snapshot: CameraSnapshot): OverlayRect | null {
+  const macro = scene.viewMode === 'macro';
+  const points = aabbCorners(scene.fitBounds).map(p => projectWorldToHostCss(p, snapshot));
+  if (points.some(p => !p.visible)) return null;
+  const xs = points.map(p => p.x);
+  const ys = points.map(p => p.y);
+  const rect = { x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys) };
+  const { hostWidth, hostHeight } = snapshot.metrics;
+  const fits = macro ? rect.x1 - rect.x0 < hostWidth - 200 : rect.y1 - rect.y0 < hostHeight - 150;
+  return fits ? rect : null;
+}
+
+function compactLabel(lm: LandmarkAnchor, scene: DiffusionSpatialScene): string {
+  if (scene.viewMode !== 'macro') return lm.label.replace(/ \[\d+×\d+\]$/, '');
+  switch (lm.partId) {
+    case 'embed_tokens': return 'Embedding';
+    case 'diffusion_head': return 'Norm + head';
+    case 'kv_rail': return lm.label.replace('Cache Rail ', '');
+    case 'lora_rail': return lm.label.replace('o_proj ', '').split(' (')[0];
+    default: return lm.label.split(' · ')[0];
+  }
 }
 
 function overlapsAny(
@@ -370,15 +396,18 @@ export class DiffusionSpatialOverlay {
       scene.sheetCount && scene.sheetCount > 0 && scene.viewMode !== 'macro',
     );
 
-    // Reserve any external floating widgets (e.g. 2D RoPE Phasor SVG inset) in occupied space
+    // Keep callouts clear of the title, tour and inspector.
     if (input.popoverAvoidRects) {
       for (const r of input.popoverAvoidRects) {
         occupied.push({ x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1 });
       }
     }
+    const exclusion = projectLabelExclusion(scene, snapshot);
+    if (exclusion) occupied.unshift(exclusion);
+    const pairedMask = scene.viewMode === 'mask_explorer' && scene.calipers?.length === 2;
 
-    const sheetFont = '600 10.5px system-ui, -apple-system, sans-serif';
-    const pillFont = '600 11px system-ui, -apple-system, sans-serif';
+    const sheetFont = '600 10px system-ui, -apple-system, sans-serif';
+    const pillFont = '600 10.5px system-ui, -apple-system, sans-serif';
     const monoFont = '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
 
     const pOrigin = projectWorldToHostCss([0, 0.05, 0], snapshot);
@@ -426,14 +455,24 @@ export class DiffusionSpatialOverlay {
       const isDetail = lm.tier === 'detail';
       const font = isSheetCutaway ? (isDetail ? monoFont : sheetFont) : pillFont;
       const maxLabelW = Math.max(180, Math.min(540, hostWidth - 20));
-      const rawW = this.measureText(lm.label, font) + (isSheetCutaway ? (isDetail ? 16 : 18) : 22);
+      const text = hostWidth < 620 ? compactLabel(lm, scene) : lm.label;
+      const rawW = this.measureText(text, font) + (isSheetCutaway ? 14 : 16);
       const w = Math.min(rawW, maxLabelW);
-      const h = isSheetCutaway ? (isDetail ? 17 : 18) : 20;
+      const h = isSheetCutaway ? 19 : 21;
       const gap = isSheetCutaway ? 4 : 6;
 
       let idealLx = pt.x - w * 0.5;
       let idealLy = pt.y - h - gap;
-      if (lm.align === 'left') {
+      if (exclusion && scene.viewMode === 'macro') {
+        idealLx = pt.x < (exclusion.x0 + exclusion.x1) / 2
+          ? exclusion.x0 - w - 12
+          : exclusion.x1 + 12;
+        idealLy = pt.y - h * 0.5;
+      } else if (exclusion) {
+        idealLy = pt.y < (exclusion.y0 + exclusion.y1 - h) / 2
+          ? exclusion.y0 - h - 8 - (pairedMask ? 22 : 0)
+          : exclusion.y1 + 8;
+      } else if (lm.align === 'left') {
         idealLx = pt.x - w - gap;
         idealLy = pt.y - h * 0.5;
       } else if (lm.align === 'right') {
@@ -455,12 +494,16 @@ export class DiffusionSpatialOverlay {
 
       if (overlapsAny(occupied, lx, ly, lx + w, ly + h)) {
         const nudges: readonly [number, number][] = [
+          [lx, clamp(ly - 8, minY, maxTopY)],
+          [lx, clamp(ly + 8, minY, maxTopY)],
           [lx, clamp(ly - (h + 3), minY, maxTopY)],
           [lx, clamp(ly + (h + 3), minY, maxTopY)],
           [clamp(lx - 18, padX, maxX), ly],
           [clamp(lx + 18, padX, maxX), ly],
           [lx, clamp(ly - (h * 2 + 6), minY, maxTopY)],
           [lx, clamp(ly + (h * 2 + 6), minY, maxTopY)],
+          [lx, clamp(ly - (h * 3 + 9), minY, maxTopY)],
+          [lx, clamp(ly + (h * 3 + 9), minY, maxTopY)],
         ];
         let placed = false;
         for (const [cx, cy] of nudges) {
@@ -471,9 +514,7 @@ export class DiffusionSpatialOverlay {
             break;
           }
         }
-        if (!placed && !isAct && !(hasActiveOpFocus && isParticipating)) {
-          continue;
-        }
+        if (!placed) continue;
       }
 
       const el = this.getOrCreateLandmarkNode(lm.id);
@@ -490,7 +531,7 @@ export class DiffusionSpatialOverlay {
       el.classList.toggle('is-dimmed', !isParticipating);
       el.style.opacity = isParticipating ? '1' : DIMMED_LABEL_OPACITY;
       el.style.maxWidth = `${maxLabelW}px`;
-      el.textContent = lm.label;
+      el.textContent = text;
       el.title = lm.sublabel ? `${lm.label} — ${lm.sublabel}` : lm.label;
       el.style.display = 'inline-block';
       el.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
@@ -513,6 +554,9 @@ export class DiffusionSpatialOverlay {
         if (seg) leaderSegs.push(seg);
       }
     }
+
+    // Sheet-local numbers and axis headers belong inside the projected bounds.
+    if (exclusion) occupied.shift();
 
     // Floating contextual cell formula popover + curved provenance pointers
     const popoverRect = this.renderCellPopover(
@@ -546,11 +590,11 @@ export class DiffusionSpatialOverlay {
           : isBoundary
             ? `p=16·L4`
             : `${tick.token}`;
-        const w = this.measureText(text, monoFont) + 8;
+        const w = this.measureText(text, monoFont) + 10;
         const h = 15;
         const lx = clamp(pt.x + 3, 8, hostWidth - w - 8);
         const ly = clamp(pt.y - h * 0.5, minY, maxY - h);
-        if (!isCur && !isBoundary && overlapsAny(occupied, lx, ly, lx + w, ly + h)) continue;
+        if (overlapsAny(occupied, lx, ly, lx + w, ly + h)) continue;
         const node = this.getOrCreateKvTickNode(tick.token);
         node.textContent = text;
         node.classList.toggle('is-current', isCur);
@@ -575,7 +619,7 @@ export class DiffusionSpatialOverlay {
         if (!pa.visible || !pb.visible) continue;
 
         const spanPx = Math.hypot(pb.x - pa.x, pb.y - pa.y);
-        if (spanPx < (cal.minPixels ?? 56)) continue;
+        if (spanPx < (cal.minPixels ?? (pairedMask ? 18 : 56))) continue;
 
         const off = cal.offsetPx ?? 8;
         const ay = clamp(pa.y + off, minY, maxY);
@@ -589,16 +633,37 @@ export class DiffusionSpatialOverlay {
             `M${bx.toFixed(1)},${(by - 3).toFixed(1)}L${bx.toFixed(1)},${(by + 3).toFixed(1)}`,
         );
 
-        const w = this.measureText(cal.label, monoFont) + 10;
+        const label = hostWidth < 620 ? cal.label.split(' (')[0] : cal.label;
+        const w = this.measureText(label, monoFont) + 12;
+        if (w > hostWidth - 16) continue;
         const h = 16;
-        const mx = clamp((ax + bx) * 0.5 - w * 0.5, 8, hostWidth - w - 8);
-        const my = clamp((ay + by) * 0.5 + 4, minY, maxY - h);
+        const centerX = (ax + bx) * 0.5;
+        const centerY = (ay + by) * 0.5;
+        // Adjacent mask calipers share a divider. Put the labels on opposite sides.
+        const dividerX = cal === scene.calipers[0] ? bx : ax;
+        const left = pairedMask && exclusion
+          ? (centerX < dividerX ? dividerX - w - 4 : dividerX + 4)
+          : centerX - w * 0.5;
+        const mx = clamp(left, 8, hostWidth - w - 8);
+        let my = clamp(centerY + 4, minY, maxY - h);
+        if (exclusion) {
+          // The full mini/production comparison is already on the caption.
+          if (scene.viewMode === 'macro' || scene.viewMode === 'gqa_rope') continue;
+          const above = centerY < (exclusion.y0 + exclusion.y1) / 2;
+          my = above ? exclusion.y0 - h - 8 : exclusion.y1 + 8;
+          while (my >= minY && my + h <= maxY && overlapsAny(occupied, mx, my, mx + w, my + h)) {
+            my += (above ? -1 : 1) * (h + 4);
+          }
+          if (my < minY || my + h > maxY) continue;
+        }
         if (!overlapsAny(occupied, mx, my, mx + w, my + h)) {
           const el = this.getOrCreateCaliperNode(cal.id);
-          el.textContent = cal.label;
+          el.textContent = label;
           el.style.display = 'inline-flex';
           el.style.transform = `translate3d(${mx.toFixed(1)}px, ${my.toFixed(1)}px, 0)`;
-          occupied.push({ x0: mx, y0: my, x1: mx + w, y1: my + h });
+          const rect = { x0: mx, y0: my, x1: mx + w, y1: my + h };
+          occupied.push(rect);
+          if (exclusion) leaderSegs.push(buildElbowLeaderPath(centerX, centerY, rect));
         }
       }
     }
@@ -901,14 +966,19 @@ export class DiffusionSpatialOverlay {
         Number.isFinite(grid.activeValueOverride);
       const isAccumulating = hasTextOverride || hasNumericOverride;
       const rawValue = hasNumericOverride ? grid.activeValueOverride! : grid.values[idx]!;
-      const text = hasTextOverride
-        ? grid.activeValueTextOverride!
-        : formatCellOverlayValue(rawValue, grid.format ?? 'signed', isMasked);
+      const text = isMasked
+        ? 'Mask'
+        : hasTextOverride
+          ? grid.activeValueTextOverride!
+          : formatCellOverlayValue(rawValue, grid.format ?? 'signed');
 
       const w = this.measureText(text, cellNumFont) + 6;
       const h = 13;
       const lx = pt.x - w * 0.5;
       const ly = pt.y - h * 0.5;
+
+      if (overlapsAny(occupied, lx, ly, lx + w, ly + h)) return false;
+      if (overlapsAny(cellNumRects, lx, ly, lx + w, ly + h)) return false;
 
       const el = this.cellNumNodes[cellNumCursor++]!;
       el.textContent = text;

@@ -342,6 +342,7 @@ function shortForkLabel(forkRecordId: string): string {
 export function createDiffusionTimelineDock(
   host: HTMLElement,
   callbacks: DiffusionTimelineDockCallbacks,
+  sessionStats?: HTMLElement,
 ): DiffusionTimelineDockController {
   const root = el('section', 'df-timeline-dock');
   root.dataset.testid = 'diffusion-timeline-dock';
@@ -368,7 +369,9 @@ export function createDiffusionTimelineDock(
   memoryTrack.appendChild(memoryFill);
   memoryWrap.append(memoryText, memoryTrack);
 
-  header.append(titleWrap, memoryWrap);
+  header.append(titleWrap);
+  if (sessionStats) header.appendChild(sessionStats);
+  header.appendChild(memoryWrap);
 
   const lanesWrap = el('div', 'df-timeline-lanes');
   lanesWrap.setAttribute('role', 'list');

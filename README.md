@@ -178,25 +178,34 @@ npm run verify:isolation
 
 # 6. Production build for GitHub Pages subpath (`/glassweights/`, `/glassweights/{twotower,diffusion,uni,dory,sigma,tt209m}/`)
 #    + 7-way 42-pair isolation check
-VITE_BASE_PATH=/glassweights/ npm run build
-npm run verify:isolation
+VITE_BASE_PATH=/glassweights/ npm run build -- --outDir test-results/dist-pages
+npm run verify:isolation -- --dir test-results/dist-pages
 
-# 7. Run Playwright Chromium WebGL2 E2E smoke suite across all 7 apps & both base paths
-#    (includes `tests/e2e/tt209m-smoke.spec.ts` and 7-way `tests/e2e/navigation.spec.ts`;
-#     first time: npx playwright install chromium)
+# 7. Run the full Chromium WebGL2 suite, including the visual layout gate
+# Install Chromium once with npx playwright install chromium
 npm run test:e2e
+
+# To run only the layout gate using both builds from steps 5 and 6
+PLAYWRIGHT_SKIP_BUILD=1 npx playwright test tests/e2e/visual-layout-gate.spec.ts
 ```
 
-**Measured 7-Way Production Bundle Sizes (`npm run verify:isolation`, enforced on both `/` and `/glassweights/`):**
+The [layout gate](tests/e2e/visual-layout-gate.spec.ts) checks all seven routes at 1440×900 and 390×844. It writes screenshots and panel coverage measurements to the ignored directory `.local/visual-qa/after/`. See the [verification runbook](docs/VERIFICATION.md#visual-layout-gate) for coverage and reproduction steps.
 
-- **Nano transitive JS+CSS (`6` JS, `2` CSS):** **`212.31 KiB`** (`217,404 B` root) / **`212.32 KiB`** (`217,412 B` `/glassweights/`) gzip (`774,770 B` / `774,783 B` raw) vs. `215.00 KiB` (`220,160 B`) hard cap (**`+2.69 KiB` / `+2,756 B` root, `+2.68 KiB` / `+2,748 B` `/glassweights/` headroom**, `0` leaks across all `42` directional pairs).
-- **TwoTower transitive JS+CSS (`6` JS, `2` CSS):** **`314.18 KiB`** (`321,723 B` root) / **`314.19 KiB`** (`321,730 B` `/glassweights/`) gzip (`1,129,876 B` / `1,129,889 B` raw, `22` `src/twotower/*` sources, `0` leaks, `nanoUI=0`).
-- **Diffusion transitive JS+CSS (`5` JS, `2` CSS):** **`144.14 KiB`** (`147,596 B` root) / **`144.15 KiB`** (`147,605 B` `/glassweights/`) gzip (`492,593 B` / `492,606 B` raw, `31` `src/diffusion/*` sources, `0` leaks, `nanoUI=0`, `nonHybridCore=0`).
-- **NLD-Uni transitive JS+CSS (`3` JS, `2` CSS):** **`165.91 KiB`** (`169,892 B` root) / **`165.92 KiB`** (`169,901 B` `/glassweights/`) gzip (`578,934 B` / `578,947 B` raw, `36` `src/uni/*` sources, `0` leaks, `nanoUI=0`, `nonHybridCore=0`).
-- **Dory1.0-4B transitive JS+CSS (`4` JS, `2` CSS):** **`212.68 KiB`** (`217,789 B` root) / **`212.70 KiB`** (`217,808 B` `/glassweights/`) gzip (`753,653 B` / `753,679 B` raw, `32` `src/dory/*` sources, `0` leaks, `nanoUI=0`, `nonHybridCore=0`).
-- **Sigma (3B / 8B) transitive JS+CSS (`4` JS, `2` CSS):** **`289.56 KiB`** (`296,512 B` root) / **`289.57 KiB`** (`296,519 B` `/glassweights/`) gzip (`1,017,292 B` / `1,017,305 B` raw, `32` `src/sigma/*` sources, `0` leaks, `nanoUI=0`, `nonHybridCore=0`).
-- **Small TwoTower 209M (4+2 Arms) transitive JS+CSS (`3` JS incl. lazy `tracesLoader`, `2` CSS):** **`243.52 KiB`** (`249,361 B` root) / **`243.53 KiB`** (`249,370 B` `/glassweights/`) gzip-9 (`970,030 B` / `970,056 B` raw, `21` `src/tt209m/*` sources, `0` leaks, `nanoUI=0`, `nonHybridCore=0`).
-- **Shared Chunks (`5` JS + `1` CSS):** `assets/atlasPacker-*.js` (`shared(all7)`, `25,587 B` gzip) + `assets/atlasPacker-*.css` (`shared(all7)`, `1,178 B` gzip) + `assets/moeCutaway-*.js` (`shared(n+tt)`, `95,092 B` gzip) + `assets/overlayLayout-*.js` (`shared(n+tt+df+dory+sigma)`, `2,546 B` gzip) + `assets/sheetInspector-*.js` (`shared(n+tt+df)`, `2,105 B` gzip) + `assets/format-*.js` (`shared(n+tt+df+uni+dory+sigma)`, `442 B` gzip) = **`123.97 KiB`** (`126,950 B` gzip / `424,587 B` raw).
+### Measured production bundle sizes
+
+The isolation audit measures each route's transitive JS and CSS, including lazy chunks. Both builds passed all 42 directional checks. Nano has **3,148 B** of headroom at the root and **3,140 B** under the Pages base path against the **220,160 B (215.00 KiB)** gzip cap.
+
+| Entry | JS + CSS files | Root raw bytes | Root gzip bytes | Root gzip KiB | Pages raw bytes | Pages gzip bytes | Pages gzip KiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Nano | 5 + 2 | 774,628 | 217,012 | 211.93 | 774,641 | 217,020 | 211.93 |
+| TwoTower | 5 + 2 | 1,132,401 | 322,144 | 314.59 | 1,132,414 | 322,153 | 314.60 |
+| Diffusion | 5 + 2 | 497,099 | 149,138 | 145.64 | 497,112 | 149,147 | 145.65 |
+| NLD-Uni | 4 + 2 | 588,558 | 173,307 | 169.25 | 588,571 | 173,315 | 169.25 |
+| Dory | 4 + 2 | 756,532 | 218,826 | 213.70 | 756,558 | 218,843 | 213.71 |
+| Sigma | 4 + 2 | 1,019,892 | 297,236 | 290.27 | 1,019,905 | 297,243 | 290.28 |
+| Small TwoTower 209M | 4 + 2 | 980,179 | 253,009 | 247.08 | 980,205 | 253,018 | 247.09 |
+
+Six shared chunks total 127,078 B gzip. All seven entries use the overlay layout helpers. Only Diffusion, Uni, Dory, Sigma and Small TwoTower 209M load the 467 B gzip pinch handler. Nano and TwoTower retain their own camera controls.
 
 ---
 

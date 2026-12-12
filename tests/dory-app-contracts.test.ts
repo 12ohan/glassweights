@@ -2441,6 +2441,7 @@ describe('Static architectural isolation & clean-room guardrails across all src/
       'src/shared/modelRegistry',
       'src/shared/modelSwitcher',
       'src/shared/overlayLayout',
+      'src/shared/pinchZoom',
     ]);
 
     // Raw specifier collision guard: ensure no import/export specifier under `src/dory/`

@@ -966,6 +966,10 @@ select {
   pointer-events: auto;
 }
 
+.sigma-telemetry-toggle {
+  display: none;
+}
+
 .sigma-badges-row {
   display: flex;
   flex-wrap: wrap;
@@ -3023,32 +3027,83 @@ select {
   .sigma-view-tablist {
     order: 3;
     width: 100%;
+    justify-content: space-between;
+    flex-wrap: wrap;
   }
   .sigma-controls-bar {
     padding: 4px 8px;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+  }
+  .sigma-controls-primary,
+  .sigma-view-ctrl-group {
+    display: contents;
+  }
+  .sigma-ctrl-group {
+    max-width: 100%;
+  }
+  .sigma-seg {
+    flex-wrap: wrap;
+  }
+  /* Keep the two sliders (or two short option groups) on the second line. */
+  :is([data-active-view='steering'], [data-active-view='representation']) .sigma-ctrl-group:not(:first-child) {
+    order: 1;
   }
   .sigma-3d-row {
     flex-direction: column;
   }
   .sigma-view3-rail {
-    flex: 0 0 42%;
+    flex: 0 0 34%;
     width: 100%;
     border-left: none;
     border-top: 1px solid var(--sigma-border);
   }
   .sigma-telemetry-card {
-    max-width: calc(100% - 24px);
+    max-width: calc(100% - 16px);
+    max-height: 65%;
+    overflow: auto;
+    padding: 2px 8px;
     left: 8px;
     bottom: 8px;
+  }
+  .sigma-telemetry-toggle {
+    display: block;
+    border: none;
+    padding: 5px 0;
+    color: var(--sigma-cobalt);
+    background: var(--sigma-surface);
+    font-size: 11px;
+    font-weight: 650;
+    text-align: left;
+    cursor: pointer;
+  }
+  .sigma-telemetry-toggle::after {
+    content: ' ▴';
+  }
+  .sigma-telemetry-toggle[aria-expanded='true']::after {
+    content: ' ▾';
+  }
+  .sigma-telemetry-toggle[aria-expanded='false'] ~ * {
+    display: none;
+  }
+  .sigma-badge,
+  .sigma-metric-item {
+    white-space: normal;
+    flex-wrap: wrap;
   }
   .sigma-camera-hint {
     display: none;
   }
   .sigma-stage-action-strip {
-    right: 8px;
-    bottom: 8px;
-    max-width: calc(100% - 16px);
-    overflow-x: auto;
+    position: static;
+    justify-content: center;
+    flex: none;
+    border-radius: 0;
+    box-shadow: none;
+  }
+  .sigma-stage-pill-row {
+    flex-wrap: wrap;
+    justify-content: center;
   }
   .sigma-tour-header {
     flex-wrap: wrap;
@@ -3063,8 +3118,34 @@ select {
     gap: 5px;
   }
   .sigma-timeline-dock {
-    padding: 4px 8px;
+    padding: 6px 8px;
     gap: 6px;
+    flex-wrap: wrap;
+    justify-content: space-around;
+  }
+  .sigma-dock-sep {
+    display: none;
+  }
+  .sigma-clock-group,
+  .sigma-branch-group,
+  .sigma-branch-pills,
+  .sigma-switch-banner {
+    flex-wrap: wrap;
+    max-width: 100%;
+    justify-content: center;
+  }
+  .sigma-clock-prefix {
+    flex: 1;
+    min-width: min(100%, 260px);
+  }
+  .sigma-prefix-track {
+    flex: 1;
+  }
+  .sigma-branch-group {
+    width: 100%;
+    justify-content: space-between;
+    border-top: 1px solid var(--sigma-border);
+    padding-top: 5px;
   }
   .sigma-research-drawer {
     width: 100vw;
@@ -3072,17 +3153,25 @@ select {
   }
 }
 
-@media (max-width: 480px) {
+@media (max-width: 600px) {
   .sigma-header-btn {
     padding: 4px 7px;
     font-size: 10.5px;
   }
   .sigma-view-tab {
     font-size: 10.5px;
-    padding: 4px 6px;
+    padding: 5px 3px;
   }
-  .sigma-view-ctrl-group {
-    gap: 8px;
+  .sigma-view-tab-num,
+  .sigma-view-tab-tag,
+  .sigma-view-tablist-sep {
+    display: none;
+  }
+  .sigma-stage-pill-btn {
+    padding-inline: 5px;
+  }
+  .sigma-branch-name {
+    max-width: 68px;
   }
   .sigma-seg-btn {
     font-size: 10px;
@@ -3090,5 +3179,15 @@ select {
   }
   .sigma-2d-stage {
     padding: 8px 10px 14px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sigma-app-shell *,
+  .sigma-app-shell *::before,
+  .sigma-app-shell *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
   }
 }

@@ -30,6 +30,7 @@
  * and zero forbidden `Infinity`, `∞`, `NaN`, or `undefined` strings anywhere in DOM output.
  */
 
+import { bindCanvasGestures } from '../../shared/pinchZoom';
 import {
   buildCameraSnapshot,
   cloneCameraPose,
@@ -1112,7 +1113,7 @@ export function createSigmaSpatialApp(
   const panelCtrlFormation = makeEl('div', 'sigma-view-ctrl-group');
   panelCtrlFormation.dataset.viewControls = 'formation';
   const ctrlFormationAxis = makeSegmentedControl<SigmaFormationZAxisMode>(
-    'Axis (Z-Swap)',
+    'Axis',
     [
       { id: 'trajectory', label: 'Trajectory' },
       { id: 'stability', label: 'Stability' },
@@ -1311,6 +1312,7 @@ export function createSigmaSpatialApp(
 
   const spatialOverlay: SigmaSpatialOverlayHandleEx = createSigmaSpatialOverlay(stage3dViewport, {
     showTelemetryCard: true,
+    onTelemetryToggle: updateOverlayOnly,
   });
 
   // Compact view-specific stage interactive pills (bottom-right above camera hint; in-place identity!)
@@ -1368,7 +1370,7 @@ export function createSigmaSpatialApp(
   const formationInteractiveBar = makeEl('div', 'sigma-stage-pill-row');
   formationInteractiveBar.hidden = true;
   const ctrlA45Drag = makeInPlaceRangeControl(
-    'A-45 Doomed Slot Drag',
+    'A-45 Slot',
     -1.0,
     1.0,
     0.05,
@@ -1391,7 +1393,6 @@ export function createSigmaSpatialApp(
   formationInteractiveBar.append(ctrlA45Drag.root, btnA45Reset, btnA44Compare);
 
   stageInteractiveStrip.append(macroAblationBar, reprInteractiveBar, formationInteractiveBar);
-  stage3dViewport.appendChild(stageInteractiveStrip);
 
   const cameraHintEl = makeEl(
     'div',
@@ -1426,7 +1427,7 @@ export function createSigmaSpatialApp(
   view3QuadHost.dataset.testid = 'sigma-view3-a37-host';
   view3Rail.append(view3SamplerRow, view3DiskHost, view3QuadHost);
 
-  stage3dRow.append(stage3dViewport, view3Rail);
+  stage3dRow.append(stage3dViewport, stageInteractiveStrip, view3Rail);
 
   // ---- Native-2D Stage (Views 5–7; WebGL2 hidden & RAF idle) ----
   const stage2dHost = makeEl('div', 'sigma-2d-stage');
@@ -4033,11 +4034,6 @@ export function createSigmaSpatialApp(
     activeCameraFly = null;
     scheduler.setContinuousReason('camera_fly', false);
     canvas.classList.add('is-dragging');
-    try {
-      canvas.setPointerCapture(ev.pointerId);
-    } catch {
-      // Ignore synthetic events without capture
-    }
   };
 
   const onCanvasPointerMove = (ev: PointerEvent): void => {
@@ -4081,11 +4077,6 @@ export function createSigmaSpatialApp(
     activePointerId = null;
     isPanGesture = false;
     canvas.classList.remove('is-dragging');
-    try {
-      canvas.releasePointerCapture(ev.pointerId);
-    } catch {
-      // Ignore synthetic events
-    }
 
     if (wasClick && ev.button === 0 && isSigmaSpatial3DView(state.activeView)) {
       const picked = performRaycastPick(ev.clientX, ev.clientY);
@@ -4133,14 +4124,17 @@ export function createSigmaSpatialApp(
     }
   };
 
-  const onCanvasWheel = (ev: WheelEvent): void => {
+  const zoom = (factor: number): void => {
     if (!isSigmaSpatial3DView(state.activeView) || cameraPose === null) return;
-    ev.preventDefault();
     activeCameraFly = null;
     scheduler.setContinuousReason('camera_fly', false);
-    const factor = ev.deltaY > 0 ? 1.09 : 1 / 1.09;
     cameraPose = zoomPerspectiveDistance(cameraPose, factor);
     scheduler.requestFrame();
+  };
+
+  const onCanvasWheel = (ev: WheelEvent): void => {
+    ev.preventDefault();
+    zoom(ev.deltaY > 0 ? 1.09 : 1 / 1.09);
   };
 
   const onCanvasDblClick = (): void => {
@@ -4261,10 +4255,16 @@ export function createSigmaSpatialApp(
   btnA45Reset.addEventListener('click', onA45ResetClick);
   btnA44Compare.addEventListener('click', onA44CompareClick);
 
-  canvas.addEventListener('pointerdown', onCanvasPointerDown);
-  canvas.addEventListener('pointermove', onCanvasPointerMove);
-  canvas.addEventListener('pointerup', onCanvasPointerUp);
-  canvas.addEventListener('pointercancel', onCanvasPointerUp);
+  const unbindGestures = bindCanvasGestures(canvas, {
+    onPointerDown: onCanvasPointerDown,
+    onPointerMove: onCanvasPointerMove,
+    onPointerUp: onCanvasPointerUp,
+    cancelDrag() {
+      activePointerId = null;
+      canvas.classList.remove('is-dragging');
+    },
+    zoom,
+  });
   canvas.addEventListener('pointerleave', onCanvasPointerLeave);
   canvas.addEventListener('wheel', onCanvasWheel, { passive: false });
   canvas.addEventListener('dblclick', onCanvasDblClick);
@@ -4620,10 +4620,7 @@ export function createSigmaSpatialApp(
     btnA44Compare.removeEventListener('click', onA44CompareClick);
     canvas.removeEventListener('webglcontextlost', onContextLost);
     canvas.removeEventListener('webglcontextrestored', onContextRestored);
-    canvas.removeEventListener('pointerdown', onCanvasPointerDown);
-    canvas.removeEventListener('pointermove', onCanvasPointerMove);
-    canvas.removeEventListener('pointerup', onCanvasPointerUp);
-    canvas.removeEventListener('pointercancel', onCanvasPointerUp);
+    unbindGestures();
     canvas.removeEventListener('pointerleave', onCanvasPointerLeave);
     canvas.removeEventListener('wheel', onCanvasWheel);
     canvas.removeEventListener('dblclick', onCanvasDblClick);

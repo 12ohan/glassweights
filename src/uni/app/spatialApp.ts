@@ -19,6 +19,7 @@
  * Strictly ZERO `Math.random()`.
  */
 
+import { bindCanvasGestures } from '../../shared/pinchZoom';
 import type { CameraPose } from '../../render/camera';
 import {
   buildCameraSnapshot,
@@ -452,7 +453,8 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   let disposed = false;
   let viewMode: UniSpatialViewMode = 'macro';
   let inspectorTab: UniInspectorTabId = 'inspect';
-  let inspectorCollapsed = false;
+  const narrowScreen = window.matchMedia('(width < 900px)');
+  let inspectorCollapsed = narrowScreen.matches;
   let ledgerFilter: LedgerFilterCategory = 'all';
   let ledgerQuery = '';
   let isPlaying = false;
@@ -556,7 +558,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   const inspectorToggleBtn = el('button', 'uni-action-btn', 'Hide Inspector');
   inspectorToggleBtn.type = 'button';
   inspectorToggleBtn.dataset.testid = 'uni-inspector-toggle-btn';
-  inspectorToggleBtn.setAttribute('aria-expanded', 'true');
+  inspectorToggleBtn.setAttribute('aria-controls', 'uni-inspector-drawer');
   inspectorToggleBtn.addEventListener('click', () => {
     toggleInspectorCollapsed();
   });
@@ -594,11 +596,22 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   // Floating Stage Title & Provenance Badges HUD
   const stageHud = el('div', 'uni-stage-hud');
   const stageHudRow = el('div', 'uni-stage-hud-row');
-  const stageTitleCard = el('div', 'uni-stage-title-card');
+  const stageTitleCard = el('details', 'uni-stage-title-card');
+  const stageSummary = el('summary', 'uni-stage-summary');
+  const stageNoteCount = el('span', 'uni-stage-note-count');
   const stageTitleEl = el('h2', 'uni-stage-title');
+  const compactTitle = el('span', 'uni-compact-title');
   const stageSubtitleEl = el('p', 'uni-stage-subtitle');
   const stageBadgesEl = el('div', 'uni-badge-strip');
-  stageTitleCard.append(stageTitleEl, stageSubtitleEl, stageBadgesEl);
+  stageSummary.append(stageTitleEl, compactTitle, stageNoteCount);
+  stageTitleCard.append(stageSummary, stageSubtitleEl, stageBadgesEl);
+  stageTitleCard.addEventListener('toggle', () => scheduler.requestFrame());
+  stageSummary.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && stageTitleCard.open) {
+      ev.stopPropagation();
+      stageTitleCard.open = false;
+    }
+  });
 
   const opdReadOnlyBanner = el(
     'div',
@@ -709,6 +722,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
 
   // Collapsible Right 3-Tab Inspector Drawer
   const inspectorDrawer = el('aside', 'uni-inspector-drawer');
+  inspectorDrawer.id = 'uni-inspector-drawer';
   inspectorDrawer.dataset.testid = 'uni-inspector-drawer';
   inspectorDrawer.setAttribute('aria-label', 'NLD-Uni architectural inspector');
 
@@ -844,7 +858,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
 
   function computePresetPose(scene: UniSpatialScene): CameraPose {
     const metrics = readViewportMetrics();
-    const topInsetPx = tour.isActive() ? 116 : 88;
+    const topInsetPx = tour.isActive() ? 116 : 56;
     const bottomInsetPx = scene.rgbPreviews.length > 0 ? 180 : 40;
     return fitOpBoundsCamera(scene.cameraPreset.fitBounds, metrics, {
       azimuthDeg: scene.cameraPreset.azimuthDeg,
@@ -953,7 +967,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
       snapshot,
       hoveredCell,
       selectedPartId,
-      topInsetPx: 74,
+      topInsetPx: 52,
       bottomInsetPx: currentScene.rgbPreviews.length > 0 ? 156 : 18,
       avoidRects: computeOverlayAvoidRects(metrics),
     });
@@ -1016,7 +1030,13 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   }
 
   function refreshStageHud(): void {
+    if (stageTitleEl.textContent !== currentScene.title) stageTitleCard.open = false;
     stageTitleEl.textContent = currentScene.title;
+    const brief = currentScene.title.replace(/^View [0-9]+ · /, '').split(' (')[0]!;
+    compactTitle.textContent = brief.length > 38
+      ? UNI_SPATIAL_VIEW_MODES.find((v) => v.id === viewMode)?.shortLabel ?? brief
+      : brief;
+    stageNoteCount.textContent = `${currentScene.provenanceBadges.length} notes`;
     stageSubtitleEl.textContent = currentScene.subtitle;
 
     stageBadgesEl.innerHTML = '';
@@ -1475,11 +1495,16 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   // --------------------------------------------------------------------------
 
   function toggleInspectorCollapsed(): void {
-    inspectorCollapsed = !inspectorCollapsed;
+    applyInspectorCollapsedDom(!inspectorCollapsed);
+    scheduler.requestFrame();
+  }
+
+  function applyInspectorCollapsedDom(collapsed: boolean): void {
+    inspectorCollapsed = collapsed;
+    inspectorDrawer.inert = inspectorCollapsed;
     inspectorDrawer.classList.toggle('is-collapsed', inspectorCollapsed);
     inspectorToggleBtn.textContent = inspectorCollapsed ? 'Show Inspector' : 'Hide Inspector';
     inspectorToggleBtn.setAttribute('aria-expanded', inspectorCollapsed ? 'false' : 'true');
-    scheduler.requestFrame();
   }
 
   function renderViewControlsSection(container: HTMLElement, cfgSize: number): () => void {
@@ -2507,13 +2532,6 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     lastPtrX = ev.clientX;
     lastPtrY = ev.clientY;
     pointerMoved = false;
-    if (typeof canvas.setPointerCapture === 'function') {
-      try {
-        canvas.setPointerCapture(ev.pointerId);
-      } catch {
-        // Ignore synthetic events without active pointer
-      }
-    }
   };
 
   const onPointerMove = (ev: PointerEvent): void => {
@@ -2553,13 +2571,6 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   const onPointerUp = (ev: PointerEvent): void => {
     const wasClick = dragMode !== 'none' && !pointerMoved;
     dragMode = 'none';
-    if (typeof canvas.releasePointerCapture === 'function') {
-      try {
-        canvas.releasePointerCapture(ev.pointerId);
-      } catch {
-        // Ignore
-      }
-    }
 
     if (!wasClick) return;
     const picked = pickAtClientPoint(ev.clientX, ev.clientY);
@@ -2616,23 +2627,32 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     }
   };
 
-  const onWheel = (ev: WheelEvent): void => {
+  const zoom = (factor: number): void => {
     if (!cameraPose) return;
-    ev.preventDefault();
     activeFly = null;
     scheduler.setContinuousReason('camera_fly', false);
-    const scaleFactor = ev.deltaY > 0 ? 1.1 : 0.91;
-    cameraPose = zoomPerspectiveDistance(cameraPose, scaleFactor);
+    cameraPose = zoomPerspectiveDistance(cameraPose, factor);
     scheduler.requestFrame();
+  };
+
+  const onWheel = (ev: WheelEvent): void => {
+    ev.preventDefault();
+    zoom(ev.deltaY > 0 ? 1.1 : 0.91);
   };
 
   const onContextMenu = (ev: MouseEvent): void => {
     ev.preventDefault();
   };
 
-  canvas.addEventListener('pointerdown', onPointerDown);
-  canvas.addEventListener('pointermove', onPointerMove);
-  canvas.addEventListener('pointerup', onPointerUp);
+  const unbindGestures = bindCanvasGestures(canvas, {
+    onPointerDown,
+    onPointerMove,
+    onPointerUp,
+    cancelDrag() {
+      dragMode = 'none';
+    },
+    zoom,
+  });
   canvas.addEventListener('pointerleave', onPointerLeave);
   canvas.addEventListener('wheel', onWheel, { passive: false });
   canvas.addEventListener('contextmenu', onContextMenu);
@@ -2696,6 +2716,12 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   if (typeof window !== 'undefined') {
     window.addEventListener('keydown', onWindowKeydown);
   }
+
+  const onBreakpointChange = (): void => {
+    applyInspectorCollapsedDom(narrowScreen.matches);
+    scheduler.requestFrame();
+  };
+  narrowScreen.addEventListener?.('change', onBreakpointChange);
 
   let resizeObserver: ResizeObserver | null = null;
   if (typeof ResizeObserver === 'function') {
@@ -2820,6 +2846,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   }
 
   // Initial synchronous layout, upload, draw & idle settle (`rafActive === false` at rest!)
+  applyInspectorCollapsedDom(inspectorCollapsed);
   syncTopViewTabs();
   syncInspectorTabs();
   refreshStageHud();
@@ -2836,6 +2863,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   function dispose(): void {
     if (disposed) return;
     disposed = true;
+    narrowScreen.removeEventListener?.('change', onBreakpointChange);
     scheduler.dispose();
     if (resizeObserver) {
       resizeObserver.disconnect();
@@ -2850,9 +2878,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     }
     canvas.removeEventListener('webglcontextlost', onContextLost);
     canvas.removeEventListener('webglcontextrestored', onContextRestored);
-    canvas.removeEventListener('pointerdown', onPointerDown);
-    canvas.removeEventListener('pointermove', onPointerMove);
-    canvas.removeEventListener('pointerup', onPointerUp);
+    unbindGestures();
     canvas.removeEventListener('pointerleave', onPointerLeave);
     canvas.removeEventListener('wheel', onWheel);
     canvas.removeEventListener('contextmenu', onContextMenu);

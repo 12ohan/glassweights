@@ -69,6 +69,7 @@ import {
 export interface SigmaSpatialOverlayOptionsEx extends SigmaSpatialOverlayOptions {
   /** Render compact bottom-left telemetry card (default `true`). */
   readonly showTelemetryCard?: boolean;
+  readonly onTelemetryToggle?: () => void;
   /** Maximum pre-allocated landmark pill nodes (default `24`). */
   readonly maxLandmarkNodes?: number;
   /** Maximum pre-allocated dimension caliper nodes (default `12`). */
@@ -672,7 +673,16 @@ export function createSigmaSpatialOverlay(
     telemetryMetricPool.push({ item, keyEl, valEl });
   }
 
-  telemetryCard.append(telemetryBadgesRow, telemetryMetricsRow);
+  const toggle = makeEl('button', 'sigma-telemetry-toggle');
+  toggle.type = 'button';
+  toggle.textContent = 'Telemetry';
+  toggle.setAttribute('aria-expanded', 'false');
+  toggle.addEventListener('click', () => {
+    const expanded = toggle.getAttribute('aria-expanded') !== 'true';
+    toggle.setAttribute('aria-expanded', String(expanded));
+    options?.onTelemetryToggle?.();
+  });
+  telemetryCard.append(toggle, telemetryBadgesRow, telemetryMetricsRow);
 
   root.append(leaderSvg, cellsLayer, landmarksLayer, popoverEl, telemetryCard);
   host.appendChild(root);
@@ -852,7 +862,7 @@ export function createSigmaSpatialOverlay(
   ): number {
     const metrics = snapshot.metrics;
     const count = syncLandmarkPoolContents(scene.landmarks, metrics.hostWidth);
-    const keepOutZones = collectHeroKeepOutZones(scene, snapshot);
+    const keepOutZones = metrics.hostWidth < 600 ? [] : collectHeroKeepOutZones(scene, snapshot);
     const placedLeaders: LeaderSegment[] = [];
 
     interface ProjectedLandmarkItem {
@@ -1475,6 +1485,11 @@ export function createSigmaSpatialOverlay(
     const maxY = Math.max(minY + 48, hostH - Math.max(VIEWPORT_MARGIN_Y, input.bottomInsetPx ?? 64));
 
     const avoidRects = collectCombinedAvoidRects(metrics, input.avoidRects);
+    // On narrow stages there is no room for callouts between projected parts.
+    // Reserve the geometry for both landmarks and dimension labels.
+    if (metrics.hostWidth < 600) {
+      for (const zone of collectHeroKeepOutZones(scene, snapshot)) avoidRects.push(zone.rect);
+    }
     const placedLandmarkRects: OverlayRect[] = [];
 
     const renderedAnchorPills = layoutLandmarks(

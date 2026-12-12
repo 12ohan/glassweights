@@ -596,7 +596,7 @@ export function createDoryTimelineDock(
 
   telemetryGroup.append(depthPill, memoryPill);
 
-  transportRow.append(transportGroup, branchGroup, telemetryGroup);
+  transportRow.append(transportGroup, branchGroup);
 
   // --------------------------------------------------------------------------
   // OPTIONAL DR18 IMMUTABLE FORK NOTICE BAR (IN-PLACE STATUS)
@@ -608,7 +608,7 @@ export function createDoryTimelineDock(
   dr18NoticeEl.setAttribute('aria-live', 'polite');
   dr18NoticeEl.hidden = true;
 
-  root.append(primaryRow, transportRow, dr18NoticeEl);
+  root.append(primaryRow, transportRow, telemetryGroup, dr18NoticeEl);
   container.appendChild(root);
 
   let disposed = false;

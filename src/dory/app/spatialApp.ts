@@ -35,6 +35,7 @@
  * 100% clean-room original TypeScript — zero runtime npm deps, zero ambient RNG.
  */
 
+import { bindCanvasGestures } from '../../shared/pinchZoom';
 import {
   buildCameraSnapshot,
   cloneCameraPose,
@@ -720,7 +721,7 @@ const SHORTCUT_ROWS: readonly { readonly key: string; readonly desc: string }[] 
   { key: '← / →', desc: 'Navigate previous / next beat while Guided Tour is active' },
   { key: 'R', desc: 'Reset 3D camera to the active view preset bounds' },
   { key: 'I', desc: 'Show or hide the right 3-tab Inspector drawer' },
-  { key: 'C', desc: 'Show or hide the 2D analytical <svg> charts inset' },
+  { key: 'C', desc: 'Show or hide the analytical charts panel' },
   { key: '?', desc: 'Open this keyboard shortcuts dialog' },
   { key: 'Esc', desc: 'Close dialog or exit active Guided Tour (deferred in inputs)' },
   { key: 'Drag / Shift+Drag / Wheel', desc: 'Orbit, pan, and zoom the 3D WebGL2 drafting stage' },
@@ -853,8 +854,9 @@ export function createDorySpatialApp(
   let allowExtrapolationDepths = initKLoops > 4;
   let sampling: DorySamplingConfig = DORY_DEFAULT_GREEDY_SAMPLING;
   let inspectorTab: DoryInspectorTabId = 'inspect';
-  let inspectorCollapsed = false;
-  let chartsPanelCollapsed = false;
+  const narrowScreen = window.matchMedia('(width < 900px)');
+  let inspectorCollapsed = narrowScreen.matches;
+  let chartsPanelCollapsed = narrowScreen.matches;
   let shortcutsModalOpen = false;
   let ledgerFilterMode: 'all' | 'browser_guard' | DoryDiscrepancyFilterCategory = 'all';
   let ledgerQuery = '';
@@ -972,7 +974,8 @@ export function createDorySpatialApp(
     }
   });
 
-  const resetCamBtn = el('button', 'dory-action-btn', 'Reset View');
+  const resetCamBtn = el('button', 'dory-action-btn', 'Reset');
+  resetCamBtn.setAttribute('aria-label', 'Reset view');
   resetCamBtn.type = 'button';
   resetCamBtn.dataset.testid = 'dory-reset-camera-btn';
   resetCamBtn.addEventListener('click', () => {
@@ -982,7 +985,7 @@ export function createDorySpatialApp(
   const chartsToggleBtn = el('button', 'dory-action-btn', 'Hide Charts');
   chartsToggleBtn.type = 'button';
   chartsToggleBtn.dataset.testid = 'dory-charts-toggle-btn';
-  chartsToggleBtn.setAttribute('aria-expanded', 'true');
+  chartsToggleBtn.setAttribute('aria-controls', 'dory-charts');
   chartsToggleBtn.addEventListener('click', () => {
     toggleChartsPanelCollapsed();
   });
@@ -990,7 +993,7 @@ export function createDorySpatialApp(
   const inspectorToggleBtn = el('button', 'dory-action-btn', 'Hide Inspector');
   inspectorToggleBtn.type = 'button';
   inspectorToggleBtn.dataset.testid = 'dory-inspector-toggle-btn';
-  inspectorToggleBtn.setAttribute('aria-expanded', 'true');
+  inspectorToggleBtn.setAttribute('aria-controls', 'dory-inspector-drawer');
   inspectorToggleBtn.addEventListener('click', () => {
     toggleInspectorCollapsed();
   });
@@ -1047,11 +1050,22 @@ export function createDorySpatialApp(
   // Floating Stage Title & Provenance Badges HUD
   const stageHud = el('div', 'dory-stage-hud');
   const stageHudRow = el('div', 'dory-stage-hud-row');
-  const stageTitleCard = el('div', 'dory-stage-title-card');
+  const stageTitleCard = el('details', 'dory-stage-title-card');
+  const stageSummary = el('summary', 'dory-stage-summary');
+  const stageNoteCount = el('span', 'dory-stage-note-count');
   const stageTitleEl = el('h2', 'dory-stage-title');
+  const compactTitle = el('span', 'dory-compact-title');
   const stageSubtitleEl = el('p', 'dory-stage-subtitle');
   const stageBadgesEl = el('div', 'dory-badge-strip');
-  stageTitleCard.append(stageTitleEl, stageSubtitleEl, stageBadgesEl);
+  stageSummary.append(stageTitleEl, compactTitle, stageNoteCount);
+  stageTitleCard.append(stageSummary, stageSubtitleEl, stageBadgesEl);
+  stageTitleCard.addEventListener('toggle', () => scheduler.requestFrame());
+  stageSummary.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && stageTitleCard.open) {
+      ev.stopPropagation();
+      stageTitleCard.open = false;
+    }
+  });
 
   const selfSpecBanner = el('div', 'dory-spec-banner', DORY_SPEC_CONTRACT_A_BADGE);
   selfSpecBanner.dataset.testid = 'dory-selfspec-banner';
@@ -1072,10 +1086,13 @@ export function createDorySpatialApp(
   // Pooled 3D-to-2D Overlay (`src/dory/app/spatialOverlay.ts`, <= 64 cell numbers)
   const overlay: DorySpatialOverlayHandle = createDorySpatialOverlay(viewportHost);
 
-  // Dedicated 2D `<svg>` Analytical Charts Inset (`src/dory/app/charts.ts`)
+  // Dedicated 2D `<svg>` analytical sidebar (`src/dory/app/charts.ts`)
   const chartsInsetHost = el('div', 'dory-charts-host');
   chartsInsetHost.dataset.testid = 'dory-charts-inset-host';
-  viewportHost.appendChild(chartsInsetHost);
+  chartsInsetHost.id = 'dory-charts';
+  chartsInsetHost.setAttribute('role', 'region');
+  chartsInsetHost.setAttribute('aria-label', 'Analytical charts');
+  chartsInsetHost.tabIndex = 0;
   const chartsPanel: DoryAnalyticalChartsPanelHandle = createDoryChartsPanel(chartsInsetHost);
 
   // 4-Act / 14-Beat Guided Tour HUD Card (non-modal region anchored top-right)
@@ -1179,10 +1196,11 @@ export function createDorySpatialApp(
     onResetSession: () => resetSessionInternal(),
   });
 
-  stageColumn.append(viewportHost, dockHost);
+  stageColumn.appendChild(viewportHost);
 
   // Collapsible Right 3-Tab Inspector Drawer (`Inspect | Readouts | Ledger DR1–DR24`)
   const inspectorDrawer = el('aside', 'dory-inspector-drawer');
+  inspectorDrawer.id = 'dory-inspector-drawer';
   inspectorDrawer.dataset.testid = 'dory-inspector-drawer';
   inspectorDrawer.setAttribute('aria-label', 'Dory1.0-4B architectural inspector');
 
@@ -1220,7 +1238,9 @@ export function createDorySpatialApp(
   inspectorBody.dataset.testid = 'dory-inspector-body';
 
   inspectorDrawer.append(inspectorTablist, inspectorBody);
-  workspace.append(stageColumn, inspectorDrawer);
+  const sidebar = el('div', 'dory-sidebar');
+  sidebar.append(chartsInsetHost, inspectorDrawer);
+  workspace.append(stageColumn, sidebar);
 
   // Accessible Keyboard Shortcuts Modal (`role="dialog"`, `aria-modal="true"`, focus-trapped)
   const shortcutsBackdrop = el('div', 'dory-modal-backdrop');
@@ -1260,7 +1280,7 @@ export function createDorySpatialApp(
 
   const shortcutsFocusTrap = createFocusTrap(shortcutsDialog, () => closeShortcutsModal());
 
-  shell.append(topbar, workspace, shortcutsBackdrop);
+  shell.append(topbar, workspace, dockHost, shortcutsBackdrop);
   host.appendChild(shell);
 
   // --------------------------------------------------------------------------
@@ -1358,21 +1378,16 @@ export function createDorySpatialApp(
     return makeViewportMetrics(rect.left, rect.top, w, h, dpr, 0, 0);
   }
 
-  function hasVisibleCharts(): boolean {
-    return !chartsPanelCollapsed && chartsPanel.getRenderedChartKinds().length > 0;
-  }
-
   function computePresetPose(scene: DorySpatialScene): CameraPose {
     const metrics = readViewportMetrics();
     const isTour = tour.isActive();
     const camOverride = isTour ? tour.getState().currentBeat.cameraOverride : null;
-    const topInsetPx = isTour ? 116 : 86;
-    const bottomInsetPx = hasVisibleCharts() ? 178 : 38;
+    const topInsetPx = isTour ? 116 : 56;
     return fitOpBoundsCamera(scene.cameraPreset.fitBounds, metrics, {
       azimuthDeg: camOverride?.azimuthDeg ?? scene.cameraPreset.azimuthDeg,
       elevationDeg: camOverride?.elevationDeg ?? scene.cameraPreset.elevationDeg,
       topInsetPx,
-      bottomInsetPx,
+      bottomInsetPx: 38,
       fillFraction: 0.82,
     });
   }
@@ -1452,7 +1467,6 @@ export function createDorySpatialApp(
     addRect(stageTitleCard);
     if (!selfSpecBanner.hidden) addRect(selfSpecBanner);
     if (!readOnlyBanner.hidden) addRect(readOnlyBanner);
-    if (!chartsInsetHost.hidden) addRect(chartsInsetHost);
     if (!tourHud.hidden) addRect(tourHud);
     return avoid;
   }
@@ -1486,8 +1500,8 @@ export function createDorySpatialApp(
       hoveredCell,
       bakedPopoverCell,
       selectedPartId,
-      topInsetPx: 74,
-      bottomInsetPx: hasVisibleCharts() ? 158 : 20,
+      topInsetPx: 52,
+      bottomInsetPx: 20,
       avoidRects: computeOverlayAvoidRects(metrics),
       showCellNumbers: true,
     });
@@ -1563,12 +1577,16 @@ export function createDorySpatialApp(
       );
       chartsInsetHost.hidden = renderedKinds.length === 0;
     }
-    chartsInsetHost.classList.toggle('is-collapsed', chartsPanelCollapsed);
-    chartsInsetHost.classList.toggle('is-tour-active', tour.isActive());
+    chartsToggleBtn.disabled = viewMode === 'macro' || viewMode === 'swiglu';
+    chartsToggleBtn.textContent = chartsInsetHost.hidden ? 'Show Charts' : 'Hide Charts';
+    chartsToggleBtn.setAttribute('aria-expanded', String(!chartsInsetHost.hidden));
   }
 
   function refreshStageHud(): void {
+    if (stageTitleEl.textContent !== currentScene.title) stageTitleCard.open = false;
     stageTitleEl.textContent = currentScene.title;
+    compactTitle.textContent = currentScene.title.replace(/^View [0-9]+ · /, '').split(' (')[0]!;
+    stageNoteCount.textContent = `${currentScene.provenanceBadges.length} notes`;
     stageSubtitleEl.textContent = currentScene.subtitle;
 
     stageBadgesEl.innerHTML = '';
@@ -2368,6 +2386,7 @@ export function createDorySpatialApp(
 
   function applyInspectorCollapsedDom(collapsed: boolean): void {
     inspectorCollapsed = collapsed;
+    inspectorDrawer.inert = inspectorCollapsed;
     inspectorDrawer.classList.toggle('is-collapsed', inspectorCollapsed);
     inspectorToggleBtn.textContent = inspectorCollapsed ? 'Show Inspector' : 'Hide Inspector';
     inspectorToggleBtn.setAttribute('aria-expanded', inspectorCollapsed ? 'false' : 'true');
@@ -2387,9 +2406,8 @@ export function createDorySpatialApp(
   }
 
   function toggleChartsPanelCollapsed(): void {
+    if (chartsToggleBtn.disabled) return;
     chartsPanelCollapsed = !chartsPanelCollapsed;
-    chartsToggleBtn.textContent = chartsPanelCollapsed ? 'Show Charts' : 'Hide Charts';
-    chartsToggleBtn.setAttribute('aria-expanded', chartsPanelCollapsed ? 'false' : 'true');
     refreshReadoutsAndCharts();
     scheduler.requestFrame();
   }
@@ -3203,8 +3221,20 @@ export function createDorySpatialApp(
         const table = el('table', 'dory-data-table');
         const thead = el('thead');
         const hr = el('tr');
-        for (const col of ['Loop', '||s_t||', 'cos(s,prev)', '||Δs||', 'cos(s,x)', 'θ(deg)', 'J_N']) {
-          hr.appendChild(el('th', undefined, col));
+        for (const [label, detail] of [
+          ['Loop', 'Loop iteration'],
+          ['‖sₜ‖', 'State norm'],
+          ['cos₋₁', 'cos(s,prev)'],
+          ['‖Δs‖', 'Consecutive displacement'],
+          ['cosₓ', 'cos(s,x)'],
+          ['θ°', 'Angle in degrees'],
+          ['J_N', 'Stabilized Jacobian norm'],
+        ] as const) {
+          const heading = el('th', undefined, label);
+          heading.scope = 'col';
+          heading.title = detail;
+          heading.setAttribute('aria-label', detail);
+          hr.appendChild(heading);
         }
         thead.appendChild(hr);
         const tbody = el('tbody');
@@ -3704,13 +3734,6 @@ export function createDorySpatialApp(
     lastPtrX = ev.clientX;
     lastPtrY = ev.clientY;
     pointerMoved = false;
-    if (typeof canvas.setPointerCapture === 'function') {
-      try {
-        canvas.setPointerCapture(ev.pointerId);
-      } catch {
-        // Ignore synthetic events without active pointer
-      }
-    }
   };
 
   const onPointerMove = (ev: PointerEvent): void => {
@@ -3752,13 +3775,6 @@ export function createDorySpatialApp(
   const onPointerUp = (ev: PointerEvent): void => {
     const wasClick = dragMode !== 'none' && !pointerMoved;
     dragMode = 'none';
-    if (typeof canvas.releasePointerCapture === 'function') {
-      try {
-        canvas.releasePointerCapture(ev.pointerId);
-      } catch {
-        // Ignore
-      }
-    }
 
     if (!wasClick) return;
     const picked = pickAtClientPoint(ev.clientX, ev.clientY);
@@ -3792,23 +3808,32 @@ export function createDorySpatialApp(
     }
   };
 
-  const onWheel = (ev: WheelEvent): void => {
+  const zoom = (factor: number): void => {
     if (!cameraPose) return;
-    ev.preventDefault();
     activeFly = null;
     scheduler.setContinuousReason('camera_fly', false);
-    const scaleFactor = ev.deltaY > 0 ? 1.1 : 0.91;
-    cameraPose = zoomPerspectiveDistance(cameraPose, scaleFactor);
+    cameraPose = zoomPerspectiveDistance(cameraPose, factor);
     scheduler.requestFrame();
+  };
+
+  const onWheel = (ev: WheelEvent): void => {
+    ev.preventDefault();
+    zoom(ev.deltaY > 0 ? 1.1 : 0.91);
   };
 
   const onContextMenu = (ev: MouseEvent): void => {
     ev.preventDefault();
   };
 
-  canvas.addEventListener('pointerdown', onPointerDown);
-  canvas.addEventListener('pointermove', onPointerMove);
-  canvas.addEventListener('pointerup', onPointerUp);
+  const unbindGestures = bindCanvasGestures(canvas, {
+    onPointerDown,
+    onPointerMove,
+    onPointerUp,
+    cancelDrag() {
+      dragMode = 'none';
+    },
+    zoom,
+  });
   canvas.addEventListener('pointerleave', onPointerLeave);
   canvas.addEventListener('wheel', onWheel, { passive: false });
   canvas.addEventListener('contextmenu', onContextMenu);
@@ -3892,6 +3917,14 @@ export function createDorySpatialApp(
   if (typeof window !== 'undefined') {
     window.addEventListener('keydown', onWindowKeydown);
   }
+
+  const onBreakpointChange = (): void => {
+    applyInspectorCollapsedDom(narrowScreen.matches);
+    chartsPanelCollapsed = narrowScreen.matches;
+    refreshReadoutsAndCharts();
+    scheduler.requestFrame();
+  };
+  narrowScreen.addEventListener?.('change', onBreakpointChange);
 
   let resizeObserver: ResizeObserver | null = null;
   if (typeof ResizeObserver === 'function') {
@@ -4165,6 +4198,7 @@ export function createDorySpatialApp(
   }
 
   // Initial synchronous layout, upload, draw & idle settle (`rafActive === false` at rest!)
+  applyInspectorCollapsedDom(inspectorCollapsed);
   syncTopViewTabs();
   syncInspectorTabs();
   refreshStageHud();
@@ -4212,6 +4246,7 @@ export function createDorySpatialApp(
   function dispose(): void {
     if (disposed) return;
     disposed = true;
+    narrowScreen.removeEventListener?.('change', onBreakpointChange);
     scheduler.dispose();
     shortcutsFocusTrap.deactivate();
     if (resizeObserver) {
@@ -4226,9 +4261,7 @@ export function createDorySpatialApp(
     }
     canvas.removeEventListener('webglcontextlost', onContextLost);
     canvas.removeEventListener('webglcontextrestored', onContextRestored);
-    canvas.removeEventListener('pointerdown', onPointerDown);
-    canvas.removeEventListener('pointermove', onPointerMove);
-    canvas.removeEventListener('pointerup', onPointerUp);
+    unbindGestures();
     canvas.removeEventListener('pointerleave', onPointerLeave);
     canvas.removeEventListener('wheel', onWheel);
     canvas.removeEventListener('contextmenu', onContextMenu);

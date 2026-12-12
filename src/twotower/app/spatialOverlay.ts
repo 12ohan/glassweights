@@ -12,6 +12,7 @@
 
 import type { Vec3 } from '../../model/spec';
 import {
+  aabbCorners,
   dot3,
   projectWorldToHostCss,
   sub3,
@@ -62,6 +63,16 @@ interface PlacedRect {
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const MAX_OPERAND_DOTS = 4;
+
+// The mobile HUD already spells out prefix, block and execution state.
+const COMPACT_MACRO_LABELS: Readonly<Record<string, string>> = {
+  'header-context': 'Context',
+  'header-timestep': 'Timestep',
+  'header-denoiser': 'Denoiser',
+  'gqa-bay-06-linker': '06 · GQA KV',
+  'refinement-loop-label': 'Refinement',
+  'commit-bridge-label': 'Commit bridge',
+};
 
 const OPERAND_SWATCH_HEX: Readonly<Record<'indigo' | 'teal' | 'red', string>> = {
   indigo: '#3861BD',
@@ -355,6 +366,11 @@ export class TwoTowerSpatialOverlay {
     const activeOpPartIds = scene.activeOpPartIds;
     const hasActiveOpFocus = activeOpPartIds != null && activeOpPartIds.size > 0;
     const isSheetCutaway = Boolean(scene.sheetCount && scene.sheetCount > 0 && scene.viewMode !== 'macro');
+    const portraitPreview = hostWidth < hostHeight && scene.viewMode === 'paired_gqa' &&
+      scene.activeTowerFocus === 'paired' && scene.landmarks.some((lm) => lm.id === 'den-preview-block');
+    const previewYs = portraitPreview
+      ? aabbCorners(scene.fitBounds).map((p) => projectWorldToHostCss(p, snapshot).y)
+      : [];
 
     const sheetFont = '600 10.5px system-ui, -apple-system, sans-serif';
     const pillFont = '600 11px system-ui, -apple-system, sans-serif';
@@ -403,7 +419,14 @@ export class TwoTowerSpatialOverlay {
       const isDetail = lm.tier === 'detail';
       const font = isSheetCutaway ? (isDetail ? monoFont : sheetFont) : pillFont;
       const maxLabelW = Math.max(180, Math.min(540, hostWidth - 20));
-      const rawW = this.measureText(lm.label, font) + (isSheetCutaway ? (isDetail ? 16 : 18) : 22);
+      let label = scene.viewMode === 'macro' && hostWidth < 760
+        ? COMPACT_MACRO_LABELS[lm.id] ?? lm.label
+        : lm.label;
+      if (portraitPreview) {
+        if (lm.id === 'ctx-wing-header') label = 'Context · Causal';
+        if (lm.id === 'conditioning-bridge-landmark') label = 'Read-only KV';
+      }
+      const rawW = this.measureText(label, font) + (isSheetCutaway ? (isDetail ? 16 : 18) : 22);
       const w = Math.min(rawW, maxLabelW);
       const h = isSheetCutaway ? (isDetail ? 17 : 18) : 20;
       const gap = isSheetCutaway ? 4 : 6;
@@ -422,6 +445,26 @@ export class TwoTowerSpatialOverlay {
       } else if (lm.align === 'bottom') {
         idealLx = pt.x - w * 0.5;
         idealLy = pt.y + gap;
+      }
+      if (lm.id === 'gqa-bay-06-linker') {
+        // Put the callout outside the Context stack, retaining the actual link anchor.
+        const edge = projectWorldToHostCss([scene.fitBounds.min[0], lm.world[1], lm.world[2]], snapshot);
+        idealLx = edge.x - w - gap;
+        idealLy = pt.y - h * 0.5;
+      } else if (lm.id === 'commit-bridge-label') {
+        idealLy = pt.y + gap;
+      } else if (portraitPreview) {
+        // Keep the paired cutaway clear. Labels above and below the diagonal deck
+        // leave the centre free for the read-only KV groups and empty block slots.
+        if (lm.id === 'ctx-wing-header' || lm.id === 'den-wing-header') {
+          idealLx = lm.id === 'ctx-wing-header' ? 8 : hostWidth - w - 8;
+          idealLy = Math.min(...previewYs) - h - gap;
+        } else if (lm.id === 'conditioning-bridge-landmark') {
+          idealLx = 8;
+        } else if (lm.id === 'den-preview-block') {
+          idealLx = 8;
+          idealLy = Math.max(...previewYs) + gap;
+        }
       }
 
       const padX = hostWidth < 760 ? 6 : 8;
@@ -448,9 +491,7 @@ export class TwoTowerSpatialOverlay {
             break;
           }
         }
-        if (!placed && !isAct && !(hasActiveOpFocus && isParticipating)) {
-          continue;
-        }
+        if (!placed) continue;
       }
 
       const el = this.getOrCreateLandmarkNode(lm.id);
@@ -467,7 +508,7 @@ export class TwoTowerSpatialOverlay {
       el.classList.toggle('is-dimmed', !isParticipating);
       el.style.opacity = isParticipating ? '1' : DIMMED_LABEL_OPACITY;
       el.style.maxWidth = `${maxLabelW}px`;
-      el.textContent = lm.label;
+      el.textContent = label;
       el.style.display = 'inline-block';
       el.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
 

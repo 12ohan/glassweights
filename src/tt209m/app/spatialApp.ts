@@ -11,9 +11,11 @@
  * zero edits to `src/render/*`, `src/scene/*`, or `src/shared/*`.
  */
 
+import { bindCanvasGestures } from '../../shared/pinchZoom';
 import {
   buildCameraSnapshot,
   cloneCameraPose,
+  fitPerspectiveToBounds,
   makeViewportMetrics,
   MAX_CAMERA_DISTANCE,
   MIN_CAMERA_DISTANCE,
@@ -297,6 +299,17 @@ export function createTt209mSpatialApp(
   const armBar = document.createElement('div');
   armBar.className = 'tt209m-armbar';
   armBar.dataset.testid = 'tt209m-armbar';
+  // Compact native pickers keep all views and arms reachable in portrait.
+  const viewSelect = document.createElement('select');
+  viewSelect.dataset.testid = 'tt209m-view-select';
+  viewSelect.setAttribute('aria-label', 'Spatial or chart view');
+  for (const desc of TT209M_VIEW_DESCRIPTORS) {
+    viewSelect.add(new Option(desc.shortLabel, desc.id));
+  }
+  const armSelect = document.createElement('select');
+  armSelect.dataset.testid = 'tt209m-arm-select';
+  armSelect.setAttribute('aria-label', 'Active arm');
+  armBar.append(viewSelect, armSelect);
   const armButtons = new Map<Tt209mArmId, HTMLButtonElement>();
   for (const id of ALL_ARM_IDS) {
     const meta = spec.architectureSpec.arms[id];
@@ -306,6 +319,7 @@ export function createTt209mSpatialApp(
     btn.dataset.testid = `tt209m-arm-btn-${id}`;
     btn.dataset.armId = id;
     btn.textContent = `${meta.shortLabel}${meta.tier === 'bonus' ? ' +' : ''}`;
+    armSelect.add(new Option(btn.textContent, id));
     armBar.appendChild(btn);
     armButtons.set(id, btn);
   }
@@ -476,7 +490,16 @@ export function createTt209mSpatialApp(
     const hostH = Math.max(1, Math.round(rect.height || host.clientHeight || 720));
     const dpr = typeof window !== 'undefined' ? Math.min(2, window.devicePixelRatio || 1) : 1;
     const metrics = makeViewportMetrics(rect.left || 0, rect.top || 0, hostW, hostH, dpr, 0, 0);
-    const snapshot = buildCameraSnapshot(activePose, scene.bounds, metrics);
+    // Keep the user's orbit and relative zoom when switching to a narrow canvas.
+    const home = scene.defaultCameraPose;
+    const fit = fitPerspectiveToBounds(
+      scene.bounds, home.azimuthDeg, home.elevationDeg, hostW, hostH, home.fovDeg, 0.94,
+    );
+    const snapshot = buildCameraSnapshot(
+      { ...activePose, distance: activePose.distance * Math.max(1, fit.distance / home.distance) },
+      scene.bounds,
+      metrics,
+    );
     currentSnapshot = snapshot;
 
     const fb = device.ensureSize(metrics);
@@ -702,9 +725,10 @@ export function createTt209mSpatialApp(
       btn.classList.toggle('is-active', selected);
     });
     syncRovingTabindex(viewTabButtons, Math.max(0, activeTabIdx));
+    viewSelect.value = state.viewId;
 
     // Bonus arms visibility
-    bonusToggleBtn.textContent = state.showBonusArms ? 'Arms: 4 Core + 2 Bonus' : 'Arms: 4 Core Only';
+    bonusToggleBtn.textContent = state.showBonusArms ? '4 Core + 2 Bonus' : '4 Core Only';
     bonusToggleBtn.setAttribute('aria-pressed', String(state.showBonusArms));
     bonusToggleBtn.classList.toggle('is-active', state.showBonusArms);
 
@@ -721,6 +745,10 @@ export function createTt209mSpatialApp(
       btn.classList.toggle('is-active', isAct);
       btn.setAttribute('aria-pressed', String(isAct));
     });
+    for (const option of armSelect.options) {
+      option.disabled = option.hidden = armButtons.get(option.value as Tt209mArmId)!.hidden;
+    }
+    armSelect.value = state.activeArmId;
 
     if (isTt209mSpatial3DView(state.viewId)) {
       stage3d.hidden = false;
@@ -808,14 +836,19 @@ export function createTt209mSpatialApp(
     });
   };
 
-  const onArmBarClick = (ev: MouseEvent): void => {
-    const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-arm-id]');
-    if (!btn || !btn.dataset.armId) return;
-    session.patchState({ activeArmId: btn.dataset.armId as Tt209mArmId });
+  const applyArmChange = (activeArmId: Tt209mArmId): void => {
+    session.patchState({ activeArmId });
     syncLiveMiniForArmChange();
     syncUi();
     scheduleRender();
   };
+
+  const onArmBarClick = (ev: MouseEvent): void => {
+    const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-arm-id]');
+    if (btn?.dataset.armId) applyArmChange(btn.dataset.armId as Tt209mArmId);
+  };
+  const onViewSelect = (): void => applyViewChange(viewSelect.value as Tt209mViewId);
+  const onArmSelect = (): void => applyArmChange(armSelect.value as Tt209mArmId);
 
   const onBonusToggle = (): void => {
     session.patchState({ showBonusArms: !session.getState().showBonusArms });
@@ -950,13 +983,6 @@ export function createTt209mSpatialApp(
     lastY = ev.clientY;
     downX = ev.clientX;
     downY = ev.clientY;
-    if (typeof canvas.setPointerCapture === 'function') {
-      try {
-        canvas.setPointerCapture(ev.pointerId);
-      } catch {
-        // Synthetic tests may not support pointer capture
-      }
-    }
   };
 
   const onPointerMove = (ev: PointerEvent): void => {
@@ -1014,15 +1040,18 @@ export function createTt209mSpatialApp(
     }
   };
 
-  const onWheel = (ev: WheelEvent): void => {
-    ev.preventDefault();
-    const factor = Math.exp(ev.deltaY * 0.0012);
+  const zoom = (factor: number): void => {
     const nextDist = Math.max(
       MIN_CAMERA_DISTANCE,
       Math.min(MAX_CAMERA_DISTANCE, activePose.distance * factor),
     );
     activePose = zoomPerspectiveDistance(activePose, nextDist / Math.max(1e-4, activePose.distance));
     scheduleRender();
+  };
+
+  const onWheel = (ev: WheelEvent): void => {
+    ev.preventDefault();
+    zoom(Math.exp(ev.deltaY * 0.0012));
   };
 
   const onContextMenu = (ev: MouseEvent): void => {
@@ -1134,6 +1163,8 @@ export function createTt209mSpatialApp(
   viewTablist.addEventListener('click', onViewTabClick);
   viewTablist.addEventListener('keydown', onViewTabKeydown);
   armBar.addEventListener('click', onArmBarClick);
+  viewSelect.addEventListener('change', onViewSelect);
+  armSelect.addEventListener('change', onArmSelect);
   bonusToggleBtn.addEventListener('click', onBonusToggle);
   mobileTelToggle.addEventListener('click', onMobileTelToggle);
   drawerToggleBtn.addEventListener('click', onDrawerToggle);
@@ -1142,10 +1173,15 @@ export function createTt209mSpatialApp(
   controlDock.addEventListener('input', onControlDockInput);
   controlDock.addEventListener('change', onControlDockInput);
   controlDock.addEventListener('click', onControlDockClick);
-  canvas.addEventListener('pointerdown', onPointerDown);
-  canvas.addEventListener('pointermove', onPointerMove);
-  canvas.addEventListener('pointerup', onPointerUp);
-  canvas.addEventListener('pointercancel', onPointerUp);
+  const unbindGestures = bindCanvasGestures(canvas, {
+    onPointerDown,
+    onPointerMove,
+    onPointerUp,
+    cancelDrag() {
+      dragMode = 'none';
+    },
+    zoom,
+  });
   canvas.addEventListener('wheel', onWheel, { passive: false });
   canvas.addEventListener('contextmenu', onContextMenu);
   canvas.addEventListener('webglcontextlost', onContextLost);
@@ -1217,6 +1253,8 @@ export function createTt209mSpatialApp(
     viewTablist.removeEventListener('click', onViewTabClick);
     viewTablist.removeEventListener('keydown', onViewTabKeydown);
     armBar.removeEventListener('click', onArmBarClick);
+    viewSelect.removeEventListener('change', onViewSelect);
+    armSelect.removeEventListener('change', onArmSelect);
     bonusToggleBtn.removeEventListener('click', onBonusToggle);
     mobileTelToggle.removeEventListener('click', onMobileTelToggle);
     drawerToggleBtn.removeEventListener('click', onDrawerToggle);
@@ -1225,10 +1263,7 @@ export function createTt209mSpatialApp(
     controlDock.removeEventListener('input', onControlDockInput);
     controlDock.removeEventListener('change', onControlDockInput);
     controlDock.removeEventListener('click', onControlDockClick);
-    canvas.removeEventListener('pointerdown', onPointerDown);
-    canvas.removeEventListener('pointermove', onPointerMove);
-    canvas.removeEventListener('pointerup', onPointerUp);
-    canvas.removeEventListener('pointercancel', onPointerUp);
+    unbindGestures();
     canvas.removeEventListener('wheel', onWheel);
     canvas.removeEventListener('contextmenu', onContextMenu);
     canvas.removeEventListener('webglcontextlost', onContextLost);

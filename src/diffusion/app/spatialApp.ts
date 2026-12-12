@@ -11,7 +11,7 @@
  *   - All 7 DF3 spatial views routed via `buildDiffusionSpatialScene`
  *   - Live `DiffusionSession` mode/execution controls with graceful `KvProvenanceMismatchError`
  *     re-prefill confirmation flow
- *   - Interactive 2D Unit-Circle RoPE Phasor SVG inset for `gqa_rope` with dyadic YaRN
+ *   - Interactive 2D Unit-Circle RoPE Phasor SVG dock for `gqa_rope` with dyadic YaRN
  *     plane selectors and `p = 16` Llama-4 query temperature scale boundary scrubber
  *   - Pooled DOM + SVG 3D-to-2D projected overlay (`DiffusionSpatialOverlay`)
  *   - DF4 Isolated 4-Act Guided Walkthrough HUD (`createDiffusionGuidedTour`)
@@ -23,6 +23,7 @@
  * Pure deterministic implementation with zero sibling-visualizer dependencies.
  */
 
+import { bindCanvasGestures } from '../../shared/pinchZoom';
 import {
   buildCameraSnapshot,
   CAMERA_FLY_DURATION_MS,
@@ -477,18 +478,38 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   const topbar = el('header', 'df-topbar');
   const brand = el('div', 'df-brand');
   const titleEl = el('h1', 'df-title', 'Nemotron-Labs-Diffusion-14B');
-  const epistemicPill = el('span', 'df-epistemic-pill', DIFFUSION_EPISTEMIC_NOTE);
+  const epistemicPill = el('button', 'df-epistemic-pill', '40L simulator ▾');
+  epistemicPill.type = 'button';
   epistemicPill.dataset.testid = 'diffusion-epistemic-note';
   epistemicPill.title = DIFFUSION_EPISTEMIC_NOTE;
-  brand.append(titleEl, epistemicPill);
+  const provenance = el('div', 'df-provenance');
+  provenance.id = 'diffusion-provenance';
+  provenance.popover = 'auto';
+  epistemicPill.popoverTargetElement = provenance;
+  const badgeContainer = el('div', 'df-badge-row');
+  badgeContainer.dataset.testid = 'diffusion-provenance-badges';
+  provenance.append(el('strong', undefined, DIFFUSION_EPISTEMIC_NOTE), badgeContainer);
+  brand.append(titleEl, epistemicPill, provenance);
 
   const viewNav = el('nav', 'df-view-tabs');
   viewNav.setAttribute('role', 'tablist');
   viewNav.setAttribute('aria-label', 'Spatial views');
   const viewButtons = new Map<DiffusionSpatialViewMode, HTMLButtonElement>();
   const viewButtonList: HTMLButtonElement[] = [];
+  const compactViews: Partial<Record<DiffusionSpatialViewMode, string>> = {
+    macro: 'Macro',
+    gqa_rope: 'GQA',
+    spec_verify: 'Spec',
+    embedding: 'Embed',
+    output: 'Head',
+  };
   for (const desc of DIFFUSION_SPATIAL_VIEW_MODES) {
-    const btn = el('button', 'df-view-tab', desc.shortLabel);
+    const btn = el('button', 'df-view-tab');
+    btn.append(
+      el('span', 'df-wide', desc.shortLabel),
+      el('span', 'df-compact', compactViews[desc.id] ?? desc.shortLabel),
+    );
+    btn.setAttribute('aria-label', desc.shortLabel);
     btn.type = 'button';
     btn.setAttribute('role', 'tab');
     btn.title = `${desc.label} — ${desc.description}`;
@@ -559,6 +580,8 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   const modeGroup = el('div', 'df-strip-group');
   modeGroup.appendChild(el('span', 'df-strip-label', 'Mode'));
   const modeSeg = el('div', 'df-segmented');
+  modeSeg.setAttribute('role', 'group');
+  modeSeg.setAttribute('aria-label', 'Execution mode');
   const modeButtons = new Map<ModePreset['id'], HTMLButtonElement>();
   for (const preset of MODE_PRESETS) {
     const btn = el('button', 'df-seg-btn', preset.label);
@@ -723,6 +746,19 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   });
   kvHeadWrap.appendChild(kvHeadSelect);
 
+  const compactScreen = window.matchMedia('(max-width: 768px)');
+  let phasorOpen = !compactScreen.matches;
+  const phasorToggle = el('button', 'df-btn df-btn--subtle', '2D Phasor');
+  phasorToggle.type = 'button';
+  phasorToggle.title = 'Show or hide the interactive 2D RoPE phasor';
+  phasorToggle.dataset.testid = 'diffusion-rope-phasor-toggle';
+  phasorToggle.setAttribute('aria-controls', 'diffusion-rope-phasor');
+  phasorToggle.addEventListener('click', () => {
+    phasorOpen = !phasorOpen;
+    updateRopePhasorDock();
+    fitCameraToScene(false);
+  });
+
   // Mask Explorer 5-tab bar (WAI-ARIA roving tabindex + handleTablistKeydown)
   const maskTabWrap = el('div', 'df-segmented df-mask-tabs');
   maskTabWrap.setAttribute('role', 'tablist');
@@ -736,8 +772,17 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     const tabDef = MASK_TABS.find((t) => t.id === tabId);
     announce(`Mask Explorer: ${tabDef?.label ?? tabId}`);
   }
+  const compactMasks: Record<DiffusionExplorerMaskMode, string> = {
+    joint_training: 'Joint',
+    ar_causal: 'AR causal',
+    block_bidir: 'Block bidir',
+    causal_commit_verify: 'Commit',
+    vlm_quadratic_ss: 'VLM SS',
+  };
   for (const tab of MASK_TABS) {
-    const btn = el('button', 'df-seg-btn', tab.label);
+    const btn = el('button', 'df-seg-btn');
+    btn.append(el('span', 'df-wide', tab.label), el('span', 'df-compact', compactMasks[tab.id]));
+    btn.setAttribute('aria-label', tab.label);
     btn.type = 'button';
     btn.setAttribute('role', 'tab');
     btn.title = tab.title;
@@ -777,28 +822,27 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   // Stepper buttons container (populated dynamically from `scene.stepperSteps`)
   const stepperWrap = el('div', 'df-segmented df-stepper-bar');
   stepperWrap.dataset.testid = 'diffusion-stepper-bar';
+  stepperWrap.setAttribute('role', 'group');
+  stepperWrap.setAttribute('aria-label', 'Operation steps');
 
   contextGroup.append(
     layerWrap,
     inspectLayerBtn,
     qHeadWrap,
     kvHeadWrap,
+    phasorToggle,
     maskTabWrap,
     swigluWrap,
-    stepperWrap,
   );
 
-  controlStrip.append(modeGroup, el('span', 'df-sep'), execGroup, el('span', 'df-sep'), contextGroup);
+  controlStrip.append(
+    modeGroup, el('span', 'df-sep'), execGroup, el('span', 'df-sep'), contextGroup, stepperWrap,
+  );
   shell.appendChild(controlStrip);
 
-  // 3. Provenance Badge Strip & Graceful Re-Prefill Banner
-  const provenanceBar = el('div', 'df-provenance-bar');
-  const badgeContainer = el('div', 'df-badge-row');
-  badgeContainer.dataset.testid = 'diffusion-provenance-badges';
+  // 3. Session stats and graceful re-prefill banner
   const sessionStatsEl = el('div', 'df-session-stats');
   sessionStatsEl.dataset.testid = 'diffusion-session-stats';
-  provenanceBar.append(badgeContainer, sessionStatsEl);
-  shell.appendChild(provenanceBar);
 
   const rePrefillBanner = el('div', 'df-reprefill-banner');
   rePrefillBanner.dataset.testid = 'diffusion-reprefill-banner';
@@ -1008,13 +1052,15 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   inspectorPanel.append(inspectBody, archBody, ledgerBody);
   inspectorDrawer.append(inspectorHeader, inspectorTablist, inspectorPanel);
 
-  // 4c. Interactive 2D Unit-Circle RoPE Phasor SVG Inset (visible in `gqa_rope`)
+  // 4c. Interactive RoPE dock. Only the remaining stage is used for camera fit and picking.
   const phasorCard = el('aside', 'df-rope-phasor');
+  phasorCard.id = 'diffusion-rope-phasor';
+  phasorCard.setAttribute('aria-label', '2D RoPE phasor');
   phasorCard.dataset.testid = 'diffusion-rope-phasor';
   phasorCard.hidden = true;
 
   const phasorHead = el('div', 'df-phasor-head');
-  const phasorTitle = el('span', 'df-phasor-title', '2D Unit-Circle RoPE Phasor');
+  const phasorTitle = el('span', 'df-phasor-title', '2D RoPE Phasor');
   const phasorZoneBadge = el('span', 'df-phasor-zone-badge', 'original');
   phasorHead.append(phasorTitle, phasorZoneBadge);
 
@@ -1051,10 +1097,10 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     svgEl('line', { x1: 0, y1: -122, x2: 0, y2: 122, class: 'df-ph-axis' }),
     svgEl('circle', { cx: 0, cy: 0, r: UNIT_R.toFixed(2), class: 'df-ph-unit-ring' }),
     svgEl('circle', { cx: 0, cy: 0, r: LLAMA4_R.toFixed(2), class: 'df-ph-l4-ring' }),
-    svgEl('text', { x: 4, y: -(UNIT_R - 11), class: 'df-ph-ring-label' }, 'r=1.0'),
-    svgEl('text', { x: 4, y: -(LLAMA4_R + 4), class: 'df-ph-ring-label df-ph-ring-label--l4' }, 'r=1.069 (L4 p≥16)'),
-    svgEl('text', { x: 112, y: -5, class: 'df-ph-axis-label' }, '+x₁'),
-    svgEl('text', { x: 5, y: -116, class: 'df-ph-axis-label' }, '+x₂'),
+    svgEl('text', { x: -126, y: -114, class: 'df-ph-ring-label' }, 'r = 1'),
+    svgEl('text', { x: 126, y: -114, 'text-anchor': 'end', class: 'df-ph-ring-label df-ph-ring-label--l4' }, 'r = 1.0693'),
+    svgEl('text', { x: 128, y: -12, 'text-anchor': 'end', class: 'df-ph-axis-label' }, '+x₁'),
+    svgEl('text', { x: -5, y: -115, 'text-anchor': 'end', class: 'df-ph-axis-label' }, '+x₂'),
   );
 
   const phAngleArc = svgEl('path', { class: 'df-ph-arc', d: '' });
@@ -1065,8 +1111,6 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   const phKRotDot = svgEl('circle', { class: 'df-ph-dot df-ph-dot--krot', cx: UNIT_R, cy: 0, r: 4 });
   const phQScaledDot = svgEl('circle', { class: 'df-ph-dot df-ph-dot--qscaled', cx: UNIT_R, cy: 0, r: 4.5 });
   const phOriginDot = svgEl('circle', { class: 'df-ph-origin', cx: 0, cy: 0, r: 2.5 });
-  const phKLabel = svgEl('text', { class: 'df-ph-vec-label df-ph-vec-label--krot', x: 0, y: 0 }, 'k_rot');
-  const phQLabel = svgEl('text', { class: 'df-ph-vec-label df-ph-vec-label--qscaled', x: 0, y: 0 }, 'q_scaled');
 
   phasorSvg.append(
     phAngleArc,
@@ -1077,8 +1121,6 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     phKRotDot,
     phQScaledDot,
     phOriginDot,
-    phKLabel,
-    phQLabel,
   );
 
   const scrubberWrap = el('div', 'df-phasor-scrubber');
@@ -1089,7 +1131,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   scrubberSyncBtn.dataset.testid = 'diffusion-rope-pos-sync';
   scrubberSyncBtn.addEventListener('click', () => {
     ropeScrubPosition = null;
-    updateRopePhasorInset();
+    updateRopePhasorDock();
   });
   scrubberTop.append(scrubberPosLabel, scrubberSyncBtn);
 
@@ -1106,7 +1148,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     const p = Number.parseInt(posSlider.value, 10);
     if (Number.isInteger(p) && p >= 0 && p <= 31) {
       ropeScrubPosition = p;
-      updateRopePhasorInset();
+      updateRopePhasorDock();
     }
   });
   const boundaryTick = el('div', 'df-scrubber-boundary');
@@ -1115,11 +1157,12 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   const boundaryCaption = el(
     'div',
     'df-scrubber-ticks',
-    '0 · · · · · · · p = 16 · Llama-4 scale boundary · · · · · · · 31',
+    'p = 16 · Llama-4 scale boundary',
   );
   scrubberTrack.append(posSlider, boundaryTick);
   scrubberWrap.append(scrubberTop, scrubberTrack, boundaryCaption);
 
+  // Keep vector names in the key. Their endpoints can coincide at any rotation.
   const phasorLegend = el('div', 'df-phasor-legend');
   phasorLegend.innerHTML =
     '<span class="df-leg-item"><i class="df-leg-swatch df-leg-swatch--pre"></i>q/k_pre</span>' +
@@ -1131,8 +1174,8 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     phasorHead,
     phasorPlaneBar,
     phasorSvg,
-    scrubberWrap,
     phasorLegend,
+    scrubberWrap,
     phasorTelemetryEl,
   );
 
@@ -1146,11 +1189,12 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     overlayLabels,
     viewCaption,
     tourHud,
-    phasorCard,
     inspectorDrawer,
     webglFallbackEl,
   );
-  shell.appendChild(stage);
+  const workspace = el('div', 'df-workspace');
+  workspace.append(stage, phasorCard);
+  shell.appendChild(workspace);
 
   // 5. Unified Tri-Mode Event Timeline Dock (mounted between stage and formulaDock)
   const timelineDock = createDiffusionTimelineDock(shell, {
@@ -1173,7 +1217,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
         announce(`Deleted inactive branch ${branchId}`);
       }
     },
-  });
+  }, sessionStatsEl);
 
   // 6. Docked Formula Inspector Bar (`activeFormula` + selected part + token stream)
   const formulaDock = el('footer', 'df-formula-dock');
@@ -1275,6 +1319,8 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
       metrics.innerHeight,
       DEFAULT_FOV_DEG,
       0.84,
+      // Keep the embedding and its label clear of the full-width mobile caption.
+      scene.viewMode === 'macro' && compactScreen.matches ? { y: -0.1 } : undefined,
     );
     if (!cameraInitialized || !animate || isReducedMotionPreferred()) {
       cameraPose = targetPose;
@@ -1367,7 +1413,6 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
         });
       }
     };
-    pushIfVisible(phasorCard, 6);
     pushIfVisible(viewCaption, 4);
     pushIfVisible(tourHud, 6);
     pushIfVisible(inspectorDrawer, 6);
@@ -1797,7 +1842,6 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
 
   function syncInspectorUi(): void {
     inspectorDrawer.hidden = !inspectorOpen;
-    stage.classList.toggle('is-inspector-open', inspectorOpen);
     inspectorToggleBtn.setAttribute('aria-expanded', String(inspectorOpen));
     inspectorToggleBtn.classList.toggle('is-active', inspectorOpen);
 
@@ -1958,12 +2002,14 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   }
 
   // ==========================================================================
-  // 2D UNIT-CIRCLE ROPE PHASOR SVG INSET UPDATER
+  // 2D UNIT-CIRCLE ROPE PHASOR DOCK
   // ==========================================================================
 
-  function updateRopePhasorInset(): void {
+  function updateRopePhasorDock(): void {
     const show = focus.viewMode === 'gqa_rope';
-    phasorCard.hidden = !show;
+    phasorToggle.hidden = !show;
+    phasorToggle.setAttribute('aria-expanded', String(show && phasorOpen));
+    phasorCard.hidden = !show || !phasorOpen;
     if (!show) return;
 
     const tel: DiffusionRopePhasorTelemetry | null | undefined = scene.ropePhasor;
@@ -1979,7 +2025,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     posSlider.value = String(Math.max(0, Math.min(31, activePos)));
     scrubberPosLabel.textContent =
       ropeScrubPosition !== null
-        ? `p = ${activePos} (scrubbed · live p=${livePos})`
+        ? `p = ${activePos} · live p = ${livePos}`
         : `p = ${activePos} (live)`;
     scrubberSyncBtn.disabled = ropeScrubPosition === null;
 
@@ -2068,10 +2114,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
       phAngleArc.setAttribute('d', '');
     }
 
-    phKLabel.setAttribute('x', (kRotNorm[0] * (UNIT_R + 14) - 10).toFixed(1));
-    phKLabel.setAttribute('y', (-kRotNorm[1] * (UNIT_R + 14) + 3).toFixed(1));
-    phQLabel.setAttribute('x', (qRotNorm[0] * (qScaleR + 15) - 16).toFixed(1));
-    phQLabel.setAttribute('y', (-qRotNorm[1] * (qScaleR + 15) + 3).toFixed(1));
+    phasorLegend.classList.toggle('is-l4-boosted', llama4Scale > 1.0001);
 
     const scaleFlag = llama4Scale > 1.0001 ? 'BOOSTED (+6.93%)' : '1.0× (in-window)';
     phasorTelemetryEl.textContent =
@@ -2153,14 +2196,16 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     swigluSlider.value = String(Math.round(focus.swigluAccumReveal * 100));
     swigluReadout.textContent = `${Math.round(focus.swigluAccumReveal * 100)}%`;
 
-    // Stepper bar
-    stepperWrap.innerHTML = '';
-    if (scene.stepperSteps && scene.stepperSteps.length > 0) {
+    // The Mask Explorer exposes its five steps through the roving tablist above.
+    const restoreStepFocus = stepperWrap.contains(document.activeElement);
+    stepperWrap.replaceChildren();
+    if (!showMasks && scene.stepperSteps?.length) {
       stepperWrap.hidden = false;
       for (const st of scene.stepperSteps) {
         const btn = el('button', 'df-seg-btn', st.shortLabel);
         btn.type = 'button';
         btn.title = `${st.title}: ${st.summary}`;
+        btn.setAttribute('aria-pressed', String(st.index === focus.activeStepperStep));
         btn.classList.toggle('is-active', st.index === focus.activeStepperStep);
         btn.addEventListener('click', () => {
           if (focus.activeStepperStep === st.index) return;
@@ -2168,6 +2213,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
           rebuildSceneOnly(false);
         });
         stepperWrap.appendChild(btn);
+        if (restoreStepFocus && st.index === focus.activeStepperStep) btn.focus({ preventScroll: true });
       }
     } else {
       stepperWrap.hidden = true;
@@ -2211,9 +2257,9 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     viewSubtitleEl.textContent = scene.subtitle;
     viewDisclosureEl.hidden = focus.viewMode !== 'gqa_rope' && focus.viewMode !== 'macro';
 
-    // 8. Tour HUD, RoPE Phasor inset, Inspector drawer & Unified Timeline Dock
+    // 8. Tour HUD, RoPE Phasor dock, Inspector drawer & Unified Timeline Dock
     syncTourHud();
-    updateRopePhasorInset();
+    updateRopePhasorDock();
     syncInspectorUi();
     timelineDock.update(
       buildDiffusionTimelineDockState(activeSession, { isReadOnly: tourActive }),
@@ -2340,7 +2386,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   // ==========================================================================
 
   const onWindowKeydown = (ev: KeyboardEvent) => {
-    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    if (ev.metaKey || ev.ctrlKey || ev.altKey || provenance.matches(':popover-open')) return;
     const action = resolveDiffusionGlobalKeyAction(ev.key, {
       target: ev.target,
       tourActive: tour.isActive(),
@@ -2404,7 +2450,6 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     pointerLastX = ev.clientX;
     pointerLastY = ev.clientY;
     cameraAnim = null;
-    canvas.setPointerCapture?.(ev.pointerId);
     canvas.classList.add('is-dragging');
   };
 
@@ -2447,11 +2492,6 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     if (!pointerDown) return;
     pointerDown = false;
     canvas.classList.remove('is-dragging');
-    try {
-      canvas.releasePointerCapture?.(ev.pointerId);
-    } catch {
-      // ignore if capture was already released
-    }
 
     if (!pointerMoved && ev.button === 0) {
       const picked = pickAtClient(ev.clientX, ev.clientY);
@@ -2509,22 +2549,31 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     }
   };
 
-  const onWheel = (ev: WheelEvent) => {
-    ev.preventDefault();
+  const zoom = (factor: number) => {
     cameraAnim = null;
-    const scaleFactor = ev.deltaY > 0 ? 1.09 : 1 / 1.09;
-    cameraPose = zoomPerspectiveDistance(cameraPose, scaleFactor);
+    cameraPose = zoomPerspectiveDistance(cameraPose, factor);
     markDirtyAndRender();
+  };
+
+  const onWheel = (ev: WheelEvent): void => {
+    ev.preventDefault();
+    zoom(ev.deltaY > 0 ? 1.09 : 1 / 1.09);
   };
 
   const onContextMenu = (ev: MouseEvent) => {
     ev.preventDefault();
   };
 
-  canvas.addEventListener('pointerdown', onPointerDown);
-  canvas.addEventListener('pointermove', onPointerMove);
-  canvas.addEventListener('pointerup', onPointerUp);
-  canvas.addEventListener('pointercancel', onPointerUp);
+  const unbindGestures = bindCanvasGestures(canvas, {
+    onPointerDown,
+    onPointerMove,
+    onPointerUp,
+    cancelDrag() {
+      pointerDown = false;
+      canvas.classList.remove('is-dragging');
+    },
+    zoom,
+  });
   canvas.addEventListener('pointerleave', onPointerLeave);
   canvas.addEventListener('dblclick', onDoubleClick);
   canvas.addEventListener('wheel', onWheel, { passive: false });
@@ -2537,8 +2586,13 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     });
     resizeObserver.observe(stage);
   }
-  const onWindowResize = () => markDirtyAndRender();
-  window.addEventListener('resize', onWindowResize);
+  const onBreakpointChange = () => {
+    phasorOpen = !compactScreen.matches;
+    updateRopePhasorDock();
+    fitCameraToScene(false);
+  };
+  compactScreen.addEventListener('change', onBreakpointChange);
+  window.addEventListener('resize', markDirtyAndRender);
 
   // ==========================================================================
   // READ-ONLY WINDOW DIAGNOSTIC HANDLE
@@ -2671,14 +2725,12 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
         rafActive = false;
       }
       resizeObserver?.disconnect();
-      window.removeEventListener('resize', onWindowResize);
+      compactScreen.removeEventListener('change', onBreakpointChange);
+      window.removeEventListener('resize', markDirtyAndRender);
       window.removeEventListener('keydown', onWindowKeydown);
       canvas.removeEventListener('webglcontextlost', onContextLost);
       canvas.removeEventListener('webglcontextrestored', onContextRestored);
-      canvas.removeEventListener('pointerdown', onPointerDown);
-      canvas.removeEventListener('pointermove', onPointerMove);
-      canvas.removeEventListener('pointerup', onPointerUp);
-      canvas.removeEventListener('pointercancel', onPointerUp);
+      unbindGestures();
       canvas.removeEventListener('pointerleave', onPointerLeave);
       canvas.removeEventListener('dblclick', onDoubleClick);
       canvas.removeEventListener('wheel', onWheel);

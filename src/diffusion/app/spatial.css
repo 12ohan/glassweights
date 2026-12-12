@@ -82,14 +82,13 @@ body {
 .df-topbar {
   position: relative;
   flex: 0 0 auto;
-  min-height: 46px;
   background: #0F172A;
   color: #F8FAFC;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px 12px;
-  padding: 6px 12px;
+  padding: 5px 12px;
   border-bottom: 1px solid #1E293B;
   overflow: visible;
   z-index: 40;
@@ -116,6 +115,7 @@ body {
 .df-epistemic-pill {
   display: inline-flex;
   align-items: center;
+  min-height: 24px;
   padding: 2px 8px;
   border-radius: 999px;
   background: rgba(180, 83, 9, 0.24);
@@ -124,10 +124,12 @@ body {
   font-family: var(--df-font-mono);
   font-size: 10px;
   font-weight: 600;
-  max-width: 240px;
+  cursor: pointer;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+}
+
+.df-compact {
+  display: none;
 }
 
 .df-view-tabs {
@@ -143,6 +145,7 @@ body {
 
 .df-view-tab {
   appearance: none;
+  min-height: 24px;
   border: 1px solid transparent;
   background: transparent;
   color: #CBD5E1;
@@ -170,6 +173,7 @@ body {
 
 .df-view-tab:focus-visible,
 .df-top-btn:focus-visible,
+.df-epistemic-pill:focus-visible,
 .df-btn:focus-visible,
 .df-seg-btn:focus-visible,
 .df-select:focus-visible {
@@ -210,14 +214,13 @@ body {
 
 .df-control-strip {
   flex: 0 0 auto;
-  min-height: 39px;
   background: var(--df-surface);
   border-bottom: 1px solid var(--df-rule);
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px 8px;
-  padding: 5px 12px;
+  gap: 3px 8px;
+  padding: 3px 12px;
   z-index: 25;
 }
 
@@ -253,6 +256,15 @@ body {
   border: 1px solid var(--df-rule);
 }
 
+.df-stepper-bar {
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+
+.df-stepper-bar .df-seg-btn {
+  flex: auto;
+}
+
 .df-seg-btn {
   appearance: none;
   border: 1px solid transparent;
@@ -261,7 +273,7 @@ body {
   font-family: var(--df-font-sans);
   font-size: 11px;
   font-weight: 600;
-  height: 23px;
+  height: 24px;
   padding: 0 8px;
   border-radius: 4px;
   cursor: pointer;
@@ -275,7 +287,7 @@ body {
 
 .df-seg-btn.is-active {
   background: var(--df-surface);
-  color: var(--df-oxide);
+  color: #B63825;
   border-color: var(--df-oxide-border);
   box-shadow: 0 1px 1px rgba(15, 23, 42, 0.06);
 }
@@ -387,23 +399,25 @@ body {
 }
 
 /* ============================================================================
- * 3. Provenance Badge Strip & Banners
+ * 3. Provenance Popover & Banners
  * ============================================================================ */
 
-.df-provenance-bar {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 4px 12px;
-  background: var(--df-bg);
-  border-bottom: 1px solid var(--df-rule-subtle);
-  z-index: 20;
-  min-height: 28px;
+.df-provenance {
+  position: fixed;
+  inset: 42px auto auto 12px;
+  margin: 0;
+  width: min(465px, 100vw - 24px);
+  max-height: 60dvh;
+  padding: 12px;
+  color: var(--df-ink);
+  background: var(--df-surface);
+  border: 1px solid var(--df-rule);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
 }
 
 .df-badge-row {
+  margin-top: 8px;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -465,7 +479,6 @@ body {
   font-size: 10.5px;
   font-weight: 600;
   color: var(--df-ink-secondary);
-  white-space: nowrap;
 }
 
 .df-reprefill-banner {
@@ -506,11 +519,17 @@ body {
  * 4. WebGL2 Viewport Stage & Pooled Projected Overlay
  * ============================================================================ */
 
+.df-workspace {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
 .df-stage {
   position: relative;
-  flex: 1 1 auto;
-  min-height: 220px;
-  width: 100%;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
   overflow: hidden;
   background: var(--df-canvas-bg);
 }
@@ -651,7 +670,10 @@ body {
   color: var(--df-teal);
 }
 
-.df-ov-pill.is-muted,
+.df-ov-pill.is-muted {
+  color: #CBD5E1;
+}
+
 .df-ov-sheet-label.is-muted {
   color: var(--df-ink-muted);
 }
@@ -894,24 +916,29 @@ body {
 }
 
 /* ============================================================================
- * 5. Interactive 2D Unit-Circle RoPE Phasor SVG Inset
+ * 5. Interactive 2D Unit-Circle RoPE Phasor Dock
  * ============================================================================ */
 
 .df-rope-phasor {
-  position: absolute;
-  right: 12px;
-  bottom: 12px;
-  z-index: 14;
-  width: 286px;
-  padding: 9px 10px;
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.96);
-  backdrop-filter: blur(6px);
-  border: 1px solid var(--df-rule);
-  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+  flex: 0 0 clamp(286px, 22vw, 330px);
+  overflow: auto;
+  padding: 14px;
+  background: var(--df-surface);
+  border-left: 1px solid var(--df-rule);
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 12px;
+}
+
+.df-rope-phasor > * {
+  flex-shrink: 0;
+}
+
+.df-btn--subtle[aria-expanded="true"],
+.df-btn--subtle[aria-expanded="true"]:hover:not(:disabled) {
+  color: var(--df-surface);
+  background: var(--df-indigo);
+  border-color: var(--df-indigo);
 }
 
 .df-phasor-head {
@@ -922,7 +949,7 @@ body {
 }
 
 .df-phasor-title {
-  font-size: 11.5px;
+  font-size: 13px;
   font-weight: 700;
   color: var(--df-ink);
 }
@@ -981,7 +1008,7 @@ body {
 .df-plane-btn.is-active {
   background: var(--df-oxide-soft);
   border-color: var(--df-oxide);
-  color: var(--df-oxide);
+  color: #B63825;
 }
 
 .df-plane-pair {
@@ -998,7 +1025,8 @@ body {
 
 .df-phasor-svg {
   width: 100%;
-  height: 176px;
+  height: auto;
+  aspect-ratio: 1;
   display: block;
   background: var(--df-bg);
   border: 1px solid var(--df-rule-subtle);
@@ -1026,8 +1054,8 @@ body {
 
 .df-ph-ring-label {
   font-family: var(--df-font-mono);
-  font-size: 8.5px;
-  fill: #64748B;
+  font-size: 11px;
+  fill: var(--df-ink-secondary);
   font-weight: 600;
 }
 
@@ -1037,8 +1065,8 @@ body {
 
 .df-ph-axis-label {
   font-family: var(--df-font-mono);
-  font-size: 9px;
-  fill: #94A3B8;
+  font-size: 11px;
+  fill: var(--df-ink-secondary);
   font-weight: 600;
 }
 
@@ -1102,20 +1130,6 @@ body {
   fill: var(--df-ink);
 }
 
-.df-ph-vec-label {
-  font-family: var(--df-font-mono);
-  font-size: 9px;
-  font-weight: 700;
-}
-
-.df-ph-vec-label--krot {
-  fill: var(--df-teal);
-}
-
-.df-ph-vec-label--qscaled {
-  fill: var(--df-oxide);
-}
-
 .df-phasor-scrubber {
   display: flex;
   flex-direction: column;
@@ -1148,6 +1162,11 @@ body {
   cursor: pointer;
 }
 
+.df-phasor-scrubber .df-mini-btn {
+  min-height: 24px;
+  white-space: nowrap;
+}
+
 .df-mini-btn:disabled {
   opacity: 0.4;
   cursor: default;
@@ -1178,7 +1197,7 @@ body {
 
 .df-scrubber-ticks {
   font-family: var(--df-font-mono);
-  font-size: 8.5px;
+  font-size: 10px;
   color: var(--df-amber);
   text-align: center;
   font-weight: 600;
@@ -1215,12 +1234,16 @@ body {
 }
 
 .df-leg-swatch--q {
+  background: var(--df-indigo);
+}
+
+.df-phasor-legend.is-l4-boosted .df-leg-swatch--q {
   background: var(--df-oxide);
 }
 
 .df-phasor-telemetry {
   font-family: var(--df-font-mono);
-  font-size: 9.5px;
+  font-size: 10.5px;
   line-height: 1.35;
   color: var(--df-ink-secondary);
   padding: 4px 6px;
@@ -1540,10 +1563,6 @@ body {
 /* ============================================================================
  * 9. DF4 Collapsible 3-Tab Editorial Inspector Drawer
  * ============================================================================ */
-
-.df-stage.is-inspector-open .df-rope-phasor {
-  right: 422px;
-}
 
 .df-inspector-drawer {
   position: absolute;
@@ -2248,10 +2267,6 @@ body {
     gap: 6px 8px;
   }
 
-  .df-epistemic-pill {
-    max-width: 200px;
-  }
-
   .df-view-tabs {
     max-width: 100%;
     overflow-x: auto;
@@ -2268,20 +2283,29 @@ body {
   }
 }
 
+@media (max-width: 1250px) {
+  .df-view-tab .df-wide {
+    display: none;
+  }
+
+  .df-view-tab .df-compact {
+    display: inline;
+  }
+}
+
 @media (max-width: 1080px) {
   .df-title {
     font-size: 12.5px;
   }
 
   .df-epistemic-pill {
-    max-width: 170px;
     font-size: 9.5px;
     padding: 2px 6px;
   }
 
   .df-view-tab {
     font-size: 11px;
-    padding: 3px 7px;
+    padding: 3px 4px;
   }
 
   .df-top-btn {
@@ -2302,20 +2326,22 @@ body {
     width: 340px;
   }
 
-  .df-stage.is-inspector-open .df-rope-phasor {
-    right: 360px;
+  .df-view-tabs {
+    order: 3;
+    padding: 2px;
   }
 }
 
 @media (max-width: 768px) {
   .df-topbar {
-    padding: 6px 8px;
-    gap: 5px 6px;
+    padding: 5px 8px;
+    gap: 4px;
   }
 
   .df-brand {
     flex: 1 1 100%;
     flex-wrap: wrap;
+    justify-content: space-between;
     gap: 4px 6px;
   }
 
@@ -2324,14 +2350,13 @@ body {
   }
 
   .df-epistemic-pill {
-    max-width: 100%;
-    font-size: 9px;
-    padding: 1px 6px;
+    padding: 3px 6px;
   }
 
   .df-top-actions {
     flex: 1 1 100%;
     flex-wrap: wrap;
+    justify-content: space-between;
     gap: 4px;
   }
 
@@ -2345,7 +2370,23 @@ body {
     order: 3;
     width: 100%;
     max-width: 100%;
-    justify-content: flex-start;
+    justify-content: space-between;
+    flex-wrap: wrap;
+  }
+
+  .df-mask-tabs .df-wide,
+  .df-strip-label {
+    display: none;
+  }
+
+  .df-mask-tabs .df-compact {
+    display: inline;
+  }
+
+  .df-view-tab {
+    padding: 4px 5px;
+    font-size: 10.5px;
+    flex: auto;
   }
 
   .df-control-strip {
@@ -2356,6 +2397,7 @@ body {
   .df-strip-group {
     max-width: 100%;
     gap: 4px;
+    flex-grow: 1;
   }
 
   .df-sep {
@@ -2364,12 +2406,14 @@ body {
 
   .df-segmented {
     max-width: 100%;
-    overflow-x: auto;
-    scrollbar-width: none;
+    flex: auto;
+    flex-wrap: wrap;
   }
 
-  .df-segmented::-webkit-scrollbar {
-    display: none;
+  .df-seg-btn,
+  .df-btn {
+    flex-grow: 1;
+    justify-content: center;
   }
 
   .df-seg-btn {
@@ -2384,24 +2428,21 @@ body {
     font-size: 10.5px;
   }
 
-  .df-provenance-bar {
-    padding: 3px 8px;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    scrollbar-width: none;
-  }
-
-  .df-provenance-bar::-webkit-scrollbar {
+  .df-field:not(.df-slider-field) .df-field-label {
     display: none;
   }
 
-  .df-badge-row {
-    flex-wrap: nowrap;
-    flex-shrink: 0;
+  .df-reprefill-banner {
+    flex-wrap: wrap;
+    gap: 4px;
   }
 
-  .df-stage {
-    min-height: 220px;
+  .df-workspace {
+    flex-direction: column;
+  }
+
+  .df-view-disclosure {
+    display: none;
   }
 
   .df-view-caption {
@@ -2409,17 +2450,48 @@ body {
     left: 8px;
     max-width: calc(100% - 16px);
     padding: 4px 7px;
+    text-wrap: balance;
   }
 
   .df-rope-phasor {
-    right: 8px;
-    bottom: 8px;
-    width: min(268px, calc(100% - 16px));
-    padding: 7px 8px;
+    flex-basis: min(46%, 238px);
+    border: 0;
+    border-top: 1px solid var(--df-rule);
+    padding: 6px 8px;
+    display: grid;
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+    gap: 4px 8px;
+    align-content: start;
   }
 
-  .df-stage.is-inspector-open .df-rope-phasor {
-    right: 8px;
+  .df-phasor-head,
+  .df-phasor-telemetry {
+    grid-column: 1 / -1;
+  }
+
+  .df-phasor-svg {
+    grid-area: 2 / 1 / 5 / 2;
+    height: 130px;
+    aspect-ratio: auto;
+    align-self: center;
+  }
+
+  .df-ph-ring-label,
+  .df-ph-axis-label {
+    font-size: 16px;
+  }
+
+  .df-phasor-planes {
+    gap: 2px;
+  }
+
+  .df-phasor-legend {
+    flex-wrap: wrap;
+    font-size: 9px;
+  }
+
+  .df-phasor-telemetry {
+    font-size: 10px;
   }
 
   .df-inspector-drawer {
@@ -2442,14 +2514,68 @@ body {
   }
 
   .df-formula-dock {
-    min-height: 36px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
     padding: 4px 8px;
-    gap: 6px;
+    gap: 3px 6px;
+    overflow-wrap: anywhere;
+  }
+
+  .df-formula-left {
+    display: contents;
+  }
+
+  .df-formula-tensor {
+    grid-column: 1;
+  }
+
+  .df-formula-center {
+    grid-column: 1 / -1;
+    order: 2;
+  }
+
+  .df-formula-badge {
+    grid-row: 2;
+    grid-column: 2;
+    justify-self: end;
+  }
+
+  .df-formula-right {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+  }
+
+  .df-formula-sub {
+    display: none;
   }
 
   .df-timeline-dock {
     padding: 4px 8px;
-    max-height: 88px;
+    max-height: 104px;
+    overflow: auto;
+  }
+
+  .df-timeline-header {
+    gap: 2px;
+  }
+
+  .df-timeline-title {
+    font-size: 9.5px;
+  }
+
+  .df-session-stats {
+    font-size: 10px;
+  }
+
+  .df-memory-meter {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .df-memory-bar-track {
+    flex: 1;
+    min-width: 36px;
   }
 
   .df-timeline-lanes {
@@ -2463,7 +2589,7 @@ body {
   *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+    transition: none !important;
     scroll-behavior: auto !important;
   }
 }

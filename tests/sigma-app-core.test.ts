@@ -1589,6 +1589,7 @@ describe('6. Clean-room boundary isolation & static CSS class coverage guardrail
     'src/shared/modelSwitcher',
     'src/shared/modelSwitcher.css',
     'src/shared/overlayLayout',
+    'src/shared/pinchZoom',
   ]);
 
   it('enforces clean-room import isolation across src/sigma/app/* and all src/sigma/**/*.ts (ZERO sibling, Nano, or Node built-in imports)', () => {

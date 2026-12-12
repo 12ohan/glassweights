@@ -1258,6 +1258,9 @@ export function buildTwoTowerPairedGqaScene(
 
   const showContextWing = towerFocus !== 'denoiser_solo';
   const showDenoiserWing = towerFocus !== 'context_solo';
+  const previewAtlas = showDenoiserWing && !denoiserSim && view.modeAtRecord === 'mask_diffusion'
+    ? gqaAtlas?.primary
+    : undefined;
 
   // Coordinate mapping helper: maps normalized [0..1] wing coordinate into [xMin, xMax]
   const ctxXMin = towerFocus === 'context_solo' ? -8.8 : -13.5;
@@ -2196,8 +2199,57 @@ export function buildTwoTowerPairedGqaScene(
           partIds: ['den-kv-capacity-k-g1'],
         },
       );
+    } else if (previewAtlas && contextSim) {
+      // Before the first pass, show the two real, read-only Context KV groups.
+      // The block slots are outlines only. No Denoiser tensor or trace exists yet.
+      const prefix = Math.min(contextPrefixKvLen, contextSim.keyTokens);
+      const slots = view.activeBlock?.blockConfig.blockSize ?? view.historicalConfig.blockSize;
+      const pitch = groupSpanZ / Math.max(1, prefix);
+      for (const g of [0, 1] as const) {
+        denBridgeInK[g] = [denX(0.08), BASE_Y + 0.12, zGrp[g]];
+        denBridgeInV[g] = [denX(0.29), BASE_Y + 0.15, zGrp[g] + 0.16];
+        for (const kind of ['kvK', 'kvV'] as const) {
+          const isKey = kind === 'kvK';
+          for (let k = 0; k < prefix; k++) {
+            b.addSheet({
+              cx: denX(isKey ? 0.16 : 0.37), cy: BASE_Y + 0.05,
+              cz: zGrp[g] - groupSpanZ / 2 + (k + 0.5) * pitch,
+              ex: denSpan * 0.16, ey: SHEET_THICK, ez: pitch * 0.9,
+              axes: FRAME_XZ_AXES, gridCols: contextSim.dHead, gridRows: 1,
+              sheetKind: SHEET_KIND_STANDARD, role: isKey ? SHEET_ROLE_KV_K : SHEET_ROLE_KV_V,
+              fp8Flag: 0, highlight: SHEET_HL_NORMAL, seed: 90 + g,
+              partId: 'ctx-kv-cache', towerRole: 'context',
+              executionId: ctxExecId, traceOrigin: 'persistent_cache',
+              semanticTag: 'context_prefix_preview', kvHeadIndex: g, tokenIndex: k,
+              tensorKey: isKey ? 'kv_k' : 'kv_v', absoluteTokenOffset: 0,
+              atlasSlice: previewAtlas[kind][g][k], cellFamily: CELL_SSM_CYAN,
+            }, null);
+          }
+        }
+        for (let slot = 0; slot < slots; slot++) {
+          b.addSheet({
+            cx: denX(0.55 + (slot + 0.5) * 0.39 / slots), cy: BASE_Y + 0.05, cz: zGrp[g],
+            ex: denSpan * 0.34 / slots, ey: SHEET_THICK, ez: groupSpanZ,
+            axes: FRAME_XZ_AXES, gridCols: 1, gridRows: contextSim.dHead,
+            sheetKind: SHEET_KIND_GHOST_RAIL, role: SHEET_ROLE_NEUTRAL, fp8Flag: 0,
+            highlight: SHEET_HL_DIMMED, seed: 91 + slot, partId: 'den-standby',
+            towerRole: 'denoiser', executionId: denExecId, traceOrigin: 'denoiser_scratch',
+            semanticTag: 'denoiser_awaiting_pass', cellFamily: CELL_NEUTRAL,
+          }, null);
+        }
+      }
+      b.landmarks.push({
+        id: 'den-wing-header', label: `Denoiser preview · Context K/V × ${prefix}`,
+        world: [denX(0.3), 1.6, -3.25], bayId, partId: 'ctx-kv-cache',
+        tone: 'cyan', align: 'top', tier: 'primary',
+      }, {
+        id: 'den-preview-block',
+        label: `${slots} pending slots · ${view.activeBlock ? 'Refine' : 'Init Block → Refine'}`,
+        world: [denX(0.72), BASE_Y, 3.5], bayId, partId: 'den-standby',
+        tone: 'muted', align: 'bottom', tier: 'primary',
+      });
     } else {
-      // Context-only state: Denoiser standby card (never invents fake Nano sim)
+      // Context-only modes without an eligible diffusion block.
       b.addSheet(
         {
           cx: denX(0.5), cy: BASE_Y + 0.16, cz: 0,
@@ -2592,10 +2644,11 @@ export function buildTwoTowerPairedGqaScene(
   return {
     viewMode: 'paired_gqa',
     title: `Paired GQA Cutaway · Bay ${String(bayId).padStart(2, '0')} (Layer ${layerIndex})`,
-    subtitle:
-      (historicalBoundaryMismatch ? `HISTORICAL Denoiser (${historicalTag} ≠ P=${currentContextPrefixLen}) · ` : '') +
-      `35/65 Context Provenance → Logical Read-Only Prefix Bridge → Denoiser ` +
-      `(Q=${queryLen}, Prefix=${contextPrefixKvLen}, Block=${blockKvLen}, Cap=${allocatedKvCapacity} · 32Q/2KV, slices ${fmtHead(effG0)}/${fmtHead(effG1)})`,
+    subtitle: previewAtlas
+      ? `Read-only Context prefix (P=${contextPrefixKvLen}/${allocatedKvCapacity}) → Denoiser preview · 32Q/2KV · No pass yet`
+      : (historicalBoundaryMismatch ? `HISTORICAL Denoiser (${historicalTag} ≠ P=${currentContextPrefixLen}) · ` : '') +
+        `35/65 Context Provenance → Logical Read-Only Prefix Bridge → Denoiser ` +
+        `(Q=${queryLen}, Prefix=${contextPrefixKvLen}, Block=${blockKvLen}, Cap=${allocatedKvCapacity} · 32Q/2KV, slices ${fmtHead(effG0)}/${fmtHead(effG1)})`,
     bayId,
     layerIndex,
     activeTowerFocus: towerFocus,

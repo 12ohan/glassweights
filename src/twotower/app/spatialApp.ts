@@ -719,6 +719,7 @@ interface PreTourExplorationState {
   readonly outputFocusToken: number | undefined;
   readonly stepperStep: number | null;
   readonly activeSidebarTab: TwoTowerSidebarTab;
+  readonly inspectorOpen: boolean;
   readonly cameraPose: CameraPose;
 }
 
@@ -1072,7 +1073,6 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   // Spatial UI state
   let viewMode: TwoTowerSpatialViewMode = 'macro';
   let activeSidebarTab: TwoTowerSidebarTab = 'inspect';
-  let mobileInspectorOpen = false;
   let selectedBayId: number | null = null;
   let selectedTower: TwoTowerTowerRole = 'shared';
   let hoveredBayId: number | null = null;
@@ -1278,12 +1278,12 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   btnToggleWorkbench.setAttribute('aria-controls', 'workbench-drawer');
   btnToggleWorkbench.title = 'Open collapsible Developer Diagnostic Workbench (W)';
 
-  const btnToggleMobileInspector = el('button', 'sp-top-btn sp-mobile-inspector-btn', 'Inspector');
-  btnToggleMobileInspector.type = 'button';
-  btnToggleMobileInspector.dataset.testid = 'btn-toggle-inspector';
-  btnToggleMobileInspector.setAttribute('aria-expanded', 'false');
-  btnToggleMobileInspector.setAttribute('aria-controls', 'sp-inspector-drawer');
-  btnToggleMobileInspector.title = 'Toggle spatial inspector drawer';
+  const btnToggleInspector = el('button', 'sp-top-btn', 'Inspector');
+  btnToggleInspector.type = 'button';
+  btnToggleInspector.dataset.testid = 'btn-toggle-inspector';
+  btnToggleInspector.setAttribute('aria-expanded', 'false');
+  btnToggleInspector.setAttribute('aria-controls', 'sp-inspector-drawer');
+  btnToggleInspector.title = 'Toggle spatial inspector drawer';
 
   const baseUrl = (import.meta.env.BASE_URL || '../').replace(/\/?$/, '/');
 
@@ -1291,7 +1291,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     btnTourToggle,
     btnResetCamera,
     btnToggleWorkbench,
-    btnToggleMobileInspector,
+    btnToggleInspector,
   );
   const modelSwitcher = mountModelSwitcher(topActions, {
     activeId: 'twotower',
@@ -1378,8 +1378,9 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   const playbackTag = el(
     'span',
     'sp-playback-tag',
-    'Instructional replay ≠ measured compute',
+    'Replay only',
   );
+  playbackTag.title = 'Instructional replay ≠ measured compute';
   const playbackQuickBtn = el('button', 'sp-btn sp-btn--subtle', 'Macro Flow Replay');
   playbackQuickBtn.type = 'button';
   playbackQuickBtn.dataset.testid = 'sp-btn-instructional-replay';
@@ -1461,6 +1462,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   // Right Editorial Inspector Rail with 3 Segmented Tabs (Inspect | Sampler | Architecture)
   const inspector = el('aside', 'sp-inspector');
   inspector.id = 'sp-inspector-drawer';
+  inspector.hidden = true;
   inspector.dataset.testid = 'sp-inspector';
   inspector.setAttribute('aria-label', 'TwoTower Spatial Inspector');
 
@@ -1726,19 +1728,18 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   archPanel.dataset.testid = 'sidebar-panel-architecture';
   archPanel.hidden = true;
 
-  inspectorScroll.append(inspectPanel, samplerPanel, archPanel);
-
   const telemetryFooter = el('footer', 'sp-telemetry-footer');
   telemetryFooter.dataset.testid = 'inspector-telemetry-footer';
 
-  inspector.append(
-    inspectorMobileBar,
-    sidebarTablist,
+  inspectorScroll.append(
     warningBannerEl,
     historicalDenoiserBannerEl,
-    inspectorScroll,
+    inspectPanel,
+    samplerPanel,
+    archPanel,
     telemetryFooter,
   );
+  inspector.append(inspectorMobileBar, sidebarTablist, inspectorScroll);
 
   stageSplit.append(viewportHost, inspector);
 
@@ -1899,15 +1900,20 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     switch (scene.viewMode) {
       case 'macro':
         return fitTwoTowerMacroCamera(bounds, currentMetrics, {
-          topInsetPx,
-          bottomInsetPx,
+          topInsetPx: topInsetPx + (isNarrow ? 22 : 0),
+          bottomInsetPx: bottomInsetPx + (isNarrow ? 16 : 0),
           isNarrow,
         });
       case 'paired_gqa':
+        // Stack the two wings diagonally on portrait displays instead of
+        // shrinking the entire paired cutaway into a narrow horizontal strip.
         return fitPairedGqaCamera(bounds, currentMetrics, {
           topInsetPx,
           bottomInsetPx,
           isNarrow,
+          ...(currentMetrics.hostWidth < currentMetrics.hostHeight && scene.activeTowerFocus === 'paired'
+            ? { azimuthDeg: 70, elevationDeg: 46 }
+            : {}),
         });
       case 'paired_mamba':
         return fitPairedMambaCamera(bounds, currentMetrics, {
@@ -2129,6 +2135,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
       btn.setAttribute('tabindex', isAct ? '0' : '-1');
     }
+    inspectorScroll.scrollTop = 0;
     inspectPanel.hidden = tab !== 'inspect';
     samplerPanel.hidden = tab !== 'sampler';
     archPanel.hidden = tab !== 'architecture';
@@ -2145,10 +2152,10 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     publishTelemetry();
   }
 
-  function setMobileInspectorOpen(open: boolean, restoreFocus = false): void {
-    mobileInspectorOpen = open;
-    inspector.classList.toggle('is-mobile-open', open);
-    btnToggleMobileInspector.setAttribute('aria-expanded', open ? 'true' : 'false');
+  function setInspectorOpen(open: boolean, moveFocus = false): void {
+    inspector.hidden = !open;
+    btnToggleInspector.setAttribute('aria-expanded', String(open));
+    if (!moveFocus) return;
     if (open) {
       if (btnCloseMobileInspector.offsetParent !== null) {
         btnCloseMobileInspector.focus();
@@ -2158,16 +2165,16 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
           sidebarTabButtons[0];
         activeTabBtn?.focus();
       }
-    } else if (restoreFocus && btnToggleMobileInspector.offsetParent !== null) {
-      btnToggleMobileInspector.focus();
+    } else if (btnToggleInspector.offsetParent !== null) {
+      btnToggleInspector.focus();
     }
   }
 
-  btnToggleMobileInspector.addEventListener('click', () => {
-    setMobileInspectorOpen(!mobileInspectorOpen, mobileInspectorOpen);
+  btnToggleInspector.addEventListener('click', () => {
+    setInspectorOpen(inspector.hidden, true);
   });
   btnCloseMobileInspector.addEventListener('click', () => {
-    setMobileInspectorOpen(false, true);
+    setInspectorOpen(false, true);
   });
 
   // ==========================================================================
@@ -3241,12 +3248,12 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
               ? 'Bay 53 (Output)'
               : 'Shared Timestep Rail';
       addKvCell(idDl, '1. towerRole', sel.towerRole);
-      addKvCell(idDl, '2. modelId', sel.modelId);
+      addKvCell(idDl, '2. modelId', sel.modelId, true);
       addKvCell(idDl, '3. paramFingerprint', sel.parameterFingerprint);
       addKvCell(idDl, '4. bayId / layerIdx', bayDisplay);
       addKvCell(idDl, '5. mixerKind', String(sel.mixerKind));
-      addKvCell(idDl, '6. executionId', sel.executionId);
-      addKvCell(idDl, '7. recordId', `${sel.recordId} (#${sel.recordIndex})`);
+      addKvCell(idDl, '6. executionId', sel.executionId, true);
+      addKvCell(idDl, '7. recordId', `${sel.recordId} (#${sel.recordIndex})`, true);
       addKvCell(
         idDl,
         '8. block / ref',
@@ -3272,12 +3279,12 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       selectionIdentityCard.append(idDl);
     } else {
       addKvCell(idDl, '1. towerRole', 'shared (overview)');
-      addKvCell(idDl, '2. modelId', view.model.modelId);
+      addKvCell(idDl, '2. modelId', view.model.modelId, true);
       addKvCell(idDl, '3. paramFingerprint', view.model.twoTowerFingerprint);
       addKvCell(idDl, '4. bayId / layerIdx', 'Click any Context/Denoiser bay');
       addKvCell(idDl, '5. mixerKind', '23M · 23E · 6*');
-      addKvCell(idDl, '6. executionId', view.identity.recordId);
-      addKvCell(idDl, '7. recordId', `${view.identity.recordId} (#${view.cursorIndex})`);
+      addKvCell(idDl, '6. executionId', view.identity.recordId, true);
+      addKvCell(idDl, '7. recordId', `${view.identity.recordId} (#${view.cursorIndex})`, true);
       addKvCell(
         idDl,
         '8. block / ref',
@@ -4495,6 +4502,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       outputFocusToken,
       stepperStep,
       activeSidebarTab,
+      inspectorOpen: !inspector.hidden,
       cameraPose: cloneCameraPose(cameraPose),
     };
   }
@@ -4565,6 +4573,9 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       : snap.showArchPanel
         ? 'architecture'
         : 'inspect';
+    if (!window.matchMedia('(max-width: 768px)').matches) {
+      setInspectorOpen(desiredTab !== 'inspect' || Boolean(preTourState?.inspectorOpen));
+    }
     activeSidebarTab = desiredTab;
     for (const btn of sidebarTabButtons) {
       const isAct = btn.dataset.sidebarTab === desiredTab;
@@ -4654,6 +4665,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       outputTowerRole = s.outputTowerRole;
       outputFocusToken = s.outputFocusToken;
       stepperStep = s.stepperStep;
+      setInspectorOpen(s.inspectorOpen);
       activeSidebarTab = s.activeSidebarTab;
       flyAnim = null;
       cameraPose = cloneCameraPose(s.cameraPose);
@@ -4895,6 +4907,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     if (currentScene) {
       canvasTitleEl.textContent = currentScene.title;
       canvasSubEl.textContent = currentScene.subtitle;
+      canvasTitleBox.title = currentScene.subtitle;
       renderBottomDock(currentScene);
       renderInspector(currentScene, view);
     }
@@ -5846,9 +5859,9 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         exitTour();
         return;
       }
-      if (mobileInspectorOpen) {
+      if (!inspector.hidden) {
         ev.preventDefault();
-        setMobileInspectorOpen(false, true);
+        setInspectorOpen(false, true);
         return;
       }
     }
@@ -6221,6 +6234,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       return goToTourAct(actIdx);
     },
     setSidebarTab(tab: TwoTowerSidebarTab): void {
+      setInspectorOpen(true);
       setSidebarTab(tab);
     },
     jumpToRecord(idx: number): void {

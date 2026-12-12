@@ -5,8 +5,9 @@
  * from `src/render/camera.ts` with non-overlapping collision clamping.
  */
 
-import { projectWorldToHostCss, type CameraSnapshot } from '../../render/camera';
+import { aabbCorners, projectWorldToHostCss, type CameraSnapshot } from '../../render/camera';
 import type { PickHit } from '../../render/pick';
+import { pickPopoverPlacement, type OverlayRect } from '../../shared/overlayLayout';
 import type { Tt209mSpatialScene } from '../scene/types';
 import { sanitizeUiText } from '../types';
 
@@ -66,7 +67,7 @@ export function createTt209mSpatialOverlay(host: HTMLElement): Tt209mSpatialOver
 
       const w = snapshot.metrics.hostWidth;
       const h = snapshot.metrics.hostHeight;
-      const placedBoxes: { x0: number; y0: number; x1: number; y1: number }[] = [];
+      const pending: { el: HTMLElement; x: number; y: number }[] = [];
 
       for (let i = 0; i < pills.length; i++) {
         const pill = pills[i]!;
@@ -76,7 +77,7 @@ export function createTt209mSpatialOverlay(host: HTMLElement): Tt209mSpatialOver
           continue;
         }
         const proj = projectWorldToHostCss(lm.world, snapshot);
-        if (!proj.visible) {
+        if (!proj.visible || proj.x < 0 || proj.x > w || proj.y < 0 || proj.y > h) {
           pill.el.hidden = true;
           continue;
         }
@@ -86,39 +87,74 @@ export function createTt209mSpatialOverlay(host: HTMLElement): Tt209mSpatialOver
         const isDetail = lm.tier === 'detail';
         pill.el.dataset.tier = isDetail ? 'detail' : 'primary';
 
-        const estW = isDetail ? 104 : 210;
-        const estH = isDetail ? 32 : 40;
-        const topMargin = 10;
-        const bottomMargin = isDetail ? 18 : 74;
-        let x = Math.max(12, Math.min(w - estW - 12, proj.x - estW * 0.5));
-        let y = Math.max(topMargin, Math.min(h - estH - bottomMargin, proj.y - estH - 6));
-
-        for (const box of placedBoxes) {
-          if (x < box.x1 && x + estW > box.x0 && y < box.y1 && y + estH > box.y0) {
-            y = Math.max(topMargin, box.y0 - estH - 6);
-          }
-        }
-        placedBoxes.push({ x0: x, y0: y, x1: x + estW, y1: y + estH });
-
-        pill.el.style.left = `${Math.round(x)}px`;
-        pill.el.style.top = `${Math.round(y)}px`;
         pill.el.hidden = false;
+        pending.push({ el: pill.el, x: proj.x, y: proj.y });
       }
 
-      if (hoverHit) {
-        const projHit = projectWorldToHostCss(hoverHit.point, snapshot);
-        if (projHit.visible) {
-          hoverEl.textContent = sanitizeUiText(
-            hoverHit.semanticTag ?? hoverHit.partId ?? `Slot ${hoverHit.bayId}`,
+      const hit = hoverHit && projectWorldToHostCss(hoverHit.point, snapshot);
+      hoverEl.hidden = !hit?.visible;
+      if (hoverHit && hit?.visible) {
+        hoverEl.textContent = sanitizeUiText(
+          hoverHit.semanticTag ?? hoverHit.partId ?? `Slot ${hoverHit.bayId}`,
+        );
+        pending.push({ el: hoverEl, x: hit.x, y: hit.y });
+      }
+
+      // Measure in one batch. Arm labels can wrap to different heights at the same zoom.
+      const measured = pending.map(({ el, x, y }) => ({
+        el, anchorX: x, anchorY: y, width: el.offsetWidth, height: el.offsetHeight,
+      }));
+      const occupied: OverlayRect[] = [];
+      const corners = aabbCorners(scene.bounds).map((point) => projectWorldToHostCss(point, snapshot));
+      const stage = {
+        x0: 0, x1: w,
+        y0: Math.min(...corners.map((pt) => pt.y)),
+        y1: Math.max(...corners.map((pt) => pt.y)),
+      };
+      for (const { el, anchorX, anchorY, width, height } of measured) {
+        const minY = 8;
+        const maxY = h - 44;
+        const collides = (x: number, y: number): boolean =>
+          occupied.some((r) =>
+            x < r.x1 + 4 && x + width > r.x0 - 4 && y < r.y1 + 4 && y + height > r.y0 - 4,
           );
-          hoverEl.style.left = `${Math.round(Math.max(12, Math.min(w - 180, projHit.x + 10)))}px`;
-          hoverEl.style.top = `${Math.round(Math.max(54, Math.min(h - 90, projHit.y - 16)))}px`;
-          hoverEl.hidden = false;
-        } else {
-          hoverEl.hidden = true;
+        let x = Math.round(Math.max(8, Math.min(w - width - 8, anchorX - width / 2)));
+        let y = Math.round(Math.max(minY, Math.min(maxY - height, anchorY - height - 10)));
+        // In portrait use the clear space above/below the scene. Keep the outer
+        // tower labels on their respective sides, even with long arm names.
+        const portrait = w < h && el !== hoverEl;
+        if (portrait) {
+          if (anchorX < w * 0.4) x = 8;
+          if (anchorX > w * 0.6) x = w - width - 8;
+          const below = el.dataset.tier === 'detail' || anchorY > h / 2;
+          y = Math.round(below ? stage.y1 + 10 : stage.y0 - height - 10);
         }
-      } else {
-        hoverEl.hidden = true;
+        if (el === hoverEl || collides(x, y) || y < minY || y + height > maxY) {
+          const placement = pickPopoverPlacement({
+            anchorX, anchorY, width, height, hostWidth: w, minY, maxY, occupied,
+            targetSheetRect: portrait ? stage : null,
+          });
+          x = Math.round(placement.x);
+          y = Math.round(placement.y);
+        }
+        if (portrait && collides(x, y)) {
+          const rows = occupied.flatMap((r) => [r.y0 - height - 6, r.y1 + 6]);
+          const freeRow = rows
+            .filter((top) => top >= minY && top + height <= maxY)
+            .filter((top) => top + height < stage.y0 || top > stage.y1)
+            .sort((a, b) => Math.abs(a - y) - Math.abs(b - y))
+            .find((top) => !collides(x, top));
+          if (freeRow !== undefined) y = freeRow;
+        }
+        // The shared placement ranks candidates by overlap cost. In crowded scenes
+        // omit a lower priority label instead of painting over another.
+        if (height > maxY - minY || collides(x, y)) {
+          el.hidden = true;
+          continue;
+        }
+        occupied.push({ x0: x, y0: y, x1: x + width, y1: y + height });
+        el.style.left = `${x}px`;
+        el.style.top = `${y}px`;
       }
     },
     destroy() {

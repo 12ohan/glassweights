@@ -787,12 +787,16 @@ export class DorySpatialOverlay implements DorySpatialOverlayHandle {
     // Pre-scan visible anchor horizontal span so side-flanked overlay anchors clear central 3D plates
     let projMinX = hostWidth;
     let projMaxX = 0;
+    let projMinY = hostHeight;
+    let projMaxY = 0;
     let projCount = 0;
     for (let i = 0; i < scene.landmarks.length; i += 1) {
       const p = projectWorldToHostCss(scene.landmarks[i]!.world, snapshot);
       if (p.visible && p.x >= 0 && p.x <= hostWidth && p.y >= minY - 24 && p.y <= maxY + 24) {
         if (p.x < projMinX) projMinX = p.x;
         if (p.x > projMaxX) projMaxX = p.x;
+        if (p.y < projMinY) projMinY = p.y;
+        if (p.y > projMaxY) projMaxY = p.y;
         projCount += 1;
       }
     }
@@ -801,6 +805,8 @@ export class DorySpatialOverlay implements DorySpatialOverlayHandle {
       if (p.visible && p.x >= 0 && p.x <= hostWidth && p.y >= minY - 24 && p.y <= maxY + 24) {
         if (p.x < projMinX) projMinX = p.x;
         if (p.x > projMaxX) projMaxX = p.x;
+        if (p.y < projMinY) projMinY = p.y;
+        if (p.y > projMaxY) projMaxY = p.y;
         projCount += 1;
       }
     }
@@ -828,6 +834,32 @@ export class DorySpatialOverlay implements DorySpatialOverlayHandle {
       scene.activeCellGrids,
     );
 
+    // Keep overview captions outside the tower or horizontal cutaway. The
+    // close-up views still need their on-sheet numbers and local labels.
+    const macro = scene.viewMode === 'macro';
+    const cutaway = scene.viewMode === 'hypersphere' || scene.viewMode === 'gqa_rope';
+    if (cutaway && !isCloseZoom) {
+      // Labels may be anchored above the far edge of a sheet. Include its
+      // projected corners, particularly the front row of GQA projections.
+      for (const box of scene.pickBoxes) {
+        for (let corner = 0; corner < 8; corner++) {
+          const p = projectWorldToHostCss([
+            (corner & 1 ? box.max : box.min)[0],
+            (corner & 2 ? box.max : box.min)[1],
+            (corner & 4 ? box.max : box.min)[2],
+          ], snapshot);
+          if (!p.visible) continue;
+          projMinY = Math.min(projMinY, p.y);
+          projMaxY = Math.max(projMaxY, p.y);
+        }
+      }
+    }
+    const stageRect = projCount && !isCloseZoom && (macro || cutaway)
+      ? { x0: projMinX - 16, x1: projMaxX + 16, y0: projMinY - 20, y1: projMaxY + 20 }
+      : null;
+    if (stageRect) occupied.push(stageRect);
+    const compact = hostWidth < 600;
+
     // 2. Pooled Anchor & Landmark Pills (`scene.landmarks` + `scene.overlayAnchors`)
     const placedLabels: { readonly label: string; readonly ax: number; readonly ay: number }[] = [];
     let pillCursor = 0;
@@ -850,7 +882,7 @@ export class DorySpatialOverlay implements DorySpatialOverlayHandle {
         return;
       }
 
-      const display = badge ? `${label} · ${badge}` : label;
+      const display = badge && !compact ? `${label} · ${badge}` : label;
       if (!isActive) {
         for (let i = 0; i < placedLabels.length; i += 1) {
           const prev = placedLabels[i]!;
@@ -864,8 +896,8 @@ export class DorySpatialOverlay implements DorySpatialOverlayHandle {
       }
 
       const maxLabelW = Math.max(110, Math.min(440, hostWidth - 20));
-      const rawW = this.measureText(display, pillFont, 6.0) + 14;
-      const w = Math.min(rawW, maxLabelW);
+      const w = this.measureText(display, pillFont, 6.0) + 14;
+      if (w > maxLabelW) return;
       const h = isDetail ? 17 : 18;
       const gap = isSheetCutaway ? 7 : 10;
 
@@ -879,14 +911,17 @@ export class DorySpatialOverlay implements DorySpatialOverlayHandle {
         sideToggle += 1;
       }
 
-      const leftFlankX = clamp(Math.min(pt.x - w - gap - 10, projMinX - w - 12), padX, maxX);
-      const rightFlankX = clamp(Math.max(pt.x + gap + 10, projMaxX + 12), padX, maxX);
       const nearLeftX = clamp(pt.x - w - plateHalfClearance, padX, maxX);
       const nearRightX = clamp(pt.x + plateHalfClearance, padX, maxX);
 
       let idealX = pt.x - w * 0.5;
       let idealY = pt.y - h - gap;
-      if (preferSideFlank && !isActive) {
+      if (stageRect && macro) {
+        idealX = flankLeft ? stageRect.x0 - w - gap : stageRect.x1 + gap;
+        idealY = pt.y - h * 0.5;
+      } else if (stageRect) {
+        idealY = preferSideFlank ? stageRect.y1 + gap : stageRect.y0 - h - gap;
+      } else if (preferSideFlank && !isActive) {
         idealX = flankLeft ? nearLeftX : nearRightX;
         idealY = pt.y - h * 0.5;
       } else if (align === 'left') {
@@ -903,38 +938,20 @@ export class DorySpatialOverlay implements DorySpatialOverlayHandle {
       let lx = clamp(idealX, padX, maxX);
       let ly = clamp(idealY, minY, maxTopY);
 
+      if (stageRect && cutaway && overlapsAny(occupied, lx, ly, lx + w, ly + h)) {
+        // Keep narrow-stage captions close to their own projected sheet.
+        if (preferSideFlank) return;
+        ly = clamp(ly - h - gap, minY, maxTopY);
+      }
       if (overlapsAny(occupied, lx, ly, lx + w, ly + h)) {
-        const primaryFlankX = flankLeft ? leftFlankX : rightFlankX;
-        const secondaryFlankX = flankLeft ? rightFlankX : leftFlankX;
-        const primaryNearX = flankLeft ? nearLeftX : nearRightX;
-        const secondaryNearX = flankLeft ? nearRightX : nearLeftX;
-
-        const candidates: readonly (readonly [number, number])[] = [
-          [primaryFlankX, clamp(pt.y - h * 0.5, minY, maxTopY)],
-          [primaryNearX, clamp(pt.y - h * 0.5, minY, maxTopY)],
-          [secondaryFlankX, clamp(pt.y - h * 0.5, minY, maxTopY)],
-          [secondaryNearX, clamp(pt.y - h * 0.5, minY, maxTopY)],
-          [primaryFlankX, clamp(pt.y - h - 6, minY, maxTopY)],
-          [primaryFlankX, clamp(pt.y + 6, minY, maxTopY)],
-          [secondaryFlankX, clamp(pt.y - h - 6, minY, maxTopY)],
-          [secondaryFlankX, clamp(pt.y + 6, minY, maxTopY)],
-          [lx, clamp(ly - (h + 4), minY, maxTopY)],
-          [lx, clamp(ly + (h + 4), minY, maxTopY)],
-          [clamp(pt.x - w * 0.5, padX, maxX), clamp(pt.y - h - gap - 4, minY, maxTopY)],
-          [clamp(pt.x - w * 0.5, padX, maxX), clamp(pt.y + gap + 4, minY, maxTopY)],
-        ];
-
-        let placed = false;
-        for (let i = 0; i < candidates.length; i += 1) {
-          const [cx, cy] = candidates[i]!;
-          if (!overlapsAny(occupied, cx, cy, cx + w, cy + h)) {
-            lx = cx;
-            ly = cy;
-            placed = true;
-            break;
-          }
-        }
-        if (!placed && !isActive) return;
+        const candidate = pickPopoverPlacement({
+          anchorX: pt.x, anchorY: pt.y, width: w, height: h, marginX: padX,
+          hostWidth, minY, maxY, occupied, targetSheetRect: stageRect,
+        });
+        lx = candidate.x;
+        ly = candidate.y;
+        if (stageRect && macro && Math.abs(ly - pt.y) > 90) return;
+        if (overlapsAny(occupied, lx, ly, lx + w, ly + h)) return;
       }
 
       const el = this.anchorPillPool[pillCursor]!;
@@ -945,7 +962,7 @@ export class DorySpatialOverlay implements DorySpatialOverlayHandle {
       el.textContent = display;
       el.title = sublabel ? `${display} — ${sublabel}` : display;
       el.style.display = 'inline-flex';
-      el.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
+      el.style.transform = `translate3d(${Math.round(lx)}px, ${Math.round(ly)}px, 0)`;
 
       const rect: MutablePlacedRect = { x0: lx, y0: ly, x1: lx + w, y1: ly + h };
       occupied.push(rect);
@@ -982,8 +999,11 @@ export class DorySpatialOverlay implements DorySpatialOverlayHandle {
       if (isDetail && !isAct && !isCloseZoom) {
         continue;
       }
+      const label = compact && macro
+        ? lm.label.split(' (')[0]!.split(' [')[0]!.replace('Shared Recurrent Core', 'Recurrent Core')
+        : lm.label;
       placePill(
-        lm.label,
+        label,
         lm.sublabel,
         lm.world,
         toneToCssClass(lm.tone),
@@ -999,6 +1019,7 @@ export class DorySpatialOverlay implements DorySpatialOverlayHandle {
     for (let i = 0; i < scene.overlayAnchors.length; i += 1) {
       const anchor: DoryOverlayAnchor = scene.overlayAnchors[i]!;
       const isAct = anchor.id === activePart;
+      if (macro && !isAct && anchor.id !== 'ov-macro-anchor-x') continue;
       placePill(
         anchor.label,
         anchor.sublabel,
@@ -1049,15 +1070,18 @@ export class DorySpatialOverlay implements DorySpatialOverlayHandle {
       }
     }
 
+    // Only text labels avoid the whole stage. Cell values still belong on the sheets.
+    if (stageRect) occupied.splice(occupied.indexOf(stageRect), 1);
+
     // 4. KV Depth Ticks (`W=8` SWA window & `cap_swa=16` ring boundary highlights)
     if (scene.kvDepthTicks.length > 0 && pxPerWorldUnit >= 18) {
+      // Give the boundaries first choice of space. They still have to clear
+      // the HUD, other labels, and one another at every zoom level.
+      const priority = (token: number) => (token === 8 || token === 16 ? 1 : 0);
+      const ticks = [...scene.kvDepthTicks].sort((a, b) => priority(b.token) - priority(a.token));
       let kvTickCursor = 0;
-      for (
-        let i = 0;
-        i < scene.kvDepthTicks.length && kvTickCursor < this.kvTickPool.length;
-        i += 1
-      ) {
-        const tick = scene.kvDepthTicks[i]!;
+      for (const tick of ticks) {
+        if (kvTickCursor >= this.kvTickPool.length) break;
         const pt = projectWorldToHostCss(tick.world, snapshot);
         if (!pt.visible || pt.x < 8 || pt.x > hostWidth - 22 || pt.y < minY || pt.y > maxY) {
           continue;
@@ -1065,11 +1089,11 @@ export class DorySpatialOverlay implements DorySpatialOverlayHandle {
         const isSwaWindow = tick.token === 8;
         const isSwaCap = tick.token === 16;
         const text = isSwaWindow ? 'W=8' : isSwaCap ? 'cap=16' : `${tick.token}`;
-        const w = this.measureText(text, monoFont, 5.8) + 8;
+        const w = this.measureText(text, monoFont, 5.8) + 10;
         const h = 14;
         const lx = clamp(pt.x + 3, 8, Math.max(8, hostWidth - w - 8));
         const ly = clamp(pt.y - h * 0.5, minY, Math.max(minY, maxY - h));
-        if (!isSwaWindow && !isSwaCap && overlapsAny(occupied, lx, ly, lx + w, ly + h)) {
+        if (overlapsAny(occupied, lx, ly, lx + w, ly + h)) {
           continue;
         }
         const tickEl = this.kvTickPool[kvTickCursor]!;
@@ -1535,7 +1559,7 @@ export class DorySpatialOverlay implements DorySpatialOverlayHandle {
       const nx = olen > 1e-3 ? ox / olen : 0;
       const ny = olen > 1e-3 ? oy / olen : -1;
 
-      const w = this.measureText(text, headerFont, 5.8) + 8;
+      const w = this.measureText(text, headerFont, 5.8) + 10;
       const h = 15;
       const gap = 6;
       const ax = edgePt.x + nx * gap;
