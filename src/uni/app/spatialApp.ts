@@ -2,10 +2,7 @@
  * Interactive WebGL2 Spatial App Shell for Nemotron-Labs-Diffusion-Uni
  * (`src/uni/app/spatialApp.ts`)
  *
- * Hosts all 5 unchanged WebGL2 passes (`RenderDevice`, `SolidsPass`, `LinesPass`,
- * `RibbonsPass`, `FlatFlowRibbonsPass`, `SheetsPass`) across all 7 NLD-Uni views
- * (`macro`, `visual_input`, `joint_attn`, `ball_tree`, `refinement`, `output_edit`,
- * `opd_readonly`), paired with:
+ * Hosts studio glass, scalar/mask plates and directional guides across all 7 NLD-Uni views.
  *   - Pure Node-testable `createIdleRafScheduler` (strict idle-RAF gating: `rafActive === false` at rest)
  *   - Pure Node-testable `createAtlasUploadTracker` (content-addressed `RG32F` dedup)
  *   - Dedicated 2D `<canvas>` RGB inset panel (`pixelCanvas.ts`, D4)
@@ -19,16 +16,14 @@
  * Strictly ZERO `Math.random()`.
  */
 
-import { bindCanvasGestures } from '../../shared/pinchZoom';
+import { fitBallTree } from '../scene/glass';
+import { GlassCameraController } from '../../render/glassCamera';
+import { GlassSlabPass, StudioFloorPass } from '../../render/glassPasses';
 import type { CameraPose } from '../../render/camera';
 import {
   buildCameraSnapshot,
   fitOpBoundsCamera,
-  interpolateCameraPose,
   makeViewportMetrics,
-  orbitCameraByCssDelta,
-  panCameraByCssDelta,
-  zoomPerspectiveDistance,
   type CameraSnapshot,
   type ViewportMetrics,
 } from '../../render/camera';
@@ -74,7 +69,6 @@ import type {
 } from '../types';
 import {
   handleUniTablistKeydown,
-  isUniReducedMotionPreferred,
   shouldDeferGlobalShortcut,
   syncRovingTabindex,
 } from './a11yHelpers';
@@ -332,7 +326,6 @@ export function resolveRefinementGridCellFromPick(picked: UniPickIdentity): numb
 // APP CONSTANTS & DOM HELPERS
 // ============================================================================
 
-const CAMERA_FLY_DURATION_MS = 420;
 const PLAYBACK_STEP_INTERVAL_MS = 850;
 const LAYER_PRESETS: readonly number[] = [0, 17, 18, 33];
 const REFINEMENT_STEP_PRESETS: readonly UniRefinementStepPreset[] = [1, 2, 4, 8];
@@ -418,18 +411,13 @@ export interface UniSpatialAppInstance {
 
 interface GlPassesBundle {
   readonly device: RenderDevice;
+  glass: GlassSlabPass;
+  floor: StudioFloorPass;
   readonly solids: SolidsPass;
   readonly lines: LinesPass;
   readonly ribbons: RibbonsPass;
   readonly flatFlow: FlatFlowRibbonsPass;
   readonly sheets: SheetsPass;
-}
-
-interface CameraFlyState {
-  readonly from: CameraPose;
-  readonly to: CameraPose;
-  readonly durationMs: number;
-  elapsedMs: number;
 }
 
 export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
@@ -460,7 +448,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   let isPlaying = false;
   let playbackAccumMs = 0;
   let glErrorCount = 0;
-  let reducedMotion = isUniReducedMotionPreferred();
+  const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
 
   let focus: UniSpatialFocusState = {
     ...DEFAULT_UNI_SPATIAL_FOCUS_STATE,
@@ -477,9 +465,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   let selectedPartId: string | null = null;
 
   let currentScene: UniSpatialScene = buildUniSpatialScene(viewMode, freeSession, focus);
-  let cameraPose: CameraPose | null = null;
   let cameraSnapshot: CameraSnapshot | null = null;
-  let activeFly: CameraFlyState | null = null;
   let sceneDirtyForGl = true;
 
   // --------------------------------------------------------------------------
@@ -785,6 +771,8 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
       const gl = device.gl;
       glBundle = {
         device,
+        glass: new GlassSlabPass(gl),
+        floor: new StudioFloorPass(gl),
         solids: new SolidsPass(gl),
         lines: new LinesPass(gl),
         ribbons: new RibbonsPass(gl),
@@ -811,8 +799,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
       glBundle.device.markLost(true);
     }
     stopPlayback();
-    activeFly = null;
-    scheduler.setContinuousReason('camera_fly', false);
+    camera.snap(camera.pose);
     glFallback.hidden = false;
     glFallback.textContent = 'WebGL2 context lost — waiting for GPU restoration…';
   };
@@ -823,6 +810,8 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     } else {
       glBundle.device.markLost(false);
       try {
+        glBundle.glass = new GlassSlabPass(glBundle.device.gl);
+        glBundle.floor = new StudioFloorPass(glBundle.device.gl);
         glBundle.solids.init();
         glBundle.lines.init();
         glBundle.ribbons.init();
@@ -856,59 +845,59 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     return makeViewportMetrics(rect.left, rect.top, w, h, dpr, 0, 0);
   }
 
-  function computePresetPose(scene: UniSpatialScene): CameraPose {
-    const metrics = readViewportMetrics();
-    const topInsetPx = tour.isActive() ? 116 : 56;
-    const bottomInsetPx = scene.rgbPreviews.length > 0 ? 180 : 40;
-    return fitOpBoundsCamera(scene.cameraPreset.fitBounds, metrics, {
-      azimuthDeg: scene.cameraPreset.azimuthDeg,
-      elevationDeg: scene.cameraPreset.elevationDeg,
-      topInsetPx,
-      bottomInsetPx,
-      fillFraction: 0.82,
+  function computePresetPose(
+    metrics = readViewportMetrics(),
+    azimuthDeg = currentScene.glass?.cloud && metrics.innerWidth < 600 ? 81 : currentScene.cameraPreset.azimuthDeg,
+    elevationDeg = currentScene.glass?.cloud && metrics.innerWidth < 600 ? 49 : currentScene.cameraPreset.elevationDeg,
+  ): CameraPose {
+    const studio = currentScene.glass;
+    if (studio?.cloud) {
+      return fitBallTree(studio.cloud, studio.slabs, metrics, azimuthDeg, elevationDeg, tour.isActive());
+    }
+    return fitOpBoundsCamera(currentScene.cameraPreset.fitBounds, metrics, {
+      azimuthDeg,
+      elevationDeg,
+      topInsetPx: tour.isActive() ? 116 : studio && metrics.innerWidth < 600 ? 88 : 56,
+      bottomInsetPx: currentScene.rgbPreviews.length > 0 ? 180 : studio ? 18 : 40,
+      fillFraction: studio ? 0.97 : 0.82,
+      fovDeg: studio ? 26 : undefined,
     });
   }
 
+  const camera = new GlassCameraController(computePresetPose(), motion.matches);
+  camera.fitOrbit = (azimuth, elevation) => computePresetPose(readViewportMetrics(), azimuth, elevation);
+
   function flyToCurrentScenePreset(animate: boolean): void {
-    const targetPose = computePresetPose(currentScene);
-    reducedMotion = isUniReducedMotionPreferred();
-    if (!animate || reducedMotion || !cameraPose) {
-      cameraPose = targetPose;
-      activeFly = null;
-      scheduler.setContinuousReason('camera_fly', false);
-      renderFrameNow();
-      return;
-    }
-    activeFly = {
-      from: cameraPose,
-      to: targetPose,
-      durationMs: CAMERA_FLY_DURATION_MS,
-      elapsedMs: 0,
-    };
-    scheduler.setContinuousReason('camera_fly', true);
+    const target = computePresetPose();
+    if (animate) camera.preset(target);
+    else camera.snap(target);
+    if (camera.moving) scheduler.requestFrame();
+    else renderFrameNow();
   }
 
   function uploadSceneToGpuIfNeeded(): void {
     if (!glBundle || glBundle.device.isLost || !sceneDirtyForGl) return;
     const scene = currentScene;
 
-    glBundle.solids.upload(scene.solidData, scene.solidCount);
+    if (scene.glass) {
+      glBundle.glass.uploadSlabs(scene.glass.slabs, scene.glass.manifolds);
+    } else {
+      glBundle.solids.upload(scene.solidData, scene.solidCount);
+      glBundle.sheets.upload(
+        scene.sheetData,
+        scene.sheetCount,
+        scene.sheetBasisData,
+        scene.sheetRevealData,
+      );
+    }
     glBundle.lines.upload(scene.lineData, scene.lineCount);
     glBundle.ribbons.upload(scene.ribbonData, scene.ribbonCount);
     glBundle.flatFlow.upload(scene.flowVertices, scene.flowIndices);
-    glBundle.sheets.upload(
-      scene.sheetData,
-      scene.sheetCount,
-      scene.sheetBasisData,
-      scene.sheetRevealData,
-    );
 
     if (scene.valueAtlas && atlasTracker.shouldUpload(scene.atlasKey)) {
-      glBundle.sheets.uploadValueAtlas(
-        scene.valueAtlas.width,
-        scene.valueAtlas.height,
-        scene.valueAtlas.data,
-      );
+      const { width, height, data } = scene.valueAtlas;
+      if (scene.glass) glBundle.glass.uploadValueAtlas(scene.valueAtlas);
+      else glBundle.sheets.uploadValueAtlas(width, height, data);
     }
 
     sceneDirtyForGl = false;
@@ -942,19 +931,20 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   function renderFrameNow(): void {
     if (disposed) return;
     const metrics = readViewportMetrics();
-    if (!cameraPose) {
-      cameraPose = computePresetPose(currentScene);
-    }
-
-    const snapshot = buildCameraSnapshot(cameraPose, currentScene.fitBounds, metrics);
+    const snapshot = buildCameraSnapshot(camera.pose, currentScene.fitBounds, metrics);
     cameraSnapshot = snapshot;
 
     if (glBundle && !glBundle.device.isLost) {
       uploadSceneToGpuIfNeeded();
       const fb = glBundle.device.ensureSize(metrics);
       glBundle.device.beginFrame(fb);
-      glBundle.solids.draw(snapshot.viewProj);
-      glBundle.sheets.draw(snapshot.viewProj);
+      if (currentScene.glass) {
+        glBundle.floor.draw(snapshot, currentScene.glass.floor);
+        glBundle.glass.draw(snapshot);
+      } else {
+        glBundle.solids.draw(snapshot.viewProj);
+        glBundle.sheets.draw(snapshot.viewProj);
+      }
       glBundle.lines.draw(snapshot.viewProj, fb.vpWidth, fb.vpHeight, metrics.dpr, snapshot.eye);
       glBundle.ribbons.draw(snapshot.viewProj);
       glBundle.flatFlow.draw(snapshot.viewProj, -1);
@@ -977,17 +967,17 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   // IDLE-RAF SCHEDULER
   // --------------------------------------------------------------------------
 
+  let lastCameraFrameMs: number | null = null;
   const scheduler = createIdleRafScheduler({
-    onFrame: (_nowMs, dtMs) => {
-      if (activeFly) {
-        activeFly.elapsedMs += Math.max(dtMs, 16);
-        const t = Math.min(1, activeFly.elapsedMs / activeFly.durationMs);
-        cameraPose = interpolateCameraPose(activeFly.from, activeFly.to, t);
-        if (t >= 1) {
-          cameraPose = activeFly.to;
-          activeFly = null;
-          scheduler.setContinuousReason('camera_fly', false);
-        }
+    onFrame: (nowMs, dtMs) => {
+      // Playback caps long frames. The analytic camera spring can integrate
+      // the entire interval, even when a software renderer throttles RAF.
+      const seconds = lastCameraFrameMs === null ? 1 / 60 : (nowMs - lastCameraFrameMs) / 1000;
+      if (camera.advance(seconds)) {
+        lastCameraFrameMs = nowMs;
+        scheduler.requestFrame();
+      } else {
+        lastCameraFrameMs = null;
       }
 
       if (isPlaying) {
@@ -2508,13 +2498,6 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   // POINTER ORBIT / PAN / ZOOM & RAY-PICKING
   // --------------------------------------------------------------------------
 
-  let dragMode: 'none' | 'orbit' | 'pan' = 'none';
-  let dragStartX = 0;
-  let dragStartY = 0;
-  let lastPtrX = 0;
-  let lastPtrY = 0;
-  let pointerMoved = false;
-
   function pickAtClientPoint(clientX: number, clientY: number): UniPickIdentity | null {
     if (!cameraSnapshot || currentScene.pickBoxes.length === 0) return null;
     const ray = clientPointToRay(clientX, clientY, cameraSnapshot);
@@ -2522,37 +2505,10 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     return pickHitToUniCell(hit, currentScene.viewMode);
   }
 
-  const onPointerDown = (ev: PointerEvent): void => {
-    if (ev.button !== 0 && ev.button !== 2) return;
-    activeFly = null;
-    scheduler.setContinuousReason('camera_fly', false);
-    dragMode = ev.button === 2 || ev.shiftKey ? 'pan' : 'orbit';
-    dragStartX = ev.clientX;
-    dragStartY = ev.clientY;
-    lastPtrX = ev.clientX;
-    lastPtrY = ev.clientY;
-    pointerMoved = false;
-  };
+  type Point = { clientX: number; clientY: number };
 
-  const onPointerMove = (ev: PointerEvent): void => {
-    if (dragMode !== 'none' && cameraPose && cameraSnapshot) {
-      const dx = ev.clientX - lastPtrX;
-      const dy = ev.clientY - lastPtrY;
-      lastPtrX = ev.clientX;
-      lastPtrY = ev.clientY;
-      if (Math.hypot(ev.clientX - dragStartX, ev.clientY - dragStartY) > 4) {
-        pointerMoved = true;
-      }
-      if (dragMode === 'orbit') {
-        cameraPose = orbitCameraByCssDelta(cameraPose, dx, dy);
-      } else {
-        cameraPose = panCameraByCssDelta(cameraPose, cameraSnapshot, dx, dy);
-      }
-      scheduler.requestFrame();
-      return;
-    }
-
-    const nextHover = pickAtClientPoint(ev.clientX, ev.clientY);
+  function hoverAt(point: Point | null): void {
+    const nextHover = point ? pickAtClientPoint(point.clientX, point.clientY) : null;
     const prevKey = hoveredCell
       ? `${hoveredCell.partId}:${hoveredCell.tensorKey}:${hoveredCell.row}:${hoveredCell.col}`
       : 'none';
@@ -2566,14 +2522,10 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
       }
       scheduler.requestFrame();
     }
-  };
+  }
 
-  const onPointerUp = (ev: PointerEvent): void => {
-    const wasClick = dragMode !== 'none' && !pointerMoved;
-    dragMode = 'none';
-
-    if (!wasClick) return;
-    const picked = pickAtClientPoint(ev.clientX, ev.clientY);
+  function selectAt(point: Point): void {
+    const picked = pickAtClientPoint(point.clientX, point.clientY);
     selectedCell = picked;
     selectedPartId = picked?.partId ?? null;
 
@@ -2593,6 +2545,15 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
           focus = { ...focus, selectedCodeId: picked.tokenIndex };
           rebuildSceneAndRefresh({ preserveViewControlsDom: true });
           return;
+        }
+        if (picked.tensorKey === 'tree_depth_ring' && picked.treeDepth !== null) {
+          // Depths outside the refinement schedule remain inspectable.
+          const stageIndex = picked.treeDepth * focus.refinementSteps / getActiveSession().bundle.tree.depth;
+          if (Number.isInteger(stageIndex)) {
+            focus = { ...focus, stageIndex };
+            rebuildSceneAndRefresh({ preserveViewControlsDom: true });
+            return;
+          }
         }
         if (picked.tensorKey === 'ball_membership' && picked.row !== null && picked.row <= 8) {
           if (inspectorTab === 'inspect') renderCellInspectOnly();
@@ -2614,48 +2575,20 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
       renderCellInspectOnly();
     }
     scheduler.requestFrame();
-  };
+  }
 
-  const onPointerLeave = (): void => {
-    if (dragMode !== 'none') return;
-    if (hoveredCell !== null) {
-      hoveredCell = null;
-      if (inspectorTab === 'inspect') {
-        renderCellInspectOnly();
-      }
-      scheduler.requestFrame();
-    }
-  };
+  const unbindGestures = camera.bind(canvas, {
+    metrics: readViewportMetrics,
+    invalidate: () => scheduler.requestFrame(),
+    hover: hoverAt,
+    pick: selectAt,
+  });
 
-  const zoom = (factor: number): void => {
-    if (!cameraPose) return;
-    activeFly = null;
-    scheduler.setContinuousReason('camera_fly', false);
-    cameraPose = zoomPerspectiveDistance(cameraPose, factor);
+  const onMotionChange = () => {
+    camera.setReducedMotion(motion.matches);
     scheduler.requestFrame();
   };
-
-  const onWheel = (ev: WheelEvent): void => {
-    ev.preventDefault();
-    zoom(ev.deltaY > 0 ? 1.1 : 0.91);
-  };
-
-  const onContextMenu = (ev: MouseEvent): void => {
-    ev.preventDefault();
-  };
-
-  const unbindGestures = bindCanvasGestures(canvas, {
-    onPointerDown,
-    onPointerMove,
-    onPointerUp,
-    cancelDrag() {
-      dragMode = 'none';
-    },
-    zoom,
-  });
-  canvas.addEventListener('pointerleave', onPointerLeave);
-  canvas.addEventListener('wheel', onWheel, { passive: false });
-  canvas.addEventListener('contextmenu', onContextMenu);
+  motion.addEventListener?.('change', onMotionChange);
 
   // --------------------------------------------------------------------------
   // GLOBAL KEYBOARD SHORTCUTS & RESIZE OBSERVER
@@ -2726,6 +2659,22 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   let resizeObserver: ResizeObserver | null = null;
   if (typeof ResizeObserver === 'function') {
     resizeObserver = new ResizeObserver(() => {
+      // Keep the user's orbit and relative zoom when the inspector changes the stage width.
+      const old = cameraSnapshot?.metrics;
+      const next = readViewportMetrics();
+      if (old && (old.hostWidth !== next.hostWidth || old.hostHeight !== next.hostHeight)) {
+        const goal = camera.destination;
+        const before = computePresetPose(old, goal.azimuthDeg, goal.elevationDeg);
+        const after = computePresetPose(next, goal.azimuthDeg, goal.elevationDeg);
+        camera.snap({
+          ...goal, distance: goal.distance * after.distance / before.distance,
+          target: [
+            goal.target[0] + after.target[0] - before.target[0],
+            goal.target[1] + after.target[1] - before.target[1],
+            goal.target[2] + after.target[2] - before.target[2],
+          ],
+        });
+      }
       scheduler.requestFrame();
     });
     resizeObserver.observe(viewportHost);
@@ -2853,7 +2802,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   refreshRgbInset();
   refreshDock();
   renderInspectorBody();
-  cameraPose = computePresetPose(currentScene);
+  camera.snap(computePresetPose());
   renderFrameNow();
 
   // --------------------------------------------------------------------------
@@ -2879,9 +2828,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     canvas.removeEventListener('webglcontextlost', onContextLost);
     canvas.removeEventListener('webglcontextrestored', onContextRestored);
     unbindGestures();
-    canvas.removeEventListener('pointerleave', onPointerLeave);
-    canvas.removeEventListener('wheel', onWheel);
-    canvas.removeEventListener('contextmenu', onContextMenu);
+    motion.removeEventListener?.('change', onMotionChange);
 
     overlay.dispose();
     pixelPanel.dispose();
@@ -2889,6 +2836,8 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     modelSwitcher.destroy();
 
     if (glBundle) {
+      glBundle.glass.dispose();
+      glBundle.floor.dispose();
       glBundle.solids.dispose();
       glBundle.lines.dispose();
       glBundle.ribbons.dispose();

@@ -34,12 +34,8 @@
 import type { LayerFormulaReadout, StepperStepDef } from '../../math/formulaFormat';
 import { fmtSigned } from '../../shared/format';
 import type { AABB } from '../../render/camera';
-import {
-  LINE_STYLE_ACTIVE,
-  LINE_STYLE_BF16_GOLD,
-  LINE_STYLE_GUIDE,
-  LINE_STYLE_NEUTRAL,
-} from '../../render/linePacking';
+import { LINE_STYLE_ACTIVE } from '../../render/linePacking';
+import { GLASS, type GlassSlab } from '../../render/glassPasses';
 import type { PickBox } from '../../render/pick';
 import { FlowRibbonBuilder, type FlowRibbonColor } from '../../render/ribbons';
 import {
@@ -76,17 +72,7 @@ import {
   spanFromSheetGrid,
   type SheetGeomRecord,
 } from '../../scene/sheetInspector';
-import {
-  CELL_ACTIVATION_GREEN,
-  CELL_EMBED_SLATE,
-  CELL_MOE_AMBER,
-  CELL_NEUTRAL,
-  CELL_SSM_CYAN,
-  CELL_WEIGHT_BLUE,
-  type DimensionCaliper,
-  type KvDepthTickAnchor,
-  type LandmarkAnchor,
-} from '../../render/primitives';
+import type { DimensionCaliper, KvDepthTickAnchor, LandmarkAnchor } from '../../render/primitives';
 import type { ActiveSheetCellGrid, CellPopoverSpec } from '../../shared/overlayLayout';
 import { runDiffusionForwardPass } from '../forward';
 import { cropKvSnapshot, materializePastKvs } from '../kvCache';
@@ -102,9 +88,7 @@ import {
   auditAtlasRegions,
   DIFFUSION_EPISTEMIC_NOTE,
   LineBufferBuilder,
-  RibbonBufferBuilder,
   SheetBufferBuilder,
-  SolidBufferBuilder,
 } from './provenance';
 import type {
   DiffusionAtlasRegionBox,
@@ -466,7 +450,7 @@ export function buildDiffusionSpecVerifyScene(
   ctx: DiffusionResolvedSessionContext,
   focus: DiffusionFocusState,
 ): DiffusionSpatialScene {
-  const { model, record, kvSnapshot } = ctx;
+  const { model, kvSnapshot } = ctx;
   const V = model.config.vocabSize; // 36
   const capacity = kvSnapshot.capacity; // 32
   const spec = resolveSpecData(ctx);
@@ -476,11 +460,26 @@ export function buildDiffusionSpecVerifyScene(
   const regions: DiffusionAtlasRegionBox[] = [];
   const slices: Record<string, AtlasSlice> = {};
 
-  const solids = new SolidBufferBuilder();
+  const slabs: GlassSlab[] = [];
+  const contacts: [number, number, number, number][] = [];
+  const selected = focus.hoveredPartId ?? focus.selectedPartId;
+  const emphasis = (part: string, step: number) =>
+    selected === part ? 1 : focus.activeStepperStep === step ? 0.93 : 0.73;
   const lines = new LineBufferBuilder();
-  const ribbons = new RibbonBufferBuilder();
   const sheets = new SheetBufferBuilder();
   const flow = new FlowRibbonBuilder();
+
+  // Use the same oriented frames and live slices for rendering, picking and
+  // the D24 CPU sheet audit. A ghost rail never samples a tensor.
+  function plate(
+    frame: SheetFrame3D, tint: GlassSlab['tint'], signal: number,
+    opacity: number, slice?: AtlasSlice,
+  ): void {
+    slabs.push({
+      center: frame.center, extent: frame.extent, axes: [frame.axisU, frame.axisN],
+      tint, signal, opacity, texRect: slice?.rect, valueScale: slice?.scale,
+    });
+  }
 
   const solidPickBoxes: PickBox[] = [];
   const landmarks: LandmarkAnchor[] = [];
@@ -548,16 +547,13 @@ export function buildDiffusionSpecVerifyScene(
   let deltaSheetGeom: SheetGeomRecord | null = null;
   let shiftedConnectorsCount = 0;
 
-  // Drafting table outer guide
-  lines.addBoxFrameXZ(-8.8, -5.6, 8.8, 5.8, -0.05, 1.0, LINE_STYLE_GUIDE, 0.34);
-
   if (spec.hasActiveCycle && spec.draftedBlockTokens.length > 0) {
     const B = spec.blockLength;
 
     // 1. Pack LoRA delta [B × 36] at (0, 0)
     if (spec.draftLogitsDelta) {
       loraDeltaMaxAbs = computeMaxAbs(spec.draftLogitsDelta, 1e-4);
-      const scale = 1.0 / Math.max(0.05, loraDeltaMaxAbs);
+      const scale = 1.0 / loraDeltaMaxAbs;
       for (let r = 0; r < B; r++) {
         for (let c = 0; c < V; c++) {
           writer.setTexel(c, r, spec.draftLogitsDelta[r * V + c]!, false);
@@ -632,11 +628,21 @@ export function buildDiffusionSpecVerifyScene(
     const tileW = 1.42;
     const tileGap = 0.28;
     const pitch = tileW + tileGap;
-    const railStartX = -((B - 1) * pitch) * 0.5 - 1.6;
+    const railStartX = -((B - 1) * pitch) * 0.5 - 1.1;
     const draftZ = -3.2;
     const verifyZ = -0.65;
-    const tileH = 0.34;
-    const tileD = 0.82;
+    const tileH = 0.52;
+    const tileD = 1.07;
+    const midX = railStartX + ((B - 1) * pitch) * 0.5;
+    contacts.push([midX, draftZ, B * pitch - tileGap, tileD], [midX, verifyZ, B * pitch - tileGap, tileD]);
+
+    // Draft energy is measured on the actual ON/OFF logit row. The verify tile
+    // and the emitted-token tile share the probability of the sampled token.
+    const draftLogits = spec.loraEnabled ? spec.draftLogitsOn : spec.draftLogitsOff;
+    const draftRms = Array.from({ length: B }, (_, i) =>
+      draftLogits ? l2Norm(draftLogits.subarray(i * V, (i + 1) * V)) / Math.sqrt(V) : 0);
+    const peakRms = Math.max(1e-8, ...draftRms);
+    const verifySignal = (i: number) => Math.sqrt(spec.verifyProbs?.[i * V + spec.verifyArTokens[i]] ?? 0);
 
     for (let i = 0; i < B; i++) {
       const x = railStartX + i * pitch;
@@ -644,41 +650,16 @@ export function buildDiffusionSpecVerifyScene(
       const draftTok = spec.draftedBlockTokens[i]!;
       const verifyTok = spec.verifyArTokens[i]!;
 
-      // Draft tile status: slot 0 = seed (blue), 1..matchedDraftCount = accepted (green),
-      // matchedDraftCount+1 = first mismatch (highlight=1), beyond = discarded (neutral)
+      // Draft status: seed, accepted match, first mismatch, then discarded.
       const isSeed = i === 0;
       const isAcceptedDraft = i >= 1 && i <= spec.matchedDraftCount;
       const isFirstMismatch = i === spec.matchedDraftCount + 1;
-      const draftFamily = isSeed
-        ? CELL_WEIGHT_BLUE
-        : isAcceptedDraft
-          ? CELL_ACTIVATION_GREEN
-          : isFirstMismatch
-            ? CELL_MOE_AMBER
-            : CELL_NEUTRAL;
-
-      solids.push({
-        cx: x,
-        cy: tileH * 0.5,
-        cz: draftZ,
-        ex: tileW,
-        ey: tileH,
-        ez: tileD,
-        cellFamily: draftFamily,
-        highlight: isFirstMismatch ? 1 : 0,
+      slabs.push({
+        center: [x, tileH / 2, draftZ], extent: [tileW, tileH, tileD],
+        tint: isSeed ? GLASS.sapphire : isAcceptedDraft ? GLASS.teal : isFirstMismatch ? GLASS.coral : GLASS.slate,
+        signal: draftRms[i] / peakRms,
+        opacity: emphasis(`draft_slot_${i}`, 0),
       });
-      lines.addBoxEdges(
-        x,
-        tileH * 0.5,
-        draftZ,
-        tileW,
-        tileH,
-        tileD,
-        100 + i,
-        1.1,
-        isFirstMismatch ? LINE_STYLE_ACTIVE : LINE_STYLE_NEUTRAL,
-        0.78,
-      );
 
       solidPickBoxes.push({
         bayId: 0,
@@ -710,38 +691,17 @@ export function buildDiffusionSpecVerifyScene(
         world: [x, tileH + 0.14, draftZ - tileD * 0.5 - 0.14],
         partId: `draft_slot_${i}`,
         tone: isAcceptedDraft ? 'cyan' : isFirstMismatch ? 'gold' : 'default',
-        tier: 'primary',
+        tier: isSeed || isAcceptedDraft ? 'primary' : 'detail',
       });
 
       // Verify tile at row i (at position p+i, predicting p+i+1 -> arTokens[i])
       const isCorrectionRow = i === spec.matchedDraftCount;
       const isMatchRow = i < spec.matchedDraftCount;
-      solids.push({
-        cx: x,
-        cy: tileH * 0.5,
-        cz: verifyZ,
-        ex: tileW,
-        ey: tileH,
-        ez: tileD,
-        cellFamily: isCorrectionRow
-          ? CELL_MOE_AMBER
-          : isMatchRow
-            ? CELL_ACTIVATION_GREEN
-            : CELL_EMBED_SLATE,
-        highlight: isCorrectionRow ? 1 : 0,
+      slabs.push({
+        center: [x, tileH / 2, verifyZ], extent: [tileW, tileH, tileD],
+        tint: isCorrectionRow ? GLASS.amber : isMatchRow ? GLASS.teal : GLASS.ice,
+        signal: verifySignal(i), opacity: emphasis(`verify_row_${i}`, 1),
       });
-      lines.addBoxEdges(
-        x,
-        tileH * 0.5,
-        verifyZ,
-        tileW,
-        tileH,
-        tileD,
-        200 + i,
-        1.1,
-        isCorrectionRow ? LINE_STYLE_BF16_GOLD : LINE_STYLE_NEUTRAL,
-        0.78,
-      );
 
       solidPickBoxes.push({
         bayId: 0,
@@ -771,7 +731,8 @@ export function buildDiffusionSpecVerifyScene(
         world: [x, tileH + 0.14, verifyZ + tileD * 0.5 + 0.16],
         partId: `verify_row_${i}`,
         tone: isCorrectionRow ? 'gold' : isMatchRow ? 'cyan' : 'muted',
-        tier: 'primary',
+        tier: isCorrectionRow ? 'primary' : 'detail',
+        align: 'left',
       });
 
       // Diagonal shifted alignment connectors: Verify row i (predicting p+i+1) -> Draft slot i+1 (at p+i+1)
@@ -811,7 +772,7 @@ export function buildDiffusionSpecVerifyScene(
           lines.addSegment(sx - r, connY + 0.04, sz + r, sx + r, connY + 0.04, sz - r, 2.4, LINE_STYLE_ACTIVE, 0.96);
           landmarks.push({
             id: 'spec-scissor-cut',
-            label: `✕ First Mismatch Cut (p=${absPos + 1})`,
+            label: `✕ Cut p=${absPos + 1} · ${tokenText(model.vocab, spec.draftedBlockTokens[i + 1]!)}`,
             sublabel: `ar[${i}]=${tokenText(model.vocab, verifyTok)} ≠ draft[${i + 1}]=${tokenText(model.vocab, spec.draftedBlockTokens[i + 1]!)}`,
             world: [sx, connY + 0.22, sz],
             tone: 'gold',
@@ -826,17 +787,11 @@ export function buildDiffusionSpecVerifyScene(
     const corrTok = spec.verifyArTokens[corrRow]!;
     const corrX = railStartX + B * pitch + 0.55;
     const corrZ = verifyZ;
-    solids.push({
-      cx: corrX,
-      cy: tileH * 0.5,
-      cz: corrZ,
-      ex: 1.55,
-      ey: tileH * 1.15,
-      ez: tileD,
-      cellFamily: CELL_MOE_AMBER,
-      highlight: 1,
+    slabs.push({
+      center: [corrX, tileH * 1.15 / 2, corrZ], extent: [1.55, tileH * 1.15, tileD],
+      tint: GLASS.amber, signal: verifySignal(corrRow), opacity: emphasis('spec_correction_bonus', 2),
     });
-    lines.addBoxEdges(corrX, tileH * 0.5, corrZ, 1.55, tileH * 1.15, tileD, 299, 1.4, LINE_STYLE_BF16_GOLD, 0.92);
+    contacts.push([corrX, corrZ, 1.55, tileD]);
     flow.addCubicXZ(
       { x: railStartX + corrRow * pitch, z: verifyZ + tileD * 0.5 + 0.06 },
       { x: railStartX + corrRow * pitch + 0.4, z: verifyZ + 1.05 },
@@ -870,23 +825,28 @@ export function buildDiffusionSpecVerifyScene(
     });
 
     // 4. LoRA ON vs OFF Draft Logit Diff Sheet [B × 36] & Causal Verify Mask Sheet [B × kvLen]
-    const deltaEx = 6.4;
-    const deltaEz = Math.max(0.75, B * 0.26);
-    const deltaCx = -2.3;
-    const deltaCz = 1.65;
+    const deltaEx = 8.3;
+    const deltaEz = Math.max(1.44, B * 0.28);
+    const deltaCx = -2.8;
+    const deltaCz = 1.71;
+    const glassHeight = 0.19;
+    const sheetY = glassHeight / 2;
     if (slices.draft_lora_delta && spec.draftLogitsDelta) {
       deltaSheetFrame = makeSheetFrame3D(
-        [deltaCx, 0.0, deltaCz],
-        [deltaEx, 0.068, deltaEz],
+        [deltaCx, sheetY, deltaCz],
+        [deltaEx, glassHeight, deltaEz],
         FRAME_XZ_AXES.axisU,
         FRAME_XZ_AXES.axisN,
       );
+      const deltaSignal = l2Norm(spec.draftLogitsDelta) / (Math.sqrt(B * V) * loraDeltaMaxAbs);
+      plate(deltaSheetFrame, GLASS.sapphire, deltaSignal, emphasis('draft_lora_delta', 0), slices.draft_lora_delta);
+      contacts.push([deltaCx, deltaCz, deltaEx, deltaEz]);
       deltaSheetGeom = {
         cx: deltaCx,
-        cy: 0.0,
+        cy: sheetY,
         cz: deltaCz,
         ex: deltaEx,
-        ey: 0.068,
+        ey: glassHeight,
         ez: deltaEz,
         gridCols: V,
         gridRows: B,
@@ -894,10 +854,10 @@ export function buildDiffusionSpecVerifyScene(
       };
       sheets.push({
         cx: deltaCx,
-        cy: 0.0,
+        cy: sheetY,
         cz: deltaCz,
         ex: deltaEx,
-        ey: 0.068,
+        ey: glassHeight,
         ez: deltaEz,
         gridCols: V,
         gridRows: B,
@@ -920,17 +880,18 @@ export function buildDiffusionSpecVerifyScene(
       });
       landmarks.push({
         id: 'spec-lm-lora-delta',
-        label: `LoRA ON − OFF Draft Logit Δ [${B}×${V}]`,
-        sublabel: `max|Δ| = ${loraDeltaMaxAbs.toFixed(4)} · verify LoRA ALWAYS OFF`,
-        world: [deltaCx, 0.14, deltaCz - deltaEz * 0.5 - 0.18],
+        label: `Draft LoRA logit Δ [${B}×${V}]`,
+        sublabel: `ON − OFF · max|Δ| = ${loraDeltaMaxAbs.toFixed(4)} · verify LoRA ALWAYS OFF`,
+        world: [deltaCx - deltaEx / 2, glassHeight, deltaCz],
         partId: 'draft_lora_delta',
+        align: 'left',
         tone: 'cyan',
         tier: 'primary',
       });
 
       activeCellGrids.push({
-        originWorld: [deltaCx, 0.0, deltaCz],
-        extent: [deltaEx, 0.068, deltaEz],
+        originWorld: [deltaCx, sheetY, deltaCz],
+        extent: [deltaEx, glassHeight, deltaEz],
         axisU: deltaSheetFrame.axisU,
         axisN: deltaSheetFrame.axisN,
         cols: V,
@@ -945,22 +906,25 @@ export function buildDiffusionSpecVerifyScene(
     }
 
     // Causal Verify Mask Sheet (D24 live RG32F)
-    const maskEx = Math.min(5.2, verifyKvLen * 0.26);
-    const maskEz = Math.max(0.75, B * 0.26);
-    const maskCx = 4.4;
-    const maskCz = 1.65;
+    const maskEx = Math.min(5.2, verifyKvLen * 0.42);
+    const maskEz = Math.max(1.44, B * 0.28);
+    const maskCx = 4.6;
+    const maskCz = deltaCz;
     const maskFrame = makeSheetFrame3D(
-      [maskCx, 0.0, maskCz],
-      [maskEx, 0.068, maskEz],
+      [maskCx, sheetY, maskCz],
+      [maskEx, glassHeight, maskEz],
       FRAME_XZ_AXES.axisU,
       FRAME_XZ_AXES.axisN,
     );
+    const visibleFraction = 1 - (B - 1) / (2 * verifyKvLen);
+    plate(maskFrame, GLASS.teal, visibleFraction, emphasis('verify_causal_mask', 1), slices.verify_causal_mask);
+    contacts.push([maskCx, maskCz, maskEx, maskEz]);
     sheets.push({
       cx: maskCx,
-      cy: 0.0,
+      cy: sheetY,
       cz: maskCz,
       ex: maskEx,
-      ey: 0.068,
+      ey: glassHeight,
       ez: maskEz,
       gridCols: verifyKvLen,
       gridRows: B,
@@ -985,10 +949,11 @@ export function buildDiffusionSpecVerifyScene(
       id: 'spec-lm-verify-mask',
       label: `Causal Verify Mask [${B}×${verifyKvLen}]`,
       sublabel: 'D24 Live RG32F (G=1 upper masked)',
-      world: [maskCx, 0.14, maskCz - maskEz * 0.5 - 0.18],
+      world: [maskCx + maskEx / 2, glassHeight, maskCz],
       partId: 'verify_causal_mask',
       tone: 'default',
-      tier: 'detail',
+      tier: 'primary',
+      align: 'right',
     });
   } else {
     landmarks.push({
@@ -1019,37 +984,30 @@ export function buildDiffusionSpecVerifyScene(
       | 'accepted_verified'
       | 'cropped_suffix'
       | 'empty_capacity' = 'empty_capacity';
-    let cellFamily = CELL_NEUTRAL;
+    let tint: GlassSlab['tint'] = GLASS.slate;
     let h = 0.12;
-    let hl = 0;
 
     if (pos < spec.cacheLenBeforeVerify && pos < postCropLen) {
       stateTag = 'persistent_prefix';
-      cellFamily =
+      tint =
         spec.postCropKvSnapshot.kvMaskProvenance === 'token_causal'
-          ? CELL_WEIGHT_BLUE
-          : CELL_SSM_CYAN;
-      h = 0.34;
+          ? GLASS.sapphire
+          : GLASS.cyan;
+      h = 0.44;
     } else if (pos < postCropLen) {
       stateTag = 'accepted_verified';
-      cellFamily = CELL_ACTIVATION_GREEN;
-      h = 0.42;
+      tint = GLASS.teal;
+      h = 0.56;
     } else if (pos < preCropLen && croppedByPos.has(pos)) {
       stateTag = 'cropped_suffix';
-      cellFamily = CELL_MOE_AMBER;
+      tint = GLASS.amber;
       h = 0.24;
-      hl = 1;
     }
 
-    solids.push({
-      cx: x,
-      cy: h * 0.5,
-      cz: kvStripZ,
-      ex: slotW,
-      ey: h,
-      ez: slotD,
-      cellFamily,
-      highlight: hl,
+    slabs.push({
+      center: [x, h / 2, kvStripZ], extent: [slotW, h, slotD], tint,
+      signal: (kvNorms[pos] + kvNorms[capacity + pos]) / (2 * kvNormMax),
+      opacity: stateTag === 'empty_capacity' ? 0.23 : emphasis(`kv_slot_${pos}`, 3),
     });
 
     if (pos % 4 === 0 || pos === capacity - 1) {
@@ -1073,18 +1031,21 @@ export function buildDiffusionSpecVerifyScene(
   // Live RG32F KV L2 norm heatmap sheet tucked neatly directly in front of the 32 solid slots
   const normStripW = capacity * slotPitch;
   const normStripFrame = makeSheetFrame3D(
-    [0.0, 0.02, kvStripZ + 0.92],
-    [normStripW, 0.056, 0.44],
+    [0.0, 0.06, kvStripZ + 0.92],
+    [normStripW, 0.12, 0.54],
     FRAME_XZ_AXES.axisU,
     FRAME_XZ_AXES.axisN,
   );
+  const normSignal = l2Norm(kvNorms) / (Math.sqrt(kvNorms.length) * kvNormMax);
+  plate(normStripFrame, GLASS.sapphire, normSignal, emphasis('kv_lifecycle_strip', 3), slices.kv_slot_norms);
+  contacts.push([0, kvStripZ + 0.34, normStripW, 1.37]);
   sheets.push({
     cx: 0.0,
-    cy: 0.02,
+    cy: 0.06,
     cz: kvStripZ + 0.92,
     ex: normStripW,
-    ey: 0.056,
-    ez: 0.44,
+    ey: 0.12,
+    ez: 0.54,
     gridCols: capacity,
     gridRows: 2,
     sheetKind: SHEET_KIND_STANDARD,
@@ -1107,6 +1068,7 @@ export function buildDiffusionSpecVerifyScene(
       FRAME_XZ_AXES.axisU,
       FRAME_XZ_AXES.axisN,
     );
+    plate(ghostFrame, GLASS.cyan, spec.acceptedCount / B, 0.29);
     sheets.push({
       cx: tCenterX,
       cy: 0.68,
@@ -1134,12 +1096,12 @@ export function buildDiffusionSpecVerifyScene(
 
   landmarks.push({
     id: 'spec-lm-kv-strip',
-    label: `0..31 KV Cache Lifecycle Strip (${postCropLen}/${capacity} live · ${spec.croppedSuffixSlabs.length} cropped)`,
+    label: `KV ${postCropLen}/${capacity} live · ${spec.croppedSuffixSlabs.length} cropped`,
     sublabel:
       spec.cropProvenance !== null
         ? `Provenance: ${spec.postCropKvSnapshot.kvMaskProvenance} · D19 browser=${spec.cropProvenance.browserPostEosCropLen} / upstream=${spec.cropProvenance.upstreamPreEosCropLen}`
         : `Provenance: ${kvSnapshot.kvMaskProvenance}`,
-    world: [-6.8, 0.45, kvStripZ - 0.62],
+    world: [kvStartX - slotW / 2, 0.45, kvStripZ],
     partId: 'kv_lifecycle_strip',
     align: 'left',
     tone: 'default',
@@ -1272,15 +1234,13 @@ export function buildDiffusionSpecVerifyScene(
     );
   }
 
-  const solidPacked = solids.pack();
   const linePacked = lines.pack();
-  const ribbonPacked = ribbons.pack();
   const sheetPacked = sheets.pack();
   const flowPacked = flow.pack();
 
   const fitBounds: AABB = {
-    min: [-9.2, -0.4, -5.8],
-    max: [9.2, 2.0, 6.2],
+    min: [-8.4, -0.08, -4.23],
+    max: [8.4, 1.08, 5.54],
   };
 
   return {
@@ -1288,12 +1248,13 @@ export function buildDiffusionSpecVerifyScene(
     title: 'Speculative Verification & 0..31 KV Lifecycle Strip',
     subtitle: `${spec.statusBanner} · matched=${spec.matchedDraftCount}, accepted=${spec.acceptedCount}, cropped=${spec.croppedSuffixSlabs.length}`,
     layerIndex: null,
-    solidData: solidPacked.data,
-    solidCount: solidPacked.count,
+    glass: { slabs, floor: { y: 0, radius: 23, spacing: 0.85, contacts } },
+    solidData: new Float32Array(0),
+    solidCount: 0,
     lineData: linePacked.data,
     lineCount: linePacked.count,
-    ribbonData: ribbonPacked.data,
-    ribbonCount: ribbonPacked.count,
+    ribbonData: new Float32Array(0),
+    ribbonCount: 0,
     sheetData: sheetPacked.sheetData,
     sheetCount: sheetPacked.sheetCount,
     sheetBasisData: sheetPacked.sheetBasisData,
@@ -1305,11 +1266,11 @@ export function buildDiffusionSpecVerifyScene(
       height: size,
       data: writer.data,
     },
-    atlasKey: `spec_verify|rec=${record.recordId}|snap=${kvSnapshot.snapshotDigest}|mode=${record.configAtStep.mode}`,
+    atlasKey: `spec_verify|${buildSpecDataCacheKey(ctx)}`,
     atlasAudit: audit,
     fitBounds,
-    defaultCameraAzimuthDeg: 20,
-    defaultCameraElevationDeg: 44,
+    defaultCameraAzimuthDeg: 13,
+    defaultCameraElevationDeg: 40,
     landmarks,
     kvDepthTicks,
     calipers,

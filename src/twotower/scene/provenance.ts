@@ -12,14 +12,14 @@
  *     Nano fixtures, and explicitly surfacing pruned historical Context executions without inventing
  *     synthetic replacement traces.
  *   - Fail-safe external-mutation integrity check (`validateContextSnapshot` guard).
- *   - Unified WebGL2 pass-compatible `TwoTowerSpatialScene` payload consumed directly by Nano's
- *     existing `SolidsPass`, `LinesPass`, `RibbonsPass`, `FlatFlowRibbonsPass`, and `SheetsPass`.
+ *   - Unified scene payload for the shared studio-glass and cutaway render passes.
  */
 
 import { GQA_SIM_CONFIG } from '../../math/gqaSim';
 import { MAMBA_SIM_CONFIG } from '../../math/mambaSim';
 import type { Kind } from '../../model/spec';
 import type { AABB } from '../../render/camera';
+import type { GlassManifold, GlassSlab, StudioFloor } from '../../render/glassPasses';
 import type { PickBox, PickHit } from '../../render/pick';
 import type { FocusedAccumulationResult } from '../../scene/accumulation';
 import type { Rg32fValueAtlas } from '../../scene/atlasPacker';
@@ -309,6 +309,12 @@ export interface TwoTowerProvenanceBadge {
  * and `SheetsPass` without duplicating WebGL2 shaders or render passes.
  */
 export interface TwoTowerSpatialScene {
+  /** Studio surfaces replace matte bodies. The CPU buffers still describe picks and stepper geometry. */
+  readonly glass?: {
+    readonly slabs: readonly GlassSlab[];
+    readonly manifolds?: readonly GlassManifold[];
+    readonly floor: StudioFloor;
+  };
   readonly viewMode: TwoTowerSpatialViewMode;
   readonly title: string;
   readonly subtitle: string;

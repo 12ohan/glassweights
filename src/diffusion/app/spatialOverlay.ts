@@ -78,13 +78,21 @@ function clamp(v: number, lo: number, hi: number): number {
 // above and below. Reserve the projected silhouette only at overview scale.
 function projectLabelExclusion(scene: DiffusionSpatialScene, snapshot: CameraSnapshot): OverlayRect | null {
   const macro = scene.viewMode === 'macro';
-  const points = aabbCorners(scene.fitBounds).map(p => projectWorldToHostCss(p, snapshot));
+  // A single AABB would reserve the macro KV shelf's depth across the spine,
+  // or the entire verification table around a sparse group of token tiles.
+  const corners = scene.glass
+    ? scene.solidPickBoxes.flatMap(box => aabbCorners(box))
+    : aabbCorners(scene.fitBounds);
+  if (scene.viewMode === 'spec_verify') {
+    for (const cal of scene.calipers ?? []) corners.push(cal.aWorld, cal.bWorld);
+  }
+  const points = corners.map(p => projectWorldToHostCss(p, snapshot));
   if (points.some(p => !p.visible)) return null;
   const xs = points.map(p => p.x);
   const ys = points.map(p => p.y);
   const rect = { x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys) };
   const { hostWidth, hostHeight } = snapshot.metrics;
-  const fits = macro ? rect.x1 - rect.x0 < hostWidth - 200 : rect.y1 - rect.y0 < hostHeight - 150;
+  const fits = macro ? rect.x1 - rect.x0 < hostWidth - 150 : rect.y1 - rect.y0 < hostHeight - 150;
   return fits ? rect : null;
 }
 
@@ -92,9 +100,9 @@ function compactLabel(lm: LandmarkAnchor, scene: DiffusionSpatialScene): string 
   if (scene.viewMode !== 'macro') return lm.label.replace(/ \[\d+×\d+\]$/, '');
   switch (lm.partId) {
     case 'embed_tokens': return 'Embedding';
-    case 'diffusion_head': return 'Norm + head';
+    case 'diffusion_head': return 'Output';
     case 'kv_rail': return lm.label.replace('Cache Rail ', '');
-    case 'lora_rail': return lm.label.replace('o_proj ', '').split(' (')[0];
+    case 'lora_rail': return scene.diagnostics?.loraBridged ? 'LoRA on' : 'LoRA off';
     default: return lm.label.split(' · ')[0];
   }
 }
@@ -414,7 +422,7 @@ export class DiffusionSpatialOverlay {
     const pUnit = projectWorldToHostCss([1, 0.05, 0], snapshot);
     const pxPerWorldUnit =
       pOrigin.visible && pUnit.visible ? Math.hypot(pUnit.x - pOrigin.x, pUnit.y - pOrigin.y) : 40;
-    const isCloseZoom = pxPerWorldUnit >= 68;
+    const isCloseZoom = pxPerWorldUnit >= (scene.viewMode === 'spec_verify' ? 90 : 68);
 
     const isLandmarkParticipating = (lm: LandmarkAnchor): boolean => {
       if (!hasActiveOpFocus) return true;
@@ -464,11 +472,19 @@ export class DiffusionSpatialOverlay {
       let idealLx = pt.x - w * 0.5;
       let idealLy = pt.y - h - gap;
       if (exclusion && scene.viewMode === 'macro') {
+        const margin = hostWidth < 620 ? 5 : 12;
         idealLx = pt.x < (exclusion.x0 + exclusion.x1) / 2
-          ? exclusion.x0 - w - 12
-          : exclusion.x1 + 12;
+          ? exclusion.x0 - w - margin
+          : exclusion.x1 + margin;
         idealLy = pt.y - h * 0.5;
+      } else if (exclusion && scene.viewMode === 'spec_verify' && (lm.align === 'left' || lm.align === 'right')
+        && (pt.x < hostWidth / 2 ? exclusion.x0 : hostWidth - exclusion.x1) >= w + 20) {
+        // Keep the tablet labels on the outer edges and the draft tokens above.
+        idealLx = pt.x < hostWidth / 2 ? exclusion.x0 - w - 12 : exclusion.x1 + 12;
+        idealLy = pt.y - h / 2;
       } else if (exclusion) {
+        if (lm.partId === 'draft_slot_0') idealLx = pt.x - w - gap;
+        if (lm.id === 'spec-scissor-cut') idealLx = pt.x + gap;
         idealLy = pt.y < (exclusion.y0 + exclusion.y1 - h) / 2
           ? exclusion.y0 - h - 8 - (pairedMask ? 22 : 0)
           : exclusion.y1 + 8;
@@ -534,7 +550,7 @@ export class DiffusionSpatialOverlay {
       el.textContent = text;
       el.title = lm.sublabel ? `${lm.label} — ${lm.sublabel}` : lm.label;
       el.style.display = 'inline-block';
-      el.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
+      el.style.transform = `translate3d(${Math.round(lx)}px, ${Math.round(ly)}px, 0)`;
 
       const placedRect: PlacedRect = { x0: lx, y0: ly, x1: lx + w, y1: ly + h };
       occupied.push(placedRect);
@@ -571,7 +587,10 @@ export class DiffusionSpatialOverlay {
 
     // KV Depth Ticks (0..31 / 1..32, highlighting active seqLen and p=16 Llama-4 scale boundary)
     const activeKv = input.activeKvSeqLen ?? 0;
-    if (scene.kvDepthTicks.length > 0 && pxPerWorldUnit >= 22) {
+    // In macro the KV rail runs into depth. At overview scale its ticks would
+    // stack over the selected layer rather than the cache.
+    const tickThreshold = scene.viewMode === 'macro' ? 45 : 22;
+    if (scene.kvDepthTicks.length > 0 && pxPerWorldUnit >= tickThreshold) {
       const orderedTicks = [...scene.kvDepthTicks].sort((a, b) => {
         const aPrio = a.token === activeKv ? 3 : a.token === 16 ? 2 : 0;
         const bPrio = b.token === activeKv ? 3 : b.token === 16 ? 2 : 0;
@@ -600,7 +619,7 @@ export class DiffusionSpatialOverlay {
         node.classList.toggle('is-current', isCur);
         node.classList.toggle('is-boundary', isBoundary && !isCur);
         node.style.display = 'inline-flex';
-        node.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
+        node.style.transform = `translate3d(${Math.round(lx)}px, ${Math.round(ly)}px, 0)`;
         occupied.push({ x0: lx, y0: ly, x1: lx + w, y1: ly + h });
       }
     }
@@ -660,7 +679,7 @@ export class DiffusionSpatialOverlay {
           const el = this.getOrCreateCaliperNode(cal.id);
           el.textContent = label;
           el.style.display = 'inline-flex';
-          el.style.transform = `translate3d(${mx.toFixed(1)}px, ${my.toFixed(1)}px, 0)`;
+          el.style.transform = `translate3d(${Math.round(mx)}px, ${Math.round(my)}px, 0)`;
           const rect = { x0: mx, y0: my, x1: mx + w, y1: my + h };
           occupied.push(rect);
           if (exclusion) leaderSegs.push(buildElbowLeaderPath(centerX, centerY, rect));
@@ -839,7 +858,7 @@ export class DiffusionSpatialOverlay {
 
     this.cellPopover.style.width = `${placed.width.toFixed(0)}px`;
     this.cellPopover.style.display = 'flex';
-    this.cellPopover.style.transform = `translate3d(${placed.x.toFixed(1)}px, ${placed.y.toFixed(1)}px, 0)`;
+    this.cellPopover.style.transform = `translate3d(${Math.round(placed.x)}px, ${Math.round(placed.y)}px, 0)`;
 
     const placedRect: PlacedRect = {
       x0: placed.x,
@@ -986,7 +1005,7 @@ export class DiffusionSpatialOverlay {
       el.classList.toggle('is-accumulating', isAccumulating);
       el.classList.toggle('is-masked', isMasked);
       el.style.display = 'inline-flex';
-      el.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
+      el.style.transform = `translate3d(${Math.round(lx)}px, ${Math.round(ly)}px, 0)`;
       cellNumRects.push({ x0: lx, y0: ly, x1: lx + w, y1: ly + h });
       return true;
     };
@@ -1080,7 +1099,7 @@ export class DiffusionSpatialOverlay {
       el.classList.toggle('is-active', isActive);
       el.classList.toggle('is-dim', isDim);
       el.style.display = 'inline-flex';
-      el.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
+      el.style.transform = `translate3d(${Math.round(lx)}px, ${Math.round(ly)}px, 0)`;
       occupied.push({ x0: lx, y0: ly, x1: lx + w, y1: ly + h });
     };
 

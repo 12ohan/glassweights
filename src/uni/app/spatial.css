@@ -604,9 +604,10 @@ input {
 .uni-ov-tone--g_teal {
   border-color: var(--uni-g-teal-border);
   background: rgba(234, 246, 244, 0.94);
-  color: var(--uni-g-teal);
+  color: #107264;
 }
 
+.uni-ov-tone--cyan,
 .uni-ov-tone--joint {
   border-color: #a9d6ef;
   background: rgba(232, 244, 251, 0.94);
@@ -623,7 +624,7 @@ input {
 .uni-ov-tone--gold {
   border-color: var(--uni-amber-border);
   background: rgba(254, 246, 228, 0.95);
-  color: var(--uni-amber);
+  color: #92510a;
 }
 
 .uni-ov-tone--readonly {

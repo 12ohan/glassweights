@@ -36,8 +36,10 @@ import {
   type GqaSimResult,
   type GqaTensorKey,
 } from '../../math/gqaSim';
-import { MIN_CAMERA_DISTANCE, type CameraPose } from '../../model/state';
+import type { CameraPose } from '../../model/state';
 import type { AABB, ViewportMetrics } from '../../render/camera';
+import { GLASS, type GlassSlab } from '../../render/glassPasses';
+import { makeCutawayGlass } from './glass';
 import {
   LINE_INSTANCE_FLOATS,
   LINE_STYLE_ACTIVE,
@@ -147,17 +149,17 @@ import {
 // ============================================================================
 
 export const PAIRED_GQA_FIT_BOUNDS: AABB = {
-  min: [-13.85, -0.10, -4.10],
+  min: [-13.85, -0.285, -4.10],
   max: [13.95, 3.35, 4.10],
 };
 
 export const CONTEXT_SOLO_GQA_FIT_BOUNDS: AABB = {
-  min: [-9.25, -0.10, -3.95],
+  min: [-9.25, -0.285, -3.95],
   max: [9.25, 3.20, 3.95],
 };
 
 export const DENOISER_SOLO_GQA_FIT_BOUNDS: AABB = {
-  min: [-9.85, -0.10, -4.05],
+  min: [-9.85, -0.285, -4.05],
   max: [9.85, 3.35, 4.05],
 };
 
@@ -248,15 +250,11 @@ export function fitPairedGqaCamera(
   options?: SpatialGqaFitOptions,
 ): CameraPose {
   const isNarrow = options?.isNarrow ?? metrics.innerWidth < 760;
-  const pose = fitSpatialGqaCamera(bounds, metrics, {
+  return fitSpatialGqaCamera(bounds, metrics, {
     ...options,
-    azimuthDeg: options?.azimuthDeg ?? (isNarrow ? 12 : 14),
-    elevationDeg: options?.elevationDeg ?? (isNarrow ? 26 : 25),
+    azimuthDeg: options?.azimuthDeg ?? (isNarrow ? 15 : 21),
+    elevationDeg: options?.elevationDeg ?? 42,
   });
-  return {
-    ...pose,
-    distance: Math.max(MIN_CAMERA_DISTANCE, pose.distance * 0.90),
-  };
 }
 
 // ============================================================================
@@ -1248,8 +1246,8 @@ export function buildTwoTowerPairedGqaScene(
 
   const b = new PairedGqaBuilder(bayId, revealEnabled, focusSet.active);
   const SHEET_THICK = 0.056;
-  const BASE_Y = 0.04;
-  const DECK_Y = 0.30;
+  const BASE_Y = 0.23;
+  const DECK_Y = 0.57;
 
   const ctxExecId =
     ctxLookup.segment?.stepExecutionId ?? view.contextSnapshot.ctxState.stateDigest;
@@ -2622,6 +2620,23 @@ export function buildTwoTowerPairedGqaScene(
 
   const packed = b.pack();
   const valueAtlas: Rg32fValueAtlas | undefined = gqaAtlas ?? fallbackCacheAtlas ?? undefined;
+  // One plinth per visible wing. Their gap stays open beneath the read-only bridge.
+  const contacts: [number, number, number, number][] = [];
+  const plinths: GlassSlab[] = [];
+  function seatWing(x: number, width: number, depth: number, tint: GlassSlab['tint']) {
+    plinths.push({
+      center: [x, 0.01, 0], extent: [width, 0.25, depth],
+      tint, opacity: 0.32, frost: 0.15, signal: 0,
+    });
+    for (const z of [depth / 2 - 0.18, -depth / 2 + 0.18]) {
+      contacts.push([x, z, width - 0.8, 0.24]);
+      plinths.push({ center: [x, -0.2, z], extent: [width - 0.8, 0.17, 0.24],
+        tint, signal: 0, opacity: 0.45 });
+    }
+  }
+  if (showContextWing) seatWing(ctxX(0.5), ctxSpan, 7.3, GLASS.ice);
+  if (showDenoiserWing) seatWing(denX(0.5), denSpan, 7.5, GLASS.sapphire);
+  const glass = makeCutawayGlass(packed, valueAtlas, { contacts, y: -0.285, radius: 32, spacing: 1.25 });
   const atlasKey = `tt-gqa:${view.identity.recordId}:${ctxExecId}:${denExecId}:b${bayId}:f${towerFocus}:g0-${effG0}:g1-${effG1}`;
 
   const displayFormula =
@@ -2653,6 +2668,7 @@ export function buildTwoTowerPairedGqaScene(
     layerIndex,
     activeTowerFocus: towerFocus,
     ...packed,
+    glass: { ...glass, slabs: [...glass.slabs, ...plinths] },
     ...(valueAtlas ? { valueAtlas, atlasKey } : {}),
     fitBounds,
     landmarks: b.landmarks,

@@ -2503,9 +2503,58 @@ body {
   overscroll-behavior: contain;
 }
 
-/* ============================================================================
- * 7. Responsive Breakpoints (<= 1180px, <= 1024px, <= 768px & Reduced Motion)
- * ============================================================================ */
+/* Keep the three persistent desktop rows compact without shrinking the targets.
+ * On narrow screens the controls below wrap into larger touch rows. */
+@media (min-width: 1360px) {
+  .sp-topbar {
+    min-height: 39px;
+    padding-block: 3px;
+  }
+
+  .sp-session-strip {
+    min-height: 33px;
+    padding-block: 2px;
+  }
+
+  .sp-playback-cluster {
+    padding: 0;
+    border: 0;
+  }
+
+  .sp-timeline-dock {
+    min-height: 32px;
+    padding-block: 2px;
+  }
+
+  .sp-tl-block-group {
+    padding-block: 0;
+  }
+
+  .sp-canvas-title-box {
+    padding-block: 1px;
+  }
+
+  .sp-canvas-sub {
+    font: 10.5px var(--sp-font-sans);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .sp-bottom-dock {
+    padding: 2px 6px;
+    gap: 4px 5px;
+  }
+
+  .sp-dock-pill {
+    padding-inline: 6px;
+  }
+}
+
+@media (max-width: 1499px) {
+  .sp-playback-tag {
+    display: none;
+  }
+}
+
 @media (max-width: 1279px) {
   .sp-inspector {
     flex: 0 0 276px;
@@ -2552,10 +2601,6 @@ body {
   .sp-select {
     font-size: 10.5px;
     max-width: 130px;
-  }
-
-  .sp-playback-tag {
-    display: none;
   }
 }
 

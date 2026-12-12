@@ -6,8 +6,8 @@
  *   - 3D PCA point cloud of all `256` miniature Emu3 VQ codebook entries positioned via
  *     deterministic Jacobi PCA (`projectCodebookPca3d`) and shaded by `BalancedSemanticTree`
  *     leaf order (`tree.tokenToLeaf[codeId] ∈ 0..255`).
- *   - Overlaid `LinesPass` wireframe bounding shells & clickable depth-hierarchy rings
- *     (`depth = 0..8`) reflecting the `255` monotone `tree.heapRadii` and highlighting the
+ *   - Glass shells enclosing each scheduled subset, a path through representative
+ *     codes, and nine clickable depth controls. The active shell highlights the
  *     exact nested power-of-two candidate balls `N_l(c_hat)` across `refinementSteps ∈ {1,2,4,8}`
  *     and `stageIndex ∈ {-1, 0..N}` (`256 -> 64 -> 16 -> 4 -> 1` at `N = 4`;
  *     `256 -> 1` binary MDM reduction at `N = 1`).
@@ -29,13 +29,14 @@
  * `src/diffusion/`, or `src/ui/controls.ts` imports.
  */
 
+import { arcPoints, GLASS } from '../../render/glassPasses';
+import { UniGlassBuilder } from './glass';
 import type { Vec3 } from '../../render/primitives';
 import type { AABB } from '../../render/camera';
 import {
   LINE_STYLE_ACTIVE,
   LINE_STYLE_BF16_GOLD,
   LINE_STYLE_GUIDE,
-  LINE_STYLE_NEUTRAL,
 } from '../../render/linePacking';
 import type { PickBox } from '../../render/pick';
 import {
@@ -109,7 +110,6 @@ import {
   UniLineBufferBuilder,
   UniRibbonBufferBuilder,
   UniSheetBufferBuilder,
-  UniSolidBufferBuilder,
   validateSceneGeometryFinite,
 } from './provenance';
 import type {
@@ -171,16 +171,6 @@ interface InternalRg32fRegionParams {
   readonly isMaskOrScore: boolean;
   readonly gChannelFlags?: ArrayLike<number>;
   readonly explicitScale?: number;
-}
-
-interface DepthShellGeometry {
-  readonly depth: number;
-  readonly membership: UniTreeBallMembership;
-  readonly centroid: Vec3;
-  readonly radius3d: number;
-  readonly pedestalCenter: Vec3;
-  readonly isScheduledLevel: boolean;
-  readonly isActiveLevel: boolean;
 }
 
 // ============================================================================
@@ -676,38 +666,72 @@ export function packBallTreeAtlas(params: {
 }
 
 // ============================================================================
-// WIREFRAME RING & BALL GEOMETRY HELPERS
+// PCA SHELL & TRAJECTORY GEOMETRY
 // ============================================================================
 
-function addWireframeCircle3D(
-  lines: UniLineBufferBuilder,
-  cx: number,
-  cy: number,
-  cz: number,
-  radius: number,
-  plane: 'xy' | 'xz' | 'yz',
-  segments: number,
-  cssWidth: number,
-  style: number,
-  alpha: number,
-): void {
-  const step = (Math.PI * 2) / segments;
-  for (let i = 0; i < segments; i++) {
-    const a0 = i * step;
-    const a1 = (i + 1) * step;
-    const c0 = Math.cos(a0) * radius;
-    const s0 = Math.sin(a0) * radius;
-    const c1 = Math.cos(a1) * radius;
-    const s1 = Math.sin(a1) * radius;
+function distance(a: Vec3, b: Vec3): number {
+  return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+}
 
-    if (plane === 'xy') {
-      lines.addSegment(cx + c0, cy + s0, cz, cx + c1, cy + s1, cz, cssWidth, style, alpha);
-    } else if (plane === 'xz') {
-      lines.addSegment(cx + c0, cy, cz + s0, cx + c1, cy, cz + s1, cssWidth, style, alpha);
-    } else {
-      lines.addSegment(cx, cy + c0, cz + s0, cx, cy + c1, cz + s1, cssWidth, style, alpha);
+interface Shell {
+  readonly center: Vec3;
+  readonly radius: number;
+}
+
+/**
+ * Projection need not preserve nesting of the enclosing balls. Fit to the actual
+ * projected members and pull the center towards its parent just enough to keep
+ * the entire child inside it. The PCA coordinates themselves never move.
+ */
+function fitShell(parent: Shell, members: readonly Vec3[], padding: number): Shell {
+  const mean = [0, 1, 2].map(axis =>
+    members.reduce((sum, p) => sum + p[axis], 0) / members.length);
+  const at = (t: number): Shell => {
+    const center: Vec3 = [
+      parent.center[0] + (mean[0] - parent.center[0]) * t,
+      parent.center[1] + (mean[1] - parent.center[1]) * t,
+      parent.center[2] + (mean[2] - parent.center[2]) * t,
+    ];
+    return { center, radius: Math.max(...members.map(p => distance(p, center))) + padding };
+  };
+  const fits = (child: Shell) => distance(parent.center, child.center) + child.radius <= parent.radius - 0.03;
+  const centered = at(1);
+  if (fits(centered)) return centered;
+  let lo = 0, hi = 1;
+  for (let i = 0; i < 12; i++) {
+    const t = (lo + hi) * 0.5;
+    if (fits(at(t))) lo = t;
+    else hi = t;
+  }
+  return at(lo);
+}
+
+// Interpolate through real codes in successive subsets. Sharing tangents at
+// every knot keeps the path continuous even at the last four-code split.
+function codeTrajectory(points: readonly Vec3[]): Vec3[] {
+  if (points.length === 2) {
+    const [a, b] = points;
+    return arcPoints(a, [
+      (a[0] + b[0]) / 2,
+      (a[1] + b[1]) / 2 + distance(a, b) * 0.3,
+      (a[2] + b[2]) / 2,
+    ], b, 24);
+  }
+  const path: Vec3[] = [];
+  for (let i = 0; i < points.length - 1; i++) {
+    const a = points[i - 1] ?? points[i], b = points[i];
+    const c = points[i + 1], d = points[i + 2] ?? c;
+    for (let j = 0; j < 16; j++) {
+      const t = j / 16, u = 1 - t;
+      function coord(k: number) {
+        return b[k] + t * t * (3 - 2 * t) * (c[k] - b[k]) +
+          0.5 * t * u * (u * (c[k] - a[k]) - t * (d[k] - b[k]));
+      }
+      path.push([coord(0), coord(1), coord(2)]);
     }
   }
+  path.push(points[points.length - 1]);
+  return path;
 }
 
 function leafOrderToCellFamily(leafIndex: number): number {
@@ -906,7 +930,7 @@ export function buildUniBallTreeScene(
   });
 
   // --- 4. Initialize 5-pass builders, PickBoxes, overlays & bounds accumulator ---
-  const solids = new UniSolidBufferBuilder();
+  const glass = new UniGlassBuilder();
   const lines = new UniLineBufferBuilder();
   const ribbons = new UniRibbonBufferBuilder();
   const sheets = new UniSheetBufferBuilder();
@@ -921,24 +945,22 @@ export function buildUniBallTreeScene(
     max: [-Infinity, -Infinity, -Infinity] as [number, number, number],
   };
 
-  // --- 5. Left Wing: 3D PCA Codebook Cloud (256 instanced SolidsPass nodes) ---
-  const CLOUD_CENTER: Vec3 = [-2.75, 2.55, -0.85];
-  const CLOUD_SCALE = 2.05;
-
-  let maxPcaCoord = 1e-4;
-  for (let i = 0; i < pca3d.length; i++) {
-    const a = Math.abs(pca3d[i]!);
-    if (a > maxPcaCoord) maxPcaCoord = a;
-  }
-
-  const nodePositions: Vec3[] = new Array<Vec3>(UNI_MINI_VQ_CODEBOOK_SIZE);
-  for (let codeId = 0; codeId < UNI_MINI_VQ_CODEBOOK_SIZE; codeId++) {
-    const px = CLOUD_CENTER[0] + (pca3d[codeId * 3]! / maxPcaCoord) * CLOUD_SCALE;
-    const py = CLOUD_CENTER[1] + (pca3d[codeId * 3 + 1]! / maxPcaCoord) * CLOUD_SCALE;
-    const pz = CLOUD_CENTER[2] + (pca3d[codeId * 3 + 2]! / maxPcaCoord) * CLOUD_SCALE;
-    nodePositions[codeId] = [px, py, pz];
-    expandAabbPoint(boundsAcc, px, py, pz, 0.25);
-  }
+  // --- 5. PCA sculpture. Uniform scale preserves all three principal axes.
+  const CLOUD_CENTER: Vec3 = [-3.85, 4.95, -1.30];
+  const CLOUD_SCALE = 4.85;
+  const count = UNI_MINI_VQ_CODEBOOK_SIZE;
+  const codes = Array.from({ length: count }, (_, i) => i);
+  const pcaNorm = codes.map(i => Math.hypot(pca3d[3 * i], pca3d[3 * i + 1], pca3d[3 * i + 2]));
+  const scale = 3.82 / Math.max(1e-6, ...pcaNorm);
+  const nodePositions: Vec3[] = codes.map(i => [
+    CLOUD_CENTER[0] + scale * pca3d[3 * i],
+    CLOUD_CENTER[1] + scale * pca3d[3 * i + 1],
+    CLOUD_CENTER[2] + scale * pca3d[3 * i + 2],
+  ]);
+  const dim = UNI_MINI_CONFIG.vqLatentDim;
+  const amplitudes = codes.map(i => Math.hypot(...codebook.subarray(i * dim, (i + 1) * dim)));
+  const peak = Math.max(...amplitudes, 1e-6);
+  expandAabbPoint(boundsAcc, ...CLOUD_CENTER, CLOUD_SCALE);
 
   const activeBall = membershipsByDepth[activePolarity.level]!;
   const activeMemberSet = new Set<number>();
@@ -946,107 +968,36 @@ export function buildUniBallTreeScene(
     activeMemberSet.add(activeBall.memberTokenIds[i]!);
   }
 
-  // Drafting table plinth & PCA coordinate axes beneath the 3D cloud
-  lines.addBoxFrameXZ(
-    CLOUD_CENTER[0] - 2.65,
-    CLOUD_CENTER[2] - 2.65,
-    CLOUD_CENTER[0] + 2.65,
-    CLOUD_CENTER[2] + 2.65,
-    0.02,
-    1.1,
-    LINE_STYLE_GUIDE,
-    0.45,
-  );
-  lines.addDashedFrameXZ(
-    CLOUD_CENTER[0] - 2.35,
-    CLOUD_CENTER[2] - 2.35,
-    CLOUD_CENTER[0] + 2.35,
-    CLOUD_CENTER[2] + 2.35,
-    0.025,
-    LINE_STYLE_GUIDE,
-    0.3,
-  );
-  // Subtle PCA reference triad
-  lines.addSegment(
-    CLOUD_CENTER[0] - 2.35,
-    CLOUD_CENTER[1],
-    CLOUD_CENTER[2],
-    CLOUD_CENTER[0] + 2.35,
-    CLOUD_CENTER[1],
-    CLOUD_CENTER[2],
-    0.85,
-    LINE_STYLE_GUIDE,
-    0.26,
-  );
-  lines.addSegment(
-    CLOUD_CENTER[0],
-    CLOUD_CENTER[1] - 2.25,
-    CLOUD_CENTER[2],
-    CLOUD_CENTER[0],
-    CLOUD_CENTER[1] + 2.25,
-    CLOUD_CENTER[2],
-    0.85,
-    LINE_STYLE_GUIDE,
-    0.26,
-  );
-  lines.addSegment(
-    CLOUD_CENTER[0],
-    CLOUD_CENTER[1],
-    CLOUD_CENTER[2] - 2.35,
-    CLOUD_CENTER[0],
-    CLOUD_CENTER[1],
-    CLOUD_CENTER[2] + 2.35,
-    0.85,
-    LINE_STYLE_GUIDE,
-    0.26,
-  );
-
-  // Emit all 256 codebook nodes as instanced SolidsPass cuboids + PickBoxes
-  for (let codeId = 0; codeId < UNI_MINI_VQ_CODEBOOK_SIZE; codeId++) {
-    const [px, py, pz] = nodePositions[codeId]!;
-    const leafIdx = tree.tokenToLeaf[codeId]!;
-    const isSelected = codeId === selectedCodeId;
-    const isInActiveBall = activeMemberSet.has(codeId);
+  // Pick one actual code nearest each scheduled ball's centroid. Work from
+  // the leaf outwards so the last waypoint is always the selected code.
+  const waypoints: number[] = [];
+  for (const depth of [...scheduledLevelSet].reverse()) {
+    const ids = Array.from(membershipsByDepth[depth].memberTokenIds);
+    const average = (k: number) => ids.reduce((s, id) => s + nodePositions[id][k], 0) / ids.length;
+    const center: Vec3 = [average(0), average(1), average(2)];
+    const choices = ids.filter(id => !waypoints.includes(id));
+    waypoints.unshift(choices.reduce((a, b) =>
+      distance(nodePositions[a], center) <= distance(nodePositions[b], center) ? a : b));
+  }
+  const colors = [GLASS.sapphire, GLASS.ice, GLASS.teal, GLASS.violet] as const;
+  for (const codeId of codes) {
+    const [px, py, pz] = nodePositions[codeId];
+    const leafIdx = tree.tokenToLeaf[codeId];
     const partId = `codebook_node_${codeId}`;
-    const isHovered = hoveredPartId === partId;
-
-    const size = isSelected ? 0.22 : isHovered ? 0.18 : isInActiveBall ? 0.135 : 0.095;
-    const family = leafOrderToCellFamily(leafIdx);
-    const highlight = isSelected || isHovered ? 1 : isInActiveBall ? 2 : 0;
-    const fp8 = isSelected || isInActiveBall ? 0 : 1; // Frosted slate for out-of-ball codes
-
-    solids.push({
-      cx: px,
-      cy: py,
-      cz: pz,
-      ex: size,
-      ey: size,
-      ez: size,
-      cellFamily: family,
-      fp8,
-      phase: leafIdx / 255,
-      bayId: 0,
-      cellScale: 0.12,
-      highlight,
-    });
-
-    if (isSelected || isHovered) {
-      lines.addBoxEdges(
-        px,
-        py,
-        pz,
-        size + 0.03,
-        size + 0.03,
-        size + 0.03,
-        -1,
-        1.9,
-        LINE_STYLE_ACTIVE,
-        0.95,
-      );
-    }
-
+    const selected = codeId === selectedCodeId || hoveredPartId === partId;
+    const onPath = waypoints.includes(codeId);
+    const active = activeMemberSet.has(codeId);
+    const signal = amplitudes[codeId] / peak;
+    const size = selected ? 0.44 : onPath ? 0.34 : (active ? 0.20 : 0.145) + signal * 0.14;
+    const tint = selected ? GLASS.coral : onPath ? GLASS.amber : colors[leafIdx >> 6];
+    glass.node(nodePositions[codeId], size * 0.5, tint, signal,
+      active || onPath ? 1 : 0.87, {
+        cellFamily: leafOrderToCellFamily(leafIdx),
+        fp8: active ? 0 : 1,
+        highlight: selected ? 1 : active ? 2 : 0,
+      });
     pickBoxes.push(
-      packPickBoxFromAabb(px, py, pz, Math.max(size, 0.14), Math.max(size, 0.14), Math.max(size, 0.14), {
+      packPickBoxFromAabb(px, py, pz, size, size, size, {
         bayId: 0,
         partId,
         tensorKey: 'codebook_pca_node',
@@ -1058,125 +1009,53 @@ export function buildUniBallTreeScene(
     );
   }
 
-  // --- 6. Nested Ball-Tree Wireframe Shells & Clickable Depth Rings (depth = 0..8) ---
-  const rootRadius = Math.max(1e-4, tree.heapRadii[0]!);
-  const depthShells: DepthShellGeometry[] = [];
-  const PEDESTAL_Z = 2.55;
-  const PEDESTAL_START_X = -5.55;
-  const PEDESTAL_PITCH_X = 0.72;
-
+  // --- 6. Scheduled shells and a pickable nine-position depth scale.
+  const rootRadius = Math.max(1e-4, tree.heapRadii[0]);
+  const PEDESTAL_Z = 4.3;
+  const PEDESTAL_PITCH_X = 1.0;
+  let shell: Shell = { center: CLOUD_CENTER, radius: CLOUD_SCALE };
   for (let d = 0; d <= tree.depth; d++) {
-    const m = membershipsByDepth[d]!;
-    let sumX = 0;
-    let sumY = 0;
-    let sumZ = 0;
-    const count = m.memberTokenIds.length;
-    for (let i = 0; i < count; i++) {
-      const p = nodePositions[m.memberTokenIds[i]!]!;
-      sumX += p[0];
-      sumY += p[1];
-      sumZ += p[2];
-    }
-    const cx = sumX / count;
-    const cy = sumY / count;
-    const cz = sumZ / count;
-
-    let maxDist3d = 0;
-    for (let i = 0; i < count; i++) {
-      const p = nodePositions[m.memberTokenIds[i]!]!;
-      const dist = Math.hypot(p[0] - cx, p[1] - cy, p[2] - cz);
-      if (dist > maxDist3d) maxDist3d = dist;
-    }
-
+    const m = membershipsByDepth[d];
     const radiusRatio = Math.sqrt(Math.max(0, m.radius) / rootRadius);
-    const radius3d =
-      d === tree.depth
-        ? 0.24
-        : Math.max(0.28 + (tree.depth - d) * 0.06, maxDist3d + 0.08 + 0.05 * radiusRatio);
-
     const isActiveLevel = d === activePolarity.level;
     const isScheduledLevel = scheduledLevelSet.has(d);
-    const pedestalCenter: Vec3 = [PEDESTAL_START_X + d * PEDESTAL_PITCH_X, 0.14, PEDESTAL_Z];
-
-    depthShells.push({
-      depth: d,
-      membership: m,
-      centroid: [cx, cy, cz],
-      radius3d,
-      pedestalCenter,
-      isScheduledLevel,
-      isActiveLevel,
-    });
-
-    expandAabbPoint(boundsAcc, cx, cy, cz, radius3d + 0.1);
-    expandAabbPoint(boundsAcc, pedestalCenter[0], pedestalCenter[1], pedestalCenter[2], 0.35);
-
-    // 3 orthogonal wireframe rings in 3D PCA cloud
-    const shellStyle = isActiveLevel
-      ? LINE_STYLE_ACTIVE
-      : isScheduledLevel
-        ? d > activePolarity.level
-          ? LINE_STYLE_BF16_GOLD
-          : LINE_STYLE_NEUTRAL
-        : LINE_STYLE_GUIDE;
-    const shellWidth = isActiveLevel ? 2.1 : isScheduledLevel ? 1.35 : 0.85;
-    const shellAlpha = isActiveLevel ? 0.92 : isScheduledLevel ? 0.56 : 0.22;
-    const segments = isActiveLevel ? 32 : 24;
-
-    addWireframeCircle3D(lines, cx, cy, cz, radius3d, 'xy', segments, shellWidth, shellStyle, shellAlpha);
-    addWireframeCircle3D(lines, cx, cy, cz, radius3d, 'xz', segments, shellWidth, shellStyle, shellAlpha);
-    addWireframeCircle3D(lines, cx, cy, cz, radius3d, 'yz', segments, shellWidth, shellStyle, shellAlpha);
-
-    // Clickable depth-ring pedestal along front-left apron (unobstructed picking for all depths 0..8)
     const ringPartId = `tree_depth_ring_${d}`;
     const isRingHovered = hoveredPartId === ringPartId;
-    const pedHeight = 0.14 + 0.09 * (tree.depth - d) * (isScheduledLevel ? 1.0 : 0.55);
-    const pedRadius = 0.11 + 0.16 * (d === tree.depth ? 0.15 : radiusRatio);
+    const tint = isActiveLevel || isRingHovered ? GLASS.amber :
+      d === tree.depth ? GLASS.coral : d >= 4 ? GLASS.teal : d ? GLASS.cyan : GLASS.sapphire;
 
-    solids.push({
-      cx: pedestalCenter[0],
-      cy: pedHeight * 0.5,
-      cz: pedestalCenter[2],
-      ex: 0.42,
-      ey: pedHeight,
-      ez: 0.42,
-      cellFamily: isActiveLevel
-        ? CELL_ACTIVATION_GREEN
-        : isScheduledLevel
-          ? CELL_SSM_CYAN
-          : CELL_NEUTRAL,
-      fp8: isScheduledLevel || isActiveLevel ? 0 : 1,
-      phase: d / tree.depth,
-      bayId: 0,
-      cellScale: 0.14,
+    if (isScheduledLevel) {
+      if (d > 0) {
+        const members = Array.from(m.memberTokenIds, i => nodePositions[i]);
+        shell = fitShell(shell, members, 0.31 + (tree.depth - d) * 0.065);
+      }
+      glass.manifolds.push({
+        kind: 'sphere', ...shell, tint, signal: radiusRatio,
+        opacity: isActiveLevel ? 0.15 : 0.045, radial: 0.46 + radiusRatio * 0.38,
+      });
+    }
+
+    const pedestalCenter: Vec3 = [CLOUD_CENTER[0] + (d - 4) * PEDESTAL_PITCH_X, 0, PEDESTAL_Z];
+    const pedHeight = 0.16 + radiusRatio * (isScheduledLevel ? 0.93 : 0.44);
+    expandAabbPoint(boundsAcc, ...pedestalCenter, 0.40);
+    glass.slab({
+      cx: pedestalCenter[0], cy: pedHeight * 0.5, cz: PEDESTAL_Z,
+      ex: 0.58, ey: pedHeight, ez: 0.58,
+      cellFamily: isActiveLevel ? CELL_ACTIVATION_GREEN : isScheduledLevel ? CELL_SSM_CYAN : CELL_NEUTRAL,
+      fp8: isScheduledLevel ? 0 : 1,
       highlight: isActiveLevel || isRingHovered ? 1 : isScheduledLevel ? 2 : 0,
-    });
+    }, { tint: isScheduledLevel ? tint : GLASS.slate, signal: radiusRatio, opacity: isScheduledLevel ? 0.9 : 0.35 });
 
-    addWireframeCircle3D(
-      lines,
-      pedestalCenter[0],
-      pedHeight + 0.04,
-      pedestalCenter[2],
-      pedRadius,
-      'xz',
-      20,
-      isActiveLevel || isRingHovered ? 2.0 : 1.15,
-      isActiveLevel || isRingHovered ? LINE_STYLE_ACTIVE : shellStyle,
-      isActiveLevel || isRingHovered ? 0.95 : 0.72,
-    );
-
-    // Subtle leader line connecting active/scheduled pedestals up to their 3D cloud shell centroid
-    if (isActiveLevel || isScheduledLevel) {
+    // The crown doubles as a target for changing depths in the inspector.
+    const r = 0.15 + radiusRatio * 0.11;
+    for (let i = 0; i < 28; i++) {
+      const a = i * Math.PI / 14, b = (i + 1) * Math.PI / 14;
+      const x = pedestalCenter[0], y = pedHeight + 0.04;
       lines.addSegment(
-        pedestalCenter[0],
-        pedHeight + 0.04,
-        pedestalCenter[2],
-        cx,
-        cy - radius3d * 0.5,
-        cz,
-        isActiveLevel ? 1.35 : 0.75,
-        isActiveLevel ? LINE_STYLE_ACTIVE : LINE_STYLE_GUIDE,
-        isActiveLevel ? 0.72 : 0.25,
+        x + r * Math.cos(a), y, PEDESTAL_Z + r * Math.sin(a),
+        x + r * Math.cos(b), y, PEDESTAL_Z + r * Math.sin(b),
+        isActiveLevel ? 1.8 : 1.0, isActiveLevel || isRingHovered ? LINE_STYLE_ACTIVE : LINE_STYLE_GUIDE,
+        isScheduledLevel ? 0.92 : 0.46,
       );
     }
 
@@ -1185,9 +1064,9 @@ export function buildUniBallTreeScene(
         pedestalCenter[0],
         pedHeight * 0.5 + 0.04,
         pedestalCenter[2],
-        0.52,
+        0.60,
         Math.max(0.32, pedHeight + 0.12),
-        0.52,
+        0.60,
         {
           bayId: 0,
           partId: ringPartId,
@@ -1200,63 +1079,12 @@ export function buildUniBallTreeScene(
     );
   }
 
-  // 3D ancestor trajectory ribbon tracing d=0 -> d=8 centroids inside PCA cloud
-  const ancestorPath3d: Vec3[] = depthShells.map((s) => s.centroid);
-  flow.addPolyline3D(
-    ancestorPath3d,
-    [0, 1, 0],
-    0.055,
-    UNI_FLOW_COLORS.gTeal,
-    true,
-    0.16,
-    0.15,
-    true,
-  );
+  glass.manifolds.push({
+    kind: 'tube', points: codeTrajectory(waypoints.map(i => nodePositions[i])),
+    radius: 0.055, tint: GLASS.amber, signal: amplitudes[selectedCodeId] / peak, opacity: 1,
+  });
 
-  // Subtle top-2 binary tree split hierarchy edges (depth 0 -> 1 -> 2 centroids)
-  const computeSubtreeCentroid = (startLeaf: number, count: number): Vec3 => {
-    let sx = 0;
-    let sy = 0;
-    let sz = 0;
-    for (let i = 0; i < count; i++) {
-      const p = nodePositions[tree.leafToToken[startLeaf + i]!]!;
-      sx += p[0];
-      sy += p[1];
-      sz += p[2];
-    }
-    return [sx / count, sy / count, sz / count];
-  };
-  const rootCentroid = depthShells[0]!.centroid;
-  for (let child = 0; child < 2; child++) {
-    const c1 = computeSubtreeCentroid(child * 128, 128);
-    lines.addSegment(
-      rootCentroid[0],
-      rootCentroid[1],
-      rootCentroid[2],
-      c1[0],
-      c1[1],
-      c1[2],
-      1.0,
-      LINE_STYLE_GUIDE,
-      0.34,
-    );
-    for (let grand = 0; grand < 2; grand++) {
-      const c2 = computeSubtreeCentroid(child * 128 + grand * 64, 64);
-      lines.addSegment(
-        c1[0],
-        c1[1],
-        c1[2],
-        c2[0],
-        c2[1],
-        c2[2],
-        0.85,
-        LINE_STYLE_GUIDE,
-        0.24,
-      );
-    }
-  }
-
-  // --- 7. Right Wing: All 5 Live RG32F Atlas Plates (`SheetsPass` + `packPickBoxFromFrame`) ---
+  // --- 7. Right wing. The exact same atlas rect and frame drive glass and picking.
   const SHEET_Y = 0.08;
   const SHEET_EY = 0.06;
 
@@ -1347,6 +1175,14 @@ export function buildUniBallTreeScene(
           ? SHEET_HL_PATHWAY
           : SHEET_HL_NORMAL;
 
+    glass.slabs.push({
+      center: spec.center, extent: spec.extent,
+      texRect: sliceEntry.slice.rect, valueScale: sliceEntry.slice.scale,
+      signal: Math.sqrt(activeBall.radius / rootRadius),
+      opacity: isCodebookHit || isHovered ? 1 : 0.87,
+      tint: spec.id === 'heap_radii' ? GLASS.violet :
+        spec.id === 'ball_membership' ? GLASS.teal : GLASS.sapphire,
+    });
     sheets.push({
       cx: spec.center[0],
       cy: spec.center[1],
@@ -1359,7 +1195,7 @@ export function buildUniBallTreeScene(
       sheetKind: SHEET_KIND_STANDARD,
       role: spec.role,
       highlight: hl,
-      seed: 0.41 * (i + 1),
+      seed: 0,
       slice: sliceEntry.slice,
       frame,
     });
@@ -1555,7 +1391,7 @@ export function buildUniBallTreeScene(
       0.14 + 0.95 * ((UNI_BALL_TREE_PROD_DEPTH - prodInferLvl) / UNI_BALL_TREE_PROD_DEPTH);
 
     // Mini D=8 exact bar (back row)
-    solids.push({
+    glass.slab({
       cx: sx,
       cy: miniHeight * 0.5,
       cz: U26_BASE_Z - 0.35,
@@ -1564,14 +1400,13 @@ export function buildUniBallTreeScene(
       ez: 0.24,
       cellFamily: CELL_ACTIVATION_GREEN,
       fp8: 0,
-      phase: s / Math.max(1, refinementSteps),
       bayId: 0,
       cellScale: 0.12,
       highlight: isCurrentStage ? 1 : 0,
-    });
+    }, { tint: GLASS.teal, signal: miniHeight / 1.09, opacity: 0.90 });
 
     // Production D=17 Train bar (front-left)
-    solids.push({
+    glass.slab({
       cx: sx - 0.12,
       cy: prodTrainHeight * 0.5,
       cz: U26_BASE_Z + 0.3,
@@ -1580,14 +1415,13 @@ export function buildUniBallTreeScene(
       ez: 0.24,
       cellFamily: CELL_WEIGHT_BLUE,
       fp8: showProductionD17Comparison ? 0 : 1,
-      phase: s / Math.max(1, refinementSteps),
       bayId: 0,
       cellScale: 0.12,
       highlight: isCurrentStage ? 1 : 0,
-    });
+    }, { tint: GLASS.sapphire, signal: prodTrainHeight / 1.09, opacity: showProductionD17Comparison ? 0.85 : 0.35 });
 
     // Production D=17 Infer bar (front-right, amber when 2x wider mismatch!)
-    solids.push({
+    glass.slab({
       cx: sx + 0.12,
       cy: prodInferHeight * 0.5,
       cz: U26_BASE_Z + 0.3,
@@ -1596,11 +1430,10 @@ export function buildUniBallTreeScene(
       ez: 0.24,
       cellFamily: isMismatched ? CELL_MOE_AMBER : CELL_SSM_CYAN,
       fp8: showProductionD17Comparison ? 0 : 1,
-      phase: s / Math.max(1, refinementSteps),
       bayId: 0,
       cellScale: 0.12,
       highlight: isMismatched && showProductionD17Comparison ? 2 : isCurrentStage ? 1 : 0,
-    });
+    }, { tint: isMismatched ? GLASS.amber : GLASS.cyan, signal: prodInferHeight / 1.09, opacity: showProductionD17Comparison ? 0.90 : 0.35 });
 
     if (isMismatched && showProductionD17Comparison) {
       ribbons.push({
@@ -1667,7 +1500,7 @@ export function buildUniBallTreeScene(
   landmarks.push(
     Object.freeze({
       id: 'lm_codebook_pca_cloud',
-      label: 'VQ Codebook 3D PCA + Ball-Tree',
+      label: `PCA · #${selectedCodeId} · ${scheduleBallSizes.join(' → ')}`,
       sublabel: `256 codes · depth=8 · |N_${activePolarity.level}(${selectedCodeId})|=${activePolarity.ballSize}`,
       world: [CLOUD_CENTER[0], CLOUD_CENTER[1] + CLOUD_SCALE + 0.65, CLOUD_CENTER[2]] as Vec3,
       tone: 'cyan',
@@ -1675,8 +1508,16 @@ export function buildUniBallTreeScene(
       tier: 'primary',
     }),
     Object.freeze({
+      id: 'lm_depth_scale',
+      label: `Depth ${activePolarity.level} · ${activePolarity.ballSize} ${activePolarity.ballSize === 1 ? 'code' : 'codes'}`,
+      world: [CLOUD_CENTER[0] + (activePolarity.level - 4) * PEDESTAL_PITCH_X, 0, PEDESTAL_Z + 0.35] as Vec3,
+      tone: 'gold',
+      align: 'bottom',
+      tier: 'primary',
+    }),
+    Object.freeze({
       id: 'lm_rg32f_tables',
-      label: '128×128 RG32F Tree & SinCos Plates',
+      label: 'Codebook · Radii · Membership · SinCos',
       sublabel: `5 rects · ${packedAtlas.audit.utilizationPct.toFixed(1)}% util · 0 overlaps`,
       world: [5.2, 0.55, -3.95] as Vec3,
       tone: 'default',
@@ -1685,11 +1526,11 @@ export function buildUniBallTreeScene(
     }),
     Object.freeze({
       id: 'lm_u26_mismatch',
-      label: 'U26: Production D=17 Floor-Rounding Mismatch',
+      label: 'U26 · Train vs inference at D=17',
       sublabel: u26Mismatch.hasMismatch
         ? `${u26Mismatch.mismatchedStageCount}/${u26Mismatch.totalInternalStages} internal stages 2× wider vs Mini D=8 (0)`
         : 'N=1 Binary MDM (0 internal stages) · K=4 D=17 has 3/3 2× wider',
-      world: [U26_BASE_X + u26StageWidth * 0.5, 1.65, U26_BASE_Z + 0.35] as Vec3,
+      world: [U26_BASE_X + u26StageWidth * 0.5, 0, U26_BASE_Z + 0.95] as Vec3,
       tone: 'gold',
       align: 'bottom',
       tier: 'primary',
@@ -1731,6 +1572,10 @@ export function buildUniBallTreeScene(
 
   const provenanceBadges: UniProvenanceBadge[] = [
     ...baseProvenanceBadges,
+    {
+      label: 'Glow tracks code vector length. The amber path joins codes near successive PCA centroids.',
+      tone: 'gold',
+    },
     Object.freeze({
       label: `Tree D=8 (256 codes · 255 heap_radii) · N=${refinementSteps}: ${scheduleSeqLabel}${refinementSteps === 1 ? ' (Binary MDM)' : ''}`,
       tone: 'g_teal' as const,
@@ -1754,7 +1599,7 @@ export function buildUniBallTreeScene(
   ];
 
   // --- 10. Pack all 5 passes & validate scene geometry ---
-  const packedSolids = solids.pack();
+  const packedSolids = glass.pack();
   const packedLines = lines.pack();
   const packedRibbons = ribbons.pack();
   const packedSheets = sheets.pack();
@@ -1767,6 +1612,20 @@ export function buildUniBallTreeScene(
 
   const scene: UniSpatialScene = Object.freeze({
     viewMode: 'ball_tree' as const,
+    glass: {
+      cloud: { center: CLOUD_CENTER, radius: CLOUD_SCALE },
+      slabs: glass.slabs,
+      manifolds: glass.manifolds,
+      floor: {
+        y: 0, radius: 24, spacing: 0.8,
+        contacts: [
+          [CLOUD_CENTER[0], CLOUD_CENTER[2], 2.7, 2.7],
+          [CLOUD_CENTER[0], PEDESTAL_Z, 8.8, 0.52],
+          [U26_BASE_X + u26StageWidth * 0.5, U26_BASE_Z, u26StageWidth, 0.86],
+          ...plateSpecs.map(p => [p.center[0], p.center[2], p.extent[0], p.extent[2]] as const),
+        ] as const,
+      },
+    },
     title: 'View 4 · Codebook Geometry & Ball-Tree Inspector',
     subtitle: `Code #${selectedCodeId} (leaf ${tree.tokenToLeaf[selectedCodeId]}) · N=${refinementSteps} (${scheduleSeqLabel}) · Stage ${activePolarity.codeStage} -> |N_${activePolarity.level}|=${activePolarity.ballSize} · 5 RG32F rects (${packedAtlas.audit.utilizationPct.toFixed(1)}%)`,
     layerIndex: null,
@@ -1786,8 +1645,8 @@ export function buildUniBallTreeScene(
     flowIndices: packedFlow.flowIndices,
     pickBoxes: Object.freeze(pickBoxes),
     cameraPreset: Object.freeze({
-      azimuthDeg: 24,
-      elevationDeg: 34,
+      azimuthDeg: 15,
+      elevationDeg: 33,
       fitBounds,
     }),
     fitBounds,

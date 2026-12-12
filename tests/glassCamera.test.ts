@@ -64,4 +64,29 @@ describe('glass camera', () => {
     expect(c.pose).toEqual(pose);
     expect(c.moving).toBe(false);
   });
+
+  it('restores the original framing after a two-finger gesture hits the zoom limit', () => {
+    const c = new GlassCameraController(pose, true);
+    const canvas = new EventTarget() as HTMLCanvasElement;
+    canvas.hasPointerCapture = () => false;
+    const unbind = c.bind(canvas, {
+      metrics: () => metrics, invalidate() {}, hover() {},
+      pick() { throw new Error('Unexpected tap after pinch'); },
+    });
+    const send = (type: string, pointerId: number, clientX: number) => {
+      canvas.dispatchEvent(Object.assign(new Event(type), { pointerId, clientX, clientY: 280, button: 0 }));
+    };
+    send('pointerdown', 1, 430);
+    send('pointerdown', 2, 480);
+    send('pointermove', 1, 50);
+    send('pointermove', 2, 920);
+    expect(c.pose.distance).toBeLessThan(pose.distance);
+    send('pointermove', 1, 430);
+    send('pointermove', 2, 480);
+    send('pointerup', 2, 480);
+    send('pointerup', 1, 430);
+    expect(c.pose).toEqual(pose);
+    expect(c.moving).toBe(false);
+    unbind();
+  });
 });

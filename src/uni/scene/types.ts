@@ -13,6 +13,7 @@
 
 import type { Vec3 } from '../../render/primitives';
 import type { AABB } from '../../render/camera';
+import type { GlassManifold, GlassSlab, StudioFloor } from '../../render/glassPasses';
 import type { PickBox } from '../../render/pick';
 import type { Rg32fValueAtlas } from '../../scene/atlasPacker';
 import type { DimensionCaliper, KvDepthTickAnchor, LandmarkAnchor } from '../../render/primitives';
@@ -247,6 +248,13 @@ export interface UniSceneValidationResult {
 // ============================================================================
 
 export interface UniSpatialScene {
+  /** Optical geometry replaces the matte solid and sheet passes when present. */
+  readonly glass?: {
+    readonly cloud?: { readonly center: Vec3; readonly radius: number };
+    readonly slabs: readonly GlassSlab[];
+    readonly manifolds: readonly GlassManifold[];
+    readonly floor: StudioFloor;
+  };
   readonly viewMode: UniSpatialViewMode;
   readonly title: string;
   readonly subtitle: string;

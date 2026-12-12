@@ -3,8 +3,7 @@
  * (`src/diffusion/app/spatialApp.ts`)
  *
  * Composes:
- *   - Shared 5-pass WebGL2 pipeline (`RenderDevice`, `SolidsPass`, `LinesPass`,
- *     `RibbonsPass`, `FlatFlowRibbonsPass`, `SheetsPass`) unchanged
+ *   - Shared studio glass for the backbone and verification table, matte tensor cutaways
  *   - Strict idle-RAF gating (ZERO continuous RAF spin when idle)
  *   - Content-addressed RG32F value-atlas deduplication (`scene.atlasKey`)
  *   - WebGL context loss/restore recovery + `gl.getError()` telemetry
@@ -23,17 +22,14 @@
  * Pure deterministic implementation with zero sibling-visualizer dependencies.
  */
 
-import { bindCanvasGestures } from '../../shared/pinchZoom';
+import { GlassCameraController } from '../../render/glassCamera';
+import { GlassSlabPass, StudioFloorPass } from '../../render/glassPasses';
 import {
   buildCameraSnapshot,
-  CAMERA_FLY_DURATION_MS,
+  cloneCameraPose,
   DEFAULT_FOV_DEG,
   fitPerspectiveToBounds,
-  interpolateCameraPose,
   makeViewportMetrics,
-  orbitCameraByCssDelta,
-  panCameraByCssDelta,
-  zoomPerspectiveDistance,
   type CameraPose,
   type CameraSnapshot,
   type ViewportMetrics,
@@ -100,7 +96,6 @@ import { DiffusionSpatialOverlay } from './spatialOverlay';
 import {
   buildDiffusionTimelineDockState,
   createDiffusionTimelineDock,
-  isReducedMotionPreferred,
   resolveDiffusionGlobalKeyAction,
 } from './timelineDock';
 
@@ -268,7 +263,6 @@ const DEFAULT_PLANE_ZONES: readonly YarnPlaneZone[] = Object.freeze([
 ]);
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
-const DRAG_THRESHOLD_PX = 5;
 
 // ============================================================================
 // DOM & MATH HELPERS
@@ -325,16 +319,6 @@ function cloneFocusState(f: DiffusionFocusState): DiffusionFocusState {
     ...f,
     hoveredCell: f.hoveredCell ? { ...f.hoveredCell } : null,
     pinnedCell: f.pinnedCell ? { ...f.pinnedCell } : null,
-  };
-}
-
-function cloneCameraPose(pose: CameraPose): CameraPose {
-  return {
-    target: [pose.target[0], pose.target[1], pose.target[2]],
-    azimuthDeg: pose.azimuthDeg,
-    elevationDeg: pose.elevationDeg,
-    distance: pose.distance,
-    fovDeg: pose.fovDeg,
   };
 }
 
@@ -419,31 +403,21 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   let sceneUploadPending = true;
   let disposed = false;
 
-  // Camera state
-  let cameraPose: CameraPose = {
+  const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const camera = new GlassCameraController({
     target: [0, 0, 0],
     azimuthDeg: scene.defaultCameraAzimuthDeg,
     elevationDeg: scene.defaultCameraElevationDeg,
     distance: 28,
     fovDeg: DEFAULT_FOV_DEG,
-  };
-  let cameraInitialized = false;
-  let cameraAnim: {
-    readonly from: CameraPose;
-    readonly to: CameraPose;
-    readonly startMs: number;
-    readonly durationMs: number;
-  } | null = null;
+  }, motion.matches);
+  let frameTime = 0;
   let lastSnapshot: CameraSnapshot | null = null;
-
-  // Pointer interaction state
-  let pointerDown = false;
-  let pointerMoved = false;
-  let pointerMode: 'orbit' | 'pan' = 'orbit';
-  let pointerStartX = 0;
-  let pointerStartY = 0;
-  let pointerLastX = 0;
-  let pointerLastY = 0;
+  const onMotionChange = () => {
+    camera.setReducedMotion(motion.matches);
+    markDirtyAndRender();
+  };
+  motion.addEventListener('change', onMotionChange);
 
   function getDisplayedSession(): DiffusionSession {
     return tour.isActive() ? tour.getTourSession() : session;
@@ -1248,6 +1222,8 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   const overlay = new DiffusionSpatialOverlay(overlaySvg, overlayLabels);
 
   let device: RenderDevice | null = null;
+  let glassPass: GlassSlabPass | null = null;
+  let floorPass: StudioFloorPass | null = null;
   let solidsPass: SolidsPass | null = null;
   let linesPass: LinesPass | null = null;
   let ribbonsPass: RibbonsPass | null = null;
@@ -1257,6 +1233,8 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   try {
     device = new RenderDevice(canvas);
     const gl = device.gl;
+    glassPass = new GlassSlabPass(gl);
+    floorPass = new StudioFloorPass(gl);
     solidsPass = new SolidsPass(gl);
     linesPass = new LinesPass(gl);
     ribbonsPass = new RibbonsPass(gl);
@@ -1281,6 +1259,8 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     if (!device) return;
     device.markLost(false);
     try {
+      glassPass = new GlassSlabPass(device.gl);
+      floorPass = new StudioFloorPass(device.gl);
       solidsPass?.init();
       linesPass?.init();
       ribbonsPass?.init();
@@ -1309,31 +1289,24 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     return makeViewportMetrics(rect.left, rect.top, w, h, dpr, 0, 0);
   }
 
-  function fitCameraToScene(animate: boolean): void {
+  function fitAt(azimuth: number, elevation: number): CameraPose {
     const metrics = measureViewport();
-    const targetPose = fitPerspectiveToBounds(
-      scene.fitBounds,
-      scene.defaultCameraAzimuthDeg,
-      scene.defaultCameraElevationDeg,
-      metrics.innerWidth,
-      metrics.innerHeight,
-      DEFAULT_FOV_DEG,
-      0.84,
-      // Keep the embedding and its label clear of the full-width mobile caption.
-      scene.viewMode === 'macro' && compactScreen.matches ? { y: -0.1 } : undefined,
+    const macro = scene.viewMode === 'macro';
+    const mobile = compactScreen.matches;
+    return fitPerspectiveToBounds(
+      scene.fitBounds, azimuth, elevation, metrics.innerWidth, metrics.innerHeight,
+      macro ? 18 : DEFAULT_FOV_DEG,
+      macro ? (mobile ? 0.82 : 0.96) : scene.glass ? 0.9 : 0.84,
+      // Counterbalance the projecting KV shelf. Leave room for the mobile caption.
+      macro ? (mobile ? { x: -0.095, y: -0.10 } : { x: -0.07 }) : undefined,
     );
-    if (!cameraInitialized || !animate || isReducedMotionPreferred()) {
-      cameraPose = targetPose;
-      cameraAnim = null;
-      cameraInitialized = true;
-    } else {
-      cameraAnim = {
-        from: cloneCameraPose(cameraPose),
-        to: targetPose,
-        startMs: performance.now(),
-        durationMs: CAMERA_FLY_DURATION_MS,
-      };
-    }
+  }
+  camera.fitOrbit = fitAt;
+
+  function fitCameraToScene(animate: boolean): void {
+    const targetPose = fitAt(scene.defaultCameraAzimuthDeg, scene.defaultCameraElevationDeg);
+    if (animate) camera.preset(targetPose);
+    else camera.snap(targetPose);
     markDirtyAndRender();
   }
 
@@ -1342,7 +1315,17 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
       return;
     }
 
-    solidsPass.upload(scene.solidData, scene.solidCount);
+    if (scene.glass) {
+      glassPass?.uploadSlabs(scene.glass.slabs);
+    } else {
+      solidsPass.upload(scene.solidData, scene.solidCount);
+      sheetsPass.upload(
+        scene.sheetData ?? new Float32Array(0),
+        scene.sheetCount ?? 0,
+        scene.sheetBasisData,
+        scene.sheetRevealData,
+      );
+    }
     linesPass.upload(scene.lineData, scene.lineCount);
     ribbonsPass.upload(scene.ribbonData, scene.ribbonCount);
 
@@ -1352,24 +1335,14 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
       flatFlowPass.upload(new Float32Array(0), new Uint32Array(0));
     }
 
-    if (scene.sheetData && scene.sheetCount && scene.sheetCount > 0) {
-      sheetsPass.upload(
-        scene.sheetData,
-        scene.sheetCount,
-        scene.sheetBasisData,
-        scene.sheetRevealData,
-      );
-    } else {
-      sheetsPass.upload(new Float32Array(0), 0);
-    }
-
     // Atlas Content-Key Deduplication: ONLY upload RG32F texture when `scene.atlasKey` changes
     if (scene.valueAtlas && scene.valueAtlas.width > 0 && scene.valueAtlas.height > 0) {
       const effectiveKey =
         scene.atlasKey ??
         `${scene.viewMode}:${scene.valueAtlas.width}x${scene.valueAtlas.height}`;
       if (effectiveKey !== lastUploadedAtlasKey) {
-        sheetsPass.uploadValueAtlas(
+        if (scene.glass) glassPass?.uploadValueAtlas(scene.valueAtlas);
+        else sheetsPass.uploadValueAtlas(
           scene.valueAtlas.width,
           scene.valueAtlas.height,
           scene.valueAtlas.data,
@@ -1422,20 +1395,10 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   function renderFrame(nowMs: number): void {
     if (disposed) return;
 
-    let keepAnimating = false;
-    if (cameraAnim) {
-      const elapsed = nowMs - cameraAnim.startMs;
-      const t = cameraAnim.durationMs > 0 ? Math.min(1, elapsed / cameraAnim.durationMs) : 1;
-      cameraPose = interpolateCameraPose(cameraAnim.from, cameraAnim.to, t);
-      if (t >= 1) {
-        cameraAnim = null;
-      } else {
-        keepAnimating = true;
-      }
-    }
-
+    const keepAnimating = camera.advance(frameTime ? (nowMs - frameTime) / 1000 : 1 / 60);
+    frameTime = keepAnimating ? nowMs : 0;
     const metrics = measureViewport();
-    const snapshot = buildCameraSnapshot(cameraPose, scene.fitBounds, metrics);
+    const snapshot = buildCameraSnapshot(camera.pose, scene.fitBounds, metrics);
     lastSnapshot = snapshot;
 
     if (device && !device.isLost && solidsPass && linesPass && ribbonsPass && flatFlowPass && sheetsPass) {
@@ -1444,11 +1407,17 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
       }
       const fb = device.ensureSize(metrics);
       device.beginFrame(fb);
-      solidsPass.draw(snapshot.viewProj);
-      sheetsPass.draw(snapshot.viewProj);
+      if (scene.glass) {
+        floorPass?.draw(snapshot, scene.glass.floor);
+      } else {
+        solidsPass.draw(snapshot.viewProj);
+        sheetsPass.draw(snapshot.viewProj);
+      }
+      // Draw guides and ribbons before the glass so they remain visible through it.
       linesPass.draw(snapshot.viewProj, fb.vpWidth, fb.vpHeight, metrics.dpr, snapshot.eye);
       ribbonsPass.draw(snapshot.viewProj);
       flatFlowPass.draw(snapshot.viewProj, -1);
+      if (scene.glass) glassPass?.draw(snapshot);
       device.endFrame(fb);
       pollGlErrors();
     }
@@ -1917,7 +1886,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
       activeRecordId: feState.activeRecordId,
       activeBranchId: feState.activeBranchId,
       focus: cloneFocusState(focus),
-      cameraPose: cloneCameraPose(cameraPose),
+      cameraPose: cloneCameraPose(camera.destination),
       inspectorTab,
       inspectorOpen,
       ropeScrubPosition,
@@ -1943,8 +1912,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
       inspectorTab = restored.inspectorTab;
       inspectorOpen = restored.inspectorOpen;
       ropeScrubPosition = restored.ropeScrubPosition;
-      cameraAnim = null;
-      cameraPose = cloneCameraPose(restored.cameraPose);
+      camera.snap(restored.cameraPose);
     }
     resolvedCtx = resolveDiffusionSessionContext(session);
     refreshMemoryReport();
@@ -2440,61 +2408,25 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     return pickHitToDiffusionCell(hit, focus.viewMode);
   }
 
-  const onPointerDown = (ev: PointerEvent) => {
-    if (ev.button !== 0 && ev.button !== 1 && ev.button !== 2) return;
-    pointerDown = true;
-    pointerMoved = false;
-    pointerMode = ev.button === 2 || ev.button === 1 || ev.shiftKey ? 'pan' : 'orbit';
-    pointerStartX = ev.clientX;
-    pointerStartY = ev.clientY;
-    pointerLastX = ev.clientX;
-    pointerLastY = ev.clientY;
-    cameraAnim = null;
-    canvas.classList.add('is-dragging');
-  };
-
-  const onPointerMove = (ev: PointerEvent) => {
-    if (pointerDown) {
-      const dx = ev.clientX - pointerLastX;
-      const dy = ev.clientY - pointerLastY;
-      pointerLastX = ev.clientX;
-      pointerLastY = ev.clientY;
-      if (
-        !pointerMoved &&
-        Math.hypot(ev.clientX - pointerStartX, ev.clientY - pointerStartY) >= DRAG_THRESHOLD_PX
-      ) {
-        pointerMoved = true;
+  const unbindGestures = camera.bind(canvas, {
+    metrics: measureViewport,
+    invalidate: markDirtyAndRender,
+    hover(point) {
+      const picked = point ? pickAtClient(point.clientX, point.clientY) : null;
+      const nextHoverPart = picked?.partId ?? null;
+      if (nextHoverPart === focus.hoveredPartId && samePickIdentity(picked, focus.hoveredCell)) {
+        return;
       }
-      if (pointerMode === 'pan' && lastSnapshot) {
-        cameraPose = panCameraByCssDelta(cameraPose, lastSnapshot, dx, dy);
-      } else {
-        cameraPose = orbitCameraByCssDelta(cameraPose, dx, dy);
-      }
-      markDirtyAndRender();
-      return;
-    }
-
-    const picked = pickAtClient(ev.clientX, ev.clientY);
-    const nextHoverPart = picked?.partId ?? null;
-    if (nextHoverPart === focus.hoveredPartId && samePickIdentity(picked, focus.hoveredCell)) {
-      return;
-    }
-    canvas.style.cursor = picked ? 'pointer' : 'grab';
-    focus = {
-      ...focus,
-      hoveredPartId: nextHoverPart,
-      hoveredCell: picked,
-    };
-    rebuildSceneOnly(false);
-  };
-
-  const onPointerUp = (ev: PointerEvent) => {
-    if (!pointerDown) return;
-    pointerDown = false;
-    canvas.classList.remove('is-dragging');
-
-    if (!pointerMoved && ev.button === 0) {
-      const picked = pickAtClient(ev.clientX, ev.clientY);
+      canvas.style.cursor = picked ? 'pointer' : 'grab';
+      focus = {
+        ...focus,
+        hoveredPartId: nextHoverPart,
+        hoveredCell: picked,
+      };
+      rebuildSceneOnly(false);
+    },
+    pick(point) {
+      const picked = pickAtClient(point.clientX, point.clientY);
       if (picked) {
         const nextLayer =
           picked.layerIndex !== null ? picked.layerIndex : focus.selectedLayerIndex;
@@ -2529,16 +2461,8 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
         };
       }
       rebuildSceneOnly(false);
-    }
-  };
-
-  const onPointerLeave = () => {
-    if (pointerDown) return;
-    if (focus.hoveredPartId !== null || focus.hoveredCell !== null) {
-      focus = { ...focus, hoveredPartId: null, hoveredCell: null };
-      rebuildSceneOnly(false);
-    }
-  };
+    },
+  });
 
   const onDoubleClick = (ev: MouseEvent) => {
     if (focus.viewMode !== 'macro') return;
@@ -2549,35 +2473,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     }
   };
 
-  const zoom = (factor: number) => {
-    cameraAnim = null;
-    cameraPose = zoomPerspectiveDistance(cameraPose, factor);
-    markDirtyAndRender();
-  };
-
-  const onWheel = (ev: WheelEvent): void => {
-    ev.preventDefault();
-    zoom(ev.deltaY > 0 ? 1.09 : 1 / 1.09);
-  };
-
-  const onContextMenu = (ev: MouseEvent) => {
-    ev.preventDefault();
-  };
-
-  const unbindGestures = bindCanvasGestures(canvas, {
-    onPointerDown,
-    onPointerMove,
-    onPointerUp,
-    cancelDrag() {
-      pointerDown = false;
-      canvas.classList.remove('is-dragging');
-    },
-    zoom,
-  });
-  canvas.addEventListener('pointerleave', onPointerLeave);
   canvas.addEventListener('dblclick', onDoubleClick);
-  canvas.addEventListener('wheel', onWheel, { passive: false });
-  canvas.addEventListener('contextmenu', onContextMenu);
 
   let resizeObserver: ResizeObserver | null = null;
   if (typeof ResizeObserver !== 'undefined') {
@@ -2731,12 +2627,12 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
       canvas.removeEventListener('webglcontextlost', onContextLost);
       canvas.removeEventListener('webglcontextrestored', onContextRestored);
       unbindGestures();
-      canvas.removeEventListener('pointerleave', onPointerLeave);
+      motion.removeEventListener('change', onMotionChange);
       canvas.removeEventListener('dblclick', onDoubleClick);
-      canvas.removeEventListener('wheel', onWheel);
-      canvas.removeEventListener('contextmenu', onContextMenu);
       timelineDock.dispose();
       modelSwitcher.destroy();
+      floorPass?.dispose();
+      glassPass?.dispose();
       solidsPass?.dispose();
       linesPass?.dispose();
       ribbonsPass?.dispose();

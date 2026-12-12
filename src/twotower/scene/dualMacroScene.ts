@@ -1,8 +1,7 @@
 /**
  * Dual-Tower 52×2 Macro Spatial Composition (`src/twotower/scene/dualMacroScene.ts`)
  *
- * Pure headless TypeScript (ZERO DOM/WebGL2 imports, ZERO `Math.random()`) constructing a
- * distinct editorial drafting-table Dual-Tower Macro scene for Nemotron-Labs-TwoTower:
+ * Headless scene builder for the glass Dual-Tower Macro for Nemotron-Labs-TwoTower:
  *   - Left Tower (`x = -12.0`): Context Tower (`ownerRole: 'context_tower'`) with own Embedding,
  *     Residual Stream (`x = -16.8`), 52 hybrid bays (`23 M · 23 E · 6 *`), unmodulated Final
  *     RMSNorm, untied LM Head, AR Output, and **solid persistent cache geometry** (`6` GQA KV
@@ -57,6 +56,8 @@ import {
   LINE_STYLE_GUIDE,
   LINE_STYLE_NEUTRAL,
 } from '../../render/linePacking';
+import { GLASS, type GlassManifold, type GlassSlab } from '../../render/glassPasses';
+import { macroOptics } from './macroOptics';
 import type { PickBox } from '../../render/pick';
 import type { CutawayPartInfo } from '../../scene/cutaways';
 import {
@@ -156,6 +157,12 @@ export const MACRO_KV_RAIL_OFFSETS_X: readonly number[] = Object.freeze([-1.05, 
 /** Exact FlatFlowRibbonsPass interleaved vertex stride (10 floats = 40 bytes). */
 export const MACRO_FLOW_VERTEX_FLOATS = 10 as const;
 
+/** Expand the lateral axis for the studio, keeping the full span within the
+ * camera's distance limit on portrait screens. The pick ray uses the same map. */
+export function macroStagePoint([x, y, z]: Vec3): Vec3 {
+  return [x * 2.54, y * 0.70, z * 1.36];
+}
+
 /** Default overview framing bounds encompassing both 52-layer towers, bridge, KV tracks, and return pathways. */
 export const TWO_TOWER_MACRO_FIT_BOUNDS: AABB = Object.freeze({
   min: Object.freeze([-20.2, COMMIT_BRIDGE_BOTTOM_Y - 0.8, -1.8] as const),
@@ -182,6 +189,8 @@ export type TwoTowerMacroCommitPathwayState =
   | 'active_single_token';
 
 export interface BuildTwoTowerMacroOptions {
+  /** Scale the tower axes for the interactive stage. Canonical coordinates remain available for analysis. */
+  readonly studioLayout?: boolean;
   readonly selectedTower?: TwoTowerTowerRole;
   /** 1-based bay `1..52`, `0` = embed, `53` = output, `-1` = timestep rail. */
   readonly selectedBayId?: number | null;
@@ -1182,7 +1191,12 @@ export function buildTwoTowerMacroScene(
   const warningBanner = warnings.length > 0 ? warnings.join(' ') : null;
 
   // Geometry accumulators
+  const stage = options?.studioLayout ? macroStagePoint : (p: Vec3) => p;
+  const light = macroOptics(view);
+  const manifolds: GlassManifold[] = [];
   const solids: SolidSpec[] = [];
+  // Glass rims replace matte outlines. Preserve the dashed pathways to
+  // distinguish pending or bypassed data transfers from active conduits.
   const freeLines: LineSpec[] = [];
   const ribbons: RibbonSpec[] = [];
   const flow = new PureMacroFlowBuilder();
@@ -1202,7 +1216,7 @@ export function buildTwoTowerMacroScene(
 
   const pushSolid = (s: SolidSpec) => {
     solids.push(s);
-    if (s.dashedCage) {
+    if (s.dashedCage && (!options?.studioLayout || s.highlightFlag === 1)) {
       pushDashedBoxCage3D(
         freeLines,
         s.cx,
@@ -1242,6 +1256,7 @@ export function buildTwoTowerMacroScene(
     bx: number, by: number, bz: number,
     cssWidth: number, style: number, alpha: number,
   ) => {
+    if (options?.studioLayout) return;
     freeLines.push({
       ax, ay, az, bx, by, bz,
       cssWidth, style, alpha,
@@ -1269,6 +1284,18 @@ export function buildTwoTowerMacroScene(
   // ============================================================================
   // 1. TWO RESIDUAL STREAM HIGHWAYS (LEFT x = -16.8, RIGHT x = +16.8)
   // ============================================================================
+
+  // Each conduit is tied to the same measured state and emphasis decision as
+  // its inspectable channel. A dormant channel never emits a replay pulse.
+  const conduit = (a: Vec3, b: Vec3, tint: Vec3, signal: number, emphasis: ChannelEmphasisDecision) => {
+    const radius = emphasis.elevated ? 0.115 : 0.065;
+    const optics = { radius, tint, signal, opacity: emphasis.alpha };
+    if (emphasis.emitFlowRibbon) {
+      manifolds.push({ ...optics, kind: 'tube', points: [stage(a), stage(b)], flow: true, arrow: true });
+    } else {
+      manifolds.push({ ...optics, kind: 'frustum', start: stage(a), end: stage(b), endRadius: radius });
+    }
+  };
 
   const spineHeight = EMBED_Y - OUTPUT_LOGITS_Y;
   const spineMidY = 0.5 * (EMBED_Y + OUTPUT_LOGITS_Y);
@@ -1967,6 +1994,7 @@ export function buildTwoTowerMacroScene(
     const padId = formatBayId(id);
     const cy = bayCenterY(id);
     const kind: Kind = bay.kind;
+    const strength = light.bays[id - 1];
 
     const isSelectedBay = selectedBayId === id;
     const isHoveredBay = hoveredBayId === id;
@@ -2134,6 +2162,10 @@ export function buildTwoTowerMacroScene(
       isOnReplayWave: isOnWave,
     });
     recordChannelStat(channelStats.timestep, tsEmphasis);
+    if (!tsEmphasis.dashed) {
+      conduit([TIMESTEP_RAIL_X, cy, railZ], [BRIDGE_RIGHT_X, cy, railZ],
+        GLASS.violet, strength.modulation, tsEmphasis);
+    }
 
     if (tsEmphasis.dashed) {
       pushDashedLine3D(
@@ -2373,6 +2405,8 @@ export function buildTwoTowerMacroScene(
       recordChannelStat(channelStats.mamba_conv, convEmph);
 
       const convY = cy + MAMBA_CONV_LANE_DY;
+      conduit([BRIDGE_LEFT_X, convY, 0.14], [BRIDGE_RIGHT_X, convY, 0.14],
+        GLASS.amber, strength.convLink, convEmph);
       pushFreeLine(
         BRIDGE_LEFT_X,
         convY,
@@ -2421,6 +2455,8 @@ export function buildTwoTowerMacroScene(
       recordChannelStat(channelStats.mamba_ssm, ssmEmph);
 
       const ssmY = cy + MAMBA_SSM_LANE_DY;
+      conduit([BRIDGE_LEFT_X, ssmY, 0.14], [BRIDGE_RIGHT_X, ssmY, 0.14],
+        GLASS.cyan, strength.ssmLink, ssmEmph);
       pushFreeLine(
         BRIDGE_LEFT_X,
         ssmY,
@@ -2764,8 +2800,8 @@ export function buildTwoTowerMacroScene(
       if (ephemeralKvCount > 0) {
         const scratchDepth = ephemeralKvCount * MACRO_KV_SLICE_PITCH;
         const scratchCenterZ = MACRO_KV_START_Z + scratchDepth * 0.5;
-        // Dashed envelope cage around the entire ephemeral block KV scratchpad
-        pushDashedBoxCage3D(
+        // Reveal the scratchpad cage on focus, leaving individual slices visible.
+        if (!options?.studioLayout || denActive || activeLinkerChannel === 'gqa_kv') pushDashedBoxCage3D(
           freeLines,
           DENOISER_TOWER_X,
           cy - 0.04,
@@ -2823,6 +2859,7 @@ export function buildTwoTowerMacroScene(
         isOnReplayWave: isOnWave,
       });
       recordChannelStat(channelStats.gqa_kv, gqaEmph);
+      conduit([BRIDGE_LEFT_X, cy, 0.28], [BRIDGE_RIGHT_X, cy, 0.28], GLASS.sapphire, strength.kvLink, gqaEmph);
 
       pushFreeLine(
         BRIDGE_LEFT_X,
@@ -2980,20 +3017,19 @@ export function buildTwoTowerMacroScene(
       });
       // Compact 3-slab routed expert cluster well inside Context Tower (max X = -9.45 — clean gap from bridge!)
       for (let c = 0; c < 3; c++) {
-        const isActiveTile = (id + committedPrefixLen + c) % 3 !== 0;
         pushSolid({
           cx: CONTEXT_TOWER_X + 0.25 + c * 0.92,
-          cy: cy + (isActiveTile ? 0.06 : 0),
+          cy,
           cz: (c % 2 === 0 ? -0.18 : 0.18),
           ex: 0.76,
-          ey: isActiveTile ? 0.82 : 0.68,
+          ey: 0.82,
           ez: 0.56,
-          cellFamily: isActiveTile ? CELL_MOE_AMBER : CELL_WEIGHT_BLUE,
+          cellFamily: CELL_MOE_AMBER,
           fp8Flag: ctxDimmed ? 1 : 0,
           phase: id * 2 + c,
           bayId: id,
           cellScale: 0.20,
-          highlightFlag: ctxActive && isActiveTile ? 1 : 0,
+          highlightFlag: ctxActive ? 1 : 0,
           lineStyle: ctxLineStyle,
           cssWidth: ctxActive ? 1.50 : 0.85,
           lineAlpha: ctxActive ? 0.96 : ctxDimmed ? 0.24 : 0.46,
@@ -3063,20 +3099,19 @@ export function buildTwoTowerMacroScene(
         },
       });
       for (let c = 0; c < 3; c++) {
-        const isActiveTile = (id + activeBlockSize + c) % 3 !== 0;
         pushSolid({
           cx: DENOISER_TOWER_X - 0.25 - c * 0.92,
-          cy: cy + (isActiveTile ? 0.06 : 0),
+          cy,
           cz: (c % 2 === 0 ? -0.18 : 0.18),
           ex: 0.76,
-          ey: isActiveTile ? 0.82 : 0.68,
+          ey: 0.82,
           ez: 0.56,
-          cellFamily: isActiveTile ? CELL_MOE_AMBER : CELL_WEIGHT_BLUE,
+          cellFamily: CELL_MOE_AMBER,
           fp8Flag: denDimmed ? 1 : 0,
           phase: id * 2 + c + 31,
           bayId: id,
           cellScale: 0.20,
-          highlightFlag: denActive && isActiveTile ? 1 : 0,
+          highlightFlag: denActive ? 1 : 0,
           lineStyle: denLineStyle,
           cssWidth: denActive ? 1.50 : 0.85,
           lineAlpha: denActive ? 0.96 : denDimmed ? 0.20 : 0.46,
@@ -3533,7 +3568,7 @@ export function buildTwoTowerMacroScene(
     solidData[o + 9] = s.bayId;
     solidData[o + 10] = s.cellScale;
     solidData[o + 11] = s.highlightFlag;
-    if (s.emitSolidEdges !== false) {
+    if (!options?.studioLayout && s.emitSolidEdges !== false) {
       emitCuboidEdges(s, edgeDedup);
     }
   }
@@ -3558,12 +3593,8 @@ export function buildTwoTowerMacroScene(
   for (let i = 0; i < orderedLines.length; i++) {
     const l = orderedLines[i];
     const o = i * LINE_INSTANCE_FLOATS;
-    lineData[o + 0] = l.ax;
-    lineData[o + 1] = l.ay;
-    lineData[o + 2] = l.az;
-    lineData[o + 3] = l.bx;
-    lineData[o + 4] = l.by;
-    lineData[o + 5] = l.bz;
+    lineData.set(stage([l.ax, l.ay, l.az]), o);
+    lineData.set(stage([l.bx, l.by, l.bz]), o + 3);
     lineData[o + 6] = l.cssWidth;
     lineData[o + 7] = l.style;
     lineData[o + 8] = l.alpha;
@@ -3780,8 +3811,100 @@ export function buildTwoTowerMacroScene(
       ? `Mock-AR mode · Context KV[:-1] + mambaS2 (${contextKvConditioningLen}) → Denoiser causal S=1 · ${timestepStatusLabel}`
       : `Mask-Diffusion · Context P=${committedPrefixLen} (${ts.blockCompletionState === 'committed_to_context' ? 'committed' : 'immutable'}) → Denoiser B=${activeBlockSize} · ${timestepStatusLabel} · ${view.lifecyclePhase}`;
 
+  const slabs = solids.map((s): GlassSlab => {
+    const den = s.pick?.towerRole === 'denoiser';
+    const b = light.bays[s.bayId - 1];
+    const tensor = s.pick?.tensorKey;
+    const tower = den ? 1 : 0;
+    const dimmed = den ? denDimmed : ctxDimmed;
+    const pending = s.pick?.semanticTag.startsWith('denoiser_ephemeral') && !dl.pass;
+    const empty = s.pick?.semanticTag === 'gqa_kv_capacity';
+    let signal = b ? (den ? b.denoiser : b.context)
+      : s.bayId === 0 ? light.embedding[tower] : s.bayId === 53 ? light.output[tower] : light.timestep;
+    let tint: Vec3 = den ? GLASS.amber : GLASS.ice;
+    if (tensor === 'conv_state') { signal = b.conv; tint = GLASS.amber; }
+    else if (tensor === 'ssm_state') { signal = b.ssm; tint = GLASS.teal; }
+    else if (tensor === 'kv_k' || tensor === 'kv_v') {
+      const cache = b.cache;
+      const token = s.pick!.absoluteTokenOffset;
+      const head = s.pick!.kvHeadIndex ?? 0;
+      signal = 0;
+      if (cache && token < cache.seqLen) {
+        const data = tensor === 'kv_k' ? cache.K : cache.V;
+        let energy = 0;
+        for (let r = 0; r < cache.dHead; r++) {
+          const x = data[(head * cache.dHead + r) * cache.maxTokens + token];
+          energy += x * x;
+        }
+        signal = 1 - Math.exp(-Math.sqrt(energy / cache.dHead));
+      }
+      tint = tensor === 'kv_k' ? GLASS.teal : GLASS.sapphire;
+    } else if (tensor === 'routed_experts' || tensor === 'rmsnorm') {
+      tint = den ? GLASS.sapphire : GLASS.cyan;
+    } else if (s.bayId === -1) tint = GLASS.violet;
+    else if (tensor === 'o_proj' || tensor === 'residual' || !b) tint = den ? GLASS.coral : GLASS.sapphire;
+    if (pending || empty) { signal = 0; tint = GLASS.slate; }
+    if (s.highlightFlag === 1) tint = den ? GLASS.coral : GLASS.violet;
+    const showChannels = tensor === 'mamba_body' || tensor === 'shared_expert' || tensor === 'o_proj';
+    const [x, y, z] = stage([s.ex, s.ey, s.ez]);
+    return {
+      center: stage([s.cx, s.cy, s.cz]), extent: [x, z, y],
+      axes: [[1, 0, 0], [0, 0, 1]],
+      ...(showChannels ? light.row(s.bayId, den) : {}),
+      softenSmallFaces: !!b && s.highlightFlag !== 1,
+      tint, signal, opacity: dimmed || empty ? 0.18 : pending ? 0.24 : s.highlightFlag === 1 ? 1 : 0.74,
+      frost: pending || s.dashedCage ? 0.62 : 0.15,
+    };
+  });
+
+  // Translucent load-bearing shelves give all 104 strata a continuous profile.
+  // Leave the individual bays, twin Mamba compartments and KV slices pickable.
+  const floorY = COMMIT_BRIDGE_BOTTOM_Y - 0.65;
+  for (const den of [false, true]) {
+    const x = den ? DENOISER_TOWER_X : CONTEXT_TOWER_X;
+    const tint = den ? GLASS.amber : GLASS.sapphire;
+    const dimmed = den ? denDimmed : ctxDimmed;
+    const side = den ? 1 : -1;
+    for (let i = 0; i < light.bays.length; i++) {
+      const signal = den ? light.bays[i].denoiser : light.bays[i].context;
+      slabs.push({
+        center: stage([x + side * 0.18, bayCenterY(i + 1) - 0.715, -0.48]),
+        extent: stage([8.52, 0.53, 2.26]), tint, signal, opacity: dimmed ? 0.16 : 0.68,
+      });
+    }
+    const y = (EMBED_Y + floorY) / 2;
+    const signal = light.output[den ? 1 : 0];
+    slabs.push(
+      { center: stage([x, floorY + 0.43, 0]), extent: stage([9.9, 0.86, 6.4]), tint, signal, opacity: 0.53 },
+      { center: stage([x, floorY + 1.44, 0]), extent: stage([8.7, 1.16, 4.75]), tint, signal, opacity: 0.30 },
+      { center: stage([x, y, -1.75]), extent: stage([8.0, EMBED_Y - floorY, 0.28]), tint, signal, opacity: 0.24 },
+      { center: stage([side * DENOISER_RESIDUAL_X, spineMidY, 0]),
+        extent: stage([0.19, spineHeight, 0.25]), tint: den ? GLASS.violet : GLASS.teal, signal, opacity: 0.42 },
+    );
+  }
+  if (timestepRailActive) {
+    manifolds.push({ kind: 'tube', points: [stage([0, railTopY, railZ]), stage([0, railBottomY, railZ])],
+      radius: timestepHubFocused ? 0.16 : 0.09, tint: GLASS.violet, signal: light.timestep,
+      opacity: timestepHubFocused ? 0.92 : 0.46, flow: timestepHubFocused });
+  }
+  for (const [points, tint, active, signal] of [
+    [refWaypoints, GLASS.violet, refinementLoopState === 'active', light.output[1]],
+    [commitWaypoints, GLASS.teal, blockCommitPathwayState.startsWith('active_'), light.output[0]],
+  ] as const) {
+    if (active) manifolds.push({ kind: 'tube', points: points.map(stage), tint, signal,
+      radius: 0.19, opacity: 0.87, arrow: true, flow: true });
+  }
+  const stageBox = <T extends AABB>(box: T): T => ({ ...box, min: stage(box.min), max: stage(box.max) });
+  const [width, , depth] = stage([9.9, 0, 6.4]);
+  const [, floorHeight] = stage([0, floorY, 0]);
   return {
     viewMode: 'macro',
+    glass: { slabs, manifolds, floor: {
+      y: floorHeight, spacing: 3.4, radius: 120,
+      contacts: [CONTEXT_TOWER_X, DENOISER_TOWER_X].map(x => [stage([x, 0, 0])[0], 0, width, depth]),
+    } },
+    valueAtlas: light.atlas,
+    atlasKey: `tt-macro:${view.model.twoTowerFingerprint}:${denoiserExecId}`,
     title: 'Dual-Tower 52×2 Macro Architecture',
     subtitle: modeSubtitle,
     bayId: resolvedBayId,
@@ -3795,12 +3918,12 @@ export function buildTwoTowerMacroScene(
     ribbonCount: ribbons.length,
     flowVertices,
     flowIndices,
-    fitBounds: TWO_TOWER_MACRO_FIT_BOUNDS,
-    landmarks,
-    kvDepthTicks,
-    calipers,
-    solidPickBoxes,
-    fasciaPickBoxes,
+    fitBounds: stageBox(TWO_TOWER_MACRO_FIT_BOUNDS),
+    landmarks: landmarks.map(l => ({ ...l, world: stage(l.world) })),
+    kvDepthTicks: kvDepthTicks.map(t => ({ ...t, world: stage(t.world) })),
+    calipers: calipers.map(c => ({ ...c, aWorld: stage(c.aWorld), bWorld: stage(c.bWorld) })),
+    solidPickBoxes: solidPickBoxes.map(stageBox),
+    fasciaPickBoxes: fasciaPickBoxes.map(stageBox),
     partCatalog,
     activeSelection,
     provenanceBadges,

@@ -18,7 +18,7 @@ import {
   sub3,
   type CameraSnapshot,
 } from '../../render/camera';
-import { localToWorldOnFrame, makeSheetFrame3D } from '../../render/sheetFrame';
+import { localToWorldOnFrame, makeSheetFrame3D, sheetFrameWorldAabb } from '../../render/sheetFrame';
 import type { LandmarkAnchor } from '../../scene/spine';
 import {
   buildElbowLeaderPath,
@@ -73,6 +73,19 @@ const COMPACT_MACRO_LABELS: Readonly<Record<string, string>> = {
   'refinement-loop-label': 'Refinement',
   'commit-bridge-label': 'Commit bridge',
 };
+
+const TIMESTEP_LABELS: Readonly<Record<string, string>> = {
+  'time-t-scalar': 't · Mask fraction',
+  'time-phi': 'φ(t) · 16',
+  'time-mlp': 'Timestep MLP',
+  'time-tblock': 'tEmb · 24',
+  'time-layer-table': 'Layer table',
+  'time-layer-mod': 'Shift · Scale · Gate',
+  'time-residual-highway': 'Residual X → Y',
+  'time-outer-gate': 'Outer gate · 8',
+  'time-final-norm-ref': 'Final RMSNorm',
+};
+const PHONE_TIMESTEP = new Set(['time-t-scalar', 'time-mlp', 'time-layer-mod', 'time-residual-highway']);
 
 const OPERAND_SWATCH_HEX: Readonly<Record<'indigo' | 'teal' | 'red', string>> = {
   indigo: '#3861BD',
@@ -367,9 +380,21 @@ export class TwoTowerSpatialOverlay {
     const hasActiveOpFocus = activeOpPartIds != null && activeOpPartIds.size > 0;
     const isSheetCutaway = Boolean(scene.sheetCount && scene.sheetCount > 0 && scene.viewMode !== 'macro');
     const portraitPreview = hostWidth < hostHeight && scene.viewMode === 'paired_gqa' &&
-      scene.activeTowerFocus === 'paired' && scene.landmarks.some((lm) => lm.id === 'den-preview-block');
+      scene.activeTowerFocus === 'paired' && !hasActiveOpFocus;
     const previewYs = portraitPreview
       ? aabbCorners(scene.fitBounds).map((p) => projectWorldToHostCss(p, snapshot).y)
+      : [];
+    // A flat annotation must not obscure the values on an oblique glass plate.
+    // Project the actual sheet and plinth bounds once per camera change.
+    const glassRects = isSheetCutaway && scene.glass && !portraitPreview
+      ? scene.glass.slabs.map(s => {
+          const frame = makeSheetFrame3D(s.center, s.extent, s.axes?.[0], s.axes?.[1]);
+          const points = aabbCorners(sheetFrameWorldAabb(frame)).map(p => projectWorldToHostCss(p, snapshot));
+          return {
+            x0: Math.min(...points.map(p => p.x)), x1: Math.max(...points.map(p => p.x)),
+            y0: Math.min(...points.map(p => p.y)), y1: Math.max(...points.map(p => p.y)),
+          };
+        })
       : [];
 
     const sheetFont = '600 10.5px system-ui, -apple-system, sans-serif';
@@ -425,6 +450,14 @@ export class TwoTowerSpatialOverlay {
       if (portraitPreview) {
         if (lm.id === 'ctx-wing-header') label = 'Context · Causal';
         if (lm.id === 'conditioning-bridge-landmark') label = 'Read-only KV';
+        if (lm.id === 'den-wing-header' && lm.label.startsWith('Denoiser Tower')) {
+          label = lm.label.replace('Denoiser Tower', 'Denoiser');
+        }
+      }
+      if (scene.viewMode === 'timestep' && !isAct && !hasActiveOpFocus) {
+        if (hostWidth < 760 && !PHONE_TIMESTEP.has(lm.id)) continue;
+        if (!(lm.id in TIMESTEP_LABELS)) continue;
+        label = TIMESTEP_LABELS[lm.id];
       }
       const rawW = this.measureText(label, font) + (isSheetCutaway ? (isDetail ? 16 : 18) : 22);
       const w = Math.min(rawW, maxLabelW);
@@ -449,10 +482,18 @@ export class TwoTowerSpatialOverlay {
       if (lm.id === 'gqa-bay-06-linker') {
         // Put the callout outside the Context stack, retaining the actual link anchor.
         const edge = projectWorldToHostCss([scene.fitBounds.min[0], lm.world[1], lm.world[2]], snapshot);
-        idealLx = edge.x - w - gap;
+        idealLx = hostWidth < 760 ? pt.x - w / 2 : edge.x - w - gap;
         idealLy = pt.y - h * 0.5;
       } else if (lm.id === 'commit-bridge-label') {
         idealLy = pt.y + gap;
+      } else if (scene.viewMode === 'macro' && hostWidth < 760) {
+        if (lm.id.startsWith('header-')) {
+          idealLx = pt.x - w * 0.5;
+          idealLy = pt.y - h - gap;
+        } else if (lm.id === 'refinement-loop-label') {
+          idealLx = hostWidth - w - 6;
+          idealLy = Math.max(...aabbCorners(scene.fitBounds).map(p => projectWorldToHostCss(p, snapshot).y)) + gap;
+        }
       } else if (portraitPreview) {
         // Keep the paired cutaway clear. Labels above and below the diagonal deck
         // leave the centre free for the read-only KV groups and empty block slots.
@@ -461,7 +502,7 @@ export class TwoTowerSpatialOverlay {
           idealLy = Math.min(...previewYs) - h - gap;
         } else if (lm.id === 'conditioning-bridge-landmark') {
           idealLx = 8;
-        } else if (lm.id === 'den-preview-block') {
+        } else if (lm.id === 'den-preview-block' || lm.id === 'den-kv-bank-landmark') {
           idealLx = 8;
           idealLy = Math.max(...previewYs) + gap;
         }
@@ -472,6 +513,23 @@ export class TwoTowerSpatialOverlay {
       const maxTopY = Math.max(minY, maxY - h);
       let lx = clamp(idealLx, padX, maxX);
       let ly = clamp(idealLy, minY, maxTopY);
+
+      if (glassRects.length && !isAct && !isCloseZoom) {
+        if (hostWidth < 760) {
+          // Place short captions along the unoccupied sides of the portrait deck.
+          const right = lm.id === 'time-mlp' || lm.id === 'time-residual-highway';
+          lx = right ? maxX : padX;
+          ly = clamp(pt.y - h / 2, minY, maxTopY);
+        }
+        const across = glassRects.filter(r => r.x0 < lx + w && r.x1 > lx);
+        if (across.length && overlapsAny(across, lx, ly, lx + w, ly + h)) {
+          const above = Math.min(...across.map(r => r.y0)) - h - 8;
+          const below = Math.max(...across.map(r => r.y1)) + 8;
+          if (lm.align === 'bottom' && below <= maxTopY) ly = below;
+          else if (above >= minY) ly = above;
+          else if (below <= maxTopY) ly = below;
+        }
+      }
 
       if (overlapsAny(occupied, lx, ly, lx + w, ly + h)) {
         const nudges: readonly [number, number][] = [
@@ -510,7 +568,7 @@ export class TwoTowerSpatialOverlay {
       el.style.maxWidth = `${maxLabelW}px`;
       el.textContent = label;
       el.style.display = 'inline-block';
-      el.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
+      el.style.transform = `translate3d(${Math.round(lx)}px, ${Math.round(ly)}px, 0)`;
 
       const placedRect: PlacedRect = { x0: lx, y0: ly, x1: lx + w, y1: ly + h };
       occupied.push(placedRect);
@@ -565,7 +623,7 @@ export class TwoTowerSpatialOverlay {
         node.textContent = text;
         node.classList.toggle('is-current', isCur);
         node.style.display = 'inline-flex';
-        node.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
+        node.style.transform = `translate3d(${Math.round(lx)}px, ${Math.round(ly)}px, 0)`;
         occupied.push({ x0: lx, y0: ly, x1: lx + w, y1: ly + h });
       }
     }
@@ -604,7 +662,7 @@ export class TwoTowerSpatialOverlay {
           const el = this.getOrCreateCaliperNode(cal.id);
           el.textContent = cal.label;
           el.style.display = 'inline-flex';
-          el.style.transform = `translate3d(${mx.toFixed(1)}px, ${my.toFixed(1)}px, 0)`;
+          el.style.transform = `translate3d(${Math.round(mx)}px, ${Math.round(my)}px, 0)`;
           occupied.push({ x0: mx, y0: my, x1: mx + w, y1: my + h });
         }
       }
@@ -775,7 +833,7 @@ export class TwoTowerSpatialOverlay {
 
     this.cellPopover.style.width = `${placed.width.toFixed(0)}px`;
     this.cellPopover.style.display = 'flex';
-    this.cellPopover.style.transform = `translate3d(${placed.x.toFixed(1)}px, ${placed.y.toFixed(1)}px, 0)`;
+    this.cellPopover.style.transform = `translate3d(${Math.round(placed.x)}px, ${Math.round(placed.y)}px, 0)`;
 
     const placedRect: PlacedRect = {
       x0: placed.x,
@@ -917,7 +975,7 @@ export class TwoTowerSpatialOverlay {
       el.classList.toggle('is-accumulating', isAccumulating);
       el.classList.toggle('is-masked', isMasked);
       el.style.display = 'inline-flex';
-      el.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
+      el.style.transform = `translate3d(${Math.round(lx)}px, ${Math.round(ly)}px, 0)`;
       cellNumRects.push({ x0: lx, y0: ly, x1: lx + w, y1: ly + h });
       return true;
     };
@@ -1011,7 +1069,7 @@ export class TwoTowerSpatialOverlay {
       el.classList.toggle('is-active', isActive);
       el.classList.toggle('is-dim', isDim);
       el.style.display = 'inline-flex';
-      el.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
+      el.style.transform = `translate3d(${Math.round(lx)}px, ${Math.round(ly)}px, 0)`;
       occupied.push({ x0: lx, y0: ly, x1: lx + w, y1: ly + h });
     };
 

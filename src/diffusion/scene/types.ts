@@ -9,6 +9,7 @@
  */
 
 import type { AABB } from '../../render/camera';
+import type { GlassSlab, StudioFloor } from '../../render/glassPasses';
 import type { PickBox } from '../../render/pick';
 import type { Rg32fValueAtlas } from '../../scene/atlasPacker';
 import type { CutawayPartInfo } from '../../scene/cutaways';
@@ -236,6 +237,8 @@ export interface DiffusionSpatialScene {
   readonly title: string;
   readonly subtitle: string;
   readonly layerIndex: number | null;
+  /** Optional studio geometry. Glass slabs share one sorted queue, including live tensor faces. */
+  readonly glass?: { readonly slabs: readonly GlassSlab[]; readonly floor: StudioFloor };
   readonly solidData: Float32Array;
   readonly solidCount: number;
   readonly lineData: Float32Array;

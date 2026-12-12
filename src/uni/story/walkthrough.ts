@@ -615,7 +615,7 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       stageIndex: 2,
       showProductionD17Comparison: false,
     }),
-    highlightPartId: 'tree_ring_4',
+    highlightPartId: 'tree_depth_ring_4',
   }),
 
   Object.freeze({
@@ -644,7 +644,7 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       stageIndex: 0,
       showProductionD17Comparison: false,
     }),
-    highlightPartId: 'tree_ring_0',
+    highlightPartId: 'tree_depth_ring_0',
   }),
 
   Object.freeze({

@@ -2,32 +2,22 @@
  * 40-Layer Backbone Macro Spatial Scene (`src/diffusion/scene/macroScene.ts`)
  *
  * Single physical 40-layer homogeneous dense Ministral-3 decoder spine
- * (`Layers 01..40` descending along `-Y`, paired `[RoPE GQA | SwiGLU]` solids),
- * untied `encoder.embed_tokens [36, 8]` and `encoder.norm + diffusion_head [36, 8]`
- * bookends, `0..31` KV cache rail along `+Z` distinguishing `'token_causal'` vs
- * `'block_bidirectional'` provenance, and ONE detachable `o_proj` LoRA rail that
- * bridges onto all 40 layers ONLY on `linear_spec_lora` draft passes.
+ * (`Layers 01..40` descending along `-Y`, paired [RoPE GQA | SwiGLU] glass).
+ * Slabs show the current pass's per-channel RMS across token rows, with a
+ * common scale per branch. LoRA shows adapter weights, even when detached.
+ * The untied embedding and output head bracket the stack. A 32-slot KV rail
+ * distinguishes causal and block-bidirectional records. The detachable
+ * `o_proj` rail bridges all 40 layers only during `linear_spec_lora` drafts.
  *
  * Pure headless TypeScript — zero DOM, WebGL execution, `Math.random()`,
  * or `src/twotower/` / `src/math/gqaSim` / `src/math/moeSim` imports.
  */
 
 import type { AABB } from '../../render/camera';
-import {
-  LINE_STYLE_ACTIVE,
-  LINE_STYLE_BF16_GOLD,
-  LINE_STYLE_GUIDE,
-  LINE_STYLE_NEUTRAL,
-} from '../../render/linePacking';
+import { GLASS, type GlassSlab } from '../../render/glassPasses';
+import { LINE_STYLE_BF16_GOLD, LINE_STYLE_GUIDE } from '../../render/linePacking';
 import type { PickBox } from '../../render/pick';
-import type { CutawayPartInfo } from '../../scene/cutaways';
 import {
-  CELL_ACTIVATION_GREEN,
-  CELL_EMBED_SLATE,
-  CELL_MOE_AMBER,
-  CELL_NEUTRAL,
-  CELL_SSM_CYAN,
-  CELL_WEIGHT_BLUE,
   RIBBON_COLOR_AMBER,
   RIBBON_COLOR_CYAN,
   RIBBON_COLOR_EMERALD,
@@ -40,13 +30,16 @@ import {
   type KvDepthTickAnchor,
   type LandmarkAnchor,
 } from '../../render/primitives';
+import { createRg32fAtlas } from '../../scene/atlasPacker';
+import type { CutawayPartInfo } from '../../scene/cutaways';
+import type { DiffusionPassCheckpointData } from '../types';
 import {
   DIFFUSION_EPISTEMIC_NOTE,
   DIFFUSION_LORA_RAIL_BADGE,
   DIFFUSION_PROJECTION_REVERSAL_BADGE,
   LineBufferBuilder,
   RibbonBufferBuilder,
-  SolidBufferBuilder,
+  auditAtlasRegions,
 } from './provenance';
 import type {
   DiffusionFocusState,
@@ -60,27 +53,78 @@ import type {
 // ============================================================================
 
 const NUM_LAYERS = 40;
-const LAYER_PITCH_Y = 1.45;
-const DECADE_GAP_Y = 0.45;
+const LAYER_PITCH_Y = 0.47;
+const DECADE_GAP_Y = 0.24;
 
-const GQA_X = -1.40;
-const SWIGLU_X = 1.40;
-const SUBBLOCK_EX = 2.38;
-const SUBBLOCK_EY = 0.96;
-const SUBBLOCK_EZ = 1.12;
+const SWIGLU_X = 2.70;
+const GQA_X = -SWIGLU_X;
+const SUBBLOCK_EX = 4.84;
+const SUBBLOCK_EY = 0.325;
+const SUBBLOCK_EZ = 1.72;
+const FACE_XY = [[1, 0, 0], [0, 0, 1]] as const;
+const BOOKEND_EX = 2 * SWIGLU_X + SUBBLOCK_EX;
+const BOOKEND_EY = 0.42;
+const BOOKEND_EZ = 2.36;
 
-const RESIDUAL_RAIL_X = 3.55;
-const LORA_RAIL_BRIDGED_X = -4.25;
-const LORA_RAIL_DETACHED_X = -6.85;
-const LORA_RAIL_EX = 0.72;
-const LORA_RAIL_EZ = 0.88;
+const RESIDUAL_RAIL_X = 5.88;
+const LORA_RAIL_BRIDGED_X = -6.04;
+const LORA_RAIL_DETACHED_X = -7.73;
+const LORA_RAIL_EX = 0.64;
+const LORA_RAIL_EZ = 1.02;
 
-const KV_RAIL_X = -1.40;
-const KV_START_Z = 1.65;
-const KV_SLOT_PITCH_Z = 0.44;
-const KV_SLOT_DEPTH_Z = 0.28;
-const KV_SLAB_EX = 2.15;
-const KV_SLAB_EY = 0.78;
+const KV_RAIL_X = GQA_X;
+const KV_START_Z = 1.68;
+const KV_SLOT_PITCH_Z = 0.31;
+const KV_SLOT_DEPTH_Z = 0.22;
+const KV_SLAB_EX = 2.53;
+const KV_SLAB_EY = 0.25;
+
+function rms(values: Float32Array): number {
+  let ss = 0;
+  for (const value of values) ss += value * value;
+  return Math.sqrt(ss / Math.max(1, values.length));
+}
+
+// Keep only compact measurements for the lifetime of each immutable checkpoint.
+// Reconstructing directly lets the other layers' full transient traces be released.
+const measurements = new WeakMap<DiffusionPassCheckpointData, ReturnType<typeof measureLayers>>();
+
+function measureLayers(ctx: DiffusionResolvedSessionContext) {
+  const d = ctx.model.config.hiddenSize;
+  const atlas = createRg32fAtlas(2 * d + 1, NUM_LAYERS);
+  const gqa: number[] = [], mlp: number[] = [], adapter: number[] = [];
+  let gqaPeak = 0, mlpPeak = 0;
+  function packChannels(x: number, layer: number, values: Float32Array) {
+    let peak = 0;
+    for (let c = 0; c < d; c++) {
+      let ss = 0;
+      for (let i = c; i < values.length; i += d) ss += values[i] ** 2;
+      const value = Math.sqrt(ss * d / values.length);
+      atlas.setTexel(x + c, layer, value);
+      peak = Math.max(peak, value);
+    }
+    return peak;
+  }
+  for (let l = 0; l < NUM_LAYERS; l++) {
+    const { attention, swiglu } = ctx.session.reconstructLayerTrace(ctx.record.recordId, l);
+    gqa.push(rms(attention.output));
+    mlp.push(rms(swiglu.output));
+    gqaPeak = Math.max(gqaPeak, packChannels(0, l, attention.output));
+    mlpPeak = Math.max(mlpPeak, packChannels(d, l, swiglu.output));
+    const b = rms(ctx.model.layers[l].lora.loraB);
+    adapter.push(b);
+    atlas.setTexel(2 * d, l, b);
+  }
+  const normalized = (values: number[]) => {
+    const peak = Math.max(...values, 1e-8);
+    return values.map(value => value / peak);
+  };
+  return {
+    atlas, gqa, mlp, gqaSignal: normalized(gqa), mlpSignal: normalized(mlp),
+    gqaScale: 1 / Math.max(1e-8, gqaPeak), mlpScale: 1 / Math.max(1e-8, mlpPeak),
+    adapterSignal: normalized(adapter), adapterScale: 1 / Math.max(1e-8, ...adapter),
+  };
+}
 
 function layerCenterY(layerIndex0: number): number {
   const decadesCompleted = Math.floor(layerIndex0 / 10);
@@ -116,7 +160,19 @@ export function buildDiffusionMacroScene(
   const kvCapacity = ctx.kvSnapshot.capacity;
   const kvProvenance = ctx.kvSnapshot.kvMaskProvenance;
 
-  const solids = new SolidBufferBuilder();
+  const slabs: GlassSlab[] = [];
+  const checkpoint = ctx.record.primaryPassCheckpoint;
+  let signals = measurements.get(checkpoint);
+  if (!signals) {
+    signals = measureLayers(ctx);
+    measurements.set(checkpoint, signals);
+  }
+  const { atlas } = signals;
+  const d = cfg.hiddenSize;
+  const bookendSignal = (values: Float32Array) => {
+    const level = rms(values);
+    return level / (level + 0.5);
+  };
   const lines = new LineBufferBuilder();
   const ribbons = new RibbonBufferBuilder();
   const solidPickBoxes: PickBox[] = [];
@@ -128,55 +184,33 @@ export function buildDiffusionMacroScene(
 
   const topLayerY = layerCenterY(0);
   const bottomLayerY = layerCenterY(NUM_LAYERS - 1);
-  const embedY = topLayerY + 3.10;
-  const finalNormY = bottomLayerY - 2.10;
-  const diffHeadY = bottomLayerY - 4.15;
-
-  let ownerCounter = 1;
+  const embedY = topLayerY + 1.13;
+  const finalNormY = bottomLayerY - 0.75;
+  const diffHeadY = bottomLayerY - 1.42;
+  const floorY = diffHeadY - BOOKEND_EY / 2;
 
   // --------------------------------------------------------------------------
   // 1. TOP BOOKEND: `encoder.embed_tokens [V=36, d=8]`
   // --------------------------------------------------------------------------
   const embedActive =
     selectedPartId === 'embed_tokens' || hoveredPartId === 'embed_tokens';
-  solids.push({
-    cx: 0,
-    cy: embedY,
-    cz: 0,
-    ex: 5.20,
-    ey: 1.24,
-    ez: 1.24,
-    cellFamily: CELL_EMBED_SLATE,
-    fp8: 0,
-    phase: 0,
-    bayId: 0,
-    cellScale: 0.24,
-    highlight: embedActive ? 1 : 0,
+  slabs.push({
+    center: [0, embedY, 0], extent: [BOOKEND_EX, BOOKEND_EY, BOOKEND_EZ],
+    tint: embedActive ? GLASS.amber : GLASS.violet,
+    signal: bookendSignal(checkpoint.residualCheckpoints[0]), opacity: embedActive ? 0.97 : 0.74,
   });
-  lines.addBoxEdges(
-    0,
-    embedY,
-    0,
-    5.20,
-    1.24,
-    1.24,
-    ownerCounter++,
-    embedActive ? 1.5 : 1.05,
-    embedActive ? LINE_STYLE_ACTIVE : LINE_STYLE_NEUTRAL,
-    embedActive ? 0.92 : 0.72,
-  );
   solidPickBoxes.push({
     bayId: 0,
     partId: 'embed_tokens',
     semanticTag: 'embed_tokens',
-    min: [-2.60, embedY - 0.62, -0.62],
-    max: [2.60, embedY + 0.62, 0.62],
+    min: [-BOOKEND_EX / 2, embedY - BOOKEND_EY / 2, -BOOKEND_EZ / 2],
+    max: [BOOKEND_EX / 2, embedY + BOOKEND_EY / 2, BOOKEND_EZ / 2],
   });
   landmarks.push({
     id: 'lm-embed-tokens',
     label: 'encoder.embed_tokens [36, 8]',
     sublabel: 'Untied V=36 (32 [MASK], 33 <|im_end|>, 34 <s>, 35 </think>)',
-    world: [3.15, embedY, 0],
+    world: [BOOKEND_EX / 2, embedY, 0],
     bayId: 0,
     partId: 'embed_tokens',
     align: 'left',
@@ -198,10 +232,10 @@ export function buildDiffusionMacroScene(
   // Residual drop from embed_tokens into Layer 01
   ribbons.push({
     cx: 0,
-    cy: (embedY - 0.62 + (topLayerY + SUBBLOCK_EY * 0.5)) * 0.5,
+    cy: (embedY - BOOKEND_EY / 2 + (topLayerY + SUBBLOCK_EY * 0.5)) * 0.5,
     cz: 0,
     ex: 0.42,
-    ey: Math.max(0.4, embedY - 0.62 - (topLayerY + SUBBLOCK_EY * 0.5) - 0.14),
+    ey: Math.max(0.4, embedY - BOOKEND_EY / 2 - (topLayerY + SUBBLOCK_EY * 0.5) - 0.14),
     ez: 0.28,
     kind: RIBBON_KIND_ARROW_NEG_Y,
     colorId: RIBBON_COLOR_EMERALD,
@@ -211,6 +245,7 @@ export function buildDiffusionMacroScene(
   // --------------------------------------------------------------------------
   // 2. SINGLE PHYSICAL 40-LAYER SPINE (`Layers 01..40`, paired [RoPE GQA | SwiGLU])
   // --------------------------------------------------------------------------
+  const height = (level: number) => SUBBLOCK_EY * (0.73 + level * 0.27);
   for (let l = 0; l < NUM_LAYERS; l++) {
     const y = layerCenterY(l);
     const bayId = l + 1;
@@ -220,69 +255,26 @@ export function buildDiffusionMacroScene(
       selectedPartId === partId ||
       hoveredPartId === partId;
 
-    // Left paired solid: 32Q/8KV YaRN RoPE GQA
-    solids.push({
-      cx: GQA_X,
-      cy: y,
-      cz: 0,
-      ex: SUBBLOCK_EX,
-      ey: SUBBLOCK_EY,
-      ez: SUBBLOCK_EZ,
-      cellFamily: CELL_WEIGHT_BLUE,
-      fp8: 0,
-      phase: l * 0.13,
-      bayId,
-      cellScale: 0.22,
-      highlight: isFocusedLayer ? 1 : 0,
+    const left = signals.gqaSignal[l], right = signals.mlpSignal[l];
+    slabs.push({
+      center: [GQA_X, y, 0], extent: [SUBBLOCK_EX, SUBBLOCK_EZ, height(left)], axes: FACE_XY,
+      signal: left, tint: isFocusedLayer ? GLASS.amber : GLASS.sapphire,
+      opacity: isFocusedLayer ? 0.98 : 0.87,
+      texRect: atlas.makeRect(0, l, d, 1), valueScale: signals.gqaScale,
+    }, {
+      center: [SWIGLU_X, y, 0], extent: [SUBBLOCK_EX, SUBBLOCK_EZ, height(right)], axes: FACE_XY,
+      signal: right, tint: isFocusedLayer ? GLASS.amber : GLASS.teal,
+      opacity: isFocusedLayer ? 0.98 : 0.87,
+      texRect: atlas.makeRect(d, l, d, 1), valueScale: signals.mlpScale,
     });
-    lines.addBoxEdges(
-      GQA_X,
-      y,
-      0,
-      SUBBLOCK_EX,
-      SUBBLOCK_EY,
-      SUBBLOCK_EZ,
-      ownerCounter++,
-      isFocusedLayer ? 1.55 : 0.95,
-      isFocusedLayer ? LINE_STYLE_ACTIVE : LINE_STYLE_NEUTRAL,
-      isFocusedLayer ? 0.94 : 0.68,
-    );
-
-    // Right paired solid: Dense SwiGLU (d=8 -> dFf=24 -> d=8)
-    solids.push({
-      cx: SWIGLU_X,
-      cy: y,
-      cz: 0,
-      ex: SUBBLOCK_EX,
-      ey: SUBBLOCK_EY,
-      ez: SUBBLOCK_EZ,
-      cellFamily: CELL_ACTIVATION_GREEN,
-      fp8: 0,
-      phase: l * 0.17 + 0.5,
-      bayId,
-      cellScale: 0.22,
-      highlight: isFocusedLayer ? 1 : 0,
-    });
-    lines.addBoxEdges(
-      SWIGLU_X,
-      y,
-      0,
-      SUBBLOCK_EX,
-      SUBBLOCK_EY,
-      SUBBLOCK_EZ,
-      ownerCounter++,
-      isFocusedLayer ? 1.55 : 0.95,
-      isFocusedLayer ? LINE_STYLE_ACTIVE : LINE_STYLE_NEUTRAL,
-      isFocusedLayer ? 0.94 : 0.68,
-    );
 
     // Intra-layer coupler ribbon: RoPE GQA -> SwiGLU
     ribbons.push({
       cx: 0,
       cy: y,
       cz: 0,
-      ex: 0.36,
-      ey: 0.24,
+      ex: 2 * SWIGLU_X - SUBBLOCK_EX,
+      ey: 0.13,
       ez: 0.24,
       kind: RIBBON_KIND_ARROW_POS_X,
       colorId: RIBBON_COLOR_PERIWINKLE,
@@ -311,7 +303,7 @@ export function buildDiffusionMacroScene(
         cx: RESIDUAL_RAIL_X,
         cy: midY,
         cz: 0,
-        ex: 0.26,
+        ex: 0.10,
         ey: gap * 0.88,
         ez: 0.22,
         kind: RIBBON_KIND_ARROW_NEG_Y,
@@ -356,6 +348,7 @@ export function buildDiffusionMacroScene(
       specs: [
         'Attn: Pre-RMSNorm -> 32Q/8KV (4:1) GQA + Dyadic YaRN RoPE + Llama-4 Q-scale',
         DIFFUSION_PROJECTION_REVERSAL_BADGE,
+        `Output RMS across tokens and channels · GQA ${signals.gqa[l].toFixed(4)} · SwiGLU ${signals.mlp[l].toFixed(4)}`,
         'MLP: Post-Attn RMSNorm -> Dense SwiGLU (mini 8→24→8 · prod 5120→16384→5120)',
         loraBridged
           ? 'o_proj LoRA: BRIDGED (+4.0·B(A·a) on draft pass; OFF on causal verify)'
@@ -365,13 +358,13 @@ export function buildDiffusionMacroScene(
   }
 
   // Continuous vertical residual spine beam on +X
-  const spineTopY = embedY - 0.62;
-  const spineBotY = finalNormY + 0.30;
+  const spineTopY = embedY - BOOKEND_EY / 2;
+  const spineBotY = finalNormY + 0.10;
   ribbons.push({
     cx: RESIDUAL_RAIL_X,
     cy: (spineTopY + spineBotY) * 0.5,
     cz: 0,
-    ex: 0.22,
+    ex: 0.093,
     ey: Math.abs(spineTopY - spineBotY),
     ez: 0.20,
     kind: RIBBON_KIND_BOX,
@@ -385,69 +378,22 @@ export function buildDiffusionMacroScene(
   const headActive =
     selectedPartId === 'diffusion_head' || hoveredPartId === 'diffusion_head';
 
-  // Final RMSNorm bar (`encoder.norm`)
-  solids.push({
-    cx: 0,
-    cy: finalNormY,
-    cz: 0,
-    ex: 4.50,
-    ey: 0.52,
-    ez: 1.06,
-    cellFamily: CELL_NEUTRAL,
-    fp8: 0,
-    phase: 0,
-    bayId: 41,
-    cellScale: 0.22,
-    highlight: headActive ? 1 : 0,
+  slabs.push({
+    center: [0, finalNormY, 0], extent: [BOOKEND_EX * 0.92, 0.20, BOOKEND_EZ * 0.94],
+    tint: headActive ? GLASS.amber : GLASS.ice, signal: bookendSignal(checkpoint.finalNorm),
+  }, {
+    center: [0, diffHeadY, 0], extent: [BOOKEND_EX, BOOKEND_EY, BOOKEND_EZ],
+    tint: headActive ? GLASS.amber : GLASS.violet, signal: bookendSignal(checkpoint.logits),
+    opacity: headActive ? 0.98 : 0.82,
   });
-  lines.addBoxEdges(
-    0,
-    finalNormY,
-    0,
-    4.50,
-    0.52,
-    1.06,
-    ownerCounter++,
-    headActive ? 1.35 : 0.95,
-    headActive ? LINE_STYLE_ACTIVE : LINE_STYLE_NEUTRAL,
-    0.72,
-  );
-
-  // Untied `diffusion_head [36, 8]`
-  solids.push({
-    cx: 0,
-    cy: diffHeadY,
-    cz: 0,
-    ex: 5.20,
-    ey: 1.24,
-    ez: 1.24,
-    cellFamily: CELL_EMBED_SLATE,
-    fp8: 0,
-    phase: 1,
-    bayId: 41,
-    cellScale: 0.24,
-    highlight: headActive ? 1 : 0,
-  });
-  lines.addBoxEdges(
-    0,
-    diffHeadY,
-    0,
-    5.20,
-    1.24,
-    1.24,
-    ownerCounter++,
-    headActive ? 1.55 : 1.05,
-    headActive ? LINE_STYLE_ACTIVE : LINE_STYLE_NEUTRAL,
-    headActive ? 0.92 : 0.74,
-  );
 
   // Flow arrows Layer 40 -> encoder.norm -> diffusion_head
   ribbons.push({
     cx: 0,
-    cy: (bottomLayerY - SUBBLOCK_EY * 0.5 + (finalNormY + 0.26)) * 0.5,
+    cy: (bottomLayerY - SUBBLOCK_EY * 0.5 + (finalNormY + 0.10)) * 0.5,
     cz: 0,
     ex: 0.40,
-    ey: Math.max(0.3, bottomLayerY - SUBBLOCK_EY * 0.5 - (finalNormY + 0.26) - 0.10),
+    ey: Math.max(0.3, bottomLayerY - SUBBLOCK_EY * 0.5 - (finalNormY + 0.10) - 0.10),
     ez: 0.26,
     kind: RIBBON_KIND_ARROW_NEG_Y,
     colorId: RIBBON_COLOR_EMERALD,
@@ -455,10 +401,10 @@ export function buildDiffusionMacroScene(
   });
   ribbons.push({
     cx: 0,
-    cy: (finalNormY - 0.26 + (diffHeadY + 0.62)) * 0.5,
+    cy: (finalNormY - 0.10 + (diffHeadY + BOOKEND_EY / 2)) * 0.5,
     cz: 0,
     ex: 0.40,
-    ey: Math.max(0.3, finalNormY - 0.26 - (diffHeadY + 0.62) - 0.10),
+    ey: Math.max(0.3, finalNormY - 0.10 - (diffHeadY + BOOKEND_EY / 2) - 0.10),
     ez: 0.26,
     kind: RIBBON_KIND_ARROW_NEG_Y,
     colorId: RIBBON_COLOR_PERIWINKLE,
@@ -469,14 +415,14 @@ export function buildDiffusionMacroScene(
     bayId: 41,
     partId: 'diffusion_head',
     semanticTag: 'diffusion_head',
-    min: [-2.60, diffHeadY - 0.62, -0.62],
-    max: [2.60, finalNormY + 0.26, 0.62],
+    min: [-BOOKEND_EX / 2, floorY, -BOOKEND_EZ / 2],
+    max: [BOOKEND_EX / 2, finalNormY + 0.10, BOOKEND_EZ / 2],
   });
   landmarks.push({
     id: 'lm-diffusion-head',
     label: 'encoder.norm + diffusion_head [36, 8]',
     sublabel: 'Shared untied output head · causal (+1) & diffusion (+0)',
-    world: [3.15, diffHeadY, 0],
+    world: [BOOKEND_EX / 2, diffHeadY, 0],
     bayId: 41,
     partId: 'diffusion_head',
     align: 'left',
@@ -506,7 +452,7 @@ export function buildDiffusionMacroScene(
     cx: KV_RAIL_X,
     cy: (topLayerY + bottomLayerY) * 0.5,
     cz: SUBBLOCK_EZ * 0.5 + 0.22,
-    ex: 0.28,
+    ex: 0.10,
     ey: Math.abs(topLayerY - bottomLayerY) + SUBBLOCK_EY,
     ez: 0.14,
     kind: RIBBON_KIND_BOX,
@@ -535,40 +481,17 @@ export function buildDiffusionMacroScene(
 
     if (pos < kvSeqLen) {
       const slab = ctx.kvSnapshot.slabs[pos];
-      const slabProv = slab ? slab.maskProvenance : kvProvenance;
-      const isCausalSlab = slabProv === 'token_causal';
+      const isCausalSlab = slab.maskProvenance === 'token_causal';
       const isLlama4Extended = pos >= cfg.rope.originalMaxPositionEmbeddings;
 
-      solids.push({
-        cx: KV_RAIL_X,
-        cy: kvRailY,
-        cz,
-        ex: KV_SLAB_EX,
-        ey: KV_SLAB_EY,
-        ez: KV_SLOT_DEPTH_Z,
-        cellFamily: isCausalSlab ? CELL_ACTIVATION_GREEN : CELL_SSM_CYAN,
-        fp8: 0,
-        phase: isCausalSlab ? 1.0 + pos * 0.05 : 2.0 + pos * 0.05,
-        bayId: 42,
-        cellScale: 0.20,
-        highlight: kvActive ? 1 : isLlama4Extended ? 2 : 0,
+      const offset = selectedLayer * cfg.kvProjOutDim;
+      const end = offset + cfg.kvProjOutDim;
+      const level = Math.hypot(rms(slab.k.subarray(offset, end)), rms(slab.v.subarray(offset, end)));
+      slabs.push({
+        center: [KV_RAIL_X, kvRailY, cz], extent: [KV_SLAB_EX, KV_SLAB_EY, KV_SLOT_DEPTH_Z],
+        signal: level / (level + 0.35), opacity: kvActive ? 1 : 0.79,
+        tint: kvActive || isLlama4Extended ? GLASS.amber : isCausalSlab ? GLASS.teal : GLASS.cyan,
       });
-      lines.addBoxEdges(
-        KV_RAIL_X,
-        kvRailY,
-        cz,
-        KV_SLAB_EX,
-        KV_SLAB_EY,
-        KV_SLOT_DEPTH_Z,
-        ownerCounter++,
-        kvActive ? 1.35 : isLlama4Extended ? 1.1 : 0.85,
-        kvActive
-          ? LINE_STYLE_ACTIVE
-          : isLlama4Extended
-            ? LINE_STYLE_BF16_GOLD
-            : LINE_STYLE_NEUTRAL,
-        kvActive ? 0.90 : 0.65,
-      );
     } else {
       // Ghost capacity slot outline
       lines.addBoxFrameXZ(
@@ -681,40 +604,17 @@ export function buildDiffusionMacroScene(
   // 5. ONE DETACHABLE `o_proj` LoRA RAIL (Bridged ONLY on `linear_spec_lora` draft)
   // --------------------------------------------------------------------------
   const loraX = loraBridged ? LORA_RAIL_BRIDGED_X : LORA_RAIL_DETACHED_X;
-  const loraMidY = (topLayerY + bottomLayerY) * 0.5;
-  const loraSpanY = Math.abs(topLayerY - bottomLayerY) + SUBBLOCK_EY;
+  const loraSpanY = topLayerY + SUBBLOCK_EY / 2 - floorY;
+  const loraMidY = floorY + loraSpanY / 2;
   const loraActive = selectedPartId === 'lora_rail' || hoveredPartId === 'lora_rail';
 
-  solids.push({
-    cx: loraX,
-    cy: loraMidY,
-    cz: 0,
-    ex: LORA_RAIL_EX,
-    ey: loraSpanY,
-    ez: LORA_RAIL_EZ,
-    cellFamily: loraBridged ? CELL_MOE_AMBER : CELL_NEUTRAL,
-    fp8: loraBridged ? 0 : 1,
-    phase: loraBridged ? 3.0 : 0.0,
-    bayId: 43,
-    cellScale: 0.24,
-    highlight: loraActive || loraBridged ? 1 : 0,
+  slabs.push({
+    center: [loraX, loraMidY, 0], extent: [LORA_RAIL_EX, LORA_RAIL_EZ, loraSpanY],
+    axes: FACE_XY,
+    tint: loraActive || loraBridged ? GLASS.amber : GLASS.slate,
+    opacity: loraActive || loraBridged ? 0.95 : 0.48, signal: signals.adapterSignal[selectedLayer],
+    texRect: atlas.makeRect(d * 2, 0, 1, NUM_LAYERS), valueScale: signals.adapterScale,
   });
-  lines.addBoxEdges(
-    loraX,
-    loraMidY,
-    0,
-    LORA_RAIL_EX,
-    loraSpanY,
-    LORA_RAIL_EZ,
-    ownerCounter++,
-    loraBridged ? 1.6 : 0.9,
-    loraBridged
-      ? LINE_STYLE_BF16_GOLD
-      : loraActive
-        ? LINE_STYLE_ACTIVE
-        : LINE_STYLE_GUIDE,
-    loraBridged ? 0.96 : 0.42,
-  );
 
   const gqaLeftEdgeX = GQA_X - SUBBLOCK_EX * 0.5;
   const loraRightEdgeX = loraX + LORA_RAIL_EX * 0.5;
@@ -730,7 +630,7 @@ export function buildDiffusionMacroScene(
         cy: y,
         cz: 0,
         ex: bridgeEx,
-        ey: 0.22,
+        ey: 0.13,
         ez: 0.26,
         kind: RIBBON_KIND_ARROW_POS_X,
         colorId: RIBBON_COLOR_AMBER,
@@ -798,8 +698,8 @@ export function buildDiffusionMacroScene(
   // Projection-width reversal caliper along Layer 01
   calipers.push({
     id: 'cal-macro-reversal',
-    aWorld: [GQA_X - SUBBLOCK_EX * 0.5, topLayerY + 0.85, 0],
-    bWorld: [SWIGLU_X + SUBBLOCK_EX * 0.5, topLayerY + 0.85, 0],
+    aWorld: [GQA_X - SUBBLOCK_EX * 0.5, topLayerY + 0.55, 0],
+    bWorld: [SWIGLU_X + SUBBLOCK_EX * 0.5, topLayerY + 0.55, 0],
     label: DIFFUSION_PROJECTION_REVERSAL_BADGE,
     partIds: ['layer-01'],
   });
@@ -807,7 +707,6 @@ export function buildDiffusionMacroScene(
   // --------------------------------------------------------------------------
   // 6. PACK BUFFERS, PROVENANCE BADGES & FIT BOUNDS
   // --------------------------------------------------------------------------
-  const packedSolids = solids.pack();
   const packedLines = lines.pack();
   const packedRibbons = ribbons.pack();
 
@@ -821,8 +720,8 @@ export function buildDiffusionMacroScene(
   ];
 
   const fitBounds: AABB = {
-    min: [LORA_RAIL_DETACHED_X - 1.4, diffHeadY - 1.4, -2.0],
-    max: [RESIDUAL_RAIL_X + 5.8, embedY + 2.2, kvMaxZ + 1.2],
+    min: [LORA_RAIL_DETACHED_X - 0.65, floorY - 0.65, -BOOKEND_EZ / 2],
+    max: [RESIDUAL_RAIL_X + 0.55, embedY + 0.45, kvMaxZ + 0.1],
   };
 
   return {
@@ -830,15 +729,29 @@ export function buildDiffusionMacroScene(
     title: '40-Layer Homogeneous Dense Backbone',
     subtitle: `Single 40L Ministral-3 spine · KV ${kvSeqLen}/${kvCapacity} (${kvProvenance}) · LoRA ${loraBridged ? 'BRIDGED (draft)' : 'DETACHED'}`,
     layerIndex: selectedLayer,
-    solidData: packedSolids.data,
-    solidCount: packedSolids.count,
+    glass: {
+      slabs,
+      floor: {
+        y: floorY, radius: 38, spacing: 1,
+        contacts: [[0, 0, BOOKEND_EX, BOOKEND_EZ], [loraX, 0, LORA_RAIL_EX, LORA_RAIL_EZ]],
+      },
+    },
+    valueAtlas: { width: atlas.width, height: atlas.height, data: atlas.data },
+    atlasKey: `macro|${ctx.model.combinedFingerprint}|${ctx.record.recordId}|${ctx.kvSnapshot.snapshotDigest}`,
+    atlasAudit: auditAtlasRegions(atlas.width, atlas.height, [
+      { id: 'gqa_rms', x0: 0, y0: 0, cols: d, rows: NUM_LAYERS, mode: 1, isMaskOrScore: false },
+      { id: 'swiglu_rms', x0: d, y0: 0, cols: d, rows: NUM_LAYERS, mode: 1, isMaskOrScore: false },
+      { id: 'lora_b_rms', x0: d * 2, y0: 0, cols: 1, rows: NUM_LAYERS, mode: 1, isMaskOrScore: false },
+    ]),
+    solidData: new Float32Array(0),
+    solidCount: 0,
     lineData: packedLines.data,
     lineCount: packedLines.count,
     ribbonData: packedRibbons.data,
     ribbonCount: packedRibbons.count,
     fitBounds,
-    defaultCameraAzimuthDeg: 30,
-    defaultCameraElevationDeg: 14,
+    defaultCameraAzimuthDeg: 21,
+    defaultCameraElevationDeg: 15,
     landmarks: Object.freeze(landmarks),
     kvDepthTicks: Object.freeze(kvDepthTicks),
     calipers: Object.freeze(calipers),

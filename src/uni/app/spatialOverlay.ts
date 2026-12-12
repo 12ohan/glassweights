@@ -13,7 +13,7 @@
  * Uses the shared projection and overlay layout math.
  */
 
-import { projectWorldToHostCss, type CameraSnapshot } from '../../render/camera';
+import { add3, scale3, projectWorldToHostCss, type CameraSnapshot } from '../../render/camera';
 import type { LandmarkAnchor } from '../../render/primitives';
 import { buildElbowLeaderPath, pickPopoverPlacement } from '../../shared/overlayLayout';
 import type { UniOverlayAnchor, UniPickIdentity, UniSpatialScene } from '../scene/types';
@@ -384,10 +384,31 @@ export class UniSpatialOverlay {
     // Reserve the projected spine, including the outer edges of the bookends.
     // The same rectangle guides leader placement and blocks caliper text.
     const towerRect = scene.viewMode === 'macro' && projCount > 0
-      ? { x0: projMinX - 20, y0: projMinY - 10, x1: projMaxX + 20, y1: projMaxY + 12 }
+      ? { x0: projMinX - 43, y0: projMinY - 10, x1: projMaxX + 43, y1: projMaxY + 12 }
       : null;
 
-    const sheetRect = !towerRect && hostWidth < 600 && projCount > 0
+    // Keep the projected PCA sphere and scalar plates free of captions while
+    // orbiting. The sky above the sphere remains available for the schedule.
+    const cloud = scene.glass?.cloud;
+    const cloudTop = cloud ? add3(cloud.center, scale3(snapshot.basis.up, cloud.radius)) : null;
+    let cloudRect: UniOverlayRect | null = null;
+    if (cloud && cloudTop && scene.glass) {
+      const p = projectWorldToHostCss(cloud.center, snapshot);
+      const radius = p.y - projectWorldToHostCss(cloudTop, snapshot).y;
+      cloudRect = { x0: p.x - radius, x1: p.x + radius, y0: p.y - radius, y1: p.y + radius };
+      occupied.push(cloudRect);
+      for (const slab of scene.glass.slabs) {
+        const c = projectWorldToHostCss(slab.center, snapshot);
+        const [w, h, depth] = slab.extent;
+        const sx = snapshot.basis.right, sy = snapshot.basis.up;
+        const dx = radius / cloud.radius * (Math.abs(sx[0]) * w + Math.abs(sx[2]) * depth) * 0.5;
+        const dy = radius / cloud.radius *
+          (Math.abs(sy[0]) * w + Math.abs(sy[1]) * h + Math.abs(sy[2]) * depth) * 0.5;
+        occupied.push({ x0: c.x - dx, x1: c.x + dx, y0: c.y - dy, y1: c.y + dy });
+      }
+    }
+
+    const sheetRect = !towerRect && !cloud && hostWidth < 600 && projCount > 0
       ? { x0: projMinX - 12, y0: projMinY - 18, x1: projMaxX + 12, y1: projMaxY + 18 }
       : null;
     const sceneRect = towerRect ?? sheetRect;
@@ -413,14 +434,14 @@ export class UniSpatialOverlay {
       if (!anchorHiddenByHud) {
         const { x: cx, y: cy } = pickPopoverPlacement({
           anchorX, anchorY, width: cardW, height: cardH, hostWidth, minY, maxY,
-          avoidRects: hudAvoidRects, targetSheetRect: sceneRect,
+          avoidRects: occupied, targetSheetRect: sceneRect ?? cloudRect,
         });
         if (isHoverActive || !overlapsAny(occupied, cx, cy, cx + cardW, cy + cardH)) {
           this.calloutTitleEl.textContent = callout.title;
           this.calloutDetailEl.textContent = callout.detail;
           this.calloutDetailEl.style.display = callout.detail ? 'inline' : 'none';
           this.calloutPill.style.display = 'flex';
-          this.calloutPill.style.transform = `translate3d(${cx.toFixed(1)}px, ${cy.toFixed(1)}px, 0)`;
+          this.calloutPill.style.transform = `translate3d(${Math.round(cx)}px, ${Math.round(cy)}px, 0)`;
 
           const calloutRect: UniOverlayRect = { x0: cx, y0: cy, x1: cx + cardW, y1: cy + cardH };
           occupied.push(calloutRect);
@@ -493,7 +514,13 @@ export class UniSpatialOverlay {
 
       let idealX = pt.x - w * 0.5;
       let idealY = pt.y - h - gap;
-      if (towerRect) {
+      if (towerRect && hostWidth < 600) {
+        // Towers fill the phone horizontally. Put their names over the
+        // corresponding bookends and the execution summary below.
+        const top = worldPos[1] >= 0;
+        idealX = hostWidth * (flankLeft ? 0.26 : 0.74) - w * 0.5;
+        idealY = top ? towerRect.y0 - h - gap : towerRect.y1 + gap;
+      } else if (towerRect) {
         // Keep leaders on the same side as their projected tower. If several
         // bookends share a row, stack captions before trying the opposite side.
         idealX = flankLeft ? towerRect.x0 - w - gap : towerRect.x1 + gap;
@@ -539,7 +566,7 @@ export class UniSpatialOverlay {
       el.textContent = display;
       el.title = sublabel ? `${display} — ${sublabel}` : display;
       el.style.display = 'inline-flex';
-      el.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
+      el.style.transform = `translate3d(${Math.round(lx)}px, ${Math.round(ly)}px, 0)`;
 
       const rect: UniOverlayRect = { x0: lx, y0: ly, x1: lx + w, y1: ly + h };
       occupied.push(rect);
@@ -563,11 +590,12 @@ export class UniSpatialOverlay {
         continue;
       }
       const toneClass = lm.tone ? `uni-ov-tone--${lm.tone}` : 'uni-ov-tone--default';
-      placePill(lm.label, lm.sublabel, lm.world, toneClass, lm.align, isAct);
+      const world = lm.id === 'lm_codebook_pca_cloud' && cloudTop ? cloudTop : lm.world;
+      placePill(lm.label, lm.sublabel, world, toneClass, lm.align, isAct);
     }
 
     // 2. Project scene overlayAnchors (side-flanked so central RG32F heatmaps stay clearly readable)
-    for (let i = 0; i < scene.overlayAnchors.length; i++) {
+    for (let i = 0; !cloud && i < scene.overlayAnchors.length; i++) {
       const anchor: UniOverlayAnchor = scene.overlayAnchors[i]!;
       const isAct = anchor.id === activePart;
       if (towerRect && hostWidth >= 600 && !isAct && anchor.id !== 'anchor-joint-band') {
@@ -576,6 +604,8 @@ export class UniSpatialOverlay {
       }
       const toneClass = anchor.tone ? `uni-ov-tone--${anchor.tone}` : 'uni-ov-tone--default';
       const compact = towerRect && hostWidth < 600;
+      if (compact && anchor.id !== 'anchor-u-tower' && anchor.id !== 'anchor-g-tower'
+          && anchor.id !== 'anchor-d5-comparison') continue;
       placePill(
         compact ? compactMacroLabel(anchor) : anchor.label,
         anchor.sublabel,
@@ -592,6 +622,7 @@ export class UniSpatialOverlay {
     let caliperCursor = 0;
     for (let i = 0; i < scene.calipers.length; i++) {
       const cal = scene.calipers[i]!;
+      if (cloud && !cal.partIds?.includes(activePart ?? '')) continue;
       const pa = projectWorldToHostCss(cal.aWorld, snapshot);
       const pb = projectWorldToHostCss(cal.bWorld, snapshot);
       if (!pa.visible || !pb.visible) continue;
@@ -618,7 +649,7 @@ export class UniSpatialOverlay {
           const calEl = this.caliperLabelPool[caliperCursor++]!;
           calEl.textContent = cal.label;
           calEl.style.display = 'inline-flex';
-          calEl.style.transform = `translate3d(${mx.toFixed(1)}px, ${my.toFixed(1)}px, 0)`;
+          calEl.style.transform = `translate3d(${Math.round(mx)}px, ${Math.round(my)}px, 0)`;
           occupied.push({ x0: mx, y0: my, x1: mx + w, y1: my + h });
         }
       }
@@ -651,7 +682,7 @@ export class UniSpatialOverlay {
       cellEl.textContent = text;
       cellEl.className = isBoundary ? 'uni-ov-cell-num is-boundary' : 'uni-ov-cell-num';
       cellEl.style.display = 'inline-flex';
-      cellEl.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
+      cellEl.style.transform = `translate3d(${Math.round(lx)}px, ${Math.round(ly)}px, 0)`;
       occupied.push({ x0: lx, y0: ly, x1: lx + w, y1: ly + h });
     }
     this.activeCellNumNodeCount = cellNumCursor;

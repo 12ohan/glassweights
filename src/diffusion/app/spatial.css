@@ -542,7 +542,7 @@ body {
   touch-action: none;
 }
 
-.df-canvas.is-dragging {
+.df-canvas:active {
   cursor: grabbing;
 }
 

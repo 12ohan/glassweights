@@ -71,16 +71,31 @@ describe('instanced glass', () => {
     }
   });
 
-  it('allows glass passes only in the three glass apps and the spring camera only in TT209M', () => {
+  it('packs per-sheet progress without moving the tensor rect or changing the instance stride', () => {
+    const sheet = { center: [2, 0, 1], extent: [4, 0.2, 3], tint: GLASS.teal, signal: 0.6,
+      texRect: [0.5, 0.125, 0.25, 0.5], valueScale: 2 } as const;
+    const reveal = [2, 5, 3, 0.75] as const;
+    const { data } = slabInstance({ ...sheet, reveal });
+    expect(data).toHaveLength(GLASS_STRIDE);
+    expect(data.slice(12, 16)).toEqual(reveal);
+    expect(data.slice(25, 30)).toEqual([2, ...sheet.texRect]);
+    expect(slabInstance(sheet).data.slice(12, 16)).toEqual([0, 0, 0, 0]);
+  });
+
+  it('limits the glass renderer and spring camera to their respective app entry points', () => {
+    const renderers = new Set<string>();
+    const controllers = new Set<string>();
     for (const file of readdirSync('src', { recursive: true, encoding: 'utf8' })) {
       if (!file.endsWith('.ts')) continue;
       const source = readFileSync(resolve('src', file), 'utf8');
       const app = file.split(/[\\/]/)[0];
       if (/['"][^'"]*\bglassPasses(?:\.ts)?['"]/.test(source)) {
-        expect(['tt209m', 'sigma', 'dory'], file).toContain(app);
+        renderers.add(app);
       }
-      if (/['"][^'"]*\bglassCamera(?:\.ts)?['"]/.test(source)) expect(app, file).toBe('tt209m');
+      if (/['"][^'"]*\bglassCamera(?:\.ts)?['"]/.test(source)) controllers.add(app);
     }
+    expect(renderers).toEqual(new Set(['tt209m', 'sigma', 'dory', 'uni', 'twotower', 'diffusion']));
+    expect(controllers).toEqual(new Set(['tt209m', 'uni', 'twotower', 'diffusion']));
   });
 
   it('keeps both glass modules out of Nano’s transitive source graph', () => {

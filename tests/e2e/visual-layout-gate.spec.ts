@@ -5,9 +5,9 @@ import { attachRuntimeGuards, getAppCanvasLocator, waitForAppSettled, waitFrames
 
 const views: Record<ModelEntryId, string[]> = {
   nano: [],
-  twotower: ['view-tab-paired_gqa'],
-  diffusion: ['diffusion-view-gqa_rope', 'diffusion-view-mask_explorer'],
-  uni: [],
+  twotower: ['view-tab-paired_gqa', 'view-tab-timestep'],
+  diffusion: ['diffusion-view-gqa_rope', 'diffusion-view-mask_explorer', 'diffusion-view-spec_verify'],
+  uni: ['uni-view-tab-ball_tree'],
   dory: ['dory-view-tab-hypersphere', 'dory-view-tab-gqa_rope'],
   sigma: ['sigma-view-tab-steering', 'sigma-view-tab-formation', 'sigma-view-tab-representation'],
   tt209m: [],
@@ -143,7 +143,7 @@ async function verifyView(page: Page, id: ModelEntryId, view: string, mobile: bo
   expect(layout.collisions, name).toEqual([]);
   expect(layout.covered, details).toBeLessThanOrEqual(mobile ? 0.5 : 0.25);
   // Nano stacks its tutorial below the canvas on phones. Dory's plots share a side rail.
-  const desktopMinimum = { dory: 0.65, twotower: 0.7, tt209m: 0.7, sigma: 0.55, nano: 0.6, uni: 0.55, diffusion: 0.5 };
+  const desktopMinimum = { dory: 0.65, twotower: 0.85, tt209m: 0.7, sigma: 0.55, nano: 0.6, uni: 0.55, diffusion: 0.5 };
   const minimum = mobile ? (id === 'nano' ? 0.35 : 0.4) : desktopMinimum[id];
   expect(layout.available, details).toBeGreaterThanOrEqual(minimum);
   await expectFits(page.getByTestId('model-switcher-trigger'));
@@ -283,7 +283,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
           await test.step(view, async () => {
             if (view !== 'initial') await page.getByTestId(view).click();
             await verifyView(page, id, view, mobile);
-            if (mobile && view === 'initial' && id !== 'nano' && id !== 'twotower') {
+            if (mobile && view === 'initial' && id !== 'nano') {
               await checkPinch(page, id);
             }
             guards.assertClean();

@@ -3,8 +3,8 @@
  * (`src/twotower/app/spatialApp.ts`)
  *
  * Directly composes:
- *   - Nano's 5 WebGL2 render passes (`RenderDevice`, `SolidsPass`, `SheetsPass`, `LinesPass`,
- *     `RibbonsPass`, `FlatFlowRibbonsPass`) on a studio-white `#F7F8FA` editorial drafting table
+ *   - The shared glass camera, slab and studio floor passes for Macro, GQA and Timestep
+ *   - Nano's existing sheet, line and ribbon passes for cutaways and operator overlays
  *   - All 7 headless TwoTower spatial scene builders (`src/twotower/scene/index.ts`)
  *   - Projected editorial overlay (`TwoTowerSpatialOverlay` reusing `src/ui/overlay.ts`)
  *   - Stage TT4 Wave 1–4 features:
@@ -40,22 +40,18 @@ import {
 import { formatBayId } from '../../model/spec';
 import {
   buildCameraSnapshot,
-  CAMERA_FLY_DURATION_MS,
   cloneCameraPose,
   DEFAULT_FOV_DEG,
   fitOpBoundsCamera,
-  interpolateCameraPose,
   makeViewportMetrics,
-  orbitCameraByCssDelta,
-  panCameraByCssDelta,
   projectWorldToClientCss,
-  zoomPerspectiveDistance,
-  type AABB,
   type CameraPose,
   type CameraSnapshot,
   type ViewportMetrics,
 } from '../../render/camera';
 import { RenderDevice } from '../../render/device';
+import { GlassCameraController } from '../../render/glassCamera';
+import { GlassSlabPass, StudioFloorPass } from '../../render/glassPasses';
 import { LinesPass } from '../../render/lines';
 import {
   clientPointToRay,
@@ -131,6 +127,7 @@ import {
   buildTwoTowerPairedMambaScene,
   buildTwoTowerTimestepScene,
   contextBayFrontWorld,
+  macroStagePoint,
   denoiserBayFrontWorld,
   fitPairedGqaCamera,
   fitPairedMambaCamera,
@@ -286,7 +283,6 @@ declare global {
 // CONSTANTS & PURE HELPERS
 // ============================================================================
 
-const DRAG_THRESHOLD_PX = 5;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const MAX_FRAME_SAMPLES = 240;
 const MACRO_REPLAY_STAGE_COUNT = 8;
@@ -692,13 +688,6 @@ function buildCapabilityTooltips(
       ? `Execute next legal step (${caps.nextTransitionKind}) for mode ${session.pendingConfig.mode}${autoFork}.`
       : blocked ?? 'Disabled: no legal next transition in current mode/capacity.',
   };
-}
-
-interface FlyAnimation {
-  readonly from: CameraPose;
-  readonly to: CameraPose;
-  readonly startMs: number;
-  readonly durationMs: number;
 }
 
 interface PreTourExplorationState {
@@ -1163,9 +1152,10 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     680,
     window.devicePixelRatio || 1,
   );
-  let cameraPose: CameraPose = fitTwoTowerMacroCamera(TWO_TOWER_MACRO_FIT_BOUNDS, currentMetrics);
+  const camera = new GlassCameraController(
+    fitTwoTowerMacroCamera(TWO_TOWER_MACRO_FIT_BOUNDS, currentMetrics), reducedMotion,
+  );
   let currentSnapshot: CameraSnapshot | null = null;
-  let flyAnim: FlyAnimation | null = null;
   let geometryDirty = true;
   let sceneVersion = 0;
   let pendingRafId: number | null = null;
@@ -1824,6 +1814,8 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   // INITIALIZE WEBGL2 DEVICE, PASSES, VENDOR TELEMETRY & OVERLAY
   // ==========================================================================
   let device: RenderDevice | null = null;
+  let glassPass: GlassSlabPass | null = null;
+  let floorPass: StudioFloorPass | null = null;
   let solidsPass: SolidsPass | null = null;
   let sheetsPass: SheetsPass | null = null;
   let linesPass: LinesPass | null = null;
@@ -1865,6 +1857,8 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
 
   try {
     device = new RenderDevice(canvas);
+    glassPass = new GlassSlabPass(device.gl);
+    floorPass = new StudioFloorPass(device.gl);
     solidsPass = new SolidsPass(device.gl);
     sheetsPass = new SheetsPass(device.gl);
     linesPass = new LinesPass(device.gl);
@@ -1894,12 +1888,15 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
 
   function computeFitPoseForScene(
     scene: TwoTowerSpatialScene,
-    bounds: AABB = scene.fitBounds,
+    orbit?: Pick<CameraPose, 'azimuthDeg' | 'elevationDeg'>,
   ): CameraPose {
     const { topInsetPx, bottomInsetPx, isNarrow } = getCanvasInsets();
+    const bounds = scene.fitBounds;
     switch (scene.viewMode) {
       case 'macro':
         return fitTwoTowerMacroCamera(bounds, currentMetrics, {
+          ...orbit,
+          fillFraction: 0.96,
           topInsetPx: topInsetPx + (isNarrow ? 22 : 0),
           bottomInsetPx: bottomInsetPx + (isNarrow ? 16 : 0),
           isNarrow,
@@ -1914,6 +1911,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
           ...(currentMetrics.hostWidth < currentMetrics.hostHeight && scene.activeTowerFocus === 'paired'
             ? { azimuthDeg: 70, elevationDeg: 46 }
             : {}),
+          ...orbit,
         });
       case 'paired_mamba':
         return fitPairedMambaCamera(bounds, currentMetrics, {
@@ -1923,6 +1921,8 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         });
       case 'timestep':
         return fitTimestepCamera(currentMetrics, bounds, {
+          ...(currentMetrics.hostWidth < currentMetrics.hostHeight ? { azimuthDeg: 66, elevationDeg: 41 } : {}),
+          ...orbit,
           topInsetPx,
           bottomInsetPx,
           isNarrow,
@@ -1949,18 +1949,8 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   }
 
   function flyToPose(target: CameraPose, instant = false): void {
-    if (reducedMotion || instant) {
-      flyAnim = null;
-      cameraPose = cloneCameraPose(target);
-      scheduleDraw();
-      return;
-    }
-    flyAnim = {
-      from: cloneCameraPose(cameraPose),
-      to: cloneCameraPose(target),
-      startMs: performance.now(),
-      durationMs: CAMERA_FLY_DURATION_MS,
-    };
+    if (instant) camera.snap(target);
+    else camera.preset(target);
     scheduleDraw();
   }
 
@@ -1989,6 +1979,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     switch (viewMode) {
       case 'macro':
         return buildTwoTowerMacroScene(activeSession, {
+          studioLayout: true,
           selectedTower,
           selectedBayId,
           hoveredBayId,
@@ -2071,42 +2062,32 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     if (!device || device.isLost || !solidsPass || !sheetsPass || !linesPass || !ribbonsPass || !flatFlowPass) {
       return;
     }
-    const useSheets = Boolean(scene.sheetCount && scene.sheetCount > 0 && scene.viewMode !== 'macro');
-
-    if (useSheets && scene.sheetData && scene.sheetCount) {
-      sheetsPass.upload(
-        scene.sheetData,
-        scene.sheetCount,
-        scene.sheetBasisData,
-        scene.sheetRevealData,
-      );
-      if (scene.valueAtlas) {
-        const key =
-          scene.atlasKey ??
-          `${scene.viewMode}:${scene.valueAtlas.width}x${scene.valueAtlas.height}:${scene.valueAtlas.data.byteLength}`;
-        if (key !== lastAtlasKey) {
-          sheetsPass.uploadValueAtlas(
-            scene.valueAtlas.width,
-            scene.valueAtlas.height,
-            scene.valueAtlas.data,
-          );
-          lastAtlasKey = key;
-          atlasUploads += 1;
-          currentAtlasDims = [scene.valueAtlas.width, scene.valueAtlas.height];
-        }
-      } else {
-        sheetsPass.setValueTexture(null);
-        lastAtlasKey = null;
-        currentAtlasDims = null;
-      }
-      solidsPass.upload(new Float32Array(0), 0);
+    if (scene.glass && glassPass) {
+      glassPass.uploadSlabs(scene.glass.slabs, scene.glass.manifolds);
+    } else if (scene.sheetData && scene.sheetCount) {
+      sheetsPass.upload(scene.sheetData, scene.sheetCount, scene.sheetBasisData, scene.sheetRevealData);
     } else {
       solidsPass.upload(scene.solidData, scene.solidCount);
-      sheetsPass.upload(new Float32Array(0), 0);
-      currentAtlasDims = null;
     }
 
+    const atlas = scene.valueAtlas;
+    currentAtlasDims = atlas ? [atlas.width, atlas.height] : null;
+    if (atlas) {
+      const key = scene.atlasKey ?? `${scene.viewMode}:${atlas.width}x${atlas.height}:${atlas.data.byteLength}`;
+      if (key !== lastAtlasKey) {
+        if (scene.glass && glassPass) glassPass.uploadValueAtlas(atlas);
+        else sheetsPass.uploadValueAtlas(atlas.width, atlas.height, atlas.data);
+        lastAtlasKey = key;
+        atlasUploads++;
+      }
+    } else if (!scene.glass) {
+      sheetsPass.setValueTexture(null);
+      lastAtlasKey = null;
+    }
+
+    // Keep dashed guides for bypassed channels. Active pathways animate in glass.
     linesPass.upload(scene.lineData, scene.lineCount);
+    if (scene.viewMode === 'macro') return;
     ribbonsPass.upload(scene.ribbonData, scene.ribbonCount);
     if (scene.flowVertices && scene.flowIndices && scene.flowIndices.length > 0) {
       flatFlowPass.upload(scene.flowVertices, scene.flowIndices);
@@ -2118,7 +2099,11 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   function rebuildSceneIfNeeded(): void {
     if (!geometryDirty && currentScene !== null) return;
     geometryDirty = false;
-    currentScene = buildActiveScene();
+    const scene = buildActiveScene();
+    currentScene = scene;
+    camera.fitOrbit = scene.glass
+      ? (azimuthDeg, elevationDeg) => computeFitPoseForScene(scene, { azimuthDeg, elevationDeg })
+      : undefined;
     geometryRebuilds += 1;
     sceneVersion += 1;
     uploadSceneToGpu(currentScene);
@@ -4503,7 +4488,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       stepperStep,
       activeSidebarTab,
       inspectorOpen: !inspector.hidden,
-      cameraPose: cloneCameraPose(cameraPose),
+      cameraPose: cloneCameraPose(camera.pose),
     };
   }
 
@@ -4667,8 +4652,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       stepperStep = s.stepperStep;
       setInspectorOpen(s.inspectorOpen);
       activeSidebarTab = s.activeSidebarTab;
-      flyAnim = null;
-      cameraPose = cloneCameraPose(s.cameraPose);
+      camera.snap(s.cameraPose);
       preTourState = null;
 
       for (const btn of sidebarTabButtons) {
@@ -5214,7 +5198,10 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   // ==========================================================================
   const scheduleDraw = () => {
     if (disposed || pendingRafId !== null) return;
-    rafActive = true;
+    if (!rafActive) {
+      rafActive = true;
+      publishTelemetry();
+    }
     pendingRafId = window.requestAnimationFrame((ts) => drawFrame(ts, true));
   };
 
@@ -5250,6 +5237,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     if (!measured) {
       rafActive = false;
       prevContinuousRafMs = null;
+      publishTelemetry();
       return;
     }
     currentMetrics = measured;
@@ -5258,16 +5246,11 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     let continueAnimating = false;
 
     if (canAnimate) {
-      // 1. Camera fly animation (ZERO geometry rebuilds!)
-      if (flyAnim) {
-        const t = Math.max(0, Math.min(1, (nowMs - flyAnim.startMs) / flyAnim.durationMs));
-        cameraPose = interpolateCameraPose(flyAnim.from, flyAnim.to, t);
-        if (t >= 1) flyAnim = null;
-        else continueAnimating = true;
-      }
+      // A settled spring schedules no additional frames or geometry uploads.
+      continueAnimating = camera.advance(prevContinuousRafMs === null ? 1 / 60 : (nowMs - prevContinuousRafMs) / 1000);
 
       // 2. Macro instructional wave replay: discrete ~2.5 Hz stages (8 stages over 3.2s)
-      //    while FlatFlowRibbonsPass GPU shader animates smoothly at 60Hz!
+      //    while the glass shader animates the pulse independently.
       if (viewMode === 'macro' && macroReplayActive && !reducedMotion) {
         const dtMs =
           macroReplayLastMs === null ? 0 : Math.max(0, Math.min(100, nowMs - macroReplayLastMs));
@@ -5340,20 +5323,22 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       return;
     }
 
+    const cameraPose = camera.pose;
     currentSnapshot = buildCameraSnapshot(cameraPose, currentScene.fitBounds, currentMetrics);
 
-    // WebGL2 draw in exact Nano pass order (NO SolidsPass on sheet cutaways -> zero z-fighting!)
+    // The glass and matte paths are exclusive. The cutaways retain their operator overlays.
     drawCallsLastFrame = 0;
     if (canAnimate && solidsPass && sheetsPass && linesPass && ribbonsPass && flatFlowPass) {
       const fb = device!.ensureSize(currentMetrics);
       device!.beginFrame(fb);
 
-      const useSheets = Boolean(
-        currentScene.sheetCount &&
-          currentScene.sheetCount > 0 &&
-          currentScene.viewMode !== 'macro',
-      );
-      if (useSheets) {
+      const macro = currentScene.viewMode === 'macro';
+      if (currentScene.glass && glassPass && floorPass) {
+        floorPass.draw(currentSnapshot, currentScene.glass.floor);
+        const pulse = macro && macroReplayActive && !reducedMotion ? (macroReplayElapsedMs / 800) % 1 : -1;
+        glassPass.draw(currentSnapshot, pulse);
+        drawCallsLastFrame += 1 + glassPass.drawCallsLastFrame;
+      } else if (currentScene.sheetCount) {
         sheetsPass.draw(currentSnapshot.viewProj);
         drawCallsLastFrame += 1;
       } else if (currentScene.solidCount > 0) {
@@ -5372,15 +5357,13 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         drawCallsLastFrame += 1;
       }
 
-      if (currentScene.ribbonCount > 0) {
+      if (!macro && currentScene.ribbonCount > 0) {
         ribbonsPass.draw(currentSnapshot.viewProj);
         drawCallsLastFrame += 1;
       }
 
-      if (currentScene.flowIndices && currentScene.flowIndices.length > 0) {
-        const pulseActive =
-          !reducedMotion &&
-          ((viewMode === 'macro' && macroReplayActive) || stepperPlaying);
+      if (!macro && currentScene.flowIndices && currentScene.flowIndices.length > 0) {
+        const pulseActive = !reducedMotion && stepperPlaying;
         flatFlowPass.draw(currentSnapshot.viewProj, pulseActive ? nowMs * 0.001 : -1);
         drawCallsLastFrame += 1;
       }
@@ -5480,48 +5463,10 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       rect.height,
       window.devicePixelRatio || 1,
     );
-    const snap = buildCameraSnapshot(cameraPose, currentScene.fitBounds, metrics);
+    const snap = buildCameraSnapshot(camera.pose, currentScene.fitBounds, metrics);
     const ray = clientPointToRay(clientX, clientY, snap);
     return pickMacroBay(ray, currentScene.solidPickBoxes, currentScene.fasciaPickBoxes);
   };
-
-  const activePointers = new Map<number, { x: number; y: number }>();
-  let primaryPointerId: number | null = null;
-  let dragMode: 'orbit' | 'pan' = 'orbit';
-  let downX = 0;
-  let downY = 0;
-  let lastX = 0;
-  let lastY = 0;
-  let isDragging = false;
-  let cancelClick = false;
-  let pinchStartDist = 0;
-  let pinchStartCamDist = cameraPose.distance;
-
-  canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
-
-  canvas.addEventListener('pointerdown', (ev) => {
-    cancelPendingHover();
-    canvas.setPointerCapture(ev.pointerId);
-    activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
-
-    if (activePointers.size === 1) {
-      primaryPointerId = ev.pointerId;
-      dragMode = ev.button === 2 || ev.button === 1 || ev.shiftKey ? 'pan' : 'orbit';
-      downX = ev.clientX;
-      downY = ev.clientY;
-      lastX = ev.clientX;
-      lastY = ev.clientY;
-      isDragging = false;
-      cancelClick = ev.button !== 0;
-    } else if (activePointers.size === 2) {
-      flyAnim = null;
-      cancelClick = true;
-      isDragging = true;
-      const pts = Array.from(activePointers.values());
-      pinchStartDist = Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
-      pinchStartCamDist = cameraPose.distance;
-    }
-  });
 
   function resolveMoeTopKForPick(): Int32Array | undefined {
     const view = resolveTwoTowerSessionViewState(getActiveDisplaySession());
@@ -5709,77 +5654,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     }
   }
 
-  canvas.addEventListener('pointermove', (ev) => {
-    if (activePointers.has(ev.pointerId)) {
-      activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
-    }
-    if (activePointers.size === 2) {
-      const pts = Array.from(activePointers.values());
-      const dist = Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
-      cameraPose = zoomPerspectiveDistance(
-        { ...cameraPose, distance: pinchStartCamDist },
-        pinchStartDist / dist,
-      );
-      scheduleDraw();
-      return;
-    }
-    if (primaryPointerId === ev.pointerId && activePointers.size === 1) {
-      const total = Math.hypot(ev.clientX - downX, ev.clientY - downY);
-      if (!isDragging && total >= DRAG_THRESHOLD_PX) {
-        isDragging = true;
-        flyAnim = null;
-        canvas.style.cursor = 'grabbing';
-      }
-      if (isDragging && currentSnapshot) {
-        const dx = ev.clientX - lastX;
-        const dy = ev.clientY - lastY;
-        lastX = ev.clientX;
-        lastY = ev.clientY;
-        cameraPose =
-          dragMode === 'pan' || ev.shiftKey
-            ? panCameraByCssDelta(cameraPose, currentSnapshot, dx, dy)
-            : orbitCameraByCssDelta(cameraPose, dx, dy);
-        scheduleDraw();
-      }
-      return;
-    }
-
-    if (activePointers.size === 0 && ev.pointerType !== 'touch') {
-      hoverClientX = ev.clientX;
-      hoverClientY = ev.clientY;
-      if (pendingHoverRafId === null) {
-        pendingHoverRafId = window.requestAnimationFrame(() => {
-          pendingHoverRafId = null;
-          if (activePointers.size > 0 || isDragging) return;
-          const hit = pickAtClient(hoverClientX, hoverClientY);
-          canvas.style.cursor = hit ? 'pointer' : 'grab';
-          applyPickSelection(hit, false);
-        });
-      }
-    }
-  });
-
-  const endPointer = (ev: PointerEvent, cancelled: boolean) => {
-    const wasPrimary = primaryPointerId === ev.pointerId;
-    activePointers.delete(ev.pointerId);
-    if (canvas.hasPointerCapture(ev.pointerId)) {
-      canvas.releasePointerCapture(ev.pointerId);
-    }
-    if (wasPrimary && !cancelled && !isDragging && !cancelClick) {
-      const hit = pickAtClient(ev.clientX, ev.clientY);
-      applyPickSelection(hit, true);
-    }
-    if (activePointers.size === 0) {
-      primaryPointerId = null;
-      isDragging = false;
-      cancelClick = false;
-      canvas.style.cursor = 'grab';
-    }
-  };
-
-  canvas.addEventListener('pointerup', (ev) => endPointer(ev, false));
-  canvas.addEventListener('pointercancel', (ev) => endPointer(ev, true));
-  canvas.addEventListener('pointerleave', () => {
+  const clearHover = () => {
     cancelPendingHover();
     canvas.style.cursor = 'grab';
     if (
@@ -5802,7 +5677,26 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       geometryDirty = true;
       scheduleDraw();
     }
+  };
+
+  const bindCamera = () => camera.bind(canvas, {
+    metrics: () => currentMetrics,
+    invalidate: scheduleDraw,
+    pick: ({ clientX, clientY }) => applyPickSelection(pickAtClient(clientX, clientY), true),
+    hover: point => {
+      if (!point) return clearHover();
+      hoverClientX = point.clientX;
+      hoverClientY = point.clientY;
+      if (pendingHoverRafId !== null) return;
+      pendingHoverRafId = window.requestAnimationFrame(() => {
+        pendingHoverRafId = null;
+        const hit = pickAtClient(hoverClientX, hoverClientY);
+        canvas.style.cursor = hit ? 'pointer' : 'grab';
+        applyPickSelection(hit, false);
+      });
+    },
   });
+  let unbindCamera = bindCamera();
 
   canvas.addEventListener('dblclick', (ev) => {
     if (viewMode !== 'macro') return;
@@ -5811,18 +5705,6 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       openCutawayForBay(hit.bayId, hit.towerRole ?? 'shared');
     }
   });
-
-  canvas.addEventListener(
-    'wheel',
-    (ev) => {
-      ev.preventDefault();
-      flyAnim = null;
-      const factor = Math.exp(ev.deltaY * 0.0014);
-      cameraPose = zoomPerspectiveDistance(cameraPose, factor);
-      scheduleDraw();
-    },
-    { passive: false },
-  );
 
   // ==========================================================================
   // KEYBOARD SHORTCUTS, REDUCED MOTION, RESIZE, DPR, FONTS & WEBGL RECOVERY
@@ -5924,21 +5806,17 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
 
   const onPageHide = () => {
     cancelPendingHover();
-    activePointers.clear();
-    primaryPointerId = null;
-    isDragging = false;
-    cancelClick = false;
+    // A page restored from the back-forward cache must forget any in-flight pinch.
+    unbindCamera();
+    unbindCamera = bindCamera();
   };
   window.addEventListener('pagehide', onPageHide);
 
   const handleReducedMotionChange = (matches: boolean) => {
     if (reducedMotion === matches) return;
     reducedMotion = matches;
+    camera.setReducedMotion(matches);
     if (matches) {
-      if (flyAnim) {
-        cameraPose = cloneCameraPose(flyAnim.to);
-        flyAnim = null;
-      }
       stepperPlaying = false;
       stepperLastTickMs = null;
       stepperAccumSec = 0;
@@ -5986,8 +5864,8 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     layoutResizeCount += 1;
     currentMetrics = next;
     lastOverlayKey = '';
-    if (currentScene && !flyAnim) {
-      cameraPose = computeFitPoseForScene(currentScene);
+    if (currentScene) {
+      camera.snap(computeFitPoseForScene(currentScene));
     }
     scheduleDraw();
   };
@@ -6030,7 +5908,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
 
   canvas.addEventListener('webglcontextlost', (ev) => {
     ev.preventDefault();
-    flyAnim = null;
+    camera.snap(camera.pose);
     stepperPlaying = false;
     stepperLastTickMs = null;
     stepperAccumSec = 0;
@@ -6054,11 +5932,15 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   canvas.addEventListener('webglcontextrestored', () => {
     if (!device || disposed) return;
     try {
+      const nextGlassPass = new GlassSlabPass(device.gl);
+      const nextFloorPass = new StudioFloorPass(device.gl);
       const nextSolidsPass = new SolidsPass(device.gl);
       const nextSheetsPass = new SheetsPass(device.gl);
       const nextLinesPass = new LinesPass(device.gl);
       const nextRibbonsPass = new RibbonsPass(device.gl);
       const nextFlatFlowPass = new FlatFlowRibbonsPass(device.gl);
+      glassPass = nextGlassPass;
+      floorPass = nextFloorPass;
       solidsPass = nextSolidsPass;
       sheetsPass = nextSheetsPass;
       linesPass = nextLinesPass;
@@ -6093,7 +5975,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   geometryDirty = true;
   rebuildSceneIfNeeded();
   if (currentScene) {
-    cameraPose = computeFitPoseForScene(currentScene);
+    camera.snap(computeFitPoseForScene(currentScene));
   }
   drawNow();
 
@@ -6153,7 +6035,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       if (!currentScene || currentScene.viewMode !== 'macro' || !currentSnapshot) return null;
       const world =
         tower === 'context' ? contextBayFrontWorld(bayId) : denoiserBayFrontWorld(bayId);
-      const pt = projectWorldToClientCss(world, currentSnapshot);
+      const pt = projectWorldToClientCss(macroStagePoint(world), currentSnapshot);
       return { x: pt.x, y: pt.y, visible: pt.visible };
     },
     dispose() {
@@ -6186,12 +6068,17 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         }
         dprMediaQuery = null;
       }
+      unbindCamera();
+      glassPass?.dispose();
+      floorPass?.dispose();
       solidsPass?.dispose();
       sheetsPass?.dispose();
       linesPass?.dispose();
       ribbonsPass?.dispose();
       flatFlowPass?.dispose();
       device?.dispose();
+      glassPass = null;
+      floorPass = null;
       solidsPass = null;
       sheetsPass = null;
       linesPass = null;
@@ -6241,8 +6128,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       jumpToRecordIndex(idx);
     },
     orbitDelta(dx: number, dy: number): void {
-      flyAnim = null;
-      cameraPose = orbitCameraByCssDelta(cameraPose, dx, dy);
+      camera.orbit(dx, dy);
       drawNow();
     },
     triggerMacroReplay(on: boolean): void {

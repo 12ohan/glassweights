@@ -6,7 +6,7 @@
  *   - Twin 34-layer Understanding (`U`, left `x < 0`, indigo) and Generation (`G`, right
  *     `x > 0`, emerald-teal) towers across physical layers `L0..L33`.
  *   - `18` luminous joint-attention cross-couplers bridging `L0..L17` (`split_tower = False`)
- *     with solids, crisp front-face-culled edges, and bidirectional flat flow bridges.
+ *     with translucent, tensor-lit slabs and bidirectional flow bridges.
  *   - Visually separated `L18..L33` split towers (`split_tower = True`) with an explicit
  *     `L17 | L18` elastic split divider datum rail, flare connectors, and landmark.
  *   - All 8 I/O bookend modules (`embed_tokens`, `vision_tower`, `mm_projector`, `vqvae`,
@@ -27,6 +27,9 @@
  * cross-app imports.
  */
 
+import { GLASS } from '../../render/glassPasses';
+import { createDefaultUniRuntimeBundle, type UniFullRuntimeBundle } from '../imageSampler';
+import { UniGlassBuilder } from './glass';
 import type { Vec3 } from '../../render/primitives';
 import type { AABB } from '../../render/camera';
 import {
@@ -62,6 +65,7 @@ import {
   UNI_MINI_CONFIG,
   type UniElasticPrefillMode,
   type UniExecutionViewId,
+  type UniSessionRecord,
 } from '../types';
 import {
   packPickBoxFromAabb,
@@ -72,7 +76,6 @@ import {
   UniFlatFlowBufferBuilder,
   UniLineBufferBuilder,
   UniRibbonBufferBuilder,
-  UniSolidBufferBuilder,
 } from './provenance';
 import type {
   UniMacroSceneOptions,
@@ -167,19 +170,19 @@ export const UNI_MACRO_LAYOUT = Object.freeze({
   bayPitchY: BAY_PITCH_Y,
   subgroupGapY: SUBGROUP_GAP_Y,
   splitGapY: SPLIT_GAP_Y,
-  uJointX: -3.85,
-  gJointX: 3.85,
-  uSplitX: -4.65,
-  gSplitX: 4.65,
+  uJointX: -6.75,
+  gJointX: 6.75,
+  uSplitX: -8.25,
+  gSplitX: 8.25,
   couplerX: 0.0,
-  bayExtent: Object.freeze([2.70, 0.78, 1.35] as Vec3),
-  couplerExtent: Object.freeze([4.60, 0.34, 0.62] as Vec3),
-  wastedKvSlabX: -7.15,
-  wastedKvSlabExtent: Object.freeze([1.15, 0.56, 0.92] as Vec3),
-  uJointSpineX: -5.58,
-  gJointSpineX: 5.58,
-  uSplitSpineX: -6.38,
-  gSplitSpineX: 6.38,
+  bayExtent: Object.freeze([6.85, 0.72, 3.60] as Vec3),
+  couplerExtent: Object.freeze([6.45, 0.27, 0.90] as Vec3),
+  wastedKvSlabX: -13.3,
+  wastedKvSlabExtent: Object.freeze([1.85, 0.56, 1.65] as Vec3),
+  uJointSpineX: -10.6,
+  gJointSpineX: 10.6,
+  uSplitSpineX: -12.1,
+  gSplitSpineX: 12.1,
   layer0Y: LAYER_0_Y,
   layer17Y: LAYER_17_Y,
   layer18Y: LAYER_18_Y,
@@ -188,12 +191,12 @@ export const UNI_MACRO_LAYOUT = Object.freeze({
   topIoRowY: TOP_IO_ROW_Y,
   topEncoderRowY: TOP_ENCODER_ROW_Y,
   bottomIoRowY: BOTTOM_IO_ROW_Y,
-  dividerSpanHalfX: 7.60,
+  dividerSpanHalfX: 13.2,
 });
 
 const MACRO_FIT_BOUNDS: AABB = Object.freeze({
-  min: Object.freeze([-10.6, BOTTOM_IO_ROW_Y - 2.1, -2.2] as Vec3),
-  max: Object.freeze([10.6, TOP_ENCODER_ROW_Y + 2.2, 2.4] as Vec3),
+  min: Object.freeze([-17.8, BOTTOM_IO_ROW_Y - 2.1, -2.2] as Vec3),
+  max: Object.freeze([17.8, TOP_ENCODER_ROW_Y + 2.2, 2.4] as Vec3),
 });
 
 interface IoBookendGeometrySpec {
@@ -225,9 +228,9 @@ const IO_BOOKENDS: readonly IoBookendGeometrySpec[] = Object.freeze([
     cx: UNI_MACRO_LAYOUT.uJointX,
     cy: TOP_IO_ROW_Y,
     cz: 0,
-    ex: 2.85,
+    ex: 6.65,
     ey: 1.24,
-    ez: 1.25,
+    ez: 3.65,
     cellFamily: CELL_WEIGHT_BLUE,
   }),
   Object.freeze({
@@ -238,12 +241,12 @@ const IO_BOOKENDS: readonly IoBookendGeometrySpec[] = Object.freeze([
     branch: 'u',
     role: 'input',
     towerRole: 'context',
-    cx: -8.10,
+    cx: -13.9,
     cy: TOP_ENCODER_ROW_Y,
     cz: 0,
-    ex: 2.75,
+    ex: 5.35,
     ey: 1.28,
-    ez: 1.18,
+    ez: 3.2,
     cellFamily: CELL_WEIGHT_BLUE,
   }),
   Object.freeze({
@@ -254,12 +257,12 @@ const IO_BOOKENDS: readonly IoBookendGeometrySpec[] = Object.freeze([
     branch: 'u',
     role: 'input',
     towerRole: 'context',
-    cx: -8.10,
+    cx: -13.9,
     cy: TOP_IO_ROW_Y,
     cz: 0,
-    ex: 2.55,
+    ex: 5.15,
     ey: 1.05,
-    ez: 1.10,
+    ez: 3.2,
     cellFamily: CELL_SSM_CYAN,
   }),
   Object.freeze({
@@ -270,12 +273,12 @@ const IO_BOOKENDS: readonly IoBookendGeometrySpec[] = Object.freeze([
     branch: 'g',
     role: 'io',
     towerRole: 'denoiser',
-    cx: 8.10,
+    cx: 13.9,
     cy: TOP_ENCODER_ROW_Y,
     cz: 0,
-    ex: 2.75,
+    ex: 5.35,
     ey: 1.28,
-    ez: 1.18,
+    ez: 3.2,
     cellFamily: CELL_ACTIVATION_GREEN,
   }),
   Object.freeze({
@@ -286,12 +289,12 @@ const IO_BOOKENDS: readonly IoBookendGeometrySpec[] = Object.freeze([
     branch: 'g',
     role: 'io',
     towerRole: 'denoiser',
-    cx: 8.10,
+    cx: 13.9,
     cy: TOP_IO_ROW_Y,
     cz: 0,
-    ex: 2.55,
+    ex: 5.15,
     ey: 1.05,
-    ez: 1.10,
+    ez: 3.2,
     cellFamily: CELL_SSM_CYAN,
   }),
   Object.freeze({
@@ -305,9 +308,9 @@ const IO_BOOKENDS: readonly IoBookendGeometrySpec[] = Object.freeze([
     cx: UNI_MACRO_LAYOUT.gJointX,
     cy: TOP_IO_ROW_Y,
     cz: 0,
-    ex: 2.85,
+    ex: 6.65,
     ey: 1.24,
-    ez: 1.25,
+    ez: 3.65,
     cellFamily: CELL_ACTIVATION_GREEN,
   }),
   Object.freeze({
@@ -321,9 +324,9 @@ const IO_BOOKENDS: readonly IoBookendGeometrySpec[] = Object.freeze([
     cx: UNI_MACRO_LAYOUT.uSplitX,
     cy: BOTTOM_IO_ROW_Y,
     cz: 0,
-    ex: 2.90,
+    ex: 7.15,
     ey: 1.28,
-    ez: 1.25,
+    ez: 3.65,
     cellFamily: CELL_WEIGHT_BLUE,
   }),
   Object.freeze({
@@ -337,9 +340,9 @@ const IO_BOOKENDS: readonly IoBookendGeometrySpec[] = Object.freeze([
     cx: UNI_MACRO_LAYOUT.gSplitX,
     cy: BOTTOM_IO_ROW_Y,
     cz: 0,
-    ex: 2.90,
+    ex: 7.15,
     ey: 1.28,
-    ez: 1.25,
+    ez: 3.65,
     cellFamily: CELL_ACTIVATION_GREEN,
   }),
 ]);
@@ -488,62 +491,65 @@ function formatBillions(params: number): string {
   return `${(params / 1_000_000_000).toFixed(2)}B`;
 }
 
-function executionViewOrdinal(viewId: UniExecutionViewId): number {
-  switch (viewId) {
-    case 'text_understanding':
-      return 1;
-    case 'visual_understanding':
-      return 2;
-    case 'object_grounding':
-      return 3;
-    case 'text_to_image':
-      return 4;
-    case 'image_edit':
-      return 5;
-    case 'interleaved_mixed':
-      return 6;
-  }
+let standaloneBundle: UniFullRuntimeBundle | undefined;
+
+function rms(tensor: Float32Array): number {
+  return Math.sqrt(tensor.reduce((sum, v) => sum + v * v, 0) / tensor.length);
 }
 
-function resolveBayShading(
-  baseCellFamily: number,
-  state: UniMacroBayVisualState,
-  isSelectedOrHovered: boolean,
-): {
-  readonly cellFamily: number;
-  readonly fp8: number;
-  readonly highlight: number;
-  readonly lineStyle: number;
-  readonly cssWidth: number;
-  readonly lineAlpha: number;
-} {
-  if (state === 'wasted_kv') {
-    return {
-      cellFamily: CELL_MOE_AMBER,
-      fp8: 0,
-      highlight: isSelectedOrHovered ? 1 : 2,
-      lineStyle: isSelectedOrHovered ? LINE_STYLE_ACTIVE : LINE_STYLE_BF16_GOLD,
-      cssWidth: isSelectedOrHovered ? 1.85 : 1.45,
-      lineAlpha: isSelectedOrHovered ? 1.0 : 0.94,
-    };
-  }
-  if (state === 'pruned_ghost' || state === 'ghosted') {
-    return {
-      cellFamily: baseCellFamily,
-      fp8: 1,
-      highlight: isSelectedOrHovered ? 1 : 0,
-      lineStyle: isSelectedOrHovered ? LINE_STYLE_ACTIVE : LINE_STYLE_GUIDE,
-      cssWidth: isSelectedOrHovered ? 1.55 : 0.78,
-      lineAlpha: isSelectedOrHovered ? 0.92 : 0.30,
-    };
-  }
+function normalize(values: number[]): number[] {
+  const min = Math.min(...values);
+  const span = Math.max(...values) - min;
+  return values.map(v => span > 0 ? (v - min) / span : 0);
+}
+
+/**
+ * Contrast is relative to the other layers of the same branch. Blend the
+ * query projection RMS with the measured residual update on routed tokens.
+ * For absent branches and pruned checkpoints only the weights contribute.
+ */
+function layerSignals(bundle: UniFullRuntimeBundle, record: UniSessionRecord | undefined, branch: 'u' | 'g') {
+  const query = normalize(bundle.core.layers.map(layer => rms(layer[branch].selfAttn.qProj)));
+  if (!record) return query;
+  const width = UNI_MINI_CONFIG.hiddenSize;
+  const route = branch === 'u' ? 0 : 1;
+  const updates = query.map((_, layer) => {
+    let sum = 0, count = 0;
+    for (const checkpoints of record.perBranchResiduals) {
+      const before = checkpoints[layer], after = checkpoints[layer + 1];
+      if (!before || !after) continue;
+      const rows = Math.min(record.routing.length, before.length / width, after.length / width);
+      for (let i = 0; i < rows; i++) {
+        if (record.routing[i] !== route) continue;
+        const end = (i + 1) * width;
+        for (let j = i * width; j < end; j++) {
+          sum += (after[j] - before[j]) ** 2;
+          count++;
+        }
+      }
+    }
+    return count ? Math.sqrt(sum / count) : 0;
+  });
+  const relative = normalize(updates);
+  return query.map((v, i) => updates[i] > 0 ? 0.3 * v + 0.7 * relative[i] : v);
+}
+
+function resolveBayShading(baseCellFamily: number, state: UniMacroBayVisualState,
+  focused: boolean, signal: number) {
+  const wasted = state === 'wasted_kv';
+  const ghost = state === 'pruned_ghost' || state === 'ghosted';
+  const tint = focused ? GLASS.amber : wasted ? GLASS.coral : ghost ? GLASS.slate :
+    baseCellFamily === CELL_WEIGHT_BLUE ? GLASS.sapphire :
+    baseCellFamily === CELL_ACTIVATION_GREEN ? GLASS.teal : GLASS.ice;
   return {
-    cellFamily: baseCellFamily,
-    fp8: 0,
-    highlight: isSelectedOrHovered ? 1 : 0,
-    lineStyle: isSelectedOrHovered ? LINE_STYLE_ACTIVE : LINE_STYLE_NEUTRAL,
-    cssWidth: isSelectedOrHovered ? 1.85 : 1.02,
-    lineAlpha: isSelectedOrHovered ? 1.0 : 0.68,
+    cellFamily: wasted ? CELL_MOE_AMBER : baseCellFamily,
+    fp8: ghost ? 1 : 0,
+    highlight: focused ? 1 : wasted ? 2 : 0,
+    material: {
+      signal, tint,
+      opacity: focused ? 1 : ghost ? 0.12 : 0.44 + 0.41 * signal,
+      frost: ghost ? 0.81 : 0.17,
+    },
   };
 }
 
@@ -581,9 +587,21 @@ export function buildUniMacroScene(
     viewReadouts.find((v) => v.viewId === executionViewId) ?? viewReadouts[0]!;
   const d5Comparison = buildUniElasticD5Comparison(executionViewId, prefixTokens);
   const profile = resolveUniMacroExecutionProfile(executionViewId, prefillMode);
-  const viewPhase = executionViewOrdinal(executionViewId) * 0.37;
+  const bundle = ctx?.bundle ?? (standaloneBundle ??= createDefaultUniRuntimeBundle());
+  const uSignals = layerSignals(bundle, ctx?.record, 'u');
+  const gSignals = layerSignals(bundle, ctx?.record, 'g');
+  const ioTensors = {
+    embed_tokens: bundle.core.embedTokens,
+    vision_tower: bundle.vision.visionTower.patchEmbedWeight,
+    mm_projector: bundle.vision.projector.fc1Weight,
+    vqvae: bundle.vqvae.codebook,
+    packed_image_codec: bundle.codec.downProjection,
+    gen_embedding: bundle.core.genEmbedding,
+    diffusion_head: bundle.core.diffusionHead,
+    gen_predictor: bundle.core.genPredictor,
+  };
 
-  const solids = new UniSolidBufferBuilder();
+  const glass = new UniGlassBuilder();
   const lines = new UniLineBufferBuilder();
   const ribbons = new UniRibbonBufferBuilder();
   const flows = new UniFlatFlowBufferBuilder();
@@ -620,8 +638,8 @@ export function buildUniMacroScene(
 
     // --- Understanding Tower Bay (U, left x < 0) ---
     const uFocused = isLayerSelected || hoveredPartId === uPartId;
-    const uShade = resolveBayShading(CELL_WEIGHT_BLUE, uState, uFocused);
-    solids.push({
+    const uShade = resolveBayShading(CELL_WEIGHT_BLUE, uState, uFocused, uSignals[l]);
+    glass.slab({
       cx: uX,
       cy,
       cz: 0,
@@ -630,23 +648,10 @@ export function buildUniMacroScene(
       ez: bayEz,
       cellFamily: uShade.cellFamily,
       fp8: uShade.fp8,
-      phase: l * 0.43 + viewPhase + (uState === 'wasted_kv' ? 7.0 : 0.0),
       bayId,
       cellScale: 0.24,
       highlight: uShade.highlight,
-    });
-    lines.addBoxEdges(
-      uX,
-      cy,
-      0,
-      bayEx,
-      bayEy,
-      bayEz,
-      bayId,
-      uShade.cssWidth,
-      uShade.lineStyle,
-      uShade.lineAlpha,
-    );
+    }, uShade.material);
     pickBoxes.push(
       packPickBoxFromAabb(uX, cy, 0, bayEx, bayEy, bayEz, {
         bayId,
@@ -660,7 +665,7 @@ export function buildUniMacroScene(
     // D5 HF-Faithful wasted prefix-KV slabs protruding on the outer-left flank of U L18..33
     if (isSplit && uState === 'wasted_kv') {
       const wx = UNI_MACRO_LAYOUT.wastedKvSlabX;
-      solids.push({
+      glass.slab({
         cx: wx,
         cy,
         cz: 0.16,
@@ -669,11 +674,10 @@ export function buildUniMacroScene(
         ez: wasteEz,
         cellFamily: CELL_MOE_AMBER,
         fp8: 0,
-        phase: l * 0.71 + 3.1,
         bayId,
         cellScale: 0.19,
         highlight: uFocused ? 1 : 2,
-      });
+      }, { signal: uSignals[l], tint: GLASS.amber, opacity: 0.89 });
       lines.addBoxEdges(
         wx,
         cy,
@@ -701,8 +705,8 @@ export function buildUniMacroScene(
 
     // --- Generation Tower Bay (G, right x > 0) ---
     const gFocused = isLayerSelected || hoveredPartId === gPartId;
-    const gShade = resolveBayShading(CELL_ACTIVATION_GREEN, gState, gFocused);
-    solids.push({
+    const gShade = resolveBayShading(CELL_ACTIVATION_GREEN, gState, gFocused, gSignals[l]);
+    glass.slab({
       cx: gX,
       cy,
       cz: 0,
@@ -711,23 +715,10 @@ export function buildUniMacroScene(
       ez: bayEz,
       cellFamily: gShade.cellFamily,
       fp8: gShade.fp8,
-      phase: l * 0.59 + viewPhase + 13.0,
       bayId,
       cellScale: 0.24,
       highlight: gShade.highlight,
-    });
-    lines.addBoxEdges(
-      gX,
-      cy,
-      0,
-      bayEx,
-      bayEy,
-      bayEz,
-      bayId,
-      gShade.cssWidth,
-      gShade.lineStyle,
-      gShade.lineAlpha,
-    );
+    }, gShade.material);
     pickBoxes.push(
       packPickBoxFromAabb(gX, cy, 0, bayEx, bayEy, bayEz, {
         bayId,
@@ -747,9 +738,10 @@ export function buildUniMacroScene(
         CELL_SSM_CYAN,
         couplerActive ? 'active' : 'ghosted',
         couplerFocused,
+        (uSignals[l] + gSignals[l]) * 0.5,
       );
 
-      solids.push({
+      glass.slab({
         cx: UNI_MACRO_LAYOUT.couplerX,
         cy,
         cz: 0,
@@ -758,23 +750,10 @@ export function buildUniMacroScene(
         ez: coupEz,
         cellFamily: couplerShade.cellFamily,
         fp8: couplerShade.fp8,
-        phase: l * 0.83 + viewPhase + 29.0,
         bayId,
         cellScale: 0.16,
         highlight: couplerFocused ? 1 : couplerActive ? 2 : 0,
-      });
-      lines.addBoxEdges(
-        UNI_MACRO_LAYOUT.couplerX,
-        cy,
-        0,
-        coupEx,
-        coupEy,
-        coupEz,
-        bayId,
-        couplerFocused ? 1.75 : couplerActive ? 1.15 : 0.72,
-        couplerFocused ? LINE_STYLE_ACTIVE : couplerActive ? LINE_STYLE_NEUTRAL : LINE_STYLE_GUIDE,
-        couplerFocused ? 1.0 : couplerActive ? 0.82 : 0.28,
-      );
+      }, couplerShade.material);
       pickBoxes.push(
         packPickBoxFromAabb(UNI_MACRO_LAYOUT.couplerX, cy, 0, coupEx, coupEy, coupEz, {
           bayId,
@@ -875,7 +854,7 @@ export function buildUniMacroScene(
 
   // Small end-cap datum markers at left & right ends of the L17 | L18 rail
   for (const capX of [-divSpanX - 0.15, divSpanX + 0.15]) {
-    solids.push({
+    glass.slab({
       cx: capX,
       cy: divY,
       cz: 0,
@@ -885,10 +864,12 @@ export function buildUniMacroScene(
       cellFamily:
         isD5GenerativeView && prefillMode === 'hf_faithful' ? CELL_MOE_AMBER : CELL_SSM_CYAN,
       fp8: 0,
-      phase: 17.5,
       bayId: 0,
       cellScale: 0.14,
       highlight: 2,
+    }, {
+      signal: capX < 0 ? uSignals[17] : gSignals[17],
+      tint: profile.uSplitState === 'wasted_kv' ? GLASS.amber : GLASS.cyan,
     });
   }
 
@@ -1060,9 +1041,12 @@ export function buildUniMacroScene(
 
     const active = profile.activeIoModules[spec.id];
     const focused = hoveredPartId === spec.id;
-    const shade = resolveBayShading(spec.cellFamily, active ? 'active' : 'ghosted', focused);
+    const tensor = ioTensors[spec.id];
+    const peak = tensor.reduce((max, v) => Math.max(max, Math.abs(v)), 1e-8);
+    const shade = resolveBayShading(spec.cellFamily, active ? 'active' : 'ghosted',
+      focused, rms(tensor) / peak);
 
-    solids.push({
+    glass.slab({
       cx: spec.cx,
       cy: spec.cy,
       cz: spec.cz,
@@ -1071,23 +1055,10 @@ export function buildUniMacroScene(
       ez: spec.ez,
       cellFamily: shade.cellFamily,
       fp8: shade.fp8,
-      phase: 100 + i * 2.17 + viewPhase,
       bayId: 0,
       cellScale: 0.24,
       highlight: shade.highlight,
-    });
-    lines.addBoxEdges(
-      spec.cx,
-      spec.cy,
-      spec.cz,
-      spec.ex,
-      spec.ey,
-      spec.ez,
-      0,
-      shade.cssWidth,
-      shade.lineStyle,
-      shade.lineAlpha,
-    );
+    }, shade.material);
     pickBoxes.push(
       packPickBoxFromAabb(spec.cx, spec.cy, spec.cz, spec.ex, spec.ey, spec.ez, {
         bayId: 0,
@@ -1219,7 +1190,7 @@ export function buildUniMacroScene(
 
   // Output decode feedback arc: gen_predictor -> right outer lane -> packed_image_codec / vqvae (T2I, Edit, Interleaved)
   if (profile.vqDecodeActive) {
-    const outerDecodeX = 9.85;
+    const outerDecodeX = 17.15;
     flows.addPolyline3D(
       [
         [genPredSpec.cx + genPredSpec.ex * 0.5, genPredSpec.cy, 0.25],
@@ -1434,16 +1405,16 @@ export function buildUniMacroScene(
   calipers.push(
     {
       id: 'caliper-joint-18l',
-      aWorld: [7.55, LAYER_0_Y + bayEy * 0.5, 0],
-      bWorld: [7.55, LAYER_17_Y - bayEy * 0.5, 0],
+      aWorld: [13.6, LAYER_0_Y + bayEy * 0.5, 0],
+      bWorld: [13.6, LAYER_17_Y - bayEy * 0.5, 0],
       label: '18L Joint Attention (L0..17 · 52.9%)',
       minPixels: 36,
       offsetPx: 14,
     },
     {
       id: 'caliper-split-16l',
-      aWorld: [7.55, LAYER_18_Y + bayEy * 0.5, 0],
-      bWorld: [7.55, LAYER_33_Y - bayEy * 0.5, 0],
+      aWorld: [13.6, LAYER_18_Y + bayEy * 0.5, 0],
+      bWorld: [13.6, LAYER_33_Y - bayEy * 0.5, 0],
       label:
         isD5GenerativeView && prefillMode === 'hf_faithful'
           ? `16L Split-Tower (L18..33 · U Prefill Waste ${wastedPctStr}%)`
@@ -1455,8 +1426,8 @@ export function buildUniMacroScene(
     },
     {
       id: 'caliper-total-34l',
-      aWorld: [-9.20, LAYER_0_Y + bayEy * 0.5, 0],
-      bWorld: [-9.20, LAYER_33_Y - bayEy * 0.5, 0],
+      aWorld: [-15.70, LAYER_0_Y + bayEy * 0.5, 0],
+      bWorld: [-15.70, LAYER_33_Y - bayEy * 0.5, 0],
       label: '34L Elastic-MoT Backbone (18 Joint + 16 Split)',
       minPixels: 48,
       offsetPx: 16,
@@ -1518,11 +1489,15 @@ export function buildUniMacroScene(
   }
 
   provenanceBadges.push({
+    label: ctx ? 'Glass density tracks query weight RMS and residual changes on routed tokens.'
+      : 'Glass density tracks query weight RMS.',
+    tone: 'joint',
+  }, {
     label: UNI_SCENE_PROJECTION_REVERSAL_BADGE,
     tone: 'muted',
   });
 
-  const packedSolids = solids.pack();
+  const packedSolids = glass.pack();
   const packedLines = lines.pack();
   const packedRibbons = ribbons.pack();
   const packedFlows = flows.pack();
@@ -1537,6 +1512,15 @@ export function buildUniMacroScene(
 
   return Object.freeze({
     viewMode: 'macro',
+    glass: {
+      slabs: glass.slabs,
+      manifolds: glass.manifolds,
+      floor: {
+        y: BOTTOM_IO_ROW_Y - diffHeadSpec.ey / 2,
+        radius: 56, spacing: 1.6,
+        contacts: [diffHeadSpec, genPredSpec].map(s => [s.cx, s.cz, s.ex, s.ez] as const),
+      },
+    },
     title: 'Elastic Macro Architecture (34L Twin-Tower Elastic-MoT)',
     subtitle,
     layerIndex: selectedLayerIndex,
@@ -1556,8 +1540,8 @@ export function buildUniMacroScene(
     flowIndices: packedFlows.flowIndices,
     pickBoxes: Object.freeze(pickBoxes),
     cameraPreset: Object.freeze({
-      azimuthDeg: 24,
-      elevationDeg: 14,
+      azimuthDeg: 19,
+      elevationDeg: 11,
       fitBounds: MACRO_FIT_BOUNDS,
     }),
     fitBounds: MACRO_FIT_BOUNDS,

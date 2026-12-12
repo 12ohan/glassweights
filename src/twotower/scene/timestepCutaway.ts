@@ -20,6 +20,8 @@
  */
 
 import type { Kind, Vec3 } from '../../model/spec';
+import { GLASS, type GlassSlab } from '../../render/glassPasses';
+import { makeCutawayGlass } from './glass';
 import {
   DEFAULT_FOV_DEG,
   MAX_CAMERA_DISTANCE,
@@ -223,8 +225,8 @@ export interface TimestepCutawayDiagnostics {
 }
 
 export const TIMESTEP_SPATIAL_FIT_BOUNDS: AABB = {
-  min: [-10.0, -0.06, -3.45],
-  max: [10.6, 3.30, 3.45],
+  min: [-10.0, -0.16, -3.45],
+  max: [10.65, 3.30, 3.45],
 };
 
 export const TIMESTEP_STEPPER_STEPS: readonly StepperStepDef[] = Object.freeze([
@@ -283,8 +285,8 @@ export function fitTimestepCamera(
   const isNarrow = options?.isNarrow ?? metrics.innerWidth < 680;
   const topInset = Math.max(0, options?.topInsetPx ?? (isNarrow ? 12 : 84));
   const bottomInset = Math.max(0, options?.bottomInsetPx ?? (isNarrow ? 12 : 118));
-  const azimuthDeg = options?.azimuthDeg ?? (isNarrow ? 14 : 17);
-  const elevationDeg = options?.elevationDeg ?? (isNarrow ? 26 : 24);
+  const azimuthDeg = options?.azimuthDeg ?? (isNarrow ? 25 : 32);
+  const elevationDeg = options?.elevationDeg ?? 32;
   const fovDeg = DEFAULT_FOV_DEG;
   const fillX = isNarrow ? 0.94 : 0.96;
   const fillY = isNarrow ? 0.90 : 0.93;
@@ -1701,7 +1703,7 @@ export function buildTwoTowerTimestepScene(
   });
 
   const BASE_Y = 0.12;
-  const SHEET_THICK = 0.058;
+  const SHEET_THICK = 0.12;
   const WALL_Y = 1.46;
 
   // Helper resolving highlight state: dims modulation sheets visibly whenever bypassed or inactive (no pass yet)!
@@ -2774,6 +2776,27 @@ export function buildTwoTowerTimestepScene(
   const warningBanner = warningParts.length > 0 ? warningParts.join(' ') : null;
 
   const packed = b.pack();
+  const platforms: [number, number, number, number][] = [
+    [-3.6, 0, 12.15, 2.36], [3.65, -1.02, 1.92, 3.74],
+    [7.66, -0.66, 5.98, 4.08], [6.55, 2.25, 7.52, 1.06],
+  ];
+  const contacts = platforms.map(([x, z, width, depth]) => [x, z, width * 0.84, depth * 0.16] as const);
+  const glass = makeCutawayGlass(packed, atlas, { y: -0.16, contacts, radius: 24, spacing: 0.95 });
+  const plinths = platforms.map(([x, z, width, depth]): GlassSlab => ({
+    center: [x, -0.055, z], extent: [width, 0.21, depth],
+    tint: GLASS.ice, opacity: 0.27, frost: 0.17, signal: 0,
+  }));
+  // Seat each upright weight plate in a matching glass foot. Its edge light
+  // follows that matrix's measured signal even before the first denoising pass.
+  for (const slab of glass.slabs) {
+    if (!slab.axes || slab.axes[1][0] !== 1) continue;
+    const base = slab.center[1] - slab.extent[2] / 2;
+    plinths.push({
+      center: [slab.center[0], (base + 0.05) / 2, slab.center[2]],
+      extent: [0.32, base - 0.05, slab.extent[0]],
+      tint: GLASS.sapphire, opacity: 0.36, signal: slab.signal,
+    });
+  }
   const atlasKey =
     `tt-time|${view.model.twoTowerFingerprint}|${executionId}|${conditioningMode}|src${dl.sourceRecordIndex ?? 'none'}|b${bayId}|tok${localTokenIndex}|` +
     `${sheetsDimmed ? conditioningMode : tModel!.toFixed(6)}`;
@@ -2786,6 +2809,7 @@ export function buildTwoTowerTimestepScene(
     layerIndex,
     activeTowerFocus: 'denoiser_solo',
     ...packed,
+    glass: { ...glass, slabs: [...glass.slabs, ...plinths] },
     valueAtlas: atlas,
     atlasKey,
     fitBounds: TIMESTEP_SPATIAL_FIT_BOUNDS,

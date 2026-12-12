@@ -74,20 +74,24 @@ export class GlassCameraController {
   // Preserve the world point on the target plane under the cursor. For a pinch,
   // carry that point to the *new* midpoint, even if both fingers moved together.
   zoom(factor: number, metrics: ViewportMetrics, from: Point, to = from): void {
+    this.zoomFrom(this.goal, factor, metrics, from, to);
+  }
+
+  private zoomFrom(origin: CameraPose, factor: number, metrics: ViewportMetrics, from: Point, to: Point): void {
     if (!Number.isFinite(factor) || factor <= 0) return;
-    const next = zoomPerspectiveDistance(this.goal, factor);
-    const ratio = next.distance / this.goal.distance;
+    const next = zoomPerspectiveDistance(origin, factor);
+    const ratio = next.distance / origin.distance;
     const cx = metrics.hostOriginX + metrics.innerWidth / 2;
     const cy = metrics.hostOriginY + metrics.insetTop + metrics.innerHeight / 2;
     this.translate(
       from.clientX - cx - ratio * (to.clientX - cx),
       cy - from.clientY - ratio * (cy - to.clientY),
-      metrics, next,
+      metrics, next, origin,
     );
   }
 
-  private translate(x: number, y: number, metrics: ViewportMetrics, next: CameraPose): void {
-    const { distance, fovDeg, azimuthDeg, elevationDeg, target } = this.goal;
+  private translate(x: number, y: number, metrics: ViewportMetrics, next: CameraPose, origin = this.goal): void {
+    const { distance, fovDeg, azimuthDeg, elevationDeg, target } = origin;
     const unit = 2 * distance * Math.tan(fovDeg * Math.PI / 360) / metrics.innerHeight;
     const { right, up } = computeCameraBasis(azimuthDeg, elevationDeg);
     this.aim({ ...next, target: add3(target, add3(scale3(right, x * unit), scale3(up, y * unit))) });
@@ -134,8 +138,13 @@ export class GlassCameraController {
         span: Math.max(1, Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY)),
       };
     };
+    // Pointer events arrive one finger at a time. Anchor both pan and scale to
+    // the start of the gesture so a reversed pinch also undoes a clamped zoom.
+    const beginPinch = () => pointers.size === 2 ? { ...midpoint(), pose: this.goal } : null;
+    let pinch: ReturnType<typeof beginPinch> = null;
     canvas.addEventListener('pointerdown', e => {
       pointers.set(e.pointerId, e);
+      pinch = beginPinch();
       start = pointers.size === 1 ? e : null;
       dragged = false;
       hooks.hover(null);
@@ -147,23 +156,23 @@ export class GlassCameraController {
         if (!pointers.size) hooks.hover(e);
         return;
       }
-      const before = pointers.size === 2 ? midpoint() : null;
       pointers.set(e.pointerId, e);
       const metrics = hooks.metrics();
       if (!metrics) return;
-      if (before) {
+      if (pinch) {
         const after = midpoint();
-        this.zoom(before.span / after.span, metrics, before, after);
+        this.zoomFrom(pinch.pose, pinch.span / after.span, metrics, pinch, after);
       } else if (start) {
         const dx = e.clientX - last.clientX, dy = e.clientY - last.clientY;
         dragged ||= Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY) >= 4;
-        if (start.button === 2 || start.shiftKey) this.pan(dx, dy, metrics);
+        if (start.button === 1 || start.button === 2 || start.shiftKey) this.pan(dx, dy, metrics);
         else this.orbit(dx, dy);
       } else return;
       hooks.invalidate();
     }, { signal });
     const end = (e: PointerEvent) => {
       if (!pointers.delete(e.pointerId)) return;
+      pinch = beginPinch();
       if (start && !dragged && !start.shiftKey && start.button === 0 && e.type === 'pointerup') hooks.pick(e);
       start = null; // Suppress a stray drag/pick when a pinch ends one finger at a time.
     };

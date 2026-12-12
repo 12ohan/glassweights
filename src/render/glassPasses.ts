@@ -26,6 +26,10 @@ export interface GlassSlab extends Material {
   /** Optional actual RG32F tensor on the two local XZ faces. */
   readonly texRect?: TexRect;
   readonly valueScale?: number;
+  /** Soften unresolved rims in dense stacks, restoring the bevel on zoom. */
+  readonly softenSmallFaces?: boolean;
+  /** Same progressive frontier as SheetsPass. Omit to show the entire matrix. */
+  readonly reveal?: readonly [mode: number, col: number, row: number, pulse: number];
 }
 
 export interface GlassTube extends Material {
@@ -38,7 +42,7 @@ export interface GlassTube extends Material {
 }
 
 export type GlassManifold = GlassTube | (Material & (
-  | { kind: 'sphere'; center: Vec3; radius: number }
+  | { kind: 'sphere'; center: Vec3; radius: number; glow?: boolean }
   | { kind: 'frustum'; start: Vec3; end: Vec3; radius: number; endRadius: number }
   | { kind: 'sector'; apex: Vec3; rim: readonly Vec3[]; thickness: number }
 ));
@@ -160,7 +164,7 @@ export function sectorMesh(): GlassMesh {
   return { vertices: Float32Array.from(vertices), indices: Uint16Array.from(indices) };
 }
 
-type Shape = 'box' | 'ball' | 'cone' | 'span' | 'sector' | 'shell';
+type Shape = 'box' | 'ball' | 'cone' | 'span' | 'sector' | 'shell' | 'bead';
 export const GLASS_STRIDE = 32;
 interface Instance {
   kind: Shape;
@@ -172,9 +176,11 @@ function instance(kind: Shape, m: Material, origin: Vec3, x: Vec3, y: Vec3, z: V
   endX = x, endZ = z, t0 = -1, t1 = -1, slab?: GlassSlab): Instance {
   const center = kind === 'span' || kind === 'cone' ? add3(origin, scale3(y, 0.5)) : origin;
   return { kind, center, data: [
-    ...origin, ...x, ...y, ...z, ...endX, ...endZ,
+    ...origin, ...x, ...y, ...z,
+    // Boxes reuse the tube end frame for the stepper, keeping the eight-texel stride.
+    ...(slab ? [...(slab.reveal ?? [0, 0, 0, 0]), 0, 0] : [...endX, ...endZ]),
     ...m.tint, Math.max(0, Math.min(1, m.signal)),
-    m.opacity ?? 0.58, m.frost ?? 0.22, m.radial ?? 0, slab?.valueScale ?? 1,
+    m.opacity ?? 0.58, m.frost ?? 0.22, slab?.softenSmallFaces ? -1 : m.radial ?? 0, slab?.valueScale ?? 1,
     ...slab?.texRect ?? [0, 0, 0, 0], t0, t1,
   ] };
 }
@@ -211,7 +217,10 @@ export function manifoldInstances(m: GlassManifold): Instance[] {
   const r = m.radius;
   if (r <= 0 && (m.kind !== 'frustum' || m.endRadius <= 0)) return [];
   if (m.kind === 'sphere') {
-    return [instance(m.radial ? 'shell' : 'ball', m, m.center, scale3(X, r), scale3(Y, r), scale3(Z, r))];
+    // Signed radial mode: a clear shell (>0), a solid bead (0), or an emissive core (<0).
+    const material = m.glow ? { ...m, radial: -1 } : m;
+    return [instance(m.glow ? 'bead' : m.radial ? 'shell' : 'ball', material, m.center,
+      scale3(X, r), scale3(Y, r), scale3(Z, r))];
   }
   if (m.kind === 'frustum') {
     const y = sub3(m.end, m.start);
@@ -266,9 +275,10 @@ layout(location=1) in vec3 normal;
 uniform mat4 vp;
 uniform highp sampler2D instances;
 uniform int first, kind;
+uniform bool inside;
 out vec3 world, n, local;
 out float travel;
-flat out vec4 ink, optics, rect;
+flat out vec4 ink, optics, rect, reveal;
 flat out mat3 toLocal;
 vec4 attr(int i) { return texelFetch(instances, ivec2(i, first + gl_InstanceID), 0); }
 void main(){
@@ -277,6 +287,7 @@ void main(){
   ink=vec4(e.zw,f.xy);
   optics=vec4(f.zw,g.xy);
   rect=vec4(g.zw,h.xy);
+  reveal=d;
   local=p;
   travel=mix(h.z,h.w,p.y);
   n=normal;
@@ -287,7 +298,9 @@ void main(){
     n=normalize(mat3(cross(y,z),cross(z,x),cross(x,y))*normal);
   } else if(kind<=1){
     toLocal=transpose(mat3(x/dot(x,x),y/dot(y,y),z/dot(z,z)));
-    world=a.xyz+mat3(x,y,z)*p;
+    // Reuse the inside pass for a soft halo. The pickable front sphere stays at its true radius.
+    if(kind==1 && optics.z<0. && inside) local*=2.45;
+    world=a.xyz+mat3(x,y,z)*local;
     n=mat3(normalize(x),normalize(y),normalize(z))*normal;
   } else {
     vec3 x1=d.xyz, z1=vec3(d.w,e.xy);
@@ -310,7 +323,7 @@ uniform highp int kind;
 uniform highp sampler2D atlas;
 in vec3 world, n, local;
 in float travel;
-flat in vec4 ink, optics, rect;
+flat in vec4 ink, optics, rect, reveal;
 flat in mat3 toLocal;
 out vec4 color;
 void main(){
@@ -322,7 +335,8 @@ void main(){
   float signal=ink.a;
   vec3 tint=ink.rgb;
   float edge=0., glint=0., grid=0., path=0., heat=0., caustic=0.;
-  float slope=0.;
+  float slope=0., hatch=0., frontier=0., detail=1.;
+  bool masked=false, pending=false;
   if(kind==0){
     // Screen-space bevel. The constant face coordinate is excluded from the distance field.
     vec3 fw=fwidth(local);
@@ -330,6 +344,14 @@ void main(){
     float border=min(px.x,min(px.y,px.z));
     edge=1.-smoothstep(.14,1.07,border);
     glint=1.-smoothstep(.08,.82,abs(border-1.33));
+    if(optics.z<0.){
+      // The narrowest projected side in CSS pixels. At overview scale, a
+      // full-width bevel would turn the whole subcomponent into a dark line.
+      float width=1./(dpr*max(max(fw.x,fw.y),fw.z));
+      detail=smoothstep(.5,6.,width);
+      edge*=mix(.20,1.,detail);
+      glint*=detail;
+    }
     // Air to borosilicate. Trace to the exit plane of the oriented box.
     vec3 D=toLocal*refract(-V,N,.68);
     vec3 t=(.5-sign(D)*local)/max(abs(D),vec3(.00001));
@@ -342,15 +364,25 @@ void main(){
     slope=dot(local,vec3(.31,.73,-.25));
     if(rect.z>0. && fw.y<.000001){
       vec2 size=vec2(textureSize(atlas,0));
-      vec2 span=rect.zw*size;
+      vec2 span=floor(rect.zw*size+.5);
       vec2 cell=clamp(local.xz+.5,0.,.999999)*span;
       vec2 df=min(fract(cell),1.-fract(cell))/max(fwidth(cell),vec2(.00001));
       grid=1.-smoothstep(.05,.68,min(df.x,df.y)/dpr);
-      float value=texelFetch(atlas,ivec2(rect.xy*size+floor(cell)),0).r*optics.w;
+      vec2 index=floor(cell);
+      vec2 sampleRG=texelFetch(atlas,ivec2(floor(rect.xy*size+.5)+index),0).rg;
+      float value=sampleRG.r*optics.w;
+      masked=sampleRG.g>.5;
+      // SHEET_REVEAL_ROW_MAJOR (1), COL_MAJOR (2), UNCOMPUTED (3).
+      vec2 delta=index-floor(reveal.yz+.5);
+      if(reveal.x==1.) delta=delta.yx;
+      pending=reveal.x==3. || (reveal.x>0. && (delta.x>0. || (delta.x==0. && delta.y>0.)));
+      if(reveal.x>0. && all(equal(delta,vec2(0.)))) frontier=.35+.55*reveal.w;
+      float stripe=fract((gl_FragCoord.x+gl_FragCoord.y)/(7.*dpr));
+      hatch=1.-smoothstep(.02,.20,abs(stripe-.5));
       heat=1.;
-      signal=clamp(abs(value),0.,1.);
+      signal=pending || masked ? 0. : clamp(abs(value),0.,1.);
       // Retain contrast even when the measured range is small.
-      if(value<0.) tint=vec3(.96,.35,.13);
+      if(!pending && !masked && value<0.) tint=vec3(.96,.35,.13);
     }
   }
   vec3 L=normalize(vec3(-.54,.83,.37));
@@ -359,7 +391,7 @@ void main(){
   vec3 R=reflect(-V,N);
   float softbox=exp(-pow(abs(dot(R,normalize(vec3(.78,.29,.54))))*6.,2.));
   float rim=pow(max(dot(R,normalize(vec3(.64,.42,-.65))),0.),32.);
-  float interior=optics.z*facing*facing;
+  float interior=max(optics.z,0.)*facing*facing;
   float beam=travel<0.?0.:1.-smoothstep(.015,.11,abs(pulse-travel));
   float reflection=dot(R,normalize(vec3(.89,.36,.20)));
   float window=1.-smoothstep(.018,.065,abs(reflection-.20));
@@ -374,11 +406,33 @@ void main(){
   if(heat>0.){
     base=mix(mix(vec3(.80,.9,.98),tint,.22),tint*.58,pow(signal,.72));
     alpha=optics.x*(.52+.48*signal)+.15*fresnel;
+    if(pending){
+      base=vec3(.75,.82,.91);
+      alpha=.25;
+    } else if(masked){
+      base=mix(vec3(.79,.84,.90),vec3(.44,.52,.64),hatch);
+      alpha=.63;
+    } else {
+      base=mix(base,vec3(1.,.69,.19),frontier);
+      alpha=max(alpha,frontier);
+    }
   }
   if(kind>0){
     base=mix(tint*.53,tint*1.1,facing);
     base=mix(base,vec3(.86,.99,1.),clamp(.46*interior+.17*softbox+.15*key,0.,.9));
     alpha=optics.x*(.64+.36*signal)+fresnel*.34+interior*.15;
+  }
+  if(kind==1 && optics.z<0.){
+    if(!gl_FrontFacing){
+      float r=length(cross(local,V));
+      float aura=exp(-1.65*max(0.,r-1.))*(1.-smoothstep(1.65,2.4,r));
+      color=vec4(tint,.45*signal*optics.x*aura);
+      return;
+    }
+    float core=pow(facing,6.)*signal;
+    base=mix(tint*.35,tint*1.24,smoothstep(.08,.92,facing));
+    base=mix(base,vec3(1.),.66*core+.25*key*key);
+    alpha=optics.x*(.82+.18*signal)+.18*fresnel;
   }
   if(kind==1 && optics.z>0.){
     // The chord length through a sphere is 2r cos(theta). Attenuate
@@ -413,6 +467,7 @@ void main(){
   base=mix(base,vec3(1.),clamp(light,0.,.97));
   base=mix(base,tint*.34+vec3(.012,.042,.091),edge*(.93-.22*depth));
   alpha=mix(alpha,.94,edge*.84)+glint*.18+beam*.15+window*.09+streak*.14;
+  alpha*=mix(.47,1.,detail);
   if(!gl_FrontFacing) alpha*=kind==0?.29:.36;
   color=vec4(mix(base,vec3(.87,.92,.99),.085*depth),clamp(alpha,0.,.98));
 }`;
@@ -468,7 +523,7 @@ function texture(gl: WebGL2RenderingContext): WebGLTexture {
   return tex;
 }
 
-const shapes: Shape[] = ['box', 'ball', 'cone', 'span', 'sector', 'shell'];
+const shapes: Shape[] = ['box', 'ball', 'cone', 'span', 'sector', 'shell', 'bead'];
 
 /** One global depth order across mesh types. The instancing table is eight
  * RGBA32F texels per instance. Only a camera rotation or new geometry reorders it. */
@@ -481,14 +536,19 @@ export class GlassManifoldPass {
   private items: Instance[] = [];
   private order?: Vec3;
   private packed = new Float32Array(0);
-  private batches: { shape: number; first: number; size: number }[] = [];
+  private batches: { shape: number; first: number; size: number; surface: 'back' | 'front' | 'both' }[] = [];
+  drawCallsLastFrame = 0;
 
   constructor(protected readonly gl: WebGL2RenderingContext) {
     this.shader = program(gl, vertex, fragment);
     const loc = (name: string) => gl.getUniformLocation(this.shader, name);
     this.u = { vp: loc('vp'), eye: loc('eye'), distance: loc('distanceToTarget'), dpr: loc('dpr'),
-      pulse: loc('pulse'), kind: loc('kind'), first: loc('first'), atlas: loc('atlas'), table: loc('instances') };
-    this.mesh = [slabMesh(), icosphereMesh(), ringMesh(64, true), ringMesh(12, false), sectorMesh(), icosphereMesh(4)].map(m => createMesh(gl, m));
+      pulse: loc('pulse'), kind: loc('kind'), first: loc('first'), atlas: loc('atlas'), table: loc('instances'),
+      inside: loc('inside') };
+    this.mesh = [
+      slabMesh(), icosphereMesh(), ringMesh(64, true), ringMesh(12, false), sectorMesh(),
+      icosphereMesh(4), icosphereMesh(2), // Large depth shells and small codebook beads.
+    ].map(m => createMesh(gl, m));
     this.table = texture(gl);
     this.atlas = texture(gl);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG32F, 1, 1, 0, gl.RG, gl.FLOAT, null);
@@ -501,7 +561,8 @@ export class GlassManifoldPass {
   protected setInstances(items: Instance[]): void {
     this.order = undefined;
     this.items = items;
-    this.packed = new Float32Array(items.length * GLASS_STRIDE);
+    const shells = items.filter(item => item.kind === 'shell').length;
+    this.packed = new Float32Array((items.length + shells) * GLASS_STRIDE);
   }
 
   uploadValueAtlas({ width, height, data }: Rg32fValueAtlas): void {
@@ -513,20 +574,31 @@ export class GlassManifoldPass {
   private sort(direction: Vec3): void {
     if (this.order?.every((x, i) => x === direction[i])) return;
     this.order = direction;
-    const sorted = this.items.map(item => ({ item, depth: dot3(direction, item.center) }));
+    // A center sort reverses nested shells on orbit. Sort their back and front
+    // caps by the far and near limits along the viewing axis, respectively.
+    const sorted: { item: Instance; depth: number; surface: 'back' | 'front' | 'both' }[] = [];
+    for (const item of this.items) {
+      const depth = dot3(direction, item.center);
+      if (item.kind === 'shell') {
+        const radius = item.data[3]; // sphere's scaled X basis
+        sorted.push({ item, depth: depth - radius, surface: 'back' },
+          { item, depth: depth + radius, surface: 'front' });
+      } else sorted.push({ item, depth, surface: 'both' });
+    }
     sorted.sort((a, b) => a.depth - b.depth);
     this.batches = [];
-    sorted.forEach(({ item }, i) => {
+    sorted.forEach(({ item, surface }, i) => {
       this.packed.set(item.data, i * GLASS_STRIDE);
       const shape = shapes.indexOf(item.kind), last = this.batches.at(-1);
-      if (last?.shape === shape) last.size++;
-      else this.batches.push({ shape, first: i, size: 1 });
+      if (last?.shape === shape && last.surface === surface) last.size++;
+      else this.batches.push({ shape, first: i, size: 1, surface });
     });
     const gl = this.gl;
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, GLASS_STRIDE / 4, sorted.length, 0, gl.RGBA, gl.FLOAT, this.packed);
   }
 
   draw(camera: CameraSnapshot, pulse = -1): void {
+    this.drawCallsLastFrame = 0;
     if (!this.items.length) return;
     const gl = this.gl, u = this.u;
     gl.useProgram(this.shader);
@@ -551,13 +623,15 @@ export class GlassManifoldPass {
     // transparent fragment with a depth write, but respect opaque scene depth.
     for (const face of [gl.FRONT, gl.BACK]) {
       gl.cullFace(face);
-      for (const { shape, first, size } of this.batches) {
+      gl.uniform1i(u.inside, face === gl.FRONT ? 1 : 0);
+      for (const { shape, first, size, surface } of this.batches) {
+        if (surface === (face === gl.FRONT ? 'front' : 'back')) continue;
         const { vao, count } = this.mesh[shape];
         gl.bindVertexArray(vao);
-        // Large optical shells use a finer sphere than capsule end points.
-        gl.uniform1i(u.kind, shapes[shape] === 'shell' ? 1 : shape);
+        gl.uniform1i(u.kind, shapes[shape] === 'shell' || shapes[shape] === 'bead' ? 1 : shape);
         gl.uniform1i(u.first, first);
         gl.drawElementsInstanced(gl.TRIANGLES, count, gl.UNSIGNED_SHORT, 0, size);
+        this.drawCallsLastFrame++;
       }
     }
     gl.bindVertexArray(null);
