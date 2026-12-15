@@ -411,8 +411,20 @@ export function pickRectBorderPoint(
  * cell anchor, avoiding `occupied` label rectangles, `avoidRects`, and clamping strictly inside
  * `[marginX .. hostWidth - width - marginX] × [minY .. maxY - height]`.
  */
-export function pickPopoverPlacement(input: PopoverPlacementInput): PopoverPlacement {
+export function pickPopoverPlacement(input: PopoverPlacementInput): PopoverPlacement;
+/** Pass hard exclusions (even []) to require a full-size, unobstructed candidate.
+ * Unlike these reservations, occupied and avoidRects remain soft preferences. */
+export function pickPopoverPlacement(
+  input: PopoverPlacementInput,
+  reservedRects: readonly OverlayRect[],
+): PopoverPlacement | null;
+export function pickPopoverPlacement(
+  input: PopoverPlacementInput,
+  reservedRects?: readonly OverlayRect[],
+): PopoverPlacement | null {
   const marginX = input.marginX ?? 8;
+  if (reservedRects && !(input.width > 0 && input.height > 0
+    && input.width <= input.hostWidth - marginX * 2 && input.height <= input.maxY - input.minY)) return null;
   const maxAllowedW = Math.max(40, input.hostWidth - marginX * 2);
   const width = Math.min(input.width, maxAllowedW);
   const maxAllowedH = Math.max(24, input.maxY - input.minY);
@@ -499,6 +511,7 @@ export function pickPopoverPlacement(input: PopoverPlacementInput): PopoverPlace
     const cy = clamp(cand.rawY, minY, maxTopY);
     const rect: OverlayRect = { x0: cx, y0: cy, x1: cx + width, y1: cy + height };
 
+    if (reservedRects?.some((r) => rectOverlapArea(rect, r, 0) > 0)) continue;
     let score = cand.bias;
 
     if (
@@ -535,6 +548,7 @@ export function pickPopoverPlacement(input: PopoverPlacementInput): PopoverPlace
     }
   }
 
+  if (reservedRects && !Number.isFinite(bestScore)) return null;
   const finalRect: OverlayRect = {
     x0: bestX,
     y0: bestY,

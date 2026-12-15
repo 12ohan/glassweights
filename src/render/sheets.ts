@@ -1,4 +1,4 @@
-import { linkProgram } from './device';
+import { PassResources } from './device';
 
 /**
  * Per-sheet instanced buffer layout: 20 floats = 80 bytes per flat matrix sheet.
@@ -401,14 +401,13 @@ void main() {
     }
   }
 
-  // --- Adaptive Zoom-Dependent Cell Grid LOD (fine cells + coarse 4x/8x subdivisions) ---
+  // Four-cell guides share the lookup origin; clip the last partial group.
   float fineX = gridAxisAlpha(gridCoords.x, isUncomputed ? 0.60 : 0.78);
   float fineY = gridAxisAlpha(gridCoords.y, isUncomputed ? 0.60 : 0.78);
   float fineGrid = max(fineX, fineY);
 
-  vec2 coarseDims = max(floor(vGridDims / 4.0), vec2(1.0));
-  float coarseX = vGridDims.x >= 8.0 ? gridAxisAlpha(vUv.x * coarseDims.x, isUncomputed ? 0.72 : 0.98) : 0.0;
-  float coarseY = vGridDims.y >= 8.0 ? gridAxisAlpha(vUv.y * coarseDims.y, isUncomputed ? 0.72 : 0.98) : 0.0;
+  float coarseX = vGridDims.x >= 8.0 ? gridAxisAlpha(gridCoords.x / 4.0, isUncomputed ? 0.72 : 0.98) : 0.0;
+  float coarseY = vGridDims.y >= 8.0 ? gridAxisAlpha((1.0 - vUv.y) * vGridDims.y / 4.0, isUncomputed ? 0.72 : 0.98) : 0.0;
   float coarseGrid = max(coarseX, coarseY);
 
   vec3 gridLineCol = isUncomputed
@@ -595,6 +594,7 @@ function buildUnitSheetGeometry(): { vertices: Float32Array; indices: Uint16Arra
  */
 export class SheetsPass {
   private readonly gl: WebGL2RenderingContext;
+  private readonly resources: PassResources;
   private program!: WebGLProgram;
   private vao!: WebGLVertexArrayObject;
   private quadVbo!: WebGLBuffer;
@@ -613,36 +613,30 @@ export class SheetsPass {
 
   constructor(gl: WebGL2RenderingContext) {
     this.gl = gl;
+    this.resources = new PassResources(gl);
     this.init();
   }
 
   init(): void {
+    this.instanceCount = 0;
+    this.resources.reset(() => this.setup());
+  }
+
+  private setup(): void {
     const gl = this.gl;
-    this.program = linkProgram(gl, SHEETS_VS, SHEETS_FS);
+    this.program = this.resources.program(SHEETS_VS, SHEETS_FS);
     this.uViewProj = gl.getUniformLocation(this.program, 'uViewProj');
     this.uValueTex = gl.getUniformLocation(this.program, 'uValueTex');
 
     const { vertices, indices } = buildUnitSheetGeometry();
-    const vao = gl.createVertexArray();
-    const quadVbo = gl.createBuffer();
-    const quadIbo = gl.createBuffer();
-    const instanceVbo = gl.createBuffer();
-    const basisVbo = gl.createBuffer();
-    const revealVbo = gl.createBuffer();
-    const dummyTex = gl.createTexture();
-    const liveTex = gl.createTexture();
-    if (!vao || !quadVbo || !quadIbo || !instanceVbo || !basisVbo || !revealVbo || !dummyTex || !liveTex) {
-      throw new Error('Failed to allocate SheetsPass WebGL resources');
-    }
-
-    this.vao = vao;
-    this.quadVbo = quadVbo;
-    this.quadIbo = quadIbo;
-    this.instanceVbo = instanceVbo;
-    this.basisVbo = basisVbo;
-    this.revealVbo = revealVbo;
-    this.dummyValueTex = dummyTex;
-    this.liveValueTex = liveTex;
+    this.vao = this.resources.vao();
+    this.quadVbo = this.resources.buffer();
+    this.quadIbo = this.resources.buffer();
+    this.instanceVbo = this.resources.buffer();
+    this.basisVbo = this.resources.buffer();
+    this.revealVbo = this.resources.buffer();
+    this.dummyValueTex = this.resources.texture();
+    this.liveValueTex = this.resources.texture();
     this.boundValueTex = null;
     this.hasBasisBuffer = false;
     this.hasRevealBuffer = false;
@@ -720,7 +714,7 @@ export class SheetsPass {
 
   /** Upload a live Float32 RG32F value atlas (R = value, G = masked -inf flag) directly into uValueTex. */
   uploadValueAtlas(width: number, height: number, rg32fData: Float32Array): void {
-    if (!this.liveValueTex) return;
+    if (!this.resources.ready || !this.liveValueTex) return;
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, this.liveValueTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
@@ -735,6 +729,7 @@ export class SheetsPass {
     basisData?: Float32Array,
     revealData?: Float32Array,
   ): void {
+    if (!this.resources.ready) return;
     const gl = this.gl;
     this.instanceCount = count;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceVbo);
@@ -770,7 +765,7 @@ export class SheetsPass {
   }
 
   draw(viewProj: Float32Array): void {
-    if (this.instanceCount <= 0) return;
+    if (this.instanceCount <= 0 || !this.resources.ready) return;
     const gl = this.gl;
 
     gl.useProgram(this.program);
@@ -805,18 +800,6 @@ export class SheetsPass {
   }
 
   dispose(): void {
-    const gl = this.gl;
-    gl.deleteProgram(this.program);
-    gl.deleteVertexArray(this.vao);
-    gl.deleteBuffer(this.quadVbo);
-    gl.deleteBuffer(this.quadIbo);
-    gl.deleteBuffer(this.instanceVbo);
-    gl.deleteBuffer(this.basisVbo);
-    gl.deleteBuffer(this.revealVbo);
-    gl.deleteTexture(this.dummyValueTex);
-    if (this.liveValueTex) {
-      gl.deleteTexture(this.liveValueTex);
-      this.liveValueTex = null;
-    }
+    this.resources.dispose();
   }
 }

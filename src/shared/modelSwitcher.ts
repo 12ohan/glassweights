@@ -129,6 +129,13 @@ export function mountModelSwitcher(
     const desiredLeft = Math.min(maxLeft, Math.max(pad, rect.right - menuWidth));
     menu.style.left = `${Math.round(desiredLeft - rect.left)}px`;
     menu.style.right = 'auto';
+    const viewport = window.visualViewport;
+    const bottom = viewport ? viewport.offsetTop + viewport.height : window.innerHeight;
+    if (bottom) {
+      const available = bottom - menu.getBoundingClientRect().top - pad;
+      menu.style.maxHeight = `${Math.max(0, Math.floor(available))}px`;
+      links.find((a) => a === document.activeElement)?.scrollIntoView?.({ block: 'nearest' });
+    }
   }
 
   function focusLink(index: number): void {
@@ -140,8 +147,8 @@ export function mountModelSwitcher(
   function open(focusTarget: 'first-other' | 'first' | 'last' | 'none' = 'none'): void {
     if (!openState) {
       openState = true;
-      alignMenuToViewport();
       menu.hidden = false;
+      alignMenuToViewport();
       trigger.setAttribute('aria-expanded', 'true');
     }
     if (focusTarget === 'first-other') {
@@ -231,6 +238,8 @@ export function mountModelSwitcher(
   }
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('resize', onWindowResize);
+    window.visualViewport?.addEventListener('resize', onWindowResize);
+    window.visualViewport?.addEventListener('scroll', onWindowResize);
   }
 
   function destroy(): void {
@@ -243,6 +252,8 @@ export function mountModelSwitcher(
     }
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
       window.removeEventListener('resize', onWindowResize);
+      window.visualViewport?.removeEventListener('resize', onWindowResize);
+      window.visualViewport?.removeEventListener('scroll', onWindowResize);
     }
     if (root.parentNode) root.parentNode.removeChild(root);
   }

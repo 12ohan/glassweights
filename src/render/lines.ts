@@ -1,5 +1,5 @@
 import type { Vec3 } from './primitives';
-import { linkProgram, PALETTE } from './device';
+import { PassResources, PALETTE } from './device';
 import {
   LINE_INSTANCE_ATTRIBS,
   LINE_INSTANCE_BYTES,
@@ -179,6 +179,7 @@ void main() {
 
 export class LinesPass {
   private readonly gl: WebGL2RenderingContext;
+  private readonly resources: PassResources;
   private program!: WebGLProgram;
   private vao!: WebGLVertexArrayObject;
   private quadVbo!: WebGLBuffer;
@@ -196,12 +197,18 @@ export class LinesPass {
 
   constructor(gl: WebGL2RenderingContext) {
     this.gl = gl;
+    this.resources = new PassResources(gl);
     this.init();
   }
 
   init(): void {
+    this.instanceCount = 0;
+    this.resources.reset(() => this.setup());
+  }
+
+  private setup(): void {
     const gl = this.gl;
-    this.program = linkProgram(gl, LINES_VS, LINES_FS);
+    this.program = this.resources.program(LINES_VS, LINES_FS);
     this.uViewProj = gl.getUniformLocation(this.program, 'uViewProj');
     this.uViewportSize = gl.getUniformLocation(this.program, 'uViewportSize');
     this.uDpr = gl.getUniformLocation(this.program, 'uDpr');
@@ -219,17 +226,10 @@ export class LinesPass {
     ]);
     const quadIndices = new Uint16Array([0, 1, 2, 0, 2, 3]);
 
-    const vao = gl.createVertexArray();
-    const quadVbo = gl.createBuffer();
-    const quadIbo = gl.createBuffer();
-    const instanceVbo = gl.createBuffer();
-    if (!vao || !quadVbo || !quadIbo || !instanceVbo) {
-      throw new Error('Failed to allocate LinesPass WebGL resources');
-    }
-    this.vao = vao;
-    this.quadVbo = quadVbo;
-    this.quadIbo = quadIbo;
-    this.instanceVbo = instanceVbo;
+    this.vao = this.resources.vao();
+    this.quadVbo = this.resources.buffer();
+    this.quadIbo = this.resources.buffer();
+    this.instanceVbo = this.resources.buffer();
 
     gl.bindVertexArray(this.vao);
 
@@ -258,6 +258,7 @@ export class LinesPass {
   }
 
   upload(data: Float32Array, count: number): void {
+    if (!this.resources.ready) return;
     const gl = this.gl;
     this.instanceCount = count;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceVbo);
@@ -272,7 +273,7 @@ export class LinesPass {
     dpr: number,
     cameraPos: Vec3,
   ): void {
-    if (this.instanceCount <= 0) return;
+    if (this.instanceCount <= 0 || !this.resources.ready) return;
     const gl = this.gl;
 
     gl.useProgram(this.program);
@@ -301,11 +302,6 @@ export class LinesPass {
   }
 
   dispose(): void {
-    const gl = this.gl;
-    gl.deleteProgram(this.program);
-    gl.deleteVertexArray(this.vao);
-    gl.deleteBuffer(this.quadVbo);
-    gl.deleteBuffer(this.quadIbo);
-    gl.deleteBuffer(this.instanceVbo);
+    this.resources.dispose();
   }
 }

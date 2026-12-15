@@ -20,6 +20,8 @@ export interface Ray {
 }
 
 export interface PickBox {
+  /** Keep packed sheet indices stable while excluding decorative geometry. */
+  readonly nonInteractive?: boolean;
   readonly bayId: number;
   readonly partId?: string;
   readonly headIndex?: number;
@@ -152,6 +154,7 @@ function findNearestBoxHit(ray: Ray, boxes: readonly PickBox[], isFascia: boolea
   let bestFrameHit: SheetFrameRayHit | null = null;
 
   for (const box of boxes) {
+    if (box.nonInteractive) continue;
     let t: number | null;
     let frameHit: SheetFrameRayHit | null = null;
     if (box.frame) {

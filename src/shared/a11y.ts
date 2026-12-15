@@ -18,6 +18,9 @@ export interface FocusableTabLike extends RovingTabLike {
 
 export interface KeydownEventLike {
   key: string;
+  target?: EventTarget | null;
+  defaultPrevented?: boolean;
+  stopPropagation?(): void;
   preventDefault(): void;
 }
 
@@ -103,20 +106,25 @@ export function isEditableShortcutTarget(
   return false;
 }
 
+// Also works with the lightweight headless controls used by indexed tablists.
+function available(control: RovingTabLike): boolean {
+  const el = control as Partial<HTMLButtonElement>;
+  for (let node: Partial<HTMLButtonElement> | null | undefined = el; node; node = node.parentElement) {
+    if (node.disabled || node.hidden || node.inert || node.getAttribute?.('aria-disabled') === 'true'
+      || node.getAttribute?.('aria-hidden') === 'true') return false;
+  }
+  return !el.matches?.(':disabled');
+}
+
+function eligible(control: RovingTabLike): boolean {
+  const el = control as Partial<HTMLButtonElement>;
+  return available(control) && (!el.isConnected || el.checkVisibility?.({ visibilityProperty: true }) !== false);
+}
+
 export function getFocusableElements(container: HTMLElement): HTMLElement[] {
   if (typeof container.querySelectorAll !== 'function') return [];
   const nodes = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
-  return nodes.filter((el) => {
-    if (el.hidden) return false;
-    if ('disabled' in el && (el as HTMLButtonElement).disabled) return false;
-    let cur: HTMLElement | null =
-      (el.parentElement ?? (el.parentNode as HTMLElement | null)) ?? null;
-    while (cur && cur !== container) {
-      if (cur.hidden) return false;
-      cur = (cur.parentElement ?? (cur.parentNode as HTMLElement | null)) ?? null;
-    }
-    return true;
-  });
+  return nodes.filter(eligible);
 }
 
 /**
@@ -159,8 +167,7 @@ export function handleModalTabTrap(
 export function restoreFocusIfConnected(el: HTMLElement | null): boolean {
   if (!el) return false;
   const connected = typeof el.isConnected === 'boolean' ? el.isConnected : true;
-  if (!connected || el.hidden) return false;
-  if ('disabled' in el && (el as HTMLButtonElement).disabled) return false;
+  if (!connected || !eligible(el)) return false;
   if (typeof el.focus === 'function') {
     el.focus();
     return true;
@@ -176,116 +183,98 @@ export function syncRovingTabindex(
   tabs: readonly RovingTabLike[],
   activeIndex: number,
 ): void {
-  if (tabs.length === 0) return;
-  const clampedActive = Math.max(0, Math.min(tabs.length - 1, Math.trunc(activeIndex)));
-  for (let i = 0; i < tabs.length; i++) {
-    const tab = tabs[i]!;
-    const isActive = i === clampedActive;
-    tab.tabIndex = isActive ? 0 : -1;
-    tab.setAttribute('tabindex', isActive ? '0' : '-1');
-    tab.setAttribute('aria-selected', isActive ? 'true' : 'false');
-  }
+  const clamped = Math.max(0, Math.min(tabs.length - 1, Math.trunc(activeIndex)));
+  syncGroup(tabs, clamped, 'aria-selected');
 }
 
-/**
- * Full WAI-ARIA Tabs keyboard navigation (`ArrowLeft` / `ArrowRight` / `Home` / `End`)
- * with roving `tabindex` and automatic focus + selection movement across visible enabled tabs.
- */
+function syncGroup(tabs: readonly RovingTabLike[], active: number, attr: 'aria-selected' | 'aria-checked') {
+  // Preserve selection & tab stop across responsive CSS display:none containers (e.g. mobile -> desktop).
+  const canPick = tabs.some(eligible) ? eligible : available;
+  const stop = tabs[active] && canPick(tabs[active]) ? active : tabs.findIndex(canPick);
+  tabs.forEach((tab, i) => {
+    tab.tabIndex = i === stop ? 0 : -1;
+    tab.setAttribute('tabindex', String(tab.tabIndex));
+    // A fallback tab stop need not be the checked radio.
+    tab.setAttribute(attr, String(i === stop && (attr === 'aria-selected' || i === active)));
+  });
+}
+
+/** Only consume keys owned by this group. Plain descendants (e.g. icons)
+ * delegate to their button, not a nested editor, menu or other widget. */
+function move(
+  tabs: readonly FocusableTabLike[],
+  ev: KeydownEventLike,
+  active: number,
+  radio = false,
+): number {
+  const { key, target } = ev;
+  if (!tabs.length || ev.defaultPrevented) return -1;
+  const forward = key === 'ArrowRight' || (radio && key === 'ArrowDown');
+  const backward = key === 'ArrowLeft' || (radio && key === 'ArrowUp');
+  if (!forward && !backward && key !== 'Home' && key !== 'End' && !(radio && key === ' ')) return -1;
+  if (target) {
+    let node: HTMLElement | null = target as HTMLElement;
+    while (node && !tabs.includes(node)) {
+      if (isEditableShortcutTarget(node) || node.matches?.('button,a,[role],[tabindex]')) return -1;
+      node = node.parentElement;
+    }
+    if (!node || !eligible(node)) return -1;
+    active = tabs.indexOf(node);
+  }
+  const step = backward || key === 'End' ? -1 : 1;
+  if (key === 'Home') active = -1;
+  if (key === 'End') active = 0;
+  for (let i = 0; i < tabs.length; i++) {
+    if (key !== ' ') active = (active + step + tabs.length) % tabs.length;
+    if (!eligible(tabs[active])) continue;
+    ev.preventDefault();
+    ev.stopPropagation?.();
+    return active;
+  }
+  return -1;
+}
+
 export function handleTablistKeydown(
   tabs: readonly HTMLButtonElement[],
   ev: Pick<KeyboardEvent, 'key' | 'target' | 'preventDefault' | 'stopPropagation'>,
   onSelect: (tab: HTMLButtonElement, tabIndexInAll: number) => void,
 ): boolean {
-  if (
-    ev.key !== 'ArrowLeft' &&
-    ev.key !== 'ArrowRight' &&
-    ev.key !== 'Home' &&
-    ev.key !== 'End'
-  ) {
-    return false;
-  }
-  const enabledEntries: { tab: HTMLButtonElement; idx: number }[] = [];
-  for (let i = 0; i < tabs.length; i++) {
-    const t = tabs[i];
-    if (!t.hidden && !t.disabled) {
-      enabledEntries.push({ tab: t, idx: i });
-    }
-  }
-  if (enabledEntries.length === 0) return false;
-
-  let curPos = enabledEntries.findIndex(
-    (e) =>
-      e.tab === ev.target ||
-      (typeof e.tab.contains === 'function' && ev.target != null && e.tab.contains(ev.target as Node)),
-  );
-  if (curPos < 0) {
-    curPos = enabledEntries.findIndex((e) => e.tab.getAttribute('aria-selected') === 'true');
-  }
-  if (curPos < 0) curPos = 0;
-
-  let nextPos = curPos;
-  if (ev.key === 'ArrowRight') {
-    nextPos = (curPos + 1) % enabledEntries.length;
-  } else if (ev.key === 'ArrowLeft') {
-    nextPos = (curPos - 1 + enabledEntries.length) % enabledEntries.length;
-  } else if (ev.key === 'Home') {
-    nextPos = 0;
-  } else if (ev.key === 'End') {
-    nextPos = enabledEntries.length - 1;
-  }
-
-  const target = enabledEntries[nextPos];
-  ev.preventDefault();
-  ev.stopPropagation();
-
-  for (let i = 0; i < tabs.length; i++) {
-    tabs[i].setAttribute('tabindex', i === target.idx ? '0' : '-1');
-  }
-  if (typeof target.tab.focus === 'function') {
-    target.tab.focus();
-  }
-  onSelect(target.tab, target.idx);
-  return true;
+  const selected = ev.target ? -1 : tabs.findIndex(t => t.getAttribute('aria-selected') === 'true');
+  return handleIndexedTablistKeydown(ev, tabs, Math.max(0, selected), i => onSelect(tabs[i], i));
 }
 
-/**
- * Index-driven horizontal tablist keydown handler (`ArrowRight`, `ArrowLeft`, `Home`, `End`)
- * for lightweight headless/mock tablists.
- */
+/** Horizontal tablist, including index-driven headless callers. */
 export function handleIndexedTablistKeydown(
   event: KeydownEventLike,
   tabs: readonly FocusableTabLike[],
   activeIndex: number,
   onSelect: (nextIndex: number) => void,
 ): boolean {
-  if (tabs.length === 0) return false;
   const cur = Math.max(0, Math.min(tabs.length - 1, Math.trunc(activeIndex)));
+  const next = move(tabs, event, cur);
+  if (next < 0) return false;
+  syncRovingTabindex(tabs, next);
+  tabs[next].focus();
+  onSelect(next);
+  return true;
+}
 
-  let nextIndex: number;
-  switch (event.key) {
-    case 'ArrowRight':
-      nextIndex = (cur + 1) % tabs.length;
-      break;
-    case 'ArrowLeft':
-      nextIndex = (cur - 1 + tabs.length) % tabs.length;
-      break;
-    case 'Home':
-      nextIndex = 0;
-      break;
-    case 'End':
-      nextIndex = tabs.length - 1;
-      break;
-    default:
-      return false;
-  }
+/** For custom role=radio controls inside a radiogroup, not native input elements. */
+export function syncRadioGroup(radios: readonly RovingTabLike[], checked: number): void {
+  syncGroup(radios, checked, 'aria-checked');
+}
 
-  event.preventDefault();
-  syncRovingTabindex(tabs, nextIndex);
-  const target = tabs[nextIndex]!;
-  if (typeof target.focus === 'function') {
-    target.focus();
-  }
-  onSelect(nextIndex);
+export function handleRadioGroupKeydown(
+  radios: readonly HTMLButtonElement[],
+  ev: KeydownEventLike,
+  onSelect: (radio: HTMLButtonElement, index: number) => void,
+): boolean {
+  if (!ev.target) return false;
+  const next = move(radios, ev, 0, true);
+  if (next < 0) return false;
+  syncRadioGroup(radios, next);
+  radios[next].focus();
+  onSelect(radios[next], next);
   return true;
 }
 

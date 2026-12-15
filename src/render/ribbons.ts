@@ -1,5 +1,5 @@
 import { add3, cross3, dot3, normalize3, scale3, sub3 } from './camera';
-import { linkProgram, PALETTE } from './device';
+import { PassResources, PALETTE } from './device';
 import { RIBBON_INSTANCE_BYTES, type Vec3 } from './primitives';
 import { localToWorldOnFrame, type SheetFrame3D } from './sheetFrame';
 
@@ -153,6 +153,7 @@ function buildCubeGeometry(): { vertices: Float32Array; indices: Uint16Array } {
  */
 export class RibbonsPass {
   private readonly gl: WebGL2RenderingContext;
+  private readonly resources: PassResources;
   private program!: WebGLProgram;
   private vao!: WebGLVertexArrayObject;
   private cubeVbo!: WebGLBuffer;
@@ -167,12 +168,18 @@ export class RibbonsPass {
 
   constructor(gl: WebGL2RenderingContext) {
     this.gl = gl;
+    this.resources = new PassResources(gl);
     this.init();
   }
 
   init(): void {
+    this.instanceCount = 0;
+    this.resources.reset(() => this.setup());
+  }
+
+  private setup(): void {
     const gl = this.gl;
-    this.program = linkProgram(gl, RIBBONS_VS, RIBBONS_FS);
+    this.program = this.resources.program(RIBBONS_VS, RIBBONS_FS);
     this.uViewProj = gl.getUniformLocation(this.program, 'uViewProj');
     this.uEmerald = gl.getUniformLocation(this.program, 'uEmerald');
     this.uPeriwinkle = gl.getUniformLocation(this.program, 'uPeriwinkle');
@@ -180,17 +187,10 @@ export class RibbonsPass {
     this.uAmber = gl.getUniformLocation(this.program, 'uAmber');
 
     const { vertices, indices } = buildCubeGeometry();
-    const vao = gl.createVertexArray();
-    const cubeVbo = gl.createBuffer();
-    const cubeIbo = gl.createBuffer();
-    const instanceVbo = gl.createBuffer();
-    if (!vao || !cubeVbo || !cubeIbo || !instanceVbo) {
-      throw new Error('Failed to allocate RibbonsPass WebGL resources');
-    }
-    this.vao = vao;
-    this.cubeVbo = cubeVbo;
-    this.cubeIbo = cubeIbo;
-    this.instanceVbo = instanceVbo;
+    this.vao = this.resources.vao();
+    this.cubeVbo = this.resources.buffer();
+    this.cubeIbo = this.resources.buffer();
+    this.instanceVbo = this.resources.buffer();
 
     gl.bindVertexArray(this.vao);
 
@@ -221,6 +221,7 @@ export class RibbonsPass {
   }
 
   upload(data: Float32Array, count: number): void {
+    if (!this.resources.ready) return;
     const gl = this.gl;
     this.instanceCount = count;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceVbo);
@@ -229,7 +230,7 @@ export class RibbonsPass {
   }
 
   draw(viewProj: Float32Array): void {
-    if (this.instanceCount <= 0) return;
+    if (this.instanceCount <= 0 || !this.resources.ready) return;
     const gl = this.gl;
 
     gl.useProgram(this.program);
@@ -256,12 +257,7 @@ export class RibbonsPass {
   }
 
   dispose(): void {
-    const gl = this.gl;
-    gl.deleteProgram(this.program);
-    gl.deleteVertexArray(this.vao);
-    gl.deleteBuffer(this.cubeVbo);
-    gl.deleteBuffer(this.cubeIbo);
-    gl.deleteBuffer(this.instanceVbo);
+    this.resources.dispose();
   }
 }
 
@@ -941,6 +937,7 @@ void main() {
  */
 export class FlatFlowRibbonsPass {
   private readonly gl: WebGL2RenderingContext;
+  private readonly resources: PassResources;
   private program!: WebGLProgram;
   private vao!: WebGLVertexArrayObject;
   private vbo!: WebGLBuffer;
@@ -951,24 +948,24 @@ export class FlatFlowRibbonsPass {
 
   constructor(gl: WebGL2RenderingContext) {
     this.gl = gl;
+    this.resources = new PassResources(gl);
     this.init();
   }
 
   init(): void {
+    this.indexCount = 0;
+    this.resources.reset(() => this.setup());
+  }
+
+  private setup(): void {
     const gl = this.gl;
-    this.program = linkProgram(gl, FLAT_FLOW_VS, FLAT_FLOW_FS);
+    this.program = this.resources.program(FLAT_FLOW_VS, FLAT_FLOW_FS);
     this.uViewProj = gl.getUniformLocation(this.program, 'uViewProj');
     this.uPulseTime = gl.getUniformLocation(this.program, 'uPulseTime');
 
-    const vao = gl.createVertexArray();
-    const vbo = gl.createBuffer();
-    const ibo = gl.createBuffer();
-    if (!vao || !vbo || !ibo) {
-      throw new Error('Failed to allocate FlatFlowRibbonsPass WebGL resources');
-    }
-    this.vao = vao;
-    this.vbo = vbo;
-    this.ibo = ibo;
+    this.vao = this.resources.vao();
+    this.vbo = this.resources.buffer();
+    this.ibo = this.resources.buffer();
 
     gl.bindVertexArray(this.vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
@@ -990,6 +987,7 @@ export class FlatFlowRibbonsPass {
   }
 
   upload(vertices: Float32Array, indices: Uint32Array): void {
+    if (!this.resources.ready) return;
     const gl = this.gl;
     this.indexCount = indices.length;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
@@ -1001,7 +999,7 @@ export class FlatFlowRibbonsPass {
   }
 
   draw(viewProj: Float32Array, pulseTime = -1): void {
-    if (this.indexCount <= 0) return;
+    if (this.indexCount <= 0 || !this.resources.ready) return;
     const gl = this.gl;
 
     gl.useProgram(this.program);
@@ -1025,10 +1023,6 @@ export class FlatFlowRibbonsPass {
   }
 
   dispose(): void {
-    const gl = this.gl;
-    gl.deleteProgram(this.program);
-    gl.deleteVertexArray(this.vao);
-    gl.deleteBuffer(this.vbo);
-    gl.deleteBuffer(this.ibo);
+    this.resources.dispose();
   }
 }

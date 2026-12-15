@@ -40,14 +40,17 @@ function compileShader(
   if (!shader) {
     throw new Error('Failed to create WebGL shader');
   }
-  gl.shaderSource(shader, source);
-  gl.compileShader(shader);
-  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-    const info = gl.getShaderInfoLog(shader) || 'Unknown shader compile error';
+  try {
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      throw new Error(`Shader compile failed: ${gl.getShaderInfoLog(shader)}`);
+    }
+    return shader;
+  } catch (error) {
     gl.deleteShader(shader);
-    throw new Error(`Shader compile failed: ${info}`);
+    throw error;
   }
-  return shader;
 }
 
 export function linkProgram(
@@ -56,24 +59,74 @@ export function linkProgram(
   fragmentSrc: string,
 ): WebGLProgram {
   const vs = compileShader(gl, gl.VERTEX_SHADER, vertexSrc);
-  const fs = compileShader(gl, gl.FRAGMENT_SHADER, fragmentSrc);
-  const program = gl.createProgram();
-  if (!program) {
+  let fs, program;
+  try {
+    fs = compileShader(gl, gl.FRAGMENT_SHADER, fragmentSrc);
+    program = gl.createProgram();
+    if (!program) throw new Error('Failed to create WebGL program');
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      throw new Error(`Program link failed: ${gl.getProgramInfoLog(program)}`);
+    }
+    return program;
+  } catch (error) {
+    if (program) gl.deleteProgram(program);
+    throw error;
+  } finally {
     gl.deleteShader(vs);
-    gl.deleteShader(fs);
-    throw new Error('Failed to create WebGL program');
+    if (fs) gl.deleteShader(fs);
   }
-  gl.attachShader(program, vs);
-  gl.attachShader(program, fs);
-  gl.linkProgram(program);
-  gl.deleteShader(vs);
-  gl.deleteShader(fs);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-    const info = gl.getProgramInfoLog(program) || 'Unknown link error';
-    gl.deleteProgram(program);
-    throw new Error(`Program link failed: ${info}`);
+}
+
+// WebGL restores the same context object, but none of its old names are valid.
+const generations = new WeakMap<WebGL2RenderingContext, object>();
+
+/** Own each allocation immediately, including those made before setup throws.
+ * Re-init matte passes or replace glass passes, then upload fresh scene data. */
+export class PassResources {
+  private generation?: object;
+  private releases: (() => void)[] = [];
+
+  constructor(readonly gl: WebGL2RenderingContext) {
+    this.generation = generations.get(gl);
   }
-  return program;
+
+  get ready(): boolean {
+    return this.releases.length > 0 && this.generation === generations.get(this.gl)
+      && !this.gl.isContextLost?.();
+  }
+
+  reset(setup: () => void): void {
+    this.dispose();
+    this.generation = generations.get(this.gl);
+    try {
+      setup();
+    } catch (error) {
+      this.dispose();
+      throw error;
+    }
+  }
+
+  private own<T>(handle: T | null, release: (handle: T) => void): T {
+    if (!handle) throw new Error('WebGL resource allocation failed');
+    this.releases.push(() => release.call(this.gl, handle));
+    return handle;
+  }
+
+  program(vs: string, fs: string) {
+    return this.own(linkProgram(this.gl, vs, fs), this.gl.deleteProgram);
+  }
+
+  vao() { return this.own(this.gl.createVertexArray(), this.gl.deleteVertexArray); }
+  buffer() { return this.own(this.gl.createBuffer(), this.gl.deleteBuffer); }
+  texture() { return this.own(this.gl.createTexture(), this.gl.deleteTexture); }
+
+  dispose(): void {
+    if (this.ready) for (const release of this.releases) release();
+    this.releases.length = 0;
+  }
 }
 
 function computeFramebufferViewport(metrics: ViewportMetrics): FramebufferViewport {
@@ -92,6 +145,13 @@ function computeFramebufferViewport(metrics: ViewportMetrics): FramebufferViewpo
   };
 }
 
+interface FrameTarget {
+  primary?: WebGLFramebuffer;
+  resolve?: WebGLFramebuffer;
+  storage: WebGLRenderbuffer[];
+  samples: number;
+}
+
 /**
  * WebGL2 device managing 4x MSAA offscreen RGBA8 + DEPTH_COMPONENT24 FBO,
  * single-sample resolve FBO, and crisp blit to default canvas backbuffer.
@@ -99,14 +159,11 @@ function computeFramebufferViewport(metrics: ViewportMetrics): FramebufferViewpo
 export class RenderDevice {
   readonly canvas: HTMLCanvasElement;
   readonly gl: WebGL2RenderingContext;
-  private fbo: WebGLFramebuffer | null = null;
-  private colorRb: WebGLRenderbuffer | null = null;
-  private depthRb: WebGLRenderbuffer | null = null;
-  private resolveFbo: WebGLFramebuffer | null = null;
-  private resolveColorRb: WebGLRenderbuffer | null = null;
+  private target?: FrameTarget;
+  private disposed = false;
   private width = 0;
   private height = 0;
-  private samples = 0;
+  private preferredSamples = 0;
   private lost = false;
   private fboAllocFailed = false;
 
@@ -123,11 +180,15 @@ export class RenderDevice {
       throw new Error('WebGL2 is not available in this browser.');
     }
     this.gl = gl;
-    this.samples = this.queryBestSampleCount();
+    this.preferredSamples = this.queryBestSampleCount();
+  }
+
+  get isReady(): boolean {
+    return !this.disposed && !this.lost && !this.gl.isContextLost?.();
   }
 
   get isLost(): boolean {
-    return this.lost;
+    return !this.isReady;
   }
 
   get isFboAllocationFailed(): boolean {
@@ -135,24 +196,18 @@ export class RenderDevice {
   }
 
   get sampleCount(): number {
-    return this.samples;
+    return this.target?.samples ?? 0;
   }
 
   markLost(value: boolean): void {
-    this.lost = value;
+    if (this.disposed || this.lost === value) return;
     if (value) {
-      this.fbo = null;
-      this.colorRb = null;
-      this.depthRb = null;
-      this.resolveFbo = null;
-      this.resolveColorRb = null;
-      this.width = 0;
-      this.height = 0;
-      this.fboAllocFailed = false;
+      this.destroyFramebuffer();
+      generations.set(this.gl, {});
     } else {
-      this.fboAllocFailed = false;
-      this.samples = this.queryBestSampleCount();
+      this.preferredSamples = this.queryBestSampleCount();
     }
+    this.lost = value;
   }
 
   private queryBestSampleCount(): number {
@@ -185,18 +240,14 @@ export class RenderDevice {
 
   ensureSize(metrics: ViewportMetrics): FramebufferViewport {
     const fb = computeFramebufferViewport(metrics);
+    if (!this.isReady) return fb;
     if (this.canvas.width !== fb.backingWidth || this.canvas.height !== fb.backingHeight) {
       this.canvas.width = fb.backingWidth;
       this.canvas.height = fb.backingHeight;
     }
-    const dimsUnchanged = this.width === fb.backingWidth && this.height === fb.backingHeight;
-    if (dimsUnchanged && (this.fbo || this.fboAllocFailed)) {
-      return fb;
+    if (this.width !== fb.backingWidth || this.height !== fb.backingHeight) {
+      this.allocateFramebuffer(fb.backingWidth, fb.backingHeight);
     }
-    if (!dimsUnchanged) {
-      this.fboAllocFailed = false;
-    }
-    this.allocateFramebuffer(fb.backingWidth, fb.backingHeight);
     return fb;
   }
 
@@ -204,113 +255,63 @@ export class RenderDevice {
     const gl = this.gl;
     this.destroyFramebuffer();
 
-    const fbo = gl.createFramebuffer();
-    const colorRb = gl.createRenderbuffer();
-    const depthRb = gl.createRenderbuffer();
-    const cleanupPrimary = () => {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.bindRenderbuffer(gl.RENDERBUFFER, null);
-      if (fbo) gl.deleteFramebuffer(fbo);
-      if (colorRb) gl.deleteRenderbuffer(colorRb);
-      if (depthRb) gl.deleteRenderbuffer(depthRb);
-    };
+    // Always retry with fresh storage: changing a samples flag alone cannot
+    // make a multisampled RGBA8 buffer blit-compatible with alpha:false.
+    const tryBuild = (samples: number): FrameTarget | undefined => {
+      const target: FrameTarget = { samples, storage: [] };
+      const attach = (format: number, point: number, count: number): boolean => {
+        const rb = gl.createRenderbuffer();
+        if (!rb) return false;
+        target.storage.push(rb);
+        gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+        if (count) gl.renderbufferStorageMultisample(gl.RENDERBUFFER, count, format, width, height);
+        else gl.renderbufferStorage(gl.RENDERBUFFER, format, width, height);
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, point, gl.RENDERBUFFER, rb);
+        return true;
+      };
+      let complete = false;
+      try {
+        const primary = gl.createFramebuffer();
+        if (!primary) return;
+        target.primary = primary;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, primary);
+        if (!attach(gl.RGBA8, gl.COLOR_ATTACHMENT0, samples)
+          || !attach(gl.DEPTH_COMPONENT24, gl.DEPTH_ATTACHMENT, samples)
+          || gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) return;
 
-    if (!fbo || !colorRb || !depthRb) {
-      cleanupPrimary();
-      this.width = width;
-      this.height = height;
-      this.fboAllocFailed = true;
-      return;
-    }
-
-    const tryBuild = (samples: number): boolean => {
-      gl.bindRenderbuffer(gl.RENDERBUFFER, colorRb);
-      if (samples > 1) {
-        gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl.RGBA8, width, height);
-      } else {
-        gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, width, height);
-      }
-
-      gl.bindRenderbuffer(gl.RENDERBUFFER, depthRb);
-      if (samples > 1) {
-        gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl.DEPTH_COMPONENT24, width, height);
-      } else {
-        gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, width, height);
-      }
-
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, colorRb);
-      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRb);
-
-      const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.bindRenderbuffer(gl.RENDERBUFFER, null);
-      return status === gl.FRAMEBUFFER_COMPLETE;
-    };
-
-    let ok = false;
-    try {
-      ok = this.samples > 1 ? tryBuild(this.samples) : false;
-      if (!ok) {
-        this.samples = 0;
-        ok = tryBuild(0);
-      }
-    } catch (err) {
-      cleanupPrimary();
-      this.width = width;
-      this.height = height;
-      this.fboAllocFailed = true;
-      throw err;
-    }
-
-    if (!ok) {
-      cleanupPrimary();
-      this.width = width;
-      this.height = height;
-      this.fboAllocFailed = true;
-      return;
-    }
-
-    if (this.samples > 1) {
-      const resolveFbo = gl.createFramebuffer();
-      const resolveColorRb = gl.createRenderbuffer();
-      if (resolveFbo && resolveColorRb) {
-        gl.bindRenderbuffer(gl.RENDERBUFFER, resolveColorRb);
-        gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, width, height);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, resolveFbo);
-        gl.framebufferRenderbuffer(
-          gl.FRAMEBUFFER,
-          gl.COLOR_ATTACHMENT0,
-          gl.RENDERBUFFER,
-          resolveColorRb,
-        );
-        const rStatus = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-        gl.bindRenderbuffer(gl.RENDERBUFFER, null);
-        if (rStatus === gl.FRAMEBUFFER_COMPLETE) {
-          this.resolveFbo = resolveFbo;
-          this.resolveColorRb = resolveColorRb;
-        } else {
-          gl.deleteFramebuffer(resolveFbo);
-          gl.deleteRenderbuffer(resolveColorRb);
+        if (samples) {
+          const resolve = gl.createFramebuffer();
+          if (!resolve) return;
+          target.resolve = resolve;
+          gl.bindFramebuffer(gl.FRAMEBUFFER, resolve);
+          if (!attach(gl.RGBA8, gl.COLOR_ATTACHMENT0, 0)
+            || gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) return;
         }
-      } else {
-        if (resolveFbo) gl.deleteFramebuffer(resolveFbo);
-        if (resolveColorRb) gl.deleteRenderbuffer(resolveColorRb);
+        complete = this.isReady;
+        if (complete) return target;
+      } catch {
+        // Allocation errors follow the same fallback ladder as incomplete FBOs.
+      } finally {
+        if (this.isReady) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+          if (!complete) this.release(target);
+        }
       }
-    }
+    };
 
-    this.fbo = fbo;
-    this.colorRb = colorRb;
-    this.depthRb = depthRb;
+    this.target = (this.preferredSamples > 1 ? tryBuild(this.preferredSamples) : undefined)
+      ?? (this.isReady ? tryBuild(0) : undefined);
+    // Latch even a direct-to-default fallback until resize or restoration.
     this.width = width;
     this.height = height;
-    this.fboAllocFailed = false;
+    this.fboAllocFailed = !this.target;
   }
 
   beginFrame(fb: FramebufferViewport): void {
     const gl = this.gl;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
+    if (!this.isReady) return;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.target?.primary ?? null);
     gl.disable(gl.SCISSOR_TEST);
     gl.viewport(0, 0, fb.backingWidth, fb.backingHeight);
     gl.depthMask(true);
@@ -330,57 +331,40 @@ export class RenderDevice {
   }
 
   endFrame(fb: FramebufferViewport): void {
+    if (!this.isReady) return;
     const gl = this.gl;
     gl.disable(gl.SCISSOR_TEST);
     gl.disable(gl.BLEND);
     gl.disable(gl.POLYGON_OFFSET_FILL);
     gl.depthMask(true);
 
-    if (this.fbo) {
-      if (this.resolveFbo) {
-        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.fbo);
-        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.resolveFbo);
-        gl.blitFramebuffer(
-          0, 0, fb.backingWidth, fb.backingHeight,
-          0, 0, fb.backingWidth, fb.backingHeight,
-          gl.COLOR_BUFFER_BIT,
-          gl.NEAREST,
-        );
-        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.resolveFbo);
-        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
-        gl.blitFramebuffer(
-          0, 0, fb.backingWidth, fb.backingHeight,
-          0, 0, fb.backingWidth, fb.backingHeight,
-          gl.COLOR_BUFFER_BIT,
-          gl.NEAREST,
-        );
-      } else {
-        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.fbo);
-        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
-        gl.blitFramebuffer(
-          0, 0, fb.backingWidth, fb.backingHeight,
-          0, 0, fb.backingWidth, fb.backingHeight,
-          gl.COLOR_BUFFER_BIT,
-          gl.NEAREST,
-        );
-      }
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
-      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    const target = this.target;
+    if (!target?.primary || fb.backingWidth !== this.width || fb.backingHeight !== this.height) return;
+    const blit = (src: WebGLFramebuffer, dst: WebGLFramebuffer | null) => {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, src);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, dst);
+      gl.blitFramebuffer(0, 0, this.width, this.height, 0, 0, this.width, this.height,
+        gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    };
+    if (target.samples) {
+      if (!target.resolve) return;
+      blit(target.primary, target.resolve);
+      blit(target.resolve, null);
+    } else {
+      blit(target.primary, null);
     }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
+  private release(target: FrameTarget): void {
+    if (target.primary) this.gl.deleteFramebuffer(target.primary);
+    if (target.resolve) this.gl.deleteFramebuffer(target.resolve);
+    for (const rb of target.storage) this.gl.deleteRenderbuffer(rb);
   }
 
   destroyFramebuffer(): void {
-    const gl = this.gl;
-    if (this.fbo) gl.deleteFramebuffer(this.fbo);
-    if (this.colorRb) gl.deleteRenderbuffer(this.colorRb);
-    if (this.depthRb) gl.deleteRenderbuffer(this.depthRb);
-    if (this.resolveFbo) gl.deleteFramebuffer(this.resolveFbo);
-    if (this.resolveColorRb) gl.deleteRenderbuffer(this.resolveColorRb);
-    this.fbo = null;
-    this.colorRb = null;
-    this.depthRb = null;
-    this.resolveFbo = null;
-    this.resolveColorRb = null;
+    if (this.target && this.isReady) this.release(this.target);
+    this.target = undefined;
     this.width = 0;
     this.height = 0;
     this.fboAllocFailed = false;
@@ -388,5 +372,6 @@ export class RenderDevice {
 
   dispose(): void {
     this.destroyFramebuffer();
+    this.disposed = true;
   }
 }
