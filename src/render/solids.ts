@@ -1,5 +1,5 @@
 import { SOLID_INSTANCE_BYTES } from './primitives';
-import { linkProgram, PALETTE } from './device';
+import { PassResources, PALETTE } from './device';
 
 const SOLIDS_VS = `#version 300 es
 precision highp float;
@@ -237,6 +237,7 @@ function buildUnitCubeGeometry(): { vertices: Float32Array; indices: Uint16Array
  */
 export class SolidsPass {
   private readonly gl: WebGL2RenderingContext;
+  private readonly resources: PassResources;
   private program!: WebGLProgram;
   private vao!: WebGLVertexArrayObject;
   private cubeVbo!: WebGLBuffer;
@@ -257,12 +258,18 @@ export class SolidsPass {
 
   constructor(gl: WebGL2RenderingContext) {
     this.gl = gl;
+    this.resources = new PassResources(gl);
     this.init();
   }
 
   init(): void {
+    this.instanceCount = 0;
+    this.resources.reset(() => this.setup());
+  }
+
+  private setup(): void {
     const gl = this.gl;
-    this.program = linkProgram(gl, SOLIDS_VS, SOLIDS_FS);
+    this.program = this.resources.program(SOLIDS_VS, SOLIDS_FS);
     this.uViewProj = gl.getUniformLocation(this.program, 'uViewProj');
     this.uSlabTop = gl.getUniformLocation(this.program, 'uSlabTop');
     this.uSlabFront = gl.getUniformLocation(this.program, 'uSlabFront');
@@ -276,17 +283,10 @@ export class SolidsPass {
     this.uBf16Gold = gl.getUniformLocation(this.program, 'uBf16Gold');
 
     const { vertices, indices } = buildUnitCubeGeometry();
-    const vao = gl.createVertexArray();
-    const cubeVbo = gl.createBuffer();
-    const cubeIbo = gl.createBuffer();
-    const instanceVbo = gl.createBuffer();
-    if (!vao || !cubeVbo || !cubeIbo || !instanceVbo) {
-      throw new Error('Failed to allocate SolidsPass WebGL resources');
-    }
-    this.vao = vao;
-    this.cubeVbo = cubeVbo;
-    this.cubeIbo = cubeIbo;
-    this.instanceVbo = instanceVbo;
+    this.vao = this.resources.vao();
+    this.cubeVbo = this.resources.buffer();
+    this.cubeIbo = this.resources.buffer();
+    this.instanceVbo = this.resources.buffer();
 
     gl.bindVertexArray(this.vao);
 
@@ -324,6 +324,7 @@ export class SolidsPass {
   }
 
   upload(data: Float32Array, count: number): void {
+    if (!this.resources.ready) return;
     const gl = this.gl;
     this.instanceCount = count;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceVbo);
@@ -332,7 +333,7 @@ export class SolidsPass {
   }
 
   draw(viewProj: Float32Array): void {
-    if (this.instanceCount <= 0) return;
+    if (this.instanceCount <= 0 || !this.resources.ready) return;
     const gl = this.gl;
 
     gl.useProgram(this.program);
@@ -367,11 +368,6 @@ export class SolidsPass {
   }
 
   dispose(): void {
-    const gl = this.gl;
-    gl.deleteProgram(this.program);
-    gl.deleteVertexArray(this.vao);
-    gl.deleteBuffer(this.cubeVbo);
-    gl.deleteBuffer(this.cubeIbo);
-    gl.deleteBuffer(this.instanceVbo);
+    this.resources.dispose();
   }
 }

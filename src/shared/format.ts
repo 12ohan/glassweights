@@ -14,6 +14,7 @@ const BYTES_PER_GIB = 1024 * 1024 * 1024;
  * values including rounded zero, typographic minus `−` for negative values).
  */
 export function fmtSigned(v: number, digits = 3): string {
+  if (Number.isNaN(v)) return '—';
   if (!Number.isFinite(v)) return v < 0 ? '−∞' : '+∞';
   const r = Math.abs(v) < 0.5 * Math.pow(10, -digits) ? 0 : v;
   const sign = r < 0 ? '−' : '+';

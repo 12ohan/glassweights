@@ -1,5 +1,6 @@
 /** Light-studio glass. Geometry and instance construction are also usable headlessly. */
 import { add3, cross3, dot3, normalize3, scale3, sub3, type CameraSnapshot } from './camera';
+import { PassResources } from './device';
 import type { Vec3 } from './primitives';
 import type { Rg32fValueAtlas, TexRect } from '../scene/atlasPacker';
 
@@ -471,33 +472,9 @@ void main(){
   if(!gl_FrontFacing) alpha*=kind==0?.29:.36;
   color=vec4(mix(base,vec3(.87,.92,.99),.085*depth),clamp(alpha,0.,.98));
 }`;
-// Keep the shader compiler private to this optional chunk. Exporting additional
-// symbols from the shared device chunk changes the Nano asset graph.
-function program(gl: WebGL2RenderingContext, vs: string, fs: string): WebGLProgram {
-  const result = gl.createProgram();
-  if (!result) throw new Error('Cannot allocate glass program');
-  try {
-    for (const [type, source] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]] as const) {
-      const shader = gl.createShader(type);
-      if (!shader) throw new Error('Cannot allocate glass shader');
-      gl.shaderSource(shader, source);
-      gl.compileShader(shader);
-      gl.attachShader(result, shader);
-      gl.deleteShader(shader);
-      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader) ?? 'Shader error');
-    }
-    gl.linkProgram(result);
-    if (!gl.getProgramParameter(result, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(result) ?? 'Link error');
-    return result;
-  } catch (error) {
-    gl.deleteProgram(result);
-    throw error;
-  }
-}
-
-function createMesh(gl: WebGL2RenderingContext, mesh: GlassMesh) {
-  const vao = gl.createVertexArray(), vbo = gl.createBuffer(), ebo = gl.createBuffer();
-  if (!vao || !vbo || !ebo) throw new Error('Cannot allocate glass mesh');
+function createMesh(resources: PassResources, mesh: GlassMesh) {
+  const { gl } = resources;
+  const vao = resources.vao(), vbo = resources.buffer(), ebo = resources.buffer();
   gl.bindVertexArray(vao);
   gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
   gl.bufferData(gl.ARRAY_BUFFER, mesh.vertices, gl.STATIC_DRAW);
@@ -508,15 +485,12 @@ function createMesh(gl: WebGL2RenderingContext, mesh: GlassMesh) {
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ebo);
   gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.indices, gl.STATIC_DRAW);
   gl.bindVertexArray(null);
-  return {
-    vao, count: mesh.indices.length,
-    dispose() { gl.deleteVertexArray(vao); gl.deleteBuffer(vbo); gl.deleteBuffer(ebo); },
-  };
+  return { vao, count: mesh.indices.length };
 }
 
-function texture(gl: WebGL2RenderingContext): WebGLTexture {
-  const tex = gl.createTexture();
-  if (!tex) throw new Error('Cannot allocate glass texture');
+function texture(resources: PassResources): WebGLTexture {
+  const { gl } = resources;
+  const tex = resources.texture();
   gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
@@ -525,9 +499,11 @@ function texture(gl: WebGL2RenderingContext): WebGLTexture {
 
 const shapes: Shape[] = ['box', 'ball', 'cone', 'span', 'sector', 'shell', 'bead'];
 
-/** One global depth order across mesh types. The instancing table is eight
+/** Replace glass and floor passes on restore; old generations become inert.
+ * One global depth order across mesh types. The instancing table is eight
  * RGBA32F texels per instance. Only a camera rotation or new geometry reorders it. */
 export class GlassManifoldPass {
+  private readonly resources: PassResources;
   private readonly shader;
   private readonly mesh;
   private readonly atlas;
@@ -540,18 +516,24 @@ export class GlassManifoldPass {
   drawCallsLastFrame = 0;
 
   constructor(protected readonly gl: WebGL2RenderingContext) {
-    this.shader = program(gl, vertex, fragment);
-    const loc = (name: string) => gl.getUniformLocation(this.shader, name);
-    this.u = { vp: loc('vp'), eye: loc('eye'), distance: loc('distanceToTarget'), dpr: loc('dpr'),
-      pulse: loc('pulse'), kind: loc('kind'), first: loc('first'), atlas: loc('atlas'), table: loc('instances'),
-      inside: loc('inside') };
-    this.mesh = [
-      slabMesh(), icosphereMesh(), ringMesh(64, true), ringMesh(12, false), sectorMesh(),
-      icosphereMesh(4), icosphereMesh(2), // Large depth shells and small codebook beads.
-    ].map(m => createMesh(gl, m));
-    this.table = texture(gl);
-    this.atlas = texture(gl);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG32F, 1, 1, 0, gl.RG, gl.FLOAT, null);
+    const resources = this.resources = new PassResources(gl);
+    try {
+      this.shader = resources.program(vertex, fragment);
+      const loc = (name: string) => gl.getUniformLocation(this.shader, name);
+      this.u = { vp: loc('vp'), eye: loc('eye'), distance: loc('distanceToTarget'), dpr: loc('dpr'),
+        pulse: loc('pulse'), kind: loc('kind'), first: loc('first'), atlas: loc('atlas'), table: loc('instances'),
+        inside: loc('inside') };
+      this.mesh = [
+        slabMesh(), icosphereMesh(), ringMesh(64, true), ringMesh(12, false), sectorMesh(),
+        icosphereMesh(4), icosphereMesh(2), // Large depth shells and small codebook beads.
+      ].map(m => createMesh(resources, m));
+      this.table = texture(resources);
+      this.atlas = texture(resources);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG32F, 1, 1, 0, gl.RG, gl.FLOAT, null);
+    } catch (error) {
+      resources.dispose();
+      throw error;
+    }
   }
 
   upload(manifolds: readonly GlassManifold[]): void {
@@ -566,6 +548,7 @@ export class GlassManifoldPass {
   }
 
   uploadValueAtlas({ width, height, data }: Rg32fValueAtlas): void {
+    if (!this.resources.ready) return;
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, this.atlas);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG32F, width, height, 0, gl.RG, gl.FLOAT, data);
@@ -599,7 +582,7 @@ export class GlassManifoldPass {
 
   draw(camera: CameraSnapshot, pulse = -1): void {
     this.drawCallsLastFrame = 0;
-    if (!this.items.length) return;
+    if (!this.items.length || !this.resources.ready) return;
     const gl = this.gl, u = this.u;
     gl.useProgram(this.shader);
     gl.activeTexture(gl.TEXTURE0);
@@ -642,10 +625,7 @@ export class GlassManifoldPass {
   }
 
   dispose(): void {
-    this.mesh.forEach(mesh => mesh.dispose());
-    this.gl.deleteTexture(this.table);
-    this.gl.deleteTexture(this.atlas);
-    this.gl.deleteProgram(this.shader);
+    this.resources.dispose();
   }
 }
 
@@ -696,16 +676,24 @@ void main(){
 }`;
 
 export class StudioFloorPass {
+  private readonly resources: PassResources;
   private readonly shader;
   private readonly u;
   constructor(private readonly gl: WebGL2RenderingContext) {
-    this.shader = program(gl, floorVertex, floorFragment);
-    const loc = (name: string) => gl.getUniformLocation(this.shader, name);
-    this.u = { vp: loc('vp'), y: loc('y'), radius: loc('radius'), spacing: loc('spacing'),
-      count: loc('count'), contacts: loc('patches[0]') };
+    const resources = this.resources = new PassResources(gl);
+    try {
+      this.shader = resources.program(floorVertex, floorFragment);
+      const loc = (name: string) => gl.getUniformLocation(this.shader, name);
+      this.u = { vp: loc('vp'), y: loc('y'), radius: loc('radius'), spacing: loc('spacing'),
+        count: loc('count'), contacts: loc('patches[0]') };
+    } catch (error) {
+      resources.dispose();
+      throw error;
+    }
   }
 
   draw(camera: CameraSnapshot, floor: StudioFloor): void {
+    if (!this.resources.ready) return;
     const gl = this.gl, u = this.u;
     gl.useProgram(this.shader);
     gl.uniformMatrix4fv(u.vp, false, camera.viewProj);
@@ -726,5 +714,5 @@ export class StudioFloorPass {
     gl.enable(gl.DEPTH_TEST);
     gl.disable(gl.BLEND);
   }
-  dispose(): void { this.gl.deleteProgram(this.shader); }
+  dispose(): void { this.resources.dispose(); }
 }
