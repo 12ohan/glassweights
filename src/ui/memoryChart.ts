@@ -9,7 +9,7 @@ import {
   tokensFromLogPosition,
 } from '../model/memory';
 import type { NemotronSpec, PrecisionMode } from '../model/spec';
-import { handleModalTabTrap, restoreFocusIfConnected } from './controls';
+import { bindRadios, handleModalTabTrap, restoreFocusIfConnected } from './controls';
 
 export interface MemoryChartCallbacks {
   onClose: () => void;
@@ -74,6 +74,7 @@ export class MemoryScalingDrawer {
   private readonly spec: NemotronSpec;
   private readonly host: HTMLElement;
   private readonly cb: MemoryChartCallbacks;
+  private readonly syncPrecision: (mode: PrecisionMode) => void;
   private readonly cleanupFns: (() => void)[] = [];
 
   private readonly card: HTMLElement;
@@ -153,15 +154,15 @@ export class MemoryScalingDrawer {
     this.precisionBf16Btn.className = 'seg-btn';
     this.precisionBf16Btn.setAttribute('role', 'radio');
     this.precisionBf16Btn.textContent = 'BF16';
-    this.on(this.precisionBf16Btn, 'click', () => this.cb.onPrecisionChange('bf16'));
 
     this.precisionFp8Btn = document.createElement('button');
     this.precisionFp8Btn.type = 'button';
     this.precisionFp8Btn.className = 'seg-btn';
     this.precisionFp8Btn.setAttribute('role', 'radio');
     this.precisionFp8Btn.textContent = 'FP8 Selective';
-    this.on(this.precisionFp8Btn, 'click', () => this.cb.onPrecisionChange('fp8_selective'));
 
+    this.syncPrecision = bindRadios([this.precisionBf16Btn, this.precisionFp8Btn],
+      ['bf16', 'fp8_selective'], this.cb.onPrecisionChange, this.cleanupFns);
     seg.append(this.precisionBf16Btn, this.precisionFp8Btn);
 
     this.closeBtn = document.createElement('button');
@@ -279,11 +280,7 @@ export class MemoryScalingDrawer {
     if (key !== this.lastKey) {
       this.lastKey = key;
 
-      const isBf16 = precision === 'bf16';
-      this.precisionBf16Btn.classList.toggle('is-active', isBf16);
-      this.precisionBf16Btn.setAttribute('aria-checked', String(isBf16));
-      this.precisionFp8Btn.classList.toggle('is-active', !isBf16);
-      this.precisionFp8Btn.setAttribute('aria-checked', String(!isBf16));
+      this.syncPrecision(precision);
 
       const sliderPos = String(Math.round(logPositionFromTokens(clampedTokens) * 1000));
       if (this.probeSlider.value !== sliderPos) {

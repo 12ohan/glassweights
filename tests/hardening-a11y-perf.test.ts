@@ -681,6 +681,26 @@ describe('PR-17, PR-3, PR-13: WAI-ARIA Tabs, modal focus trap/restore, concise t
     restoreDocument();
   });
 
+  it('owns all four arrows on execution and precision radios', () => {
+    const doc = installShimDocument();
+    const { els, cb } = createControlsHarness();
+    const controls = new MacroControls(NEMOTRON_SPEC, els, cb);
+    controls.sync(createInitialState(createPerspectivePose([0,0,0],18), false));
+    for (const group of [[els.execModeFull, els.execModeDecode], [els.precisionBf16, els.precisionFp8]]) {
+      const [first, second] = group as unknown as ShimElement[];
+      expect(second.getAttribute('tabindex')).toBe('-1');
+      for (const key of ['ArrowRight', 'ArrowUp', 'ArrowLeft', 'ArrowDown']) {
+        const event = first.dispatchKeydown(key);
+        expect(event.propagationStopped).toBe(true);
+        expect(doc.activeElement).toBe(second);
+        expect(second.getAttribute('aria-checked')).toBe('true');
+      }
+    }
+    expect(cb.onSelectExecutionMode).toHaveBeenCalledWith('ar_decode');
+    expect(cb.onPrecisionChange).toHaveBeenCalledWith('fp8_selective');
+    controls.dispose();
+  });
+
   it('maintains roving tabindex and ArrowLeft/ArrowRight/Home/End keyboard switching on #gqa-step-pills', () => {
     const doc = installShimDocument();
     const { els, cb, raw } = createControlsHarness();

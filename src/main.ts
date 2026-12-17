@@ -1,4 +1,5 @@
 import './ui/theme.css';
+import { bindCanvasGestures } from './shared/pinchZoom';
 
 import { NEMOTRON_SPEC, type BayDescriptor, type PrecisionMode } from './model/spec';
 type BayKind = BayDescriptor['kind'];
@@ -356,10 +357,10 @@ function cameraPoseForOpStep(
   _mode: Exclude<ViewMode, 'tower'>,
   opBounds: AABB,
   metrics: ViewportMetrics,
-  sheetViewAngle: GqaViewAngle = 'three_quarter',
-  insets?: { readonly topInsetPx: number; readonly bottomInsetPx: number },
+  sheetViewAngle: GqaViewAngle,
+  insets: { readonly topInsetPx: number; readonly bottomInsetPx: number; readonly stacked: boolean },
 ): CameraPose {
-  const isStackedNarrow = window.innerWidth <= 900 || metrics.innerWidth < 760;
+  const isStackedNarrow = insets.stacked || metrics.innerWidth < 760;
   let azimuthDeg: number;
   let elevationDeg: number;
   if (sheetViewAngle === 'near_plan') {
@@ -373,8 +374,7 @@ function cameraPoseForOpStep(
     azimuthDeg,
     elevationDeg,
     fovDeg: DEFAULT_FOV_DEG,
-    topInsetPx: insets?.topInsetPx ?? (isStackedNarrow ? 12 : 84),
-    bottomInsetPx: insets?.bottomInsetPx ?? (isStackedNarrow ? 12 : 118),
+    ...insets,
     fillFraction: 0.80,
     isNarrow: isStackedNarrow,
   });
@@ -384,47 +384,28 @@ function cameraPoseForCutaway(
   mode: Exclude<ViewMode, 'tower'>,
   bounds: AABB,
   metrics: ViewportMetrics,
-  sheetViewAngle: GqaViewAngle = 'three_quarter',
-  insets?: { readonly topInsetPx: number; readonly bottomInsetPx: number },
+  sheetViewAngle: GqaViewAngle,
+  insets: { readonly topInsetPx: number; readonly bottomInsetPx: number; readonly stacked: boolean },
 ): CameraPose {
-  const isStackedNarrow = window.innerWidth <= 900 || metrics.innerWidth < 760;
+  const isStackedNarrow = insets.stacked || metrics.innerWidth < 760;
 
+  const options = { ...insets, isNarrow: isStackedNarrow };
   // Spatial Increment 1, 2 & V4: 3D multi-plane tensor cutaways with exact projective framing
   // centered in the unobstructed canvas band.
   if (mode === 'cutaway_embedding') {
-    return fitSpatialEmbeddingCamera(metrics, bounds, {
-      topInsetPx: insets?.topInsetPx ?? (isStackedNarrow ? 12 : 84),
-      bottomInsetPx: insets?.bottomInsetPx ?? (isStackedNarrow ? 12 : 118),
-      isNarrow: isStackedNarrow,
-    });
+    return fitSpatialEmbeddingCamera(metrics, bounds, options);
   }
   if (mode === 'cutaway_output') {
-    return fitSpatialOutputCamera(metrics, bounds, {
-      topInsetPx: insets?.topInsetPx ?? (isStackedNarrow ? 12 : 84),
-      bottomInsetPx: insets?.bottomInsetPx ?? (isStackedNarrow ? 12 : 118),
-      isNarrow: isStackedNarrow,
-    });
+    return fitSpatialOutputCamera(metrics, bounds, options);
   }
   if (mode === 'cutaway_gqa' && sheetViewAngle === 'three_quarter') {
-    return fitSpatialGqaCamera(bounds, metrics, {
-      topInsetPx: insets?.topInsetPx ?? (isStackedNarrow ? 12 : 84),
-      bottomInsetPx: insets?.bottomInsetPx ?? (isStackedNarrow ? 12 : 118),
-      isNarrow: isStackedNarrow,
-    });
+    return fitSpatialGqaCamera(bounds, metrics, options);
   }
   if (mode === 'cutaway_mamba' && sheetViewAngle === 'three_quarter') {
-    return fitSpatialMambaCamera(bounds, metrics, {
-      topInsetPx: insets?.topInsetPx ?? (isStackedNarrow ? 12 : 84),
-      bottomInsetPx: insets?.bottomInsetPx ?? (isStackedNarrow ? 12 : 118),
-      isNarrow: isStackedNarrow,
-    });
+    return fitSpatialMambaCamera(bounds, metrics, options);
   }
   if (mode === 'cutaway_moe' && sheetViewAngle === 'three_quarter') {
-    return fitSpatialMoeCamera(bounds, metrics, {
-      topInsetPx: insets?.topInsetPx ?? (isStackedNarrow ? 12 : 84),
-      bottomInsetPx: insets?.bottomInsetPx ?? (isStackedNarrow ? 12 : 118),
-      isNarrow: isStackedNarrow,
-    });
+    return fitSpatialMoeCamera(bounds, metrics, options);
   }
 
   // Preserved Near-Plan View for GQA, and existing XZ drafting-table schematics for Mamba-2 & MoE.
@@ -655,8 +636,6 @@ function boot(): void {
   let lastChromeKey = '';
   let sceneBuildVersion = 0;
   let lastSpineWaveGeoKey = 'idle';
-  let cachedCutawayInsets: { readonly topInsetPx: number; readonly bottomInsetPx: number } | null =
-    null;
   let flyAnim: FlyAnimation | null = null;
   let lastStepperTickMs: number | null = null;
   let lastMambaTemporalTickMs: number | null = null;
@@ -691,8 +670,7 @@ function boot(): void {
     }
   };
 
-  const invalidateCutawayInsets = () => {
-    cachedCutawayInsets = null;
+  const invalidateOverlay = () => {
     lastOverlayRenderKey = '';
   };
 
@@ -716,11 +694,19 @@ function boot(): void {
   let ribbonsPass: RibbonsPass | null = null;
   let flatFlowPass: FlatFlowRibbonsPass | null = null;
 
-  const openMemoryChartFromFallback = () => {
-    state.memoryChartOpen = true;
-    state.shortcutsOpen = false;
-    syncUi();
+  const toggleDialog = (key: 'shortcutsOpen' | 'memoryChartOpen') => {
+    const open = !state[key];
+    // Close first so the next focus trap inherits the original opener.
+    if (state.shortcutsOpen || state.memoryChartOpen) {
+      state.shortcutsOpen = state.memoryChartOpen = false;
+      syncUi();
+    }
+    if (open) {
+      state[key] = true;
+      syncUi();
+    }
   };
+  const openMemoryChartFromFallback = () => toggleDialog('memoryChartOpen');
 
   const buildPasses = (gl: WebGL2RenderingContext) => {
     const passes: { dispose(): void }[] = [];
@@ -758,25 +744,15 @@ function boot(): void {
   const overlay = new MacroOverlay(overlaySvg, overlayLabels);
   const controlEls = queryControlsElements();
 
-  const measureCutawayInsets = (_mode: Exclude<ViewMode, 'tower'>) => {
-    if (cachedCutawayInsets !== null) {
-      return cachedCutawayInsets;
-    }
-    const isMobileStack = window.innerWidth <= 900;
-    const toolbarH = !isMobileStack ? controlEls.floatingToolbar.offsetHeight || 68 : 0;
-    const topInsetPx = isMobileStack ? 12 : Math.max(64, toolbarH + 16);
-    const usesMathDock = true;
-    const dockH =
-      usesMathDock && !controlEls.gqaMathDock.hidden
-        ? controlEls.gqaMathDock.offsetHeight || 104
-        : 0;
-    const bottomInsetPx = isMobileStack
-      ? 12
-      : usesMathDock
-        ? Math.max(106, dockH + 18)
-        : 30;
-    cachedCutawayInsets = { topInsetPx, bottomInsetPx };
-    return cachedCutawayInsets;
+  const measureInsets = () => {
+    const stage = host.getBoundingClientRect();
+    const bar = controlEls.floatingToolbar.getBoundingClientRect();
+    const dock = controlEls.gqaMathDock.getBoundingClientRect();
+    return {
+      stacked: bar.bottom <= stage.top,
+      topInsetPx: bar.bottom > stage.top ? bar.bottom - stage.top + 8 : 12,
+      bottomInsetPx: dock.height && dock.top < stage.bottom ? stage.bottom - dock.top + 8 : 12,
+    };
   };
 
   const cancelFly = () => {
@@ -1314,9 +1290,7 @@ function boot(): void {
       activeBookend(),
     );
     memoryDrawer.sync(state.memoryChartOpen, state.precision, state.memoryProbeTokens);
-    if (state.mode !== 'tower') {
-      invalidateCutawayInsets();
-    }
+    invalidateOverlay();
   };
 
   const getActiveCutawayStepper = (): { active: boolean; playing: boolean; step: number } | null => {
@@ -1366,7 +1340,7 @@ function boot(): void {
         opBounds,
         currentMetrics,
         viewAngle,
-        measureCutawayInsets(state.mode),
+        measureInsets(),
       ),
     );
   };
@@ -1560,7 +1534,7 @@ function boot(): void {
               opBounds,
               currentMetrics,
               'three_quarter',
-              measureCutawayInsets(beat.mode),
+              measureInsets(),
             ),
           );
           return;
@@ -1572,7 +1546,7 @@ function boot(): void {
           currentCutawayScene.fitBounds,
           currentMetrics,
           'three_quarter',
-          measureCutawayInsets(beat.mode),
+          measureInsets(),
         ),
       );
       return;
@@ -1587,7 +1561,7 @@ function boot(): void {
         currentCutawayScene.fitBounds,
         currentMetrics,
         activeViewAngleForMode(beat.mode),
-        measureCutawayInsets(beat.mode),
+        measureInsets(),
       ),
     );
   };
@@ -1826,7 +1800,7 @@ function boot(): void {
             currentCutawayScene.fitBounds,
             currentMetrics,
             activeViewAngleForMode(nextMode),
-            measureCutawayInsets(nextMode),
+            measureInsets(),
           ),
         );
       }
@@ -1941,7 +1915,7 @@ function boot(): void {
           currentCutawayScene.fitBounds,
           currentMetrics,
           activeViewAngleForMode(state.mode),
-          measureCutawayInsets(state.mode),
+          measureInsets(),
         ),
       );
       syncUi();
@@ -2029,7 +2003,7 @@ function boot(): void {
             currentCutawayScene.fitBounds,
             currentMetrics,
             activeViewAngleForMode(state.mode),
-            measureCutawayInsets(state.mode),
+            measureInsets(),
           ),
         );
       }
@@ -2210,7 +2184,7 @@ function boot(): void {
                     currentCutawayScene.fitBounds,
                     currentMetrics,
                     view,
-                    measureCutawayInsets('cutaway_mamba'),
+                    measureInsets(),
                   );
             flyToPose(nextPose);
           }
@@ -2334,7 +2308,7 @@ function boot(): void {
                     currentCutawayScene.fitBounds,
                     currentMetrics,
                     view,
-                    measureCutawayInsets('cutaway_moe'),
+                    measureInsets(),
                   );
             flyToPose(nextPose);
           }
@@ -2481,7 +2455,7 @@ function boot(): void {
                     currentCutawayScene.fitBounds,
                     currentMetrics,
                     view,
-                    measureCutawayInsets('cutaway_gqa'),
+                    measureInsets(),
                   );
             flyToPose(nextPose);
           }
@@ -2684,15 +2658,8 @@ function boot(): void {
       clearSpineWave(true);
       markDirtyAndSchedule(true);
     },
-    onToggleMemoryChart: () => {
-      state.memoryChartOpen = !state.memoryChartOpen;
-      if (state.memoryChartOpen) state.shortcutsOpen = false;
-      syncUi();
-    },
-    onToggleShortcuts: () => {
-      state.shortcutsOpen = !state.shortcutsOpen;
-      syncUi();
-    },
+    onToggleMemoryChart: openMemoryChartFromFallback,
+    onToggleShortcuts: () => toggleDialog('shortcutsOpen'),
     onCloseShortcuts: () => {
       if (!state.shortcutsOpen) return;
       state.shortcutsOpen = false;
@@ -3279,6 +3246,7 @@ function boot(): void {
         overlay.update({
           spec: NEMOTRON_SPEC,
           scene: currentTowerScene,
+          topInsetPx: measureInsets().topInsetPx,
           snapshot: currentSnapshot,
           section: state.section,
           tokens: state.tokens,
@@ -3286,7 +3254,7 @@ function boot(): void {
           hoveredBay: state.hoveredBay,
         });
       } else if (state.mode !== 'tower' && currentCutawayScene) {
-        const { topInsetPx, bottomInsetPx } = measureCutawayInsets(state.mode);
+        const { topInsetPx, bottomInsetPx } = measureInsets();
         overlay.updateCutaway({
           scene: currentCutawayScene,
           snapshot: currentSnapshot,
@@ -3335,7 +3303,7 @@ function boot(): void {
     ) {
       return;
     }
-    invalidateCutawayInsets();
+    invalidateOverlay();
     currentMetrics = next;
     lastHostW = next.hostWidth;
     lastHostH = next.hostHeight;
@@ -3353,7 +3321,7 @@ function boot(): void {
       state.savedEmbedPose = null;
       state.savedOutputPose = null;
       const stepper = getActiveCutawayStepper();
-      const insets = measureCutawayInsets(state.mode);
+      const insets = measureInsets();
       if (stepper?.active && state.stepperAutoFollow) {
         const opBounds = resolveOpFocusBounds(currentCutawayScene, stepper.step);
         state.camera = cameraPoseForOpStep(
@@ -3381,13 +3349,12 @@ function boot(): void {
 
   // Dynamically re-measure cutaway insets whenever Math Dock (wrapped formulas) or floating toolbar resizes
   const chromeResizeObserver = new ResizeObserver(() => {
-    const key = `${controlEls.floatingToolbar.offsetHeight}:${controlEls.gqaMathDock.offsetHeight}`;
+    const insets = measureInsets();
+    const key = `${insets.topInsetPx}:${insets.bottomInsetPx}:${insets.stacked}`;
     if (key === lastChromeKey) return;
     lastChromeKey = key;
-    invalidateCutawayInsets();
-    if (state.mode !== 'tower') {
-      scheduleDraw();
-    }
+    invalidateOverlay();
+    scheduleDraw();
   });
   chromeResizeObserver.observe(controlEls.gqaMathDock);
   chromeResizeObserver.observe(controlEls.floatingToolbar);
@@ -3503,7 +3470,6 @@ function boot(): void {
   // --- Free 3D Perspective Orbit, Pan, Zoom & Ray Picking ---
   canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
 
-  const activePointers = new Map<number, { x: number; y: number }>();
   let primaryPointerId: number | null = null;
   let dragMode: 'orbit' | 'pan' = 'orbit';
   let downX = 0;
@@ -3512,9 +3478,6 @@ function boot(): void {
   let lastY = 0;
   let isDragging = false;
   let pendingSelectionCancelled = false;
-
-  let pinchStartDist = 0;
-  let pinchStartCamDist = initialPose.distance;
 
   const pickAtClient = (clientX: number, clientY: number): PickHit | null => {
     const rect = host.getBoundingClientRect();
@@ -3537,29 +3500,15 @@ function boot(): void {
     return pickMacroBay(ray, currentCutawayScene.solidPickBoxes, []);
   };
 
-  canvas.addEventListener('pointerdown', (ev) => {
+  const onPointerDown = (ev: PointerEvent) => {
     cancelPendingHover();
-    canvas.setPointerCapture(ev.pointerId);
-    activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
-
-    if (activePointers.size === 1) {
-      primaryPointerId = ev.pointerId;
-      dragMode = ev.button === 2 || ev.button === 1 || ev.shiftKey ? 'pan' : 'orbit';
-      downX = ev.clientX;
-      downY = ev.clientY;
-      lastX = ev.clientX;
-      lastY = ev.clientY;
-      isDragging = false;
-      pendingSelectionCancelled = ev.button !== 0;
-    } else if (activePointers.size === 2) {
-      markManualCameraControl();
-      pendingSelectionCancelled = true;
-      isDragging = true;
-      const pts = Array.from(activePointers.values());
-      pinchStartDist = Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
-      pinchStartCamDist = state.camera.distance;
-    }
-  });
+    primaryPointerId = ev.pointerId;
+    dragMode = ev.button === 2 || ev.button === 1 || ev.shiftKey ? 'pan' : 'orbit';
+    downX = lastX = ev.clientX;
+    downY = lastY = ev.clientY;
+    isDragging = false;
+    pendingSelectionCancelled = ev.button !== 0;
+  };
 
   const processHoverAt = (clientX: number, clientY: number) => {
     const hit = pickAtClient(clientX, clientY);
@@ -3677,25 +3626,8 @@ function boot(): void {
     }
   };
 
-  canvas.addEventListener('pointermove', (ev) => {
-    if (activePointers.has(ev.pointerId)) {
-      activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
-    }
-
-    if (activePointers.size === 2) {
-      cancelPendingHover();
-      const pts = Array.from(activePointers.values());
-      const dist = Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
-      const scale = pinchStartDist / dist;
-      state.camera = zoomPerspectiveDistance(
-        { ...state.camera, distance: pinchStartCamDist },
-        scale,
-      );
-      scheduleDraw();
-      return;
-    }
-
-    if (primaryPointerId === ev.pointerId && activePointers.size === 1) {
+  const onPointerMove = (ev: PointerEvent) => {
+    if (primaryPointerId === ev.pointerId) {
       cancelPendingHover();
       const totalDist = Math.hypot(ev.clientX - downX, ev.clientY - downY);
       if (!isDragging && totalDist >= DRAG_THRESHOLD_PX) {
@@ -3718,27 +3650,22 @@ function boot(): void {
       return;
     }
 
-    if (activePointers.size === 0 && ev.pointerType !== 'touch') {
+    if (primaryPointerId === null && ev.pointerType !== 'touch') {
       latestHoverClientX = ev.clientX;
       latestHoverClientY = ev.clientY;
       if (pendingHoverRafId === null) {
         pendingHoverRafId = window.requestAnimationFrame(() => {
           pendingHoverRafId = null;
-          if (activePointers.size > 0 || isDragging) return;
+          if (primaryPointerId !== null || isDragging) return;
           processHoverAt(latestHoverClientX, latestHoverClientY);
         });
       }
     }
-  });
+  };
 
-  const endPointer = (ev: PointerEvent, cancelled: boolean) => {
-    const wasPrimary = primaryPointerId === ev.pointerId;
-    activePointers.delete(ev.pointerId);
-    if (canvas.hasPointerCapture(ev.pointerId)) {
-      canvas.releasePointerCapture(ev.pointerId);
-    }
-
-    if (wasPrimary && !cancelled && !isDragging && !pendingSelectionCancelled) {
+  const onPointerUp = (ev: PointerEvent) => {
+    if (primaryPointerId !== ev.pointerId) return;
+    if (!isDragging && !pendingSelectionCancelled) {
       const hit = pickAtClient(ev.clientX, ev.clientY);
       if (state.mode === 'tower') {
         const hitBay = hit ? hit.bayId : null;
@@ -3876,16 +3803,10 @@ function boot(): void {
       markDirtyAndSchedule(true);
     }
 
-    if (activePointers.size === 0) {
-      primaryPointerId = null;
-      isDragging = false;
-      pendingSelectionCancelled = false;
-      canvas.style.cursor = '';
-    }
+    primaryPointerId = null;
+    isDragging = false;
+    canvas.style.cursor = '';
   };
-
-  canvas.addEventListener('pointerup', (ev) => endPointer(ev, false));
-  canvas.addEventListener('pointercancel', (ev) => endPointer(ev, true));
 
   canvas.addEventListener('dblclick', (ev) => {
     if (state.mode !== 'tower') return;
@@ -3899,7 +3820,7 @@ function boot(): void {
     }
   });
 
-  canvas.addEventListener('pointerleave', () => {
+  const clearHover = () => {
     cancelPendingHover();
     canvas.style.cursor = '';
     if (
@@ -3920,8 +3841,23 @@ function boot(): void {
       outputHoveredCell = null;
       markDirtyAndSchedule(true);
     }
+  };
+  canvas.addEventListener('pointerleave', clearHover);
+  bindCanvasGestures(canvas, {
+    onPointerDown, onPointerMove, onPointerUp,
+    cancelDrag() {
+      if (primaryPointerId === null) return;
+      primaryPointerId = null;
+      pendingSelectionCancelled = true;
+      isDragging = false;
+      clearHover();
+    },
+    zoom(scale) {
+      markManualCameraControl();
+      state.camera = zoomPerspectiveDistance(state.camera, scale);
+      scheduleDraw();
+    },
   });
-
   window.addEventListener('pagehide', cancelPendingHover);
 
   canvas.addEventListener(
@@ -3944,6 +3880,11 @@ function boot(): void {
   window.addEventListener('keydown', (ev) => {
     const target = ev.target as HTMLElement | null;
     const key = ev.key;
+    if (key === 'Escape' && (state.shortcutsOpen || state.memoryChartOpen)) {
+      ev.preventDefault();
+      toggleDialog(state.shortcutsOpen ? 'shortcutsOpen' : 'memoryChartOpen');
+      return;
+    }
     if (
       target &&
       (target.tagName === 'INPUT' ||
@@ -3951,23 +3892,17 @@ function boot(): void {
         target.tagName === 'SELECT' ||
         target.isContentEditable)
     ) {
-      if (key === 'Escape' && (state.shortcutsOpen || state.memoryChartOpen)) {
-        ev.preventDefault();
-        if (state.shortcutsOpen) state.shortcutsOpen = false;
-        else state.memoryChartOpen = false;
-        syncUi();
-      }
       return;
     }
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
     if (shouldDeferGlobalShortcut(key, target)) return;
 
-    if (key === '?') {
+    if (key === '?' || key.toLowerCase() === 'm') {
       ev.preventDefault();
-      state.shortcutsOpen = !state.shortcutsOpen;
-      syncUi();
+      toggleDialog(key === '?' ? 'shortcutsOpen' : 'memoryChartOpen');
       return;
     }
+    if (state.shortcutsOpen || state.memoryChartOpen) return;
 
     if (key === ' ') {
       if (state.tourActive) {
@@ -3994,14 +3929,6 @@ function boot(): void {
     if (key === 'Escape') {
       if (controls.closeFormulaNotePopover()) {
         ev.preventDefault();
-      } else if (state.shortcutsOpen) {
-        ev.preventDefault();
-        state.shortcutsOpen = false;
-        syncUi();
-      } else if (state.memoryChartOpen) {
-        ev.preventDefault();
-        state.memoryChartOpen = false;
-        syncUi();
       } else if (
         state.gqaSelectedCell !== null ||
         state.gqaStepperActive ||
@@ -4073,13 +4000,6 @@ function boot(): void {
       markTourExploring();
       state.precision = state.precision === 'bf16' ? 'fp8_selective' : 'bf16';
       markDirtyAndSchedule(true);
-      return;
-    }
-    if (key === 'm' || key === 'M') {
-      ev.preventDefault();
-      state.memoryChartOpen = !state.memoryChartOpen;
-      if (state.memoryChartOpen) state.shortcutsOpen = false;
-      syncUi();
       return;
     }
     if (key === 'r' || key === 'R') {

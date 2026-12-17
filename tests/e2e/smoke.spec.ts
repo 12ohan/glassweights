@@ -965,6 +965,7 @@ test.describe('Nemotron 3 Nano v1.0 · WebGL2 & UI Hardening Smoke Suite', () =>
     expect(popRunningText).toContain('(2/6)');
     expect(popRunningText).not.toContain('w ≈');
 
+    await checkLabelSpace(page);
     const popBox = await popover.boundingBox();
     expect(popBox).not.toBeNull();
     expect(popBox!.x).toBeGreaterThanOrEqual(stageBox!.x - 1);
@@ -1004,6 +1005,7 @@ test.describe('Nemotron 3 Nano v1.0 · WebGL2 & UI Hardening Smoke Suite', () =>
     });
 
     await expect(popover).toBeVisible();
+    await checkLabelSpace(page);
     const gqaPopBox = await popover.boundingBox();
     expect(gqaPopBox).not.toBeNull();
     expect(gqaPopBox!.x).toBeGreaterThanOrEqual(stageBox!.x - 1);
@@ -1319,4 +1321,135 @@ test('Nano bookend scrubs, direct steps and manual tour overrides share global p
   await expect(active).toHaveAttribute('data-gqa-step','4');
   await page.getByTestId('tour-resume-beat').click();
   await expect(slider).toHaveValue('0');
+});
+
+test('Nano radio keys stay local and dialogs hand focus back to the opener', async ({page}) => {
+  await openNano(page);
+  await page.locator('#exec-mode-full').press('ArrowRight');
+  await expect(page.locator('#exec-mode-decode')).toBeFocused();
+  await expect(page.locator('#exec-mode-decode')).toHaveAttribute('aria-checked','true');
+  await expect(page.getByTestId('inspect-internals-btn')).toHaveCount(0);
+  await page.locator('#fit-btn').focus();
+  const memory = page.locator('#memory-chart-drawer');
+  const shortcuts = page.locator('#shortcuts-popover');
+  await page.keyboard.press('m');
+  await page.keyboard.press('4');
+  await expect(page.locator('[data-mode="tower"]')).toHaveAttribute('aria-selected','true');
+  await memory.getByRole('radio').first().press('ArrowDown');
+  await expect(memory.getByRole('radio').last()).toBeFocused();
+  await expect(page.locator('#precision-fp8')).toHaveAttribute('aria-checked','true');
+  await page.keyboard.press('?');
+  await expect(memory).toBeHidden();
+  await expect(page.locator('#shortcuts-close')).toBeFocused();
+  await page.keyboard.press('m');
+  await expect(shortcuts).toBeHidden();
+  await expect(memory.locator('.mem-close-btn')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#fit-btn')).toBeFocused();
+});
+
+async function reachable(target: Locator) {
+  await target.scrollIntoViewIfNeeded();
+  expect(await target.evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return el.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2));
+  }), String(target)).toBe(true);
+}
+
+async function checkLabelSpace(page: Page) {
+  await waitFrames(page, 3);
+  const collisions = await page.evaluate(() => {
+    const boxes = (selector:string) => Array.from(document.querySelectorAll(selector))
+      .map(el => el.getBoundingClientRect()).filter(r => r.width && r.height);
+    const reserved = boxes('#floating-toolbar, #gqa-math-dock, .ov-cell-popover');
+    return boxes('.ov-sheet-label.is-active, .ov-pill, .ov-sheet-label:not(.is-dimmed)')
+      .filter(a => reserved.some(b => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom));
+  });
+  expect(collisions).toHaveLength(0);
+}
+
+test('Nano short desktop provides reachable controls and correct rays below 240px', async ({page}) => {
+  await page.emulateMedia({ reducedMotion:'reduce' });
+  await page.setViewportSize({width:1280,height:330});
+  await installWebGL2Telemetry(page);
+  await page.goto(ROOT_BASE_URL);
+  for (const height of [330,270]) {
+    await page.setViewportSize({width:1280,height});
+    await waitFrames(page,3);
+    await checkLabelSpace(page);
+    await page.getByTestId('model-switcher-trigger').click();
+    await page.keyboard.press('End');
+    await reachable(page.locator('.nv-switcher-item').nth(6));
+    await page.keyboard.press('Escape');
+    await reachable(page.locator('#tour-continue-btn'));
+    await reachable(page.locator('#tour-exit-btn'));
+    await page.keyboard.press('?');
+    await reachable(page.locator('.shortcut-row').last());
+    await page.keyboard.press('Escape');
+  }
+  await page.locator('#tour-exit-btn').click();
+  expect((await page.locator('#gl-canvas').boundingBox())!.height).toBeLessThan(240);
+  await pickWorld(page,[4.6,-43.95,0]);
+  await expect(page.locator('.ed-title')).toContainText('Bay 27');
+  await checkLabelSpace(page);
+  await page.locator('[data-mode="cutaway_gqa"]').click();
+  await page.locator('[data-gqa-step="2"]').click();
+  await checkLabelSpace(page);
+});
+
+test('Nano pinch handoff, lost capture, pan and orbit at DPR 2', async ({browser}) => {
+  const page = await browser.newPage({ hasTouch:true, deviceScaleFactor:2, viewport:{width:1024,height:800} });
+  await openNano(page,1024,800);
+  const cdp = await page.context().newCDPSession(page);
+  const touch = (type:'touchStart'|'touchMove'|'touchEnd', xs:number[]) =>
+    cdp.send('Input.dispatchTouchEvent',{type, touchPoints:xs.map(x => ({x, y:390, id:x<750 ? 1 : 2}))});
+  const view = async () => {
+    await waitFrames(page,3);
+    return (await getTelemetry(page)).vp!;
+  };
+  for (const first of [true,false]) {
+    const before = await view();
+    await touch('touchStart',[645,800]);
+    await touch('touchMove',[595,800]);
+    const zoom = await view();
+    expect(zoom).not.toEqual(before);
+    await touch('touchEnd',first ? [800] : [595]);
+    await touch('touchMove',first ? [801] : [596]);
+    await touch('touchEnd',[]);
+    expect(await view()).toEqual(zoom);
+    await expect(page.getByTestId('inspect-internals-btn')).toHaveCount(0);
+  }
+  const canvas = page.locator('#gl-canvas');
+  // CDP can end all contacts together. Explicitly deliver a lone move
+  // after each possible first release as well.
+  for (const release of [1,2]) {
+    await canvas.evaluate(el => {
+      for (const [id,x] of [[1,645],[2,800]]) el.dispatchEvent(new PointerEvent('pointerdown',
+        {pointerId:id, pointerType:'touch',clientX:x,clientY:390}));
+      el.dispatchEvent(new PointerEvent('pointermove',
+        {pointerId:1,pointerType:'touch',clientX:595,clientY:390}));
+    });
+    const zoom = await view();
+    await canvas.evaluate((el,id) => {
+      for (const [type,pointerId] of [['pointerup',id],['pointermove',3-id],['pointerup',3-id]] as const)
+        el.dispatchEvent(new PointerEvent(type,{pointerId,pointerType:'touch',clientX:596,clientY:390}));
+    }, release);
+    expect(await view()).toEqual(zoom);
+  }
+  const start = await view();
+  await canvas.evaluate(el => {
+    for (const type of ['pointerdown','lostpointercapture','pointermove','pointerup']) {
+      el.dispatchEvent(new PointerEvent(type,{pointerId:77, pointerType:'touch',clientX:type==='pointerdown'?650:750,clientY:390}));
+    }
+  });
+  expect(await view()).toEqual(start);
+  for (const button of ['left','right'] as const) {
+    await page.mouse.move(600,380);
+    const before = await view();
+    await page.mouse.down({button});
+    await page.mouse.move(650,420);
+    await page.mouse.up({button});
+    expect(await view()).not.toEqual(before);
+  }
+  await page.close();
 });

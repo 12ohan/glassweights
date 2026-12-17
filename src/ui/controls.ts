@@ -71,6 +71,8 @@ import {
 } from '../story/walkthrough';
 
 import {
+  handleRadioGroupKeydown,
+  syncRadioGroup,
   FOCUSABLE_SELECTOR,
   getFocusableElements,
   handleModalTabTrap,
@@ -88,6 +90,23 @@ export {
   restoreFocusIfConnected,
   shouldDeferGlobalShortcut,
 };
+
+export function bindRadios<T>(buttons: HTMLButtonElement[], values: T[], select: (value: T) => void, cleanup: (() => void)[]) {
+  const key = (ev: KeyboardEvent) => handleRadioGroupKeydown(buttons, ev, (_, i) => select(values[i]));
+  buttons.forEach((button, i) => {
+    const click = () => select(values[i]);
+    button.addEventListener('click', click);
+    button.addEventListener('keydown', key);
+    cleanup.push(() => {
+      button.removeEventListener('click', click);
+      button.removeEventListener('keydown', key);
+    });
+  });
+  return (value: T) => {
+    syncRadioGroup(buttons, values.indexOf(value));
+    buttons.forEach((button, i) => button.classList.toggle('is-active', values[i] === value));
+  };
+}
 
 export type CrossBayNodeKind = 'embedding' | 'output' | BayKind;
 
@@ -749,6 +768,8 @@ export class MacroControls {
   private readonly spec: NemotronSpec;
   private readonly els: ControlsElements;
   private readonly cb: ControlsCallbacks;
+  private syncExecution!: (mode: ExecutionMode) => void;
+  private syncPrecision!: (mode: PrecisionMode) => void;
   private readonly cleanupFns: (() => void)[] = [];
 
   private lastReadoutKey = '';
@@ -933,11 +954,10 @@ export class MacroControls {
       this.cb.onTokensChange(Math.min(MAX_TOKENS, cur + 1));
     });
 
-    this.on(this.els.execModeFull, 'click', () => this.cb.onSelectExecutionMode('full_sequence'));
-    this.on(this.els.execModeDecode, 'click', () => this.cb.onSelectExecutionMode('ar_decode'));
-
-    this.on(this.els.precisionBf16, 'click', () => this.cb.onPrecisionChange('bf16'));
-    this.on(this.els.precisionFp8, 'click', () => this.cb.onPrecisionChange('fp8_selective'));
+    this.syncExecution = bindRadios([this.els.execModeFull, this.els.execModeDecode],
+      ['full_sequence', 'ar_decode'], this.cb.onSelectExecutionMode, this.cleanupFns);
+    this.syncPrecision = bindRadios([this.els.precisionBf16, this.els.precisionFp8],
+      ['bf16', 'fp8_selective'], this.cb.onPrecisionChange, this.cleanupFns);
 
     this.on(this.els.fitBtn, 'click', () => this.cb.onFitAll());
     this.on(this.els.zoomBayBtn, 'click', () => this.cb.onZoomSelectedBay());
@@ -1155,10 +1175,7 @@ export class MacroControls {
 
     // Execution mode toggle (Full Sequence vs Cached Incremental AR Decode)
     const isArDecode = state.executionMode === 'ar_decode';
-    this.els.execModeFull.classList.toggle('is-active', !isArDecode);
-    this.els.execModeFull.setAttribute('aria-checked', String(!isArDecode));
-    this.els.execModeDecode.classList.toggle('is-active', isArDecode);
-    this.els.execModeDecode.setAttribute('aria-checked', String(isArDecode));
+    this.syncExecution(state.executionMode);
 
     // Scrubber & precision (scrubber follows active decode sequence length in AR Decode mode)
     const tokenStr = String(state.tokens);
@@ -1172,11 +1189,7 @@ export class MacroControls {
     this.els.tokenDec.disabled = isArDecode || state.tokens <= MIN_TOKENS;
     this.els.tokenInc.disabled = isArDecode || state.tokens >= MAX_TOKENS;
 
-    const isBf16 = state.precision === 'bf16';
-    this.els.precisionBf16.classList.toggle('is-active', isBf16);
-    this.els.precisionBf16.setAttribute('aria-checked', String(isBf16));
-    this.els.precisionFp8.classList.toggle('is-active', !isBf16);
-    this.els.precisionFp8.setAttribute('aria-checked', String(!isBf16));
+    this.syncPrecision(state.precision);
 
     // Zoom bay button (hidden when disabled or no bay selected) & bay stepping row (Tower only)
     const isTower = state.mode === 'tower';
