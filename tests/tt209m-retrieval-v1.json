@@ -1,0 +1,83 @@
+[
+  {
+    "repo": "Royer-Research-Labs/softmax-209m-1k-rope-s1337",
+    "path": "model.safetensors",
+    "historical": "5bd1f41a9675f9bb390662bc4e371dd0ca7a8d1d",
+    "retrieval": "5bd1f41a9675f9bb390662bc4e371dd0ca7a8d1d",
+    "bytes": 834179760,
+    "sha256": "1bb5ef09cc9949f6945312e5e6bddf06bf18d1d0e37109810c793c1965e0a4dc",
+    "pointer": "4007808e7914ab06d3bd69d6be677aa9e85b3410"
+  },
+  {
+    "repo": "Royer-Research-Labs/softmax-209m-1k-nope-s1337",
+    "path": "model.safetensors",
+    "historical": "106883ac8ac4fc200429f6e25b9a20da247d7d30",
+    "retrieval": "106883ac8ac4fc200429f6e25b9a20da247d7d30",
+    "bytes": 834179760,
+    "sha256": "3ef8052e61109c6fd0d0085d6abbe27a8ddd6f133a0daabd896452969da0eb1b",
+    "pointer": "16ce412ed1c841028fcd0a3f4f22913d86584201"
+  },
+  {
+    "repo": "Royer-Research-Labs/dilution-209m-1k-nope-s1337",
+    "path": "model.safetensors",
+    "historical": "86241fc864616ff72ff5d5702586b92748a02f5c",
+    "retrieval": "86241fc864616ff72ff5d5702586b92748a02f5c",
+    "bytes": 834179760,
+    "sha256": "7a64448e4c09836de6bf74b4789f8cce31604a944f09eebbaca433d4cf7270d6",
+    "pointer": "e2f7a8a5b14701beb905d244587ca10040384388"
+  },
+  {
+    "repo": "12ohan/twotower-small-checkpoints",
+    "path": "phase3_arm1_rope_stage1_ema.safetensors",
+    "historical": "49de1b537ac3eb3fe8f3787814612e133f98f2bb",
+    "retrieval": "9ca54c98993f0a293169e0937e841d6bcac36f51",
+    "bytes": 417100352,
+    "sha256": "07905d63e3135b038e10a5916a3aefed1aa021977cb7d9b25662cad4ac2ee2d7",
+    "pointer": "4ba8b947c552836d91d1a51b90263f4ad8b222b7"
+  },
+  {
+    "repo": "12ohan/twotower-small-checkpoints",
+    "path": "phase3_arm2_nope_stage1_ema.safetensors",
+    "historical": "35a94fff6515491a78869b90240e856399533dfb",
+    "retrieval": "9ca54c98993f0a293169e0937e841d6bcac36f51",
+    "bytes": 417198816,
+    "sha256": "0b7350a848cd1fd243845cec66c3a503058fbcd809c327f607e10da9bd10433a",
+    "pointer": "1d1eb7ae4d856f6573d4a6664b06f471976551cf"
+  },
+  {
+    "repo": "12ohan/twotower-small-checkpoints",
+    "path": "phase3_arm3_dilution_stage1_ema.safetensors",
+    "historical": "723ec1e900dc1a64811cf0283b27ad78014010ce",
+    "retrieval": "9ca54c98993f0a293169e0937e841d6bcac36f51",
+    "bytes": 417207408,
+    "sha256": "5b7152e89c8adde876d35f5131b936e4ba4cd3eb9d50e669c425502c73a4fd72",
+    "pointer": "32bd56416a6d8a87957282ada1f206e200e91365"
+  },
+  {
+    "repo": "12ohan/twotower-small-checkpoints",
+    "path": "phase3_case_b_stage1_ema.safetensors",
+    "historical": "35a94fff6515491a78869b90240e856399533dfb",
+    "retrieval": "9ca54c98993f0a293169e0937e841d6bcac36f51",
+    "bytes": 455129368,
+    "sha256": "5edf032448cacb4639d98fc13b932ced57530c355c0a2779e6d9057065fb6fe0",
+    "pointer": "1a8193ca91e152f92865152972a81489d44d7987"
+  },
+  {
+    "repo": "12ohan/twotower-small-checkpoints",
+    "path": "phase3_arm2_nope_option2c_stage1_ema.safetensors",
+    "historical": "08889097aaa585321fab78538fdd6b45a2576e09",
+    "retrieval": "9ca54c98993f0a293169e0937e841d6bcac36f51",
+    "bytes": 417204968,
+    "sha256": "af3e19c432136d5748fbd244a85c8b88bdf42c951fd14f3eb4c6270c0aa30038",
+    "pointer": "1ad43f1aae488bb14927a5fa1d2134bed7d3135d"
+  },
+  {
+    "repo": "12ohan/twotower-small-checkpoints",
+    "path": "phase3_arm3_b32_mbe_ema.safetensors",
+    "historical": "85f72392c3f13084071cba298cec9268fa027897",
+    "retrieval": "9ca54c98993f0a293169e0937e841d6bcac36f51",
+    "bytes": 417305712,
+    "sha256": "985a87970156ba11464e7642829a443800d743d207e57fb385d97d8410276f22",
+    "pointer": "d0b20bc3ed9e8b6e3dcb6e50de264edb397356a6"
+  }
+]

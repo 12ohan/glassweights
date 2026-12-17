@@ -5,7 +5,7 @@
  * Strictly zero DOM, zero WebGL, zero Node built-ins, zero `Math.random()`.
  */
 
-import { getTt209mSpec } from './dataLoader';
+import { getTt209mSpec, gateErrors } from './dataLoader';
 import {
   createMiniModelForArm,
   denoiseSingleBlock,
@@ -82,7 +82,19 @@ export interface Tt209mInvariantAudit {
   readonly memoryWithin12MiB: boolean;
 }
 
+export interface MiniWorkspace {
+  readonly state: Tt209mSessionState;
+  readonly branches: readonly Tt209mMiniBranchState[];
+  readonly sequence: number;
+}
+
+export function liveRollbackMatches(state: Tt209mSessionState, result?: MiniMbeRollbackCheckResult | null) {
+  return state.mbeLiveSimMode && result?.armId === toCoreArm(state.activeArmId);
+}
+
 export interface TwoTower209mSession {
+  snapshot(): MiniWorkspace;
+  restore(workspace: MiniWorkspace): void;
   getSpec(): Tt209mSpecBundle;
   getState(): Tt209mSessionState;
   patchState(patch: Partial<Tt209mSessionState>): Tt209mSessionState;
@@ -101,7 +113,7 @@ export interface TwoTower209mSession {
   assertTt209mInvariants(traces: Tt209mTracesBundle | null): Tt209mInvariantAudit;
 }
 
-function toCoreArm(armId: Tt209mArmId): Tt209mCoreArmId {
+export function toCoreArm(armId: Tt209mArmId): Tt209mCoreArmId {
   if (armId === 'arm2_nope_option2c') return 'arm2_nope';
   if (armId === 'arm3_b32_mbe') return 'arm3_dilution';
   return armId;
@@ -133,7 +145,7 @@ function computeBranchEval(
   const top5Logits = top5Indices.map((i) => logits[i]!);
 
   const mbeRollback = runMiniMbeRollbackCheck(armId, seed);
-  const samplerRun = runMiniSamplerBlock(armId, samplerKind, 7777 + stepCount);
+  const samplerRun = runMiniSamplerBlock(armId, samplerKind, 7777 + stepCount, seed);
 
   return {
     id,
@@ -150,11 +162,46 @@ function computeBranchEval(
   };
 }
 
+function normalizeState(base: Tt209mSessionState, patch: Partial<Tt209mSessionState>): Tt209mSessionState {
+  const next = { ...base };
+  for (const key of Object.keys(base) as (keyof Tt209mSessionState)[]) {
+    const value = patch[key];
+    if (value === undefined) continue;
+    if (typeof value !== typeof base[key]) throw Error(`Invalid ${key}`);
+    Object.assign(next, { [key]: value });
+  }
+  const enums = {
+    viewId: ['macro', 'splicing', 'bridge_dct', 'mbe_rollback', 'repair', 'samplers', 'scoreboard'],
+    activeArmId: ALL_ARM_IDS, compareArmId: ALL_ARM_IDS,
+    divergenceRef: ['vsTowerA', 'vsTowerBInit'],
+    niahCondition: ['contiguous', 'spliced_4x240', 'reordered_0to2'],
+    bridgeSubmode: ['bridge', 'dct_d4'], mbePolicy: ['tiled', 'zero_right_slot'],
+    mbeRollbackMode: ['exact', 'naive'], samplerKind: ['static_t16', 's2d2_reject_only', 'edlm_k8'],
+  };
+  for (const key of Object.keys(enums) as (keyof typeof enums)[]) {
+    const choices: readonly string[] = enums[key];
+    if (!choices.includes(next[key])) throw Error(`Invalid ${key}`);
+  }
+  if (!next.showBonusArms) {
+    next.activeArmId = toCoreArm(next.activeArmId);
+    next.compareArmId = toCoreArm(next.compareArmId);
+  }
+  if (next.activeArmId !== 'case_b') next.divergenceRef = 'vsTowerA';
+  if (next.activeArmId === 'arm1_rope' || next.activeArmId === 'arm3_b32_mbe') next.mbePolicy = 'tiled';
+  if (next.compareArmId === next.activeArmId) {
+    next.compareArmId = next.activeArmId === 'arm1_rope' ? 'arm3_dilution' : 'arm1_rope';
+  }
+  const index = (key: 'selectedLayer' | 'e3aItemIdx' | 'e3aStep' | 'samplerBlockIdx', max: number) =>
+    Number.isFinite(next[key]) ? Math.max(0, Math.min(max, Math.round(next[key]))) : base[key];
+  return { ...next, selectedLayer: index('selectedLayer', 23), e3aStep: index('e3aStep', 15),
+    e3aItemIdx: index('e3aItemIdx', 1) as 0 | 1, samplerBlockIdx: index('samplerBlockIdx', 15) };
+}
+
 export function createTt209mSession(
   initialState?: Partial<Tt209mSessionState>,
 ): TwoTower209mSession {
   const spec = getTt209mSpec();
-  let state: Tt209mSessionState = {
+  let state = normalizeState({
     viewId: 'macro',
     activeArmId: 'arm3_dilution',
     compareArmId: 'arm1_rope',
@@ -172,14 +219,14 @@ export function createTt209mSession(
     samplerKind: 'edlm_k8',
     samplerBlockIdx: 0,
     activeBranchId: 'b0',
-    ...initialState,
-  };
+  }, initialState ?? {});
+  if (state.activeBranchId !== 'b0') throw Error('Unknown initial branch');
 
   let branchSeq = 1;
   const branches: Tt209mMiniBranchState[] = [
     computeBranchEval(
       'b0',
-      'Main (Arm 3 Mini)',
+      `Main (${toCoreArm(state.activeArmId)})`,
       toCoreArm(state.activeArmId),
       20261204,
       0,
@@ -188,13 +235,15 @@ export function createTt209mSession(
   ];
 
   const getActiveBranch = (): Tt209mMiniBranchState => {
-    return branches.find((b) => b.id === state.activeBranchId) ?? branches[0]!;
+    const branch = branches.find(b => b.id === state.activeBranchId);
+    if (!branch) throw Error('Unknown active branch');
+    return branch;
   };
 
   const replaceActiveBranch = (next: Tt209mMiniBranchState): void => {
     const idx = branches.findIndex((b) => b.id === state.activeBranchId);
     if (idx >= 0) branches[idx] = next;
-    else branches[0] = next;
+    else throw Error('Unknown active branch');
   };
 
   const measureMemoryBytes = (): number => {
@@ -211,49 +260,29 @@ export function createTt209mSession(
   };
 
   return {
+    snapshot: () => structuredClone({ state, branches, sequence: branchSeq }),
+    restore(workspace) {
+      const { state: saved, branches: next, sequence } = structuredClone(workspace);
+      const normalized = normalizeState(state, saved);
+      if (next.length > MAX_TT209M_BRANCHES || new Set(next.map(b => b.id)).size !== next.length ||
+          !next.some(b => b.id === normalized.activeBranchId) || !Number.isSafeInteger(sequence) ||
+          next.some(b => !/^b[0-9]+$/.test(b.id) || Number(b.id.slice(1)) >= sequence))
+        throw Error('Invalid mini workspace');
+      branches.splice(0, branches.length, ...next);
+      state = normalized;
+      branchSeq = sequence;
+    },
     getSpec: () => spec,
-    getState: () => state,
+    getState: () => ({ ...state }),
     patchState: (patch) => {
-      const nextLayer =
-        patch.selectedLayer !== undefined
-          ? Math.max(0, Math.min(23, Math.round(patch.selectedLayer)))
-          : state.selectedLayer;
-      const nextStep =
-        patch.e3aStep !== undefined
-          ? Math.max(0, Math.min(15, Math.round(patch.e3aStep)))
-          : state.e3aStep;
-      const nextBlock =
-        patch.samplerBlockIdx !== undefined
-          ? Math.max(0, Math.min(15, Math.round(patch.samplerBlockIdx)))
-          : state.samplerBlockIdx;
-
-      let nextShowBonus = patch.showBonusArms ?? state.showBonusArms;
-      let nextActiveArm = patch.activeArmId ?? state.activeArmId;
-      let nextCompareArm = patch.compareArmId ?? state.compareArmId;
-      if (!nextShowBonus) {
-        if (!CORE_ARM_IDS.includes(nextActiveArm as Tt209mCoreArmId)) {
-          nextActiveArm = 'arm3_dilution';
-        }
-        if (!CORE_ARM_IDS.includes(nextCompareArm as Tt209mCoreArmId)) {
-          nextCompareArm = 'arm1_rope';
-        }
-      }
-
-      state = {
-        ...state,
-        ...patch,
-        showBonusArms: nextShowBonus,
-        activeArmId: nextActiveArm,
-        compareArmId: nextCompareArm,
-        selectedLayer: nextLayer,
-        e3aStep: nextStep,
-        samplerBlockIdx: nextBlock,
-      };
-      return state;
+      const next = normalizeState(state, patch);
+      if (!branches.some(b => b.id === next.activeBranchId)) throw Error('Unknown branch');
+      state = next;
+      return { ...state };
     },
     getVisibleArmIds: () => (state.showBonusArms ? ALL_ARM_IDS : CORE_ARM_IDS),
-    getBranches: () => [...branches],
-    getActiveBranch,
+    getBranches: () => structuredClone(branches),
+    getActiveBranch: () => structuredClone(getActiveBranch()),
     runMiniForward: (armOverride) => {
       const cur = getActiveBranch();
       const targetArm = armOverride ?? toCoreArm(state.activeArmId);
@@ -266,7 +295,7 @@ export function createTt209mSession(
         state.samplerKind,
       );
       replaceActiveBranch(next);
-      return next;
+      return structuredClone(next);
     },
     runMiniMbeCheck: (armOverride) => {
       const cur = getActiveBranch();
@@ -281,11 +310,11 @@ export function createTt209mSession(
           state.samplerKind,
         );
         replaceActiveBranch(rebuilt);
-        return rebuilt.mbeRollback;
+        return structuredClone(rebuilt.mbeRollback);
       }
       const res = runMiniMbeRollbackCheck(targetArm, cur.seed);
       replaceActiveBranch({ ...cur, mbeRollback: res });
-      return res;
+      return structuredClone(res);
     },
     runMiniSampler: (samplerKindOverride, armOverride) => {
       const cur = getActiveBranch();
@@ -301,39 +330,38 @@ export function createTt209mSession(
           kind,
         );
         replaceActiveBranch(rebuilt);
-        return rebuilt.samplerRun;
+        return structuredClone(rebuilt.samplerRun);
       }
-      const run = runMiniSamplerBlock(targetArm, kind, 7777 + cur.stepCount + 1);
+      const run = runMiniSamplerBlock(targetArm, kind, 7777 + cur.stepCount + 1, cur.seed);
       replaceActiveBranch({ ...cur, stepCount: cur.stepCount + 1, samplerRun: run });
-      return run;
+      return structuredClone(run);
     },
     forkMiniBranch: () => {
       const cur = getActiveBranch();
-      if (branches.length >= MAX_TT209M_BRANCHES) {
-        // Evict oldest non-active branch so total branches stay strictly <= MAX_TT209M_BRANCHES
-        const evictIdx = branches.findIndex((b) => b.id !== cur.id);
-        if (evictIdx >= 0) branches.splice(evictIdx, 1);
-      }
-      const newId = `b${branchSeq++}`;
+      const newId = `b${branchSeq}`;
       const forked = computeBranchEval(
         newId,
         `Fork ${newId.slice(1)} (${cur.armId})`,
         cur.armId,
-        cur.seed + branchSeq * 17,
+        cur.seed + (branchSeq + 1) * 17,
         cur.stepCount,
         state.samplerKind,
       );
+      if (branches.length >= MAX_TT209M_BRANCHES) {
+        branches.splice(branches.findIndex(b => b.id !== cur.id), 1);
+      }
+      branchSeq++;
       branches.push(forked);
       state = { ...state, activeBranchId: newId };
-      return forked;
+      return structuredClone(forked);
     },
     switchMiniBranch: (branchId) => {
       const found = branches.find((b) => b.id === branchId);
       if (!found) {
-        return getActiveBranch();
+        throw Error('Unknown branch');
       }
       state = { ...state, activeBranchId: found.id };
-      return found;
+      return structuredClone(found);
     },
     measureMemoryBytes,
     assertTt209mInvariants: (traces) => {
@@ -354,22 +382,8 @@ export function createTt209mSession(
       if (memBytes > TT209M_SESSION_RAM_CAP_BYTES) {
         errors.push(`Mini workspace memory ${memBytes} exceeds 12 MiB cap.`);
       }
-      let gate0MaxLogitDiff: number | null = null;
-      if (traces) {
-        gate0MaxLogitDiff = traces.gate0ParityProof.verifiedMaxAbsLogitDiff;
-        if (gate0MaxLogitDiff !== 0.0) {
-          errors.push(`Gate 0 max logit diff must be 0.0, got ${gate0MaxLogitDiff}`);
-        }
-        if (!traces.gate0ParityProof.cacheImmutabilitySha1Verified) {
-          errors.push('Cache immutability SHA-1 invariant failed.');
-        }
-        if (!traces.gate0ParityProof.allArmsPassed) {
-          errors.push('Gate 0 failed on one or more arms.');
-        }
-        if (traces.parityFixtureSha256 !== spec.provenance.companionFiles.parityFixtureSha256) {
-          errors.push('Companion parityFixtureSha256 mismatch.');
-        }
-      }
+      const gate0MaxLogitDiff = traces?.gate0ParityProof?.verifiedMaxAbsLogitDiff ?? null;
+      if (traces) errors.push(...gateErrors(spec, traces));
       return {
         ok: errors.length === 0,
         errors,
@@ -377,7 +391,7 @@ export function createTt209mSession(
         totalIntegrityErrors: spec.checkpoints.totalIntegrityErrors,
         exportedParamRatioPct: spec.zeroWeightRedistributionProof.exportedParamRatioPct,
         ledgerCount: spec.findingsLedger.count,
-        tracesVerified: traces !== null,
+        tracesVerified: !!traces && errors.length === 0,
         gate0MaxLogitDiff,
         memoryBytes: memBytes,
         memoryWithin12MiB: memBytes <= TT209M_SESSION_RAM_CAP_BYTES,

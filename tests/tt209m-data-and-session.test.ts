@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import {
   getLoadedTt209mTraces,
   getTt209mSpec,
@@ -198,4 +198,190 @@ describe('TT209M Data Bundle, Lazy Trace Loader, Hygiene & CoW Session', () => {
       '&lt;script&gt;&quot;a&amp;b&#39;&lt;/script&gt;',
     );
   });
+});
+
+it('fails closed on invalid rows, coverage, aggregates and checkpoint links', async () => {
+  const session = createTt209mSession();
+  const traces = await loadTt209mTraces();
+  const proof = traces.gate0ParityProof;
+  const row = proof.byArm.arm1_rope;
+  for (const invalid of [
+    { ...proof, allArmsPassed: false },
+    { ...proof, armsVerified: proof.armsVerified.slice(1) },
+    { ...proof, armsVerified: [...proof.armsVerified.slice(1), proof.armsVerified[1]] },
+    ...[{ passed: false }, { firewall_sha1_invariant: false }, { max_row_sum_err: NaN },
+      { max_logit_diff: 1 }, { arm_id: 'case_b' as const }].map(change => ({
+      ...proof, byArm: { ...proof.byArm, arm1_rope: { ...row, ...change } },
+    })),
+  ]) {
+    expect(session.assertTt209mInvariants({ ...traces, gate0ParityProof: invalid }))
+      .toMatchObject({ ok: false, tracesVerified: false });
+  }
+  expect(session.assertTt209mInvariants({ ...traces, checkpointSha256ByArm: {
+    ...traces.checkpointSha256ByArm, case_b: '0'.repeat(64),
+  }})).toMatchObject({ ok: false, tracesVerified: false });
+  expect(session.assertTt209mInvariants(null).tracesVerified).toBe(false);
+});
+
+it('checks every packed shape, numeric entry, descriptor, inverse, candidate and prediction contract', async () => {
+  function count(node: unknown): number {
+    if (typeof node === 'number') {
+      if (!Number.isFinite(node)) throw Error('nonfinite entry');
+      return 1;
+    }
+    if (!node || typeof node !== 'object') return 0;
+    if ('shape' in node && 'values' in node) {
+      const dims = node.shape as number[];
+      expect(dims.every(n => Number.isInteger(n) && n > 0)).toBe(true);
+      expect(node.values).toHaveLength(dims.reduce((a, b) => a * b));
+    }
+    return Object.values(node).reduce<number>((n, child) => n + count(child), 0);
+  }
+  const spec = getTt209mSpec();
+  const t = await loadTt209mTraces();
+  expect([count(spec.learnedParameters), count(spec), count(t)]).toEqual([14815, 18055, 57423]);
+  expect(t.niahTrace.candidateTokenIds.map(row => row.length)).toEqual([2, 2, 2, 2]);
+  expect(Object.values(spec.stageDScoreboard.arms).filter(r => r.phase3.d4_learned_stats === null)).toHaveLength(4);
+  for (const cp of spec.checkpoints.towerBArms) for (const d of cp.nonBackboneKeys) {
+    const n = d.shape.reduce((a, b) => a * b, 1);
+    expect('key' in d ? d.params : d.totalParams / d.count).toBe(n);
+  }
+  for (const id of ALL_ARM_IDS) {
+    const p = spec.learnedParameters.byArm[id];
+    if (p.d4) expect(p.d4.preTransformInverses).toEqual({ uBeta: 'log(expm1(beta))', uTau: 'log(tau)' });
+    if (p.bridges) for (const [k, op] of Object.entries(p.bridges.svdSpectra.ops)) {
+      expect(('top8' in op ? op.top8 : op.top16).shape).toEqual([24, k.startsWith('m') ? 16 : 8]);
+    }
+    for (const div of Object.values(p.crossTowerDivergence)) {
+      for (const key of ['wte', 'ln_f'] as const) expect(div.embedSummary[key].cos).toBeTypeOf('number');
+    }
+    for (const c of Object.values(t.niahTrace.conditions))
+      for (const pred of c.byArm[id].top5Predictions) expect(pred.logit).toBeTypeOf('number');
+    for (const pred of t.diffusionRepairTrace.e3b.byArm[id].pass2Top5)
+      expect(Object.keys(pred).sort()).toEqual(['prob', 'text', 'tokenId']);
+    for (const item of t.diffusionRepairTrace.e3a.items) {
+      expect(item.candidateTokenIds.every(Number.isInteger)).toBe(true);
+      expect(item.byArm[id].inBlockSuffixAttn).toHaveLength(spec.architectureSpec.arms[id].logitMode === 'option2c' ? 17 : 16);
+    }
+  }
+});
+
+it('preserves historical revisions and recomputes each canonical Git LFS pointer (metadata, not raw weights)', async () => {
+  const { createHash } = await import('node:crypto');
+  const { default: manifest } = await import('./tt209m-retrieval-v1.json');
+  const cps = getTt209mSpec().checkpoints;
+  expect(manifest).toHaveLength(9);
+  for (const [i, cp] of [...cps.towerABackbones, ...cps.towerBArms].entries()) {
+    const data = `version https://git-lfs.github.com/spec/v1\noid sha256:${cp.safetensorsSha256}\nsize ${cp.totalFileBytes}\n`;
+    expect(manifest[i]).toEqual({
+      repo: cp.repoId, path: cp.filename, historical: cp.pinnedCommitSha,
+      retrieval: cp.armId ? '9ca54c98993f0a293169e0937e841d6bcac36f51' : cp.pinnedCommitSha,
+      bytes: cp.totalFileBytes, sha256: cp.safetensorsSha256,
+      pointer: createHash('sha1').update(`blob ${data.length}\0${data}`).digest('hex'),
+    });
+  }
+});
+
+it('uses the saved weight seed for every decoder and separates the draw tape', async () => {
+  const { runMiniSamplerBlock } = await import('../src/tt209m/miniEngine');
+  const s = createTt209mSession();
+  const main = s.getActiveBranch();
+  const fork = s.forkMiniBranch();
+  // Fixed TS controls from explicitly constructing weights at each seed before sampling.
+  expect(main.weightsSha256).toBe('3a5b6a4d3e3c5b8e8c414d90a43e319b27773c84895db2b7dfb7d6a78c236be7');
+  expect(fork.weightsSha256).toBe('696055e93ed6984cd3f642a69fc033f7acc338767e10652c6a8fda58dec59eda');
+  expect([main, fork].map(b => b.lastLogitsSnapshot[0])).toEqual([-0.3432272672653198, 0.6169790625572205]);
+  expect(main.samplerRun.ess).toBeCloseTo(4.549793618614259, 12);
+  expect(fork.samplerRun.ess).toBeCloseTo(6.278575248673818, 12);
+  expect(fork.samplerRun.tokens).toEqual([50, 2, 28, 7]);
+  expect(runMiniSamplerBlock(fork.armId, 'static_t16', 7777, fork.seed).tokens).toEqual([6, 2, 56, 50]);
+  expect(runMiniSamplerBlock(fork.armId, 's2d2_reject_only', 7777, fork.seed))
+    .toMatchObject({ tokens: [53, 48, 3, 57], rejected: 1, nfe: 4 });
+  for (const arm of ['arm3_dilution', 'case_b', 'arm1_rope', 'arm2_nope'] as const) {
+    for (const kind of ['edlm_k8', 'static_t16', 's2d2_reject_only'] as const) {
+      const run = s.runMiniSampler(kind, arm);
+      expect(run).toEqual(runMiniSamplerBlock(arm, kind, 7777 + s.getActiveBranch().stepCount, fork.seed));
+    }
+  }
+});
+
+it('stages eviction and sequence changes after eval succeeds; callers cannot mutate the store', async () => {
+  const engine = await import('../src/tt209m/miniEngine');
+  const s = createTt209mSession();
+  s.forkMiniBranch();
+  const b = s.forkMiniBranch();
+  b.lastLogitsSnapshot.fill(0);
+  expect(s.getActiveBranch().lastLogitsSnapshot[0]).not.toBe(0);
+  const before = structuredClone(s.getBranches());
+  const fault = vi.spyOn(engine, 'createMiniModelForArm').mockImplementationOnce(() => { throw Error('injected'); });
+  try { expect(() => s.forkMiniBranch()).toThrow('injected'); } finally { fault.mockRestore(); }
+  expect(s.getBranches()).toEqual(before);
+  expect(s.forkMiniBranch().id).toBe('b3');
+  expect(() => s.switchMiniBranch('b0')).toThrow();
+});
+
+it('normalizes initial and patched state before building branches', () => {
+  const s = createTt209mSession({ selectedLayer: NaN, activeArmId: 'case_b', samplerKind: undefined, e3aStep: 200 });
+  expect(s.getActiveBranch().label).toContain('case_b');
+  expect(s.getState()).toMatchObject({ selectedLayer: 15, samplerKind: 'edlm_k8', e3aStep: 15 });
+  s.patchState({ activeArmId: undefined, e3aItemIdx: NaN as 0, selectedLayer: 0.6, samplerBlockIdx: Infinity });
+  expect(s.getState()).toMatchObject({ activeArmId: 'case_b', selectedLayer: 1, e3aItemIdx: 0, samplerBlockIdx: 0 });
+  expect(() => s.patchState({ activeBranchId: 'invalid' })).toThrow();
+  expect(() => s.patchState({ viewId: 'other' as 'macro' })).toThrow();
+});
+
+it('rejects malformed packing, slots, token/cache boundaries, temperatures, draws and nonfinite values', async () => {
+  const { assembleMbeSlotTable, exactEntropyFp32, sampleCategoricalFp64, computeEdlmImportanceWeights } =
+    await import('../src/tt209m/operators');
+  const { createMiniModelForArm, towerAPrefillPrompt, towerAReadonlyStep, denoiseSingleBlock,
+    rollbackCacheBeforePrev } = await import('../src/tt209m/miniEngine');
+  const f = new Float32Array([1, 2]);
+  const model = createMiniModelForArm('arm3_dilution');
+  const { cache } = towerAPrefillPrompt(model, [1, 2]);
+  const sym = { order: 2, values: [1, 2], diagonal: 1, layout: '', dtype: '' };
+  for (const fn of [
+    () => unpackSymMatrix(sym), () => unpackSymMatrix({ ...sym, order: -3 }),
+    () => unpackFlatTensor2D({ ...sym, shape: [1, 1] }),
+    () => unpackFlatTensor2D({ ...sym, shape: [0.5, 4] }),
+    () => unpackFlatTensor3D({ ...sym, shape: [1, 1, 2], values: [0, NaN] }),
+    () => assembleMbeSlotTable(new Float32Array(4), 4, 4, 1, true, false),
+    () => towerAPrefillPrompt(model, [-1]), () => towerAPrefillPrompt(model, []),
+    () => towerAReadonlyStep(model, [64], cache), () => towerAReadonlyStep(model, [2], cache.slice(1)),
+    () => denoiseSingleBlock(model, [60, 60, 60, 60], cache, { blockOffset: 2 }),
+    () => rollbackCacheBeforePrev(cache, [null, null], 3),
+    () => exactEntropyFp32(f, 1, 2, NaN, 2), () => exactEntropyFp32(f, 1, 2, 1, 3),
+    () => sampleCategoricalFp64(f, 1, 2, [], 0.1, 2),
+    () => sampleCategoricalFp64(f, 1, 2, [1], 0.1, 2),
+    () => sampleCategoricalFp64(f, 1, 2, [0], -1, 2),
+    () => sampleCategoricalFp64(new Float32Array([1, NaN]), 1, 2, [0], 1, 2),
+    () => computeEdlmImportanceWeights([1], [NaN]),
+  ]) expect(fn).toThrow();
+  expect(sampleCategoricalFp64(f, 1, 2, [], 0, 2).tokens[0]).toBe(1);
+});
+
+it('rejects malformed measured rows before presentation, independently of the gate headline', async () => {
+  const { readTraces } = await import('../src/tt209m/data/tracesLoader');
+  const t = await loadTt209mTraces();
+  for (const row of [
+    t.diffusionRepairTrace.e3b.byArm.case_b.pass1SlotConf,
+    t.mbeBoundaryTrace.byArm.case_b.k2SlotConfidence,
+    t.niahTrace.conditions.spliced_4x240.byArm.case_b.sinkMassPos0.values,
+  ]) {
+    const clone = structuredClone({ t, row });
+    (clone.row as number[])[3] = NaN;
+    expect(() => readTraces(clone.t, getTt209mSpec())).toThrow(/case_b/);
+  }
+  const clone = structuredClone(t);
+  Reflect.set(clone.samplerTrace.byArm.case_b.samplers.edlm_k8.blockSummaries[8], 'ess', NaN);
+  expect(() => readTraces(clone, getTt209mSpec())).toThrow(/case_b/);
+});
+
+it('preserves the absent E1b attention measurements in Case B', () => {
+  const { arms } = getTt209mSpec().stageDScoreboard;
+  for (const key of ['e1b_contiguous', 'e1b_spliced_4x256'] as const) {
+    const row = arms.case_b.phase3[key];
+    expectTypeOf(row.e2b_tower_b_f_attn_tok0).toEqualTypeOf<number | null | undefined>();
+    expect(row).not.toHaveProperty('e2b_tower_b_f_attn_tok0');
+    expect(arms.arm1_rope.phase3[key].e2b_tower_b_f_attn_tok0).toBeTypeOf('number');
+  }
 });

@@ -1000,3 +1000,40 @@ body {
   font: 11px/1.6 ui-monospace, monospace;
 }
 .tt209m-metric-tip::first-line { color: #8de4ea; font-weight: 700; }
+
+.tt209m-warning, .tt209m-slot-prob {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.tt209m-warning summary { cursor: pointer; }
+
+/* Measure the same card whether expanded or collapsed; no display:none feedback loop. */
+.tt209m-3d-stage .tt209m-telemetry-card {
+  display: block;
+  width: min(340px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.tt209m-3d-stage.is-compact .tt209m-telemetry-card {
+  bottom: 44px;
+  max-height: calc(100% - 52px);
+}
+.tt209m-3d-stage.is-compact .tt209m-telemetry-card:not(.is-mobile-open) {
+  visibility: hidden;
+  pointer-events: none;
+}
+.tt209m-3d-stage.is-compact .tt209m-mobile-tel-toggle { display: inline-flex; }
+.tt209m-3d-stage:not(.is-compact) .tt209m-mobile-tel-toggle { display: none; }
+.tt209m-metric-tip {
+  box-sizing: border-box;
+  z-index: 60;
+  overflow: hidden;
+}
+.tt209m-metric-tip.is-expanded {
+  pointer-events: auto;
+  overflow: auto;
+  overscroll-behavior: contain;
+}

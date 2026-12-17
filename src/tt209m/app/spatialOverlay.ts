@@ -97,7 +97,7 @@ export function createTt209mSpatialOverlay(host: HTMLElement): Tt209mSpatialOver
         hoverEl.textContent = sanitizeUiText(
           hoverHit.semanticTag ?? hoverHit.partId ?? `Slot ${hoverHit.bayId}`,
         );
-        pending.push({ el: hoverEl, x: hit.x, y: hit.y });
+        pending.unshift({ el: hoverEl, x: hit.x, y: hit.y });
       }
 
       // Measure in one batch. Arm labels can wrap to different heights at the same zoom.
@@ -107,17 +107,23 @@ export function createTt209mSpatialOverlay(host: HTMLElement): Tt209mSpatialOver
       const occupied: OverlayRect[] = [];
       const hostRect = host.getBoundingClientRect();
       for (const panel of host.querySelectorAll('.tt209m-telemetry-card, .tt209m-mobile-tel-toggle')) {
+        // A collapsed Stats card keeps layout for measuring its natural
+        // height, but its hidden rectangle must not block a real pick.
+        if (getComputedStyle(panel).visibility === 'hidden') continue;
         const r = panel.getBoundingClientRect();
         if (r.width > 0) occupied.push({
           x0: r.left - hostRect.left, y0: r.top - hostRect.top, x1: r.right - hostRect.left, y1: r.bottom - hostRect.top,
         });
       }
-      const corners = aabbCorners(scene.bounds).map((point) => projectWorldToHostCss(point, snapshot));
-      const stage = {
-        x0: 0, x1: w,
-        y0: Math.min(...corners.map((pt) => pt.y)),
-        y1: Math.max(...corners.map((pt) => pt.y)),
-      };
+      const corners = aabbCorners(scene.bounds)
+        .map(point => projectWorldToHostCss(point, snapshot))
+        .filter(p => p.visible && Number.isFinite(p.x) && Number.isFinite(p.y));
+      const stage = corners.length ? {
+        x0: Math.max(0, Math.min(...corners.map(p => p.x))),
+        x1: Math.min(w, Math.max(...corners.map(p => p.x))),
+        y0: Math.max(0, Math.min(...corners.map(p => p.y))),
+        y1: Math.min(h, Math.max(...corners.map(p => p.y))),
+      } : { x0: 0, x1: w, y0: h / 2, y1: h / 2 };
       for (const { el, anchorX, anchorY, width, height } of measured) {
         const minY = 8;
         const maxY = h - 8;
@@ -159,6 +165,13 @@ export function createTt209mSpatialOverlay(host: HTMLElement): Tt209mSpatialOver
             .sort((a, b) => Math.abs(a - y) - Math.abs(b - y))
             .find((top) => !collides(x, top));
           if (freeRow !== undefined) y = freeRow;
+        }
+        if (el === hoverEl && collides(x, y)) {
+          const xs = [8, w - width - 8, ...occupied.flatMap(r => [r.x1 + 6, r.x0 - width - 6])];
+          const ys = [minY, maxY - height, ...occupied.flatMap(r => [r.y1 + 6, r.y0 - height - 6])];
+          const free = ys.flatMap(top => xs.map(left => ({ top, left }))).find(({ top, left }) =>
+            top >= minY && top + height <= maxY && left >= 8 && left + width <= w - 8 && !collides(left, top));
+          if (free) { x = free.left; y = free.top; }
         }
         // The shared placement ranks candidates by overlap cost. In crowded scenes
         // omit a lower priority label instead of painting over another.

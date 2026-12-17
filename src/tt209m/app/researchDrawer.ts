@@ -3,10 +3,14 @@
  * (`src/tt209m/app/researchDrawer.ts`).
  */
 
+import { handleTablistKeydown, syncRovingTabindex } from '../../shared/a11y';
 import { unpackFlatTensor2D } from '../dataLoader';
-import type { TwoTower209mSession } from '../session';
+import { TT209M_SESSION_RAM_CAP_BYTES, type TwoTower209mSession } from '../session';
 import {
   CORE_ARM_IDS,
+  ALL_ARM_IDS,
+  type Tt209mFindingEntry,
+  type Tt209mSpecBundle,
   escapeHtml,
   formatRollbackDrift,
   formatSafeFixed,
@@ -15,6 +19,34 @@ import {
 } from '../types';
 import type { Tt209mDrawerTabId } from './types';
 
+// Derive corrections without altering the immutable exporter record.
+export function ledgerCopy(spec: Tt209mSpecBundle, e: Tt209mFindingEntry) {
+  const { id, summary } = e;
+  let title = e.title;
+  let text = summary;
+  if (id === 'TT10') {
+    const runs = ALL_ARM_IDS.map(arm => spec.stageDScoreboard.arms[arm].phase25.decoders);
+    const range = (key: string) => {
+      const values = runs.map(run => run[key].olmo_cross_family_genppl);
+      return `${Math.min(...values)}–${Math.max(...values)}`;
+    };
+    title = 'EDLM k=8 lowers GenPPL but does not always clear the diversity canary';
+    const flags = runs.flatMap((run, i) => {
+      const min = run.edlm_k8.chunk_256_entropy_min_bits;
+      return min < 4 ? [`${spec.architectureSpec.arms[ALL_ARM_IDS[i]].shortLabel}: ${min}`] : [];
+    });
+    text = `OLMo GenPPL: static ${range('static_t16')} → EDLM ${range('edlm_k8')}. EDLM minima below 4 bits: ${flags.join(', ')}.`;
+  } else if (id === 'TT11') {
+    text = summary.replace('3B WSD scout', 'exploratory 3B WSD scout');
+  } else if (id === 'TT15') {
+    title = 'Cross-tower drift vs BF16 rounding floor';
+    const values = ALL_ARM_IDS.map(arm =>
+      spec.learnedParameters.byArm[arm].crossTowerDivergence.vsTowerA.submoduleMeans.attn_o.relL2);
+    text = `Measured BF16 rel-L2 floor ${spec.learnedParameters.bf16QuantizationFloorRelL2}; attn_o vs Tower A: ${Math.min(...values)}–${Math.max(...values)} (24-layer means).`;
+  }
+  return { headline: `${title} · ${e.evidenceAxes.scope}`, text };
+}
+
 function ledgerBadgeClass(primaryTag: string): string {
   if (primaryTag === 'DIRECTLY-INSPECTED') return 'tt209m-badge-t1';
   if (primaryTag === 'VERIFIED-CONTRACT') return 'tt209m-badge-t2';
@@ -22,7 +54,11 @@ function ledgerBadgeClass(primaryTag: string): string {
   return 'tt209m-badge-t4';
 }
 
+interface DrawerState { ledgerFilter: string; miniArm: Tt209mCoreArmId | null }
+
 export interface Tt209mResearchDrawerHandle {
+  snapshot(): DrawerState;
+  restore(state: DrawerState, nextTab: Tt209mDrawerTabId, nextOpen: boolean): void;
   readonly root: HTMLElement;
   isOpen(): boolean;
   getTab(): Tt209mDrawerTabId;
@@ -37,6 +73,7 @@ export function createTt209mResearchDrawer(
   session: TwoTower209mSession,
   callbacks: {
     readonly onStateChanged: () => void;
+    readonly retainedLogitBytes: () => number;
     readonly onCloseRequested: () => void;
   },
 ): Tt209mResearchDrawerHandle {
@@ -55,16 +92,28 @@ export function createTt209mResearchDrawer(
   root.hidden = true;
   host.appendChild(root);
 
+  root.innerHTML = `
+    <div class="tt209m-drawer-header">
+      <div class="tt209m-drawer-tabs" role="tablist" aria-label="Research">
+        ${['inspect', 'ledger', 'sim'].map((key, i) => `<button type="button" role="tab" id="tt209m-tab-${key}"
+          aria-controls="tt209m-research-panel" data-testid="tt209m-drawer-tab-${key}"
+          data-drawer-tab="${key}">${['Inspect &amp; Gate 0', 'Ledger (TT1–TT20)', 'Mini Sim (T3)'][i]}</button>`).join('')}
+      </div>
+      <button type="button" class="tt209m-drawer-close" data-testid="tt209m-drawer-close" aria-label="Close research drawer">×</button>
+    </div>
+    <div class="tt209m-drawer-body" id="tt209m-research-panel" role="tabpanel" tabindex="0"></div>`;
+  const body = root.querySelector<HTMLElement>('[role=tabpanel]')!;
+  const tabs = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-drawer-tab]'));
+  const onKey = (ev: KeyboardEvent) => handleTablistKeydown(tabs, ev, button => button.click());
+  root.addEventListener('keydown', onKey);
+
   const render = (): void => {
     root.hidden = !open;
-    if (!open) {
-      root.innerHTML = '';
-      return;
-    }
-
+    if (!open) return;
     const spec = session.getSpec();
     const state = session.getState();
     const audit = session.assertTt209mInvariants(latestTraces);
+    const trackedBytes = audit.memoryBytes + callbacks.retainedLogitBytes();
     const armSpec = spec.architectureSpec.arms[state.activeArmId];
     const learned = spec.learnedParameters.byArm[state.activeArmId];
 
@@ -92,7 +141,7 @@ export function createTt209mResearchDrawer(
             })
             .join('')
         : latestTracesError
-          ? `<tr><td colspan="6">Trace Load Warning: ${escapeHtml(latestTracesError)}</td></tr>`
+          ? `<tr><td colspan="6"><details class="tt209m-warning"><summary>Replay unavailable · retry in controls</summary>${escapeHtml(latestTracesError)}</details></td></tr>`
           : '<tr><td colspan="6">Loading traces.json Gate 0 proof...</td></tr>';
 
       const relL2 = unpackFlatTensor2D(div.relativeL2Delta);
@@ -109,11 +158,11 @@ export function createTt209mResearchDrawer(
         <div class="tt209m-drawer-section">
           <h4>assertTt209mInvariants() Audit</h4>
           <div class="tt209m-audit-strip ${audit.ok ? 'is-pass' : 'is-fail'}" data-testid="tt209m-invariant-strip">
-            <span>Status: <b>${audit.ok ? 'PASS' : 'FAIL'}</b></span>
+            <span>Status: <b>${!audit.ok ? 'FAIL' : audit.tracesVerified ? 'PASS' : 'Spec only'}</b></span>
             <span>0B Diff: <b>${String(audit.allZeroByteDiff)}</b></span>
-            <span>Scalars: <b>${audit.exportedParamRatioPct.toFixed(6)}%</b></span>
+            <span>Learned telemetry: <b>${audit.exportedParamRatioPct.toFixed(6)}%</b></span>
             <span>Ledger: <b>${audit.ledgerCount}/20</b></span>
-            <span>RAM: <b>${(audit.memoryBytes / 1024).toFixed(2)} KiB</b></span>
+            <span>Tracked logits: <b>${(trackedBytes / 1024).toFixed(2)} KiB</b></span>
           </div>
         </div>
 
@@ -149,10 +198,10 @@ export function createTt209mResearchDrawer(
         .map(
           (e) => `<article class="tt209m-ledger-card" data-testid="tt209m-ledger-${escapeHtml(e.id)}">
             <div class="tt209m-ledger-head">
-              <strong>${escapeHtml(e.id)} · ${escapeHtml(e.title)}</strong>
+              <strong>${escapeHtml(e.id)} · ${escapeHtml(ledgerCopy(spec, e).headline)}</strong>
               <span class="tt209m-badge ${ledgerBadgeClass(e.primaryTag)}">${escapeHtml(e.primaryTag)}</span>
             </div>
-            <p>${escapeHtml(e.summary)}</p>
+            <p>${escapeHtml(ledgerCopy(spec, e).text)}</p>
             <div class="tt209m-ledger-meta">${escapeHtml(e.evidenceAxes.origin)} · ${escapeHtml(e.evidenceAxes.verificationMethod)} · ${escapeHtml(e.sourceCitation)}</div>
           </article>`,
         )
@@ -182,7 +231,7 @@ export function createTt209mResearchDrawer(
             <h4>T3 Miniature 2-Layer FP32 Dual-Tower Workbench</h4>
             <span class="tt209m-badge tt209m-badge-t3">T3 LIVE MINI SIM</span>
           </div>
-          <p class="tt209m-drawer-note">Runs real clean-room TypeScript forward passes (d=16, 4H, 2L, B=4, r=4, V=64) in-browser with bounded CoW branches (&lt;= 12 MiB).</p>
+          <p class="tt209m-drawer-note">Runs real clean-room TypeScript forward passes (d=16, 4H, 2L, B=4, r=4, V=64) in-browser with at most three active branches and a separate tour snapshot.</p>
           <div class="tt209m-chip-row">${armBtns}</div>
           <div class="tt209m-btn-row">
             <button type="button" class="tt209m-btn" data-testid="tt209m-mini-run-forward" data-mini-action="forward">Run Mini Forward</button>
@@ -196,26 +245,28 @@ export function createTt209mResearchDrawer(
             <div><b>Weights Digest:</b> <span class="tt209m-mono">${escapeHtml(activeBranch.weightsSha256.slice(0, 16))}</span></div>
             <div><b>Slot-0 Top-5 IDs:</b> [${activeBranch.lastTop5Indices.join(', ')}]</div>
             <div><b>Slot-0 Top-5 Logits:</b> [${activeBranch.lastTop5Logits.map((v) => formatSafeFixed(v, 4)).join(', ')}]</div>
-            <div><b>MBE Cache SHA-1 Invariant:</b> ${String(activeBranch.mbeRollback.firewallSha1Invariant)}</div>
+            <div><b>Read-only Cache SHA-1 Invariant:</b> ${String(activeBranch.mbeRollback.firewallSha1Invariant)}</div>
             <div><b>MBE Exact Rollback Err:</b> ${formatRollbackDrift(activeBranch.mbeRollback.maxCommittedErr)} vs Naive ${formatSafeFixed(activeBranch.mbeRollback.naiveTruncationCommittedErr, 4)}</div>
-            <div><b>Mini Sampler (${escapeHtml(activeBranch.samplerRun.samplerKind)}):</b> tokens=[${activeBranch.samplerRun.tokens.join(', ')}], NFE=${activeBranch.samplerRun.nfe}, ESS=${formatSafeFixed(activeBranch.samplerRun.ess, 4)}</div>
-            <div><b>Workspace Memory:</b> ${(audit.memoryBytes / 1024).toFixed(2)} KiB (within 12 MiB: ${String(audit.memoryWithin12MiB)})</div>
+            <div><b>Mini Sampler (${escapeHtml(activeBranch.samplerRun.samplerKind)}):</b> tokens=[${activeBranch.samplerRun.tokens.join(', ')}], NFE=${activeBranch.samplerRun.nfe}${activeBranch.samplerRun.samplerKind === 'edlm_k8' ? ' batch-equivalent (32 denoises + 1 scoring batch; 8 serial Tower A calls)' : ''}, ESS=${formatSafeFixed(activeBranch.samplerRun.ess, 4)}</div>
+            <div><b>Tracked logits:</b> ${(trackedBytes / 1024).toFixed(2)} KiB (within 12 MiB: ${String(trackedBytes <= TT209M_SESSION_RAM_CAP_BYTES)})</div>
           </div>
         </div>
       `;
     }
 
-    root.innerHTML = `
-      <div class="tt209m-drawer-header">
-        <div class="tt209m-drawer-tabs" role="tablist">
-          <button type="button" role="tab" aria-selected="${tab === 'inspect'}" data-testid="tt209m-drawer-tab-inspect" data-drawer-tab="inspect">Inspect &amp; Gate 0</button>
-          <button type="button" role="tab" aria-selected="${tab === 'ledger'}" data-testid="tt209m-drawer-tab-ledger" data-drawer-tab="ledger">Ledger (TT1–TT20)</button>
-          <button type="button" role="tab" aria-selected="${tab === 'sim'}" data-testid="tt209m-drawer-tab-sim" data-drawer-tab="sim">Mini Sim (T3)</button>
-        </div>
-        <button type="button" class="tt209m-drawer-close" data-testid="tt209m-drawer-close" aria-label="Close research drawer">×</button>
-      </div>
-      <div class="tt209m-drawer-body">${bodyHtml}</div>
-    `;
+    const selected = tabs.findIndex(button => button.dataset.drawerTab === tab);
+    syncRovingTabindex(tabs, selected);
+    const active = document.activeElement;
+    const identity = active instanceof HTMLButtonElement && body.contains(active) ? active.dataset : null;
+    body.setAttribute('aria-labelledby', tabs[selected].id);
+    body.innerHTML = bodyHtml;
+    if (identity) {
+      const field = ['testid', 'ledgerFilter', 'branchId', 'miniArm'].find(key => identity[key]);
+      if (field) {
+        const match = Array.from(body.querySelectorAll('button')).find(b => b.dataset[field] === identity[field]);
+        (match ?? tabs[selected]).focus({ preventScroll: true });
+      }
+    }
   };
 
   const onClick = (ev: MouseEvent): void => {
@@ -280,6 +331,15 @@ export function createTt209mResearchDrawer(
 
   return {
     root,
+    snapshot: () => ({ ledgerFilter, miniArm: drawerMiniArmOverride }),
+    restore(state, nextTab, nextOpen) {
+      ledgerFilter = state.ledgerFilter;
+      drawerMiniArmOverride = state.miniArm;
+      lastSyncedActiveArm = session.getState().activeArmId;
+      tab = nextTab;
+      open = nextOpen;
+      render();
+    },
     isOpen: () => open,
     getTab: () => tab,
     setOpen(nextOpen) {
@@ -304,6 +364,7 @@ export function createTt209mResearchDrawer(
     },
     destroy() {
       root.removeEventListener('click', onClick);
+      root.removeEventListener('keydown', onKey);
       if (root.parentNode) root.parentNode.removeChild(root);
     },
   };

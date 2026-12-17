@@ -10,6 +10,7 @@ export function buildTt209mSplicingScene(
   spec: Tt209mSpecBundle,
   state: Tt209mSessionState,
   traces: Tt209mTracesBundle | null,
+  tracesError?: string | null,
 ): Tt209mSpatialScene {
   const desc = getTt209mViewDescriptor('splicing');
   const b = createTt209mSceneBuilder(desc.atlasWidth, desc.atlasHeight);
@@ -26,16 +27,18 @@ export function buildTt209mSplicingScene(
       x: i ? 3.55 : -3.55, pct: data ? meanRow(means, 0, 24) * 100 : 0 };
   });
   const [primary, compare] = banks;
+  const available = !!(condition && primary.trace && compare.trace);
+  const status = tracesError ? 'Replay unavailable' : traces ? 'Missing replay' : 'Replay pending';
   const peak = Math.max(...banks.flatMap(bank => bank.means), 1e-6);
   const ratio = compare.pct / Math.max(primary.pct, 1e-8);
-  const comparison = ratio === 0 ? 'No measured sink' : ratio < 0.995
+  const comparison = !available ? status : ratio === 0 ? 'No measured sink' : ratio < 0.995
     ? `${(1 / ratio).toFixed(1)}× lower vs Primary` : `${ratio.toFixed(1)}× vs Primary`;
   const peakHead = Math.max(...banks.flatMap(bank => Array.from(bank.data ?? [])), 1e-6);
   for (const [i, bank] of banks.entries()) {
     const { x, data, pct, means, trace, needle, label } = bank;
-    const tint = pct > banks[1 - i].pct ? GLASS.coral : GLASS.cyan;
-    b.contacts.push([x, -1.7, 6.35, 1.54]);
+    const tint = available && pct > banks[1 - i].pct ? GLASS.coral : GLASS.cyan;
     if (!trace || !data || needle === undefined) continue;
+    b.contacts.push([x, -1.7, 6.35, 1.54]);
     const x0 = 16 * i;
     b.packMatrixToAtlas({
       id: i ? 'compare_sink_24x12' : 'primary_sink_24x12',
@@ -120,8 +123,8 @@ export function buildTt209mSplicingScene(
   const task = spec.stageDScoreboard.arms[state.activeArmId].phase3.e2a_single_needle[state.niahCondition];
   b.summaryMetrics.push(
     { label: 'Condition', value: contiguous ? 'Contiguous · 960 tokens' : state.niahCondition === 'reordered_0to2' ? '4×240 · C0 → slot 2' : '4×240 · 960 tokens' },
-    { label: contiguous ? 'Token 0' : 'Chunk starts', value: condition ? `${primary.pct.toFixed(2)}% vs ${compare.pct.toFixed(2)}%` : 'Waiting for trace', tone: primary.pct < compare.pct ? 'good' : 'warn' },
-    { label: 'Needle mass', value: condition ? banks.map(bank => `${(bank.needle! * 100).toFixed(2)}%`).join(' vs ') : 'Waiting for trace', tone: 'accent' },
+    { label: contiguous ? 'Token 0' : 'Chunk starts', value: available ? `${primary.pct.toFixed(2)}% vs ${compare.pct.toFixed(2)}%` : status, tone: !available ? 'neutral' : primary.pct < compare.pct ? 'good' : 'warn' },
+    { label: 'Needle mass', value: available ? banks.map(bank => `${(bank.needle! * 100).toFixed(2)}%`).join(' vs ') : status, tone: 'accent' },
     { label: '200-prompt accuracy', value: `${(task.acc_4way * 100).toFixed(1)}% (4-way)` },
   );
   const e1b = niah?.e1b4x256Companion.byArm[state.activeArmId];
@@ -139,9 +142,9 @@ export function buildTt209mSplicingScene(
   }
   return b.build({
     viewId: 'splicing', title: 'Needle retrieval and attention sinks',
-    subtitle: `${primary.label} vs ${compare.label} · ${condition ? 'Columns show head means by layer' : 'Loading trace'}`,
-    epistemicBadge: condition ? 'T4' : 'T2',
-    atlasKey: `splicing:${arms.join(':')}:${state.niahCondition}:${state.showE1bCompanion}:${!!condition}`,
+    subtitle: `${primary.label} vs ${compare.label} · ${available ? 'Columns show head means by layer' : status}`,
+    epistemicBadge: available ? 'T4' : 'T2',
+    atlasKey: `splicing:${arms.join(':')}:${state.niahCondition}:${state.showE1bCompanion && !!e1b}:${available}`,
     defaultCameraPose: desc.defaultCameraPose,
   });
 }

@@ -27,20 +27,21 @@ export function buildTt209mSpatialScene(
   state: Tt209mSessionState,
   traces: Tt209mTracesBundle | null,
   liveMiniRollback?: MiniMbeRollbackCheckResult | null,
+  tracesError?: string | null,
 ): Tt209mSpatialScene {
   let scene: Tt209mSpatialScene;
   switch (viewId) {
     case 'macro':
-      scene = buildTt209mMacroScene(spec, state, traces);
+      scene = buildTt209mMacroScene(spec, state, traces, tracesError);
       break;
     case 'splicing':
-      scene = buildTt209mSplicingScene(spec, state, traces);
+      scene = buildTt209mSplicingScene(spec, state, traces, tracesError);
       break;
     case 'bridge_dct':
       scene = buildTt209mBridgeDctScene(spec, state);
       break;
     case 'mbe_rollback':
-      scene = buildTt209mMbeRollbackScene(spec, state, traces, liveMiniRollback);
+      scene = buildTt209mMbeRollbackScene(spec, state, traces, liveMiniRollback, tracesError);
       break;
   }
 

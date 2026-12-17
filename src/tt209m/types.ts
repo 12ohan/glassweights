@@ -165,15 +165,22 @@ export interface Tt209mCheckpointAudit {
   readonly sizeDualUnits: DualUnitBytes;
   readonly tensorCount: number;
   readonly exactParams: number;
-  readonly nonBackboneKeys: readonly string[];
+  readonly nonBackboneKeys: readonly ({
+    readonly dtype: string;
+    readonly shape: readonly number[];
+  } & (
+    | { readonly key: string; readonly params: number; readonly bytes: number }
+    | { readonly pattern: string; readonly count: number; readonly paramsEach: number;
+        readonly totalParams: number; readonly totalBytes: number }
+  ))[];
 }
 
 export interface Tt209mD4Params {
   readonly beta: FlatTensor2D;
   readonly tau: FlatTensor2D;
   readonly preTransformInverses: {
-    readonly uBeta: FlatTensor2D;
-    readonly uTau: FlatTensor2D;
+    readonly uBeta: string;
+    readonly uTau: string;
   };
   readonly layerMeans: {
     readonly beta: readonly number[];
@@ -201,7 +208,6 @@ export interface Tt209mDctSlotTelemetry {
 }
 
 export interface Tt209mBridgeSvdOp {
-  readonly top16: FlatTensor2D;
   readonly quantiles: FlatTensor2D;
   readonly effectiveRank: readonly number[];
   readonly stableRank: readonly number[];
@@ -221,7 +227,8 @@ export interface Tt209mBridgeTelemetry {
     readonly rank: number;
     readonly singularVectorsExcluded: boolean;
     readonly quantileLabels: readonly string[];
-    readonly ops: Record<'a_k' | 'b_k' | 'a_v' | 'b_v' | 'm_k' | 'm_v', Tt209mBridgeSvdOp>;
+    readonly ops: Record<'a_k' | 'b_k' | 'a_v' | 'b_v', Tt209mBridgeSvdOp & { readonly top8: FlatTensor2D }> &
+      Record<'m_k' | 'm_v', Tt209mBridgeSvdOp & { readonly top16: FlatTensor2D }>;
   };
   readonly globalSummary: Record<string, number>;
   readonly stageDCrossCheckMaxDiff: number;
@@ -229,11 +236,11 @@ export interface Tt209mBridgeTelemetry {
 
 export interface Tt209mDivergenceComparison {
   readonly referenceBackboneId: string;
-  readonly embedSummary?: {
-    readonly relativeL2Delta: number;
-    readonly cosineSimilarity: number;
+  readonly embedSummary: Record<'wte' | 'ln_f', {
+    readonly relL2: number;
+    readonly cos: number;
     readonly normRatio: number;
-  };
+  }>;
   readonly relativeL2Delta: FlatTensor2D;
   readonly cosineSimilarity: FlatTensor2D;
   readonly normRatio: FlatTensor2D;
@@ -267,16 +274,16 @@ export interface Tt209mPhase3Record {
     readonly final_loss: number;
     readonly avg_den_tok_per_s: number;
   };
-  readonly d4_learned_stats?: Record<string, number>;
+  readonly d4_learned_stats?: Record<string, number> | null;
   readonly e1b_contiguous: {
     readonly nll_mean_4bin: number;
     readonly nll_t1_step1: number;
-    readonly e2b_tower_b_f_attn_tok0: number | null;
+    readonly e2b_tower_b_f_attn_tok0?: number | null;
   };
   readonly e1b_spliced_4x256: {
     readonly nll_mean_4bin: number;
     readonly nll_t1_step1: number;
-    readonly e2b_tower_b_f_attn_tok0: number | null;
+    readonly e2b_tower_b_f_attn_tok0?: number | null;
     readonly e2b_tower_b_f_attn_chunk_sum3?: number | null;
   };
   readonly e1c_directionality: {
@@ -472,9 +479,11 @@ export interface Tt209mSpecBundle {
 export interface Tt209mTokenPred {
   readonly tokenId: number;
   readonly text: string;
-  readonly logit: number;
   readonly prob: number;
 }
+
+export interface Tt209mNiahPrediction extends Tt209mTokenPred { readonly logit: number }
+export interface Tt209mE3aPrediction extends Tt209mTokenPred { readonly logProb: number }
 
 export interface Tt209mNiahArmCondition {
   readonly armId: Tt209mArmId;
@@ -482,7 +491,7 @@ export interface Tt209mNiahArmCondition {
   readonly targetSlot0Prob: number;
   readonly candidateLogProbs: readonly number[];
   readonly logitMarginNats: number;
-  readonly top5Predictions: readonly Tt209mTokenPred[];
+  readonly top5Predictions: readonly Tt209mNiahPrediction[];
   readonly sinkMassPos0: FlatTensor2D;
   readonly chunkStartMass: FlatTensor2D;
   readonly needleAttnMass: FlatTensor2D;
@@ -552,8 +561,8 @@ export interface Tt209mE3aArm {
   readonly towerBMarginNats: number;
   readonly towerBCorrect: boolean;
   readonly towerBCandidateProbs: readonly number[];
-  readonly inBlockSuffixAttn: FlatTensor2D;
-  readonly top5Predictions: readonly Tt209mTokenPred[];
+  readonly inBlockSuffixAttn: readonly number[]; // 16 positions, plus anchor for Option 2C
+  readonly top5Predictions: readonly Tt209mE3aPrediction[];
   readonly iterativeUnmasking?: {
     readonly numSteps: number;
     readonly temperature: number;
@@ -676,6 +685,12 @@ export interface Tt209mTracesBundle {
     readonly byArm: Record<
       Tt209mArmId,
       {
+        readonly arm_id: Tt209mArmId;
+        readonly max_hidden_diff: number;
+        readonly static_tok_match: boolean;
+        readonly s2d2_tok_match: boolean;
+        readonly edlm_tok_match: boolean;
+        readonly mbe_tok_match: boolean;
         readonly max_kv_diff: number;
         readonly max_logit_diff: number;
         readonly repeat_diff: number;
@@ -698,7 +713,7 @@ export interface Tt209mTracesBundle {
     readonly totalTokens: number;
     readonly chunkBoundaries: readonly number[];
     readonly needleText: string;
-    readonly candidateTokenIds: readonly number[];
+    readonly candidateTokenIds: readonly (readonly [number, number])[];
     readonly candidateTexts: readonly string[];
     readonly conditions: Record<
       Tt209mNiahCondition,

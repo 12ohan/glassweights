@@ -173,6 +173,7 @@ export function buildTt209mBridgeDctScene(
     cols: cosMat.order,
     rows: cosMat.order,
     values: cosMat.data,
+    unitScale: true,
     mode: 0,
     minScaleFloor: 0.25,
   });
@@ -274,7 +275,9 @@ export function buildTt209mBridgeDctScene(
   return b.build({
     viewId: 'bridge_dct',
     title: 'DCT-II slots and D4 suppression',
-    subtitle: 'Sapphire · W mode norm     /     Amber · Δ slot norm',
+    subtitle: `Sapphire · W mode norm / Amber · Δ slot norm · Cosine −1 to +1. ${
+      dctArmId !== state.activeArmId ? 'Slots: Arm 3 fallback. ' : ''
+    }${d4ArmId !== state.activeArmId ? 'D4: Arm 3 fallback.' : ''}`,
     epistemicBadge: 'T4',
     atlasKey: `bridge_dct:dct_d4:${dctArmId}:${d4ArmId}`,
     defaultCameraPose: desc.defaultCameraPose,

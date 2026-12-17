@@ -6,7 +6,7 @@
  */
 
 import type { CameraPose } from '../../render/camera';
-import type { Tt209mSessionState } from '../session';
+import type { Tt209mSessionState, MiniWorkspace } from '../session';
 import type {
   Tt209mArmId,
   Tt209mEpistemicBadge,
@@ -37,6 +37,9 @@ export interface Tt209mTourBeat {
 }
 
 export interface Tt209mFreeExploreRestoreSnapshot {
+  readonly workspace?: MiniWorkspace;
+  readonly statsOpen?: boolean;
+  readonly drawerState?: { ledgerFilter: string; miniArm: import('../types').Tt209mCoreArmId | null };
   readonly sessionState: Tt209mSessionState;
   readonly drawerOpen: boolean;
   readonly drawerTab: 'inspect' | 'ledger' | 'sim';
@@ -45,6 +48,7 @@ export interface Tt209mFreeExploreRestoreSnapshot {
 
 export interface Tt209mTourRuntimeState {
   readonly active: boolean;
+  readonly retainedLogitBytes: number;
   readonly currentIndex: number;
   readonly totalBeats: number;
   readonly currentBeat: Tt209mTourBeat;
