@@ -59,6 +59,8 @@ export const DIFFUSION_CONTEXT_SCALING_PRESETS: readonly number[] = Object.freez
   65536,
   131072,
   262144,
+  524288,
+  1048576,
 ]);
 
 export const DIFFUSION_BACKBONE_MINI_BYTES = 229_064 * 4; // 916,256 B = 894.78 KiB
@@ -221,6 +223,7 @@ export function buildDiffusionNfeTpfReadout(
   counters: ForwardCounters,
   generatedTokens: number,
   causalContext?: boolean,
+  includesPrefill = true,
 ): DiffusionNfeTpfReadout {
   const actualForwardPasses = sanitizeNonNegativeFinite(counters.actualForwardPasses);
   const decodeForwardPasses = sanitizeNonNegativeFinite(counters.decodeForwardPasses);
@@ -245,7 +248,8 @@ export function buildDiffusionNfeTpfReadout(
     actualRatioValue: actualMetric.ratioValue,
     decodeRatioValue: decodeMetric.ratioValue,
     refRatioValue: refMetric.ratioValue,
-    methodNote,
+    methodNote: includesPrefill ? methodNote :
+      'Continuation only: counts and tokens since the last method change; no prefill in this segment.',
     d12ComparisonNote: D12_COMPARISON_NOTE,
   });
 }
@@ -304,7 +308,7 @@ export function buildDiffusionContextKvScalingRows(
     } else if (tokens <= PROD_14B_MAX_POS) {
       transitionNote = `Crosses orig_max_pos (16,384); tail pos=${tailPos.toLocaleString('en-US')} enters Llama-4 bucket ${bucket} (${llama4ScaleLabel}).`;
     } else {
-      transitionNote = `Exceeds 256K max_position_embeddings (262,144); tail pos=${tailPos.toLocaleString('en-US')} in analytical bucket ${bucket} (${llama4ScaleLabel}).`;
+      transitionNote = `Theoretical batch-1 estimate, not supported context. Exceeds 256K max_position_embeddings (262,144); tail pos=${tailPos.toLocaleString('en-US')} in analytical bucket ${bucket} (${llama4ScaleLabel}).`;
     }
 
     rows.push(
@@ -671,9 +675,10 @@ function buildFamilyVariantRows(): readonly DiffusionProductionVariantRow[] {
           : v.ropeTheta >= 1e6
             ? '1e6'
             : String(v.ropeTheta);
-      const eosSummary = Array.isArray(v.configEosTokenId)
-        ? `cfg=[${v.configEosTokenId.join(',')}] · tok=${v.tokenizerEosTokenId}`
-        : `cfg=${v.configEosTokenId} · tok=${v.tokenizerEosTokenId}`;
+      const generation = v.generationEosTokenIds
+        ? ` · gen=[${v.generationEosTokenIds.join(',')}]`
+        : '';
+      const eosSummary = `cfg=${v.configEosTokenId}${generation} · tok=${v.tokenizerEosTokenId}`;
 
       return Object.freeze({
         id: v.id,
@@ -782,6 +787,7 @@ export function buildDiffusionArchReadouts(
       input.counters,
       input.generatedTokens,
       input.causalContext,
+      input.includesPrefill,
     ),
     discrepancyLedger: filterDiffusionDiscrepancyLedger(input.discrepancyFilter),
   });

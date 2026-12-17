@@ -79,9 +79,11 @@ export function computeYarnInvFreq(
   const low = truncate
     ? Math.max(Math.floor(rawLow), 0)
     : Math.max(rawLow, 0);
+  // The correction interval is clamped in head dimensions, then sampled
+  // at halfDim rotary planes (Transformers v5.23 YaRN).
   const high = truncate
-    ? Math.min(Math.ceil(rawHigh), halfDim - 1)
-    : Math.min(rawHigh, halfDim - 1);
+    ? Math.min(Math.ceil(rawHigh), headDim - 1)
+    : Math.min(rawHigh, headDim - 1);
 
   const denom = high === low ? 0.001 : high - low;
 

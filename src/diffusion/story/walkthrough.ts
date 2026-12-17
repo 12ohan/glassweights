@@ -279,9 +279,8 @@ function buildIsolatedTourSession(model: DiffusionModelParameters): {
     prefillRec;
   const arTipRec = arSteps[arSteps.length - 1] ?? prefillRec;
 
-  // 3. DLM Causal branch (`causal_context = true`, forked from prefill)
-  session.seekRecord(prefillRec.recordId);
-  session.updateConfig({
+  // 3. DLM Causal branch (`causal_context = true`, isolated prefill)
+  session.startPromptLane({
     mode: 'dlm',
     causalContext: true,
     blockLength: 4,
@@ -292,16 +291,14 @@ function buildIsolatedTourSession(model: DiffusionModelParameters): {
   const dlmCausalRec1 = session.step();
   const dlmCausalRec2 = session.step();
 
-  // 4. DLM Bidir branch (`causal_context = false`, explicit re-prefill from prefill)
-  session.seekRecord(prefillRec.recordId);
-  session.updateConfig({
+  // 4. DLM Bidir branch (`causal_context = false`, isolated prefill)
+  session.startPromptLane({
     mode: 'dlm',
     causalContext: false,
     blockLength: 4,
     maxNewTokens: 16,
     temperature: 0,
     samplerAThreshold: null,
-    allowExplicitRePrefill: true,
   });
   const dlmBidirPrefillRec = session.getActiveRecord() ?? prefillRec;
   const dlmBidirRec1 = session.step();
@@ -958,7 +955,7 @@ function buildTourBeats(
         selectedLayerIndex: 0,
         selectedQHead: 0,
         selectedKvHead: 0,
-        activeStepperStep: 4,
+        activeStepperStep: 5,
       }),
       record: anchors.specLoraRec1,
       ropeScrubPosition: null,
@@ -1001,7 +998,7 @@ function buildTourBeats(
       takeaway:
         'Unaccepted speculative KV slabs never pollute future attention; lazy reconstruction still lets you inspect their real norms.',
       viewMode: 'spec_verify',
-      focus: makeFocus({ viewMode: 'spec_verify', activeStepperStep: 2 }),
+      focus: makeFocus({ viewMode: 'spec_verify', activeStepperStep: 3 }),
       record: anchors.specLoraRec2,
       ropeScrubPosition: null,
       epistemicNote: EPISTEMIC_MINIATURE_SIM,
@@ -1133,8 +1130,8 @@ export function createDiffusionGuidedTour(
     const clamped = Math.max(0, Math.min(beats.length - 1, Math.trunc(index)));
     currentBeatIndex = clamped;
     const beat = beats[clamped]!;
-    tourSession.seekRecord(beat.recordId);
-    cachedTourCtx = resolveDiffusionSessionContext(tourSession, beat.recordId);
+    tourSession.seekRecord(beat.recordId, beat.branchId);
+    cachedTourCtx = resolveDiffusionSessionContext(tourSession, beat.recordId, true);
     return beat;
   }
 
@@ -1226,8 +1223,8 @@ export function createDiffusionGuidedTour(
     getTourContext(): DiffusionResolvedSessionContext {
       if (cachedTourCtx === null) {
         const beat = beats[currentBeatIndex] ?? beats[0]!;
-        tourSession.seekRecord(beat.recordId);
-        cachedTourCtx = resolveDiffusionSessionContext(tourSession, beat.recordId);
+        tourSession.seekRecord(beat.recordId, beat.branchId);
+        cachedTourCtx = resolveDiffusionSessionContext(tourSession, beat.recordId, true);
       }
       return cachedTourCtx;
     },

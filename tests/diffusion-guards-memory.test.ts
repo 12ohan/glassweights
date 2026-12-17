@@ -522,3 +522,59 @@ describe('Diffusion Guards, 3-Counter NFE & Adversarial 12-Branch / 128-Record M
     expect(memReport.maxRetainedBytes).toBe(12_582_912);
   }, 30_000);
 });
+import { createXoshiro128ss } from '../src/diffusion';
+
+describe('atomic bounds and forward input guards', () => {
+  const m = createDefaultDiffusionModel();
+  it('rejects ambiguous inputs before conversion or sampling', () => {
+    const run = (id:number, pastKvs?: (DiffusionForwardResult['newKvs'][number] | null)[]) =>
+      runDiffusionForwardPass(m, {tokenIds:[id],maskMode:'causal',loraEnabled:false,useCache:true,pastKvs});
+    for (const id of [NaN,3.2,2**32]) expect(() => run(id)).toThrow();
+    for (const where of [0,39]) {
+      const past = run(0).newKvs.map((kv,i) => i === where ? null : kv);
+      expect(() => run(1,past)).toThrow();
+    }
+    const prng = createXoshiro128ss(4);
+    const before = prng.getState();
+    expect(() => runDlmBlockCycle(m, {
+      kvSnapshot:createEmptyKvSnapshot('block_bidirectional',32), causalContext:true, blockIndex:0, initialSeedToken:5,
+      blockLength:4, temperature:1, prng, samplerAThreshold:null,
+    })).toThrow(/provenance/);
+    expect(prng.getState()).toEqual(before);
+  });
+
+  it('rejects an impossible single record without publishing', () => {
+    const s = createDiffusionSession(m,{bounds:{maxRetainedBytes:50}});
+    const before=s.getState();
+    expect(() => s.step()).toThrow(/maxRetainedBytes/);
+    expect(s.getState()).toEqual(before);
+  });
+
+  it('bounds retained backing buffers after 103 full switches and seek rehydration', () => {
+    const s = createDiffusionSession(m,{config:{maxNewTokens:64}});
+    function check() {
+      const seen = new Set<ArrayBufferLike>();
+      function visit(v:unknown) {
+        if (ArrayBuffer.isView(v)) seen.add(v.buffer);
+        else if (v instanceof Map) v.forEach(visit);
+        else if (v && typeof v === 'object') Object.values(v).forEach(visit);
+      }
+      visit(s.getState().records);
+      const bytes = 32 + Array.from(seen).reduce((n,b)=>n+b.byteLength,0);
+      expect(s.measureMemory().totalRetainedBytes).toBe(bytes);
+      expect(bytes).toBeLessThanOrEqual(12*1024*1024);
+    }
+    for(let i=0;i<25;i++) {s.step();check();}
+    for(let i=0;i<103;i++) {
+      s.updateConfig({mode:i%2?'ar':'dlm', causalContext:i%2===1, allowExplicitRePrefill:true});
+      check();
+    }
+    const first = s.getBranches()[0]!.recordIds[0]!;
+    const rec = s.seekRecord(first);
+    expect(rec.parentRecordId).toBeNull();
+    expect(rec.recordIndex).toBeGreaterThan(0);
+    check();
+    expect(s.stepForward()).not.toBeNull();
+    check();
+  },120000);
+});

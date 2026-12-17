@@ -193,7 +193,11 @@ export function runDiffusionForwardPass(
 
   const tokenIds = new Int32Array(seqLen);
   for (let t = 0; t < seqLen; t++) {
-    tokenIds[t] = options.tokenIds[t];
+    const id = options.tokenIds[t];
+    if (!Number.isInteger(id) || id < 0 || id >= model.config.vocabSize) {
+      throw new RangeError(`tokenIds[${t}] must be an integer in the vocabulary`);
+    }
+    tokenIds[t] = id;
   }
 
   // Validate pastKvs without mutating anything
@@ -208,6 +212,9 @@ export function runDiffusionForwardPass(
     let seenNonNull = false;
     for (let l = 0; l < numLayers; l++) {
       const slice = pastKvs[l];
+      if ((slice == null) !== (pastKvs[0] == null)) {
+        throw new RangeError(`Mixed null and populated pastKvs at layer ${l}`);
+      }
       if (slice !== null && slice !== undefined) {
         if (!seenNonNull) {
           pastLen = slice.seqLen;
@@ -217,10 +224,6 @@ export function runDiffusionForwardPass(
             `Inconsistent pastKv seqLen at layer ${l}: expected ${pastLen}, got ${slice.seqLen}`,
           );
         }
-      } else if (seenNonNull && pastLen > 0) {
-        throw new RangeError(
-          `Layer ${l} pastKv is null while earlier layers have pastLen=${pastLen}`,
-        );
       }
     }
   }

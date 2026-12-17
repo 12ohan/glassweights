@@ -520,12 +520,14 @@ body {
  * ============================================================================ */
 
 .df-workspace {
+  container: df-workspace / size;
   display: flex;
   flex: 1;
   min-height: 0;
 }
 
 .df-stage {
+  container: df-stage / size;
   position: relative;
   flex: 1;
   min-height: 0;
@@ -1269,13 +1271,16 @@ body {
  * 6. Docked Formula Inspector Bar
  * ============================================================================ */
 
+/* Changing the formula on hover must not move the cell underneath the
+   pointer. Reserve a stable dock; long equations scroll inside it. */
 .df-formula-dock {
-  flex: 0 0 auto;
-  min-height: 46px;
+  flex: 0 0 clamp(46px, 9vh, 60px);
+  min-height: 0;
+  overflow: auto;
   background: var(--df-surface);
   border-top: 1px solid var(--df-rule);
   display: flex;
-  align-items: center;
+  align-items: safe center;
   justify-content: space-between;
   gap: 12px;
   padding: 6px 12px;
@@ -1426,7 +1431,7 @@ body {
   width: 452px;
   max-width: calc(100% - 24px);
   max-height: calc(100% - 86px);
-  overflow-y: auto;
+  overflow: hidden;
   padding: 10px 12px;
   border-radius: 8px;
   background: rgba(255, 255, 255, 0.96);
@@ -1436,6 +1441,27 @@ body {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.df-tour-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.df-tour-body > *,
+.df-tour-footer,
+.df-tour-acts {
+  flex-shrink: 0;
+}
+
+.df-tour-note {
+  margin: 0;
+  color: var(--df-ink-secondary);
+  font-size: 11px;
 }
 
 .df-tour-acts {
@@ -2512,6 +2538,9 @@ body {
   }
 
   .df-formula-dock {
+    flex: 0 0 auto;
+    min-height: 46px;
+    overflow: visible;
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     padding: 4px 8px;
@@ -2589,5 +2618,79 @@ body {
     animation-iteration-count: 1 !important;
     transition: none !important;
     scroll-behavior: auto !important;
+  }
+}
+
+/* Fit the actual stage, not the viewport above the control and timeline rows. */
+@container df-stage (max-height: 310px) {
+  .df-view-caption:has(~ .df-tour-hud:not([hidden])) {
+    display: none;
+  }
+
+  .df-tour-hud {
+    left: 4px;
+    bottom: 3px;
+    max-height: calc(100% - 6px);
+    max-width: calc(100% - 8px);
+    padding: 3px 5px;
+    gap: 3px;
+  }
+
+  .df-tour-footer {
+    padding-top: 0;
+    border: none;
+  }
+}
+
+@container df-stage (max-height: 144px) and (min-width: 600px) {
+  .df-tour-hud {
+    width: min(540px, 48%);
+    display: grid;
+    grid-template-columns: minmax(220px, 1fr) minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .df-tour-body {
+    grid-area: 1 / 2 / 3 / 3;
+  }
+
+  .df-tour-footer {
+    grid-area: 2 / 1;
+  }
+}
+
+/* Plot and position control share the first row; supporting detail scrolls. */
+@container df-workspace (max-height: 515px) {
+  .df-rope-phasor {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(159px, 1.7fr);
+    align-content: start;
+    align-items: center;
+    gap: 4px 6px;
+    padding: 4px 7px;
+  }
+
+  .df-phasor-svg {
+    grid-area: 1 / 1;
+    width: 100%;
+    height: min(130px, 35cqh);
+    aspect-ratio: auto;
+  }
+
+  .df-phasor-scrubber {
+    grid-area: 1 / 2;
+  }
+
+  .df-phasor-head,
+  .df-phasor-legend,
+  .df-phasor-planes,
+  .df-phasor-telemetry {
+    grid-column: 1 / -1;
+  }
+}
+
+@container df-workspace (max-height: 515px) and (min-width: 769px) {
+  .df-phasor-svg {
+    height: min(116px, 80cqh);
   }
 }

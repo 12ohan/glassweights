@@ -162,7 +162,9 @@ describe('DF1 Slice 1A — Spec, LFS Inventory, Family Matrix & Clarifications',
     expect(vlm.vocabSize).toBe(131073);
     expect(vlm.vitLayers).toBe(24);
     expect(vlm.dlmLossWeight).toBe(0.5);
-    expect(vlm.configEosTokenId).toEqual([11, 2]);
+    expect(vlm.configEosTokenId).toBe(11);
+    expect(vlm.generationEosTokenIds).toEqual([11, 2]);
+    expect(vlm.tokenizerEosTokenId).toBe(11);
 
     expect(DIFFUSION_PRODUCTION_KV_TABLE).toHaveLength(3);
     const kv14b = DIFFUSION_PRODUCTION_KV_TABLE[0]!;
@@ -473,4 +475,8 @@ describe('DF1 Slice 1A — Five-Mode Masks & Three-Coordinate Layout', () => {
       expect(codeOnly).not.toMatch(/\bWebGL2?RenderingContext\b|getContext\s*\(\s*['"]webgl/);
     }
   });
+});
+
+it('distinguishes local draft offset and upstream verify row', () => {
+  expect(DIFFUSION_DISCREPANCY_LEDGER[18].resolution).toContain('j-1');
 });

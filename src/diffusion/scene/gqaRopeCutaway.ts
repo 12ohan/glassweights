@@ -1,3 +1,4 @@
+import { inspectSheet } from './inspection';
 /**
  * 32Q/8KV RoPE + YaRN + Llama-4 + Draft-Only LoRA GQA Cutaway
  * (`src/diffusion/scene/gqaRopeCutaway.ts`)
@@ -16,9 +17,10 @@
  * or `src/twotower/` / `src/math/gqaSim` / `src/math/moeSim` imports.
  */
 
+import { queryWindow } from './queryWindow';
+import { recordKey } from './identity';
 import type { LayerFormulaReadout, StepperStepDef } from '../../math/formulaFormat';
 import { fmtSigned } from '../../shared/format';
-import type { Vec3 } from '../../render/primitives';
 import type { AABB } from '../../render/camera';
 import {
   LINE_STYLE_BF16_GOLD,
@@ -28,7 +30,6 @@ import type { PickBox } from '../../render/pick';
 import { FlowRibbonBuilder, type FlowRibbonColor } from '../../render/ribbons';
 import {
   FRAME_XZ_AXES,
-  localToWorldOnFrame,
   makeSheetFrame3D,
   sheetFrameWorldAabb,
   type SheetFrame3D,
@@ -67,8 +68,8 @@ import {
   RIBBON_SSM_LOOP,
 } from '../../scene/sheetInspector';
 import type { DimensionCaliper, LandmarkAnchor } from '../../render/primitives';
-import type { ActiveSheetCellGrid, CellPopoverSpec } from '../../shared/overlayLayout';
-import { formatDiffusionAttentionCellFormula, linearProject } from '../attention';
+import type { ActiveSheetCellGrid } from '../../shared/overlayLayout';
+import { formatDiffusionAttentionCellFormula } from '../attention';
 import {
   computeLlama4AttnScale,
   computeYarnInvFreq,
@@ -322,17 +323,18 @@ export function buildDiffusionGqaRopeCutaway(
 ): DiffusionSpatialScene {
   const config = ctx.model.config;
   const layerIndex = clampInt(focus.selectedLayerIndex, 0, config.numLayers - 1);
-  const trace = ctx.resolveLayerTrace(layerIndex);
+  const page = queryWindow(ctx.record.primaryPassCheckpoint, focus.selectedTokenRow);
+  const trace = page.trace(ctx.resolveLayerTrace(layerIndex));
   const layerWeights = ctx.model.layers[layerIndex]!;
-  const ckpt = ctx.record.primaryPassCheckpoint;
+  const ckpt = page.checkpoint;
   const attn = trace.attention;
 
   const selectedQHead = clampInt(focus.selectedQHead, 0, config.numAttentionHeads - 1);
   const selectedKvHead = clampInt(focus.selectedKvHead, 0, config.numKeyValueHeads - 1);
   const selectedRotaryPlane = clampInt(focus.selectedRotaryPlane, 0, config.headDim / 2 - 1);
-  const selectedTokenRow = clampInt(focus.selectedTokenRow, 0, Math.max(0, attn.seqLen - 1));
+  const selectedTokenRow = clampInt(page.row, 0, Math.max(0, attn.seqLen - 1));
   const activeStep = clampInt(focus.activeStepperStep, 0, GQA_ROPE_STEPPER_STEPS.length - 1);
-  const loraActive = attn.loraEnabled || ctx.loraActiveOnDraft;
+  const loraActive = attn.loraEnabled;
 
   const positionIds = ckpt.positionIds;
   const cachePositions = ckpt.cachePositions;
@@ -360,7 +362,7 @@ export function buildDiffusionGqaRopeCutaway(
     keyPositionIds,
     maskMode: attn.maskMode,
     loraEnabled: loraActive,
-    snapshotDigest: ctx.kvSnapshot.snapshotDigest,
+    snapshotDigest: recordKey(ctx.record) + ':' + page.start,
     inputHiddenStates: inputCheckpoint,
   });
 
@@ -373,7 +375,9 @@ export function buildDiffusionGqaRopeCutaway(
     (activeCell.tensorKey === 'scores' || activeCell.tensorKey === 'softmax') &&
     activeCell.col !== null
       ? clampInt(activeCell.col, 0, K - 1)
-      : Math.max(0, K - 1);
+      : activeCell?.tensorKey === 'k_full' && activeCell.row !== null
+        ? clampInt(activeCell.row, 0, K-1)
+        : clampInt(cachePositions[focusRow], 0, K-1);
 
   const ropePhasor = computeRopePhasorTelemetry(trace, config, {
     layerIndex,
@@ -398,8 +402,7 @@ export function buildDiffusionGqaRopeCutaway(
   const landmarks: LandmarkAnchor[] = [];
   const calipers: DimensionCaliper[] = [];
   const partCatalog: Record<string, CutawayPartInfo> = {};
-  const registeredByPart = new Map<string, RegisteredSheet>();
-  const registeredByTensor = new Map<string, RegisteredSheet>();
+  // Selection is resolved against the actual packed region;
 
   const absTokenOffset = positionIds.length > 0 ? positionIds[0]! : 0;
   const bayId = layerIndex + 1;
@@ -470,7 +473,8 @@ export function buildDiffusionGqaRopeCutaway(
       ...(spec.groupIndex !== undefined ? { groupIndex: spec.groupIndex } : {}),
       ...(spec.tapIndex !== undefined ? { tapIndex: spec.tapIndex } : {}),
       ...(spec.tokenIndex !== undefined ? { tokenIndex: spec.tokenIndex } : {}),
-      absoluteTokenOffset: absTokenOffset,
+      absoluteTokenOffset: ['k_full','v_full','rope_cos','rope_sin','llama4_scale'].includes(spec.tensorKey)
+        ? 0 : absTokenOffset,
       semanticTag: spec.semanticTag ?? spec.tensorKey,
       min: aabb.min,
       max: aabb.max,
@@ -508,10 +512,6 @@ export function buildDiffusionGqaRopeCutaway(
       groupIndex: spec.groupIndex,
       tapIndex: spec.tapIndex,
     };
-    registeredByPart.set(spec.partId, reg);
-    if (!registeredByTensor.has(spec.tensorKey)) {
-      registeredByTensor.set(spec.tensorKey, reg);
-    }
     return reg;
   };
 
@@ -572,8 +572,6 @@ export function buildDiffusionGqaRopeCutaway(
     role: SHEET_ROLE_WEIGHT,
     highlight: activeStep === 0 ? SHEET_HL_OPERAND_B : SHEET_HL_NORMAL,
     slice: atlasResult.slices['w_q']!,
-    headIndex: selectedQHead,
-    groupIndex: selectedKvHead,
     badge: 'Mini 8→256 · Prod 5120→4096',
     summary: `Bias-free query projection weight. ${DIFFUSION_PROJECTION_REVERSAL_BADGE}.`,
     specs: [
@@ -597,7 +595,6 @@ export function buildDiffusionGqaRopeCutaway(
     role: SHEET_ROLE_KV_K,
     highlight: activeStep === 0 ? SHEET_HL_OPERAND_B : SHEET_HL_NORMAL,
     slice: atlasResult.slices['w_k']!,
-    groupIndex: selectedKvHead,
     badge: 'Mini 8→64 · Prod 5120→1024',
     summary: 'Bias-free key projection weight feeding 8 shared KV heads (4:1 GQA).',
     specs: ['Mini: [64, 8]', 'Prod 14B: [1024, 5120]', '8 KV heads × 4 Q/group'],
@@ -617,7 +614,6 @@ export function buildDiffusionGqaRopeCutaway(
     role: SHEET_ROLE_KV_V,
     highlight: activeStep === 0 ? SHEET_HL_OPERAND_B : SHEET_HL_NORMAL,
     slice: atlasResult.slices['w_v']!,
-    groupIndex: selectedKvHead,
     badge: 'Mini 8→64 · Prod 5120→1024',
     summary: 'Bias-free value projection weight (no RoPE, no Llama-4 scale).',
     specs: ['Mini: [64, 8]', 'Prod 14B: [1024, 5120]'],
@@ -694,9 +690,6 @@ export function buildDiffusionGqaRopeCutaway(
     role: SHEET_ROLE_ACTIVATION,
     highlight: activeStep === 1 ? SHEET_HL_OPERAND_A : SHEET_HL_NORMAL,
     slice: atlasResult.slices['q_pre']!,
-    headIndex: selectedQHead,
-    groupIndex: selectedKvHead,
-    tapIndex: selectedRotaryPlane,
     badge: `Pre-RoPE Q [${S}×256]`,
     summary: 'Unrotated query projections before half-split YaRN RoPE.',
     specs: [
@@ -719,8 +712,6 @@ export function buildDiffusionGqaRopeCutaway(
     role: SHEET_ROLE_KV_K,
     highlight: activeStep === 1 ? SHEET_HL_OPERAND_A : SHEET_HL_NORMAL,
     slice: atlasResult.slices['k_pre']!,
-    groupIndex: selectedKvHead,
-    tapIndex: selectedRotaryPlane,
     badge: `Pre-RoPE K [${S}×64]`,
     summary: 'Unrotated key projections before half-split YaRN RoPE.',
     specs: [
@@ -742,7 +733,6 @@ export function buildDiffusionGqaRopeCutaway(
     role: SHEET_ROLE_NORM,
     highlight: activeStep === 1 ? SHEET_HL_OPERAND_B : SHEET_HL_NORMAL,
     slice: atlasResult.slices['rope_cos']!,
-    tapIndex: selectedRotaryPlane,
     badge: 'YaRN cos [32×4]',
     summary: 'Half-split YaRN cosine table across positions 0..31 and 4 dyadic rotary planes.',
     specs: [
@@ -768,7 +758,6 @@ export function buildDiffusionGqaRopeCutaway(
     role: SHEET_ROLE_NORM,
     highlight: activeStep === 1 ? SHEET_HL_OPERAND_B : SHEET_HL_NORMAL,
     slice: atlasResult.slices['rope_sin']!,
-    tapIndex: selectedRotaryPlane,
     badge: 'YaRN sin [32×4]',
     summary: 'Half-split YaRN sine table paired with rotate_half([-x2, x1]).',
     specs: [
@@ -792,7 +781,6 @@ export function buildDiffusionGqaRopeCutaway(
     role: SHEET_ROLE_NORM,
     highlight: activeStep === 1 ? SHEET_HL_BF16_GOLD : SHEET_HL_NORMAL,
     slice: atlasResult.slices['yarn_inv_freq']!,
-    tapIndex: selectedRotaryPlane,
     badge: 'Dyadic YaRN Zones',
     summary:
       'Exact dyadic inverse frequencies [1.0, 0.3125, 0.0625, 0.03125] covering original (0), blended (1), and interpolated (2,3) zones.',
@@ -819,9 +807,6 @@ export function buildDiffusionGqaRopeCutaway(
     role: SHEET_ROLE_ACTIVATION,
     highlight: activeStep === 1 ? SHEET_HL_ACTIVE : activeStep === 2 ? SHEET_HL_OPERAND_A : SHEET_HL_NORMAL,
     slice: atlasResult.slices['q_rot']!,
-    headIndex: selectedQHead,
-    groupIndex: selectedKvHead,
-    tapIndex: selectedRotaryPlane,
     badge: `Post-RoPE Q [${S}×256]`,
     summary: 'Rotated queries after applying half-split YaRN RoPE across all 4 rotary planes.',
     specs: [
@@ -843,8 +828,6 @@ export function buildDiffusionGqaRopeCutaway(
     role: SHEET_ROLE_KV_K,
     highlight: activeStep === 1 ? SHEET_HL_ACTIVE : SHEET_HL_NORMAL,
     slice: atlasResult.slices['k_rot']!,
-    groupIndex: selectedKvHead,
-    tapIndex: selectedRotaryPlane,
     badge: `Post-RoPE K [${S}×64]`,
     summary: 'Rotated keys written into K_full. Keys NEVER receive Llama-4 temperature scaling.',
     specs: [
@@ -1042,9 +1025,6 @@ export function buildDiffusionGqaRopeCutaway(
             ? SHEET_HL_OPERAND_A
             : SHEET_HL_NORMAL,
     slice: atlasResult.slices['q_scaled']!,
-    headIndex: selectedQHead,
-    groupIndex: selectedKvHead,
-    tapIndex: selectedRotaryPlane,
     badge: `Scaled Q [${S}×256]`,
     summary: 'Post-RoPE queries scaled by Llama-4 query temperature multiplier.',
     specs: [
@@ -1093,7 +1073,6 @@ export function buildDiffusionGqaRopeCutaway(
     role: SHEET_ROLE_KV_K,
     highlight: activeStep === 3 ? SHEET_HL_OPERAND_B : SHEET_HL_NORMAL,
     slice: atlasResult.slices['k_full']!,
-    groupIndex: selectedKvHead,
     badge: `KV Bank K [${K}×64]`,
     summary: `Concatenated keys (${attn.pastLen} cached + ${S} current) across 8 KV heads (unscaled by Llama-4).`,
     specs: [
@@ -1116,7 +1095,6 @@ export function buildDiffusionGqaRopeCutaway(
     role: SHEET_ROLE_KV_V,
     highlight: activeStep === 4 ? SHEET_HL_OPERAND_B : SHEET_HL_NORMAL,
     slice: atlasResult.slices['v_full']!,
-    groupIndex: selectedKvHead,
     badge: `KV Bank V [${K}×64]`,
     summary: 'Concatenated values across 8 KV heads weighted by Softmax probabilities.',
     specs: [`Shape: [${K}, 64]`, `4:1 GQA broadcast across 32 Q heads`],
@@ -1279,8 +1257,6 @@ export function buildDiffusionGqaRopeCutaway(
     role: SHEET_ROLE_ACTIVATION,
     highlight: activeStep === 4 ? SHEET_HL_ACTIVE : activeStep === 5 ? SHEET_HL_OPERAND_A : SHEET_HL_NORMAL,
     slice: atlasResult.slices['attn_concat']!,
-    headIndex: selectedQHead,
-    groupIndex: selectedKvHead,
     badge: `Concat [${S}×256]`,
     summary: 'Concatenated 32-head attention output feeding both W_O and the optional draft-only o_proj LoRA branch.',
     specs: [`Shape: [${S}, 256] (32 heads × 8 headDim)`],
@@ -1314,8 +1290,6 @@ export function buildDiffusionGqaRopeCutaway(
     role: SHEET_ROLE_WEIGHT,
     highlight: activeStep === 5 ? SHEET_HL_OPERAND_B : SHEET_HL_NORMAL,
     slice: atlasResult.slices['w_o']!,
-    headIndex: selectedQHead,
-    groupIndex: selectedKvHead,
     badge: 'Output Proj W_O',
     summary: 'Backbone output projection mapping 32 concatenated heads back to hidden size d=8.',
     specs: ['Mini: [8, 256]', 'Prod 14B: [5120, 4096]'],
@@ -1593,7 +1567,11 @@ export function buildDiffusionGqaRopeCutaway(
   // ==========================================================================
   // FORMULA INSPECTOR, CELL POPOVER & ACTIVE CELL GRIDS
   // ==========================================================================
-  const activeFormula = buildGqaRopeFormulaReadout({
+  const picked = inspectSheet(activeCell, solidPickBoxes, atlasResult.audit.regions,
+    atlasResult.atlas.data, atlasResult.atlas.width, flow,
+    loraActive ? 'Draft LoRA ON' : 'LoRA OFF',
+    activeCell?.partId ? partCatalog[activeCell.partId]?.summary : undefined);
+  const activeFormula = picked?.formula ?? buildGqaRopeFormulaReadout({
     trace,
     config,
     layerIndex,
@@ -1606,15 +1584,9 @@ export function buildDiffusionGqaRopeCutaway(
     activeCell,
     ropePhasor,
     loraActive,
-    layerWeights,
   });
 
-  const cellPopover = buildCellPopover(
-    activeCell,
-    activeFormula,
-    registeredByPart,
-    registeredByTensor,
-  );
+  const cellPopover = picked?.popover ?? null;
 
   const activeCellGrids = buildActiveCellGrids({
     trace,
@@ -1659,7 +1631,7 @@ export function buildDiffusionGqaRopeCutaway(
   const scene: DiffusionSpatialScene = {
     viewMode: 'gqa_rope',
     title: `Layer ${String(layerIndex + 1).padStart(2, '0')} · 32Q/8KV RoPE + YaRN + LoRA GQA`,
-    subtitle: `Q${selectedQHead}→KV${selectedKvHead} · plane (${selectedRotaryPlane},${selectedRotaryPlane + 4}) ${ropePhasor.yarnZone} · Llama-4 ×${ropePhasor.llama4Scale.toFixed(4)} · ${attn.maskMode}`,
+    subtitle: `${page.label} · Q${selectedQHead}→KV${selectedKvHead} · plane (${selectedRotaryPlane},${selectedRotaryPlane + 4}) ${ropePhasor.yarnZone} · Llama-4 ×${ropePhasor.llama4Scale.toFixed(4)} · ${attn.maskMode}`,
     layerIndex,
     solidData: packedSolids.data,
     solidCount: packedSolids.count,
@@ -1736,7 +1708,6 @@ function buildGqaRopeFormulaReadout(params: {
   readonly activeCell: DiffusionPickIdentity | null;
   readonly ropePhasor: DiffusionRopePhasorTelemetry;
   readonly loraActive: boolean;
-  readonly layerWeights: { readonly lora: { readonly loraA: Float32Array; readonly loraB: Float32Array } };
 }): LayerFormulaReadout {
   const {
     trace,
@@ -1750,7 +1721,6 @@ function buildGqaRopeFormulaReadout(params: {
     activeCell,
     ropePhasor,
     loraActive,
-    layerWeights,
   } = params;
   const attn = trace.attention;
   const tensor = activeCell?.tensorKey ?? null;
@@ -1834,31 +1804,8 @@ function buildGqaRopeFormulaReadout(params: {
     const idx = qRow * config.hiddenSize + outDim;
     const baseVal = attn.oProjBase[idx] ?? 0;
 
-    let deltaVal: number | null = null;
-    if (attn.loraDelta) {
-      deltaVal = attn.loraDelta[idx] ?? 0;
-    } else if (loraActive) {
-      const hidden = linearProject(
-        attn.attnConcat.subarray(qRow * config.qProjOutDim, (qRow + 1) * config.qProjOutDim),
-        1,
-        config.qProjOutDim,
-        layerWeights.lora.loraA,
-        config.loraRank,
-      );
-      const raw = linearProject(
-        hidden,
-        1,
-        config.loraRank,
-        layerWeights.lora.loraB,
-        config.hiddenSize,
-      );
-      deltaVal = Math.fround(config.loraScale * (raw[outDim] ?? 0));
-    }
-    const outVal = attn.loraEnabled
-      ? (attn.output[idx] ?? baseVal)
-      : deltaVal !== null
-        ? Math.fround(baseVal + deltaVal)
-        : baseVal;
+    const deltaVal = attn.loraDelta?.[idx] ?? null;
+    const outVal = attn.output[idx] ?? baseVal;
 
     const eq = formatDiffusionAttentionCellFormula({
       stage: 'o_proj',
@@ -1954,34 +1901,6 @@ function buildGqaRopeFormulaReadout(params: {
       role === 'Q'
         ? `ω=${ropePhasor.invFreq} · Llama-4 s(p)=${ropePhasor.llama4Scale.toFixed(4)} · ${DIFFUSION_PROJECTION_REVERSAL_BADGE}`
         : `ω=${ropePhasor.invFreq} · Keys untouched by Llama-4 scaling`,
-  };
-}
-
-function buildCellPopover(
-  activeCell: DiffusionPickIdentity | null,
-  formula: LayerFormulaReadout,
-  byPart: ReadonlyMap<string, RegisteredSheet>,
-  byTensor: ReadonlyMap<string, RegisteredSheet>,
-): CellPopoverSpec | null {
-  if (!activeCell) return null;
-  const reg =
-    (activeCell.partId ? byPart.get(activeCell.partId) : undefined) ??
-    (activeCell.tensorKey ? byTensor.get(activeCell.tensorKey) : undefined);
-  if (!reg) return null;
-
-  const col = clampInt(activeCell.col ?? 0, 0, reg.gridCols - 1);
-  const row = clampInt(activeCell.row ?? 0, 0, reg.gridRows - 1);
-  const lx = -0.5 + (col + 0.5) / reg.gridCols;
-  const lz = -0.5 + (row + 0.5) / reg.gridRows;
-  const world: Vec3 = localToWorldOnFrame(reg.frame, lx, 0.55, lz);
-
-  return {
-    world,
-    tensorLabel: formula.tensorLabel,
-    coordLabel: formula.coordLabel,
-    badge: formula.headBadge ?? undefined,
-    equation: formula.equation,
-    valueText: formula.valueText,
   };
 }
 

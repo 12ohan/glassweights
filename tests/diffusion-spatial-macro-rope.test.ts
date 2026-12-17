@@ -192,9 +192,9 @@ describe('DF3 Spatial Macro (40L) & RoPE/YaRN/GQA Cutaway (256×256 Atlas)', () 
 
       // 0..31 KV rail ticks (capacity = 32)
       expect(scene.kvDepthTicks.length).toBeGreaterThanOrEqual(5);
-      expect(scene.kvDepthTicks.map((t) => t.token)).toContain(1);
+      expect(scene.kvDepthTicks.map((t) => t.token)).toContain(0);
       expect(scene.kvDepthTicks.map((t) => t.token)).toContain(16);
-      expect(scene.kvDepthTicks.map((t) => t.token)).toContain(32);
+      expect(scene.kvDepthTicks.map((t) => t.token)).toContain(31);
       expect(scene.diagnostics?.kvCapacity).toBe(32);
       expect(scene.diagnostics?.kvSeqLen).toBe(9);
 
@@ -607,7 +607,7 @@ describe('DF3 Spatial Macro (40L) & RoPE/YaRN/GQA Cutaway (256×256 Atlas)', () 
       ]);
     });
 
-    it('reflects nonzero o_proj LoRA delta when loraEnabled=true and exact zero/bypassed when loraEnabled=false', () => {
+    it('shows a real draft delta, never a reconstructed adapter on the causal verifier', () => {
       // LoRA ON: linear_spec_lora spec_cycle
       const sOn = createDiffusionSession(model, {
         promptTokenIds: defaultPrompt,
@@ -624,9 +624,16 @@ describe('DF3 Spatial Macro (40L) & RoPE/YaRN/GQA Cutaway (256×256 Atlas)', () 
           activeStepperStep: 5,
         },
       );
-      expect(sceneOn.diagnostics?.loraActive).toBe(true);
-      expect(sceneOn.partCatalog.lora_delta?.badge).toContain('ACTIVE');
-      expect(sceneOn.partCatalog.lora_a?.badge).toContain('ACTIVE');
+      const draft = runDiffusionForwardPass(model, {
+        tokenIds:[specOnRec.specMeta!.draftedBlockTokens[0],32,32,32],
+        pastKvs:materializePastKvs(sOn.getRecord(specOnRec.parentRecordId!)!.kvSnapshot),
+        maskMode:'bidirectional', loraEnabled:true, useCache:false, retainedTraceLayers:new Set([0]),
+      });
+      expect(draft.layerTraces.get(0)!.attention.loraDelta!.some(v=>Math.abs(v)>1e-4)).toBe(true);
+      expect(specOnRec.primaryPassCheckpoint.loraEnabled).toBe(false);
+      expect(sceneOn.diagnostics?.loraActive).toBe(false);
+      expect(sceneOn.partCatalog.lora_delta?.badge).toContain('BYPASSED');
+      expect(sceneOn.partCatalog.lora_a?.badge).toContain('OFF');
 
       // Inspect actual lora_delta texels in 256×256 atlas (band3Y at x=24..31)
       const atlasOn = sceneOn.valueAtlas!;
@@ -640,7 +647,7 @@ describe('DF3 Spatial Macro (40L) & RoPE/YaRN/GQA Cutaway (256×256 Atlas)', () 
           maxAbsDeltaOn = Math.max(maxAbsDeltaOn, Math.abs(v));
         }
       }
-      expect(maxAbsDeltaOn).toBeGreaterThan(1e-4);
+      expect(maxAbsDeltaOn).toBe(0);
       expect(validateSceneGeometryFinite(sceneOn).valid).toBe(true);
 
       // LoRA OFF: linear_spec spec_cycle

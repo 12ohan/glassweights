@@ -282,6 +282,7 @@ export interface DiffusionSpatialScene {
  */
 export interface DiffusionResolvedSessionContext {
   readonly model: DiffusionModelParameters;
+  readonly executionConfig: DiffusionSessionRecord['configAtStep'];
   readonly session: DiffusionSession;
   readonly record: DiffusionSessionRecord;
   readonly parentRecord: DiffusionSessionRecord | null;

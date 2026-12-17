@@ -1,3 +1,4 @@
+import { inspectSheet } from './inspection';
 /**
  * 5-Tab Attention Mask & 3-Coordinate Explorer (`src/diffusion/scene/maskExplorerScene.ts`)
  *
@@ -901,6 +902,10 @@ export function buildDiffusionMaskExplorerScene(
   }
 
   for (const strip of strips) {
+    partCatalog[strip.id] = {
+      id: strip.id, title: strip.label, summary: strip.sublabel,
+      badge: 'Coordinates', specs: strip.labels,
+    };
     const slice = packCoordStrip(writer, regions, strip);
     const ez = 0.44;
     const ey = 0.056;
@@ -993,7 +998,10 @@ export function buildDiffusionMaskExplorerScene(
   const equation = `M[q=${selRow}, kv=${selCol}] = ${isVisible ? '1 (VISIBLE · G=0.0)' : '0 (MASKED −∞ · G=1.0)'} · region=${regionName}`;
   const subEquation = `seq_idx=${qSeqIdx} · RoPE pos (q=${qRopePos}, k=${kRopePos}, Δp=${deltaP}) · cache_pos (q=${qCachePos}, k=${kCachePos})`;
 
-  const activeFormula: LayerFormulaReadout = {
+  const coord = activeCell?.semanticTag === 'coordinate_strip'
+    ? inspectSheet(activeCell, solidPickBoxes, regions, writer.data, size, flow, 'Coordinate',
+        partCatalog[activeCell.partId!]?.summary) : null;
+  const activeFormula: LayerFormulaReadout = coord?.formula ?? {
     tensorLabel: focusedEntry.plate.title,
     coordLabel: `q=${selRow} (${focusedEntry.plate.rowLabels[selRow] ?? selRow}) × kv=${selCol} (${focusedEntry.plate.colLabels[selCol] ?? selCol})`,
     headBadge: isReadOnlyReference ? 'Read-Only Ref' : 'Live Mask',
@@ -1004,7 +1012,7 @@ export function buildDiffusionMaskExplorerScene(
     subEquation,
   };
 
-  const cellPopover: CellPopoverSpec | null =
+  const cellPopover: CellPopoverSpec | null = coord ? coord.popover :
     activeCell !== null && activeCell.tensorKey === focusedEntry.plate.tensorKey
       ? {
           world: localToWorldOnFrame(

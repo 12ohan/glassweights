@@ -177,7 +177,7 @@ def build_verified_lfs_inventory() -> list[dict[str, Any]]:
         {
             "repoId": "nvidia/Nemotron-Labs-Diffusion-14B",
             "revision": "f8c3e2c078e193599b8882d965b1001c456ba738",
-            "file": "linear_spec_lora",
+            "file": "linear_spec_lora/adapter_model.safetensors",
             "dtype": "F32",
             "isLora": True,
             "tensors": 80,
@@ -222,7 +222,7 @@ def build_verified_lfs_inventory() -> list[dict[str, Any]]:
         {
             "repoId": "nvidia/Nemotron-Labs-Diffusion-8B",
             "revision": "16c67f0560b912e93e0cabb6e0c4f5c3086d95fc",
-            "file": "linear_spec_lora",
+            "file": "linear_spec_lora/adapter_model.safetensors",
             "dtype": "F32",
             "isLora": True,
             "tensors": 68,
@@ -267,7 +267,7 @@ def build_verified_lfs_inventory() -> list[dict[str, Any]]:
         {
             "repoId": "nvidia/Nemotron-Labs-Diffusion-3B",
             "revision": "0d51902da1f8869f83413ce642fab402fa5641e0",
-            "file": "linear_spec_lora",
+            "file": "linear_spec_lora/adapter_model.safetensors",
             "dtype": "F32",
             "isLora": True,
             "tensors": 52,
@@ -397,10 +397,10 @@ def compute_yarn_inv_freq_ref(rope_cfg: dict[str, Any]) -> dict[str, Any]:
     raw_high = find_correction_dim(beta_slow)
     if truncate:
         low = max(math.floor(raw_low), 0)
-        high = min(math.ceil(raw_high), half_dim - 1)
+        high = min(math.ceil(raw_high), dim - 1)
     else:
         low = max(raw_low, 0.0)
-        high = min(raw_high, float(half_dim - 1))
+        high = min(raw_high, float(dim - 1))
 
     denom = 0.001 if high == low else (high - low)
     linear = (torch.arange(half_dim, dtype=torch.float32) - float(low)) / float(denom)

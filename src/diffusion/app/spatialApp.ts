@@ -52,7 +52,7 @@ import {
 import { KvProvenanceMismatchError } from '../kvCache';
 import { createDefaultDiffusionModel } from '../parameters';
 import { computeLlama4AttnScale } from '../rope';
-import { buildDiffusionSpatialScene } from '../scene/index';
+import { buildDiffusionSpatialScene, clearSpecPreview } from '../scene/index';
 import {
   DIFFUSION_EPISTEMIC_NOTE,
   DIFFUSION_PROJECTION_REVERSAL_BADGE,
@@ -383,8 +383,14 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   let cachedMemoryReport: DiffusionSessionMemoryReport = session.measureMemory();
 
   // Pending mode switch awaiting explicit re-prefill confirmation after KvProvenanceMismatchError
+  let epoch = 0;
   let pendingRePrefill: {
-    readonly preset: ModePreset;
+    readonly patch: DiffusionSessionConfigPatch;
+    readonly action: 'step' | 'run' | 'switch';
+    readonly label: string;
+    readonly record: string | null;
+    readonly lane: string;
+    readonly epoch: number;
     readonly errorMessage: string;
   } | null = null;
 
@@ -393,7 +399,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   let lastGlError = 0;
   let frameCount = 0;
   let atlasUploadCount = 0;
-  let lastUploadedAtlasKey: string | null = null;
+  const residentAtlases = new Map<object, string>();
   let atlasWidth = 0;
   let atlasHeight = 0;
 
@@ -605,12 +611,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   stepBtn.title = 'Execute one generation step / block / speculative cycle';
   stepBtn.dataset.testid = 'diffusion-step-btn';
   stepBtn.addEventListener('click', () => {
-    if (tour.isActive()) return;
-    pendingRePrefill = null;
-    ropeScrubPosition = null;
-    const rec = session.step();
-    rebuildFromSession(false);
-    announce(`Executed ${rec.kind}, KV length ${rec.kvSnapshot.seqLen}`);
+    executeIntent('step');
   });
 
   const runBtn = el('button', 'df-btn df-btn--accent', 'Run');
@@ -618,12 +619,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   runBtn.title = 'Run session deterministically to completion / EOS / capacity';
   runBtn.dataset.testid = 'diffusion-run-btn';
   runBtn.addEventListener('click', () => {
-    if (tour.isActive()) return;
-    pendingRePrefill = null;
-    ropeScrubPosition = null;
-    session.runToCompletion();
-    rebuildFromSession(false);
-    announce(`Run complete: ${resolvedCtx.record.lifecyclePhase}, KV length ${resolvedCtx.kvSnapshot.seqLen}`);
+    executeIntent('run');
   });
 
   const resetBtn = el('button', 'df-btn', 'Reset');
@@ -722,6 +718,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
 
   const compactScreen = window.matchMedia('(max-width: 768px)');
   let phasorOpen = !compactScreen.matches;
+  let freePanel: { open: boolean; width: number; height: number } | null = null;
   const phasorToggle = el('button', 'df-btn df-btn--subtle', '2D Phasor');
   phasorToggle.type = 'button';
   phasorToggle.title = 'Show or hide the interactive 2D RoPE phasor';
@@ -780,16 +777,16 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   swigluSlider.type = 'range';
   swigluSlider.min = '0';
   swigluSlider.max = '100';
-  swigluSlider.step = '2';
-  swigluSlider.value = String(Math.round(focus.swigluAccumReveal * 100));
+  swigluSlider.step = 'any';
+  swigluSlider.value = String(focus.swigluAccumReveal * 100);
   swigluSlider.dataset.testid = 'diffusion-swiglu-reveal';
   swigluSlider.setAttribute('aria-label', 'SwiGLU progressive accumulation reveal percentage');
   const swigluReadout = el('span', 'df-mono-val', '100%');
   swigluSlider.addEventListener('input', () => {
-    const pct = Math.max(0, Math.min(100, Number.parseInt(swigluSlider.value, 10) || 0));
-    swigluReadout.textContent = `${pct}%`;
+    const pct = Math.max(0, Math.min(100, Number(swigluSlider.value) || 0));
+    swigluReadout.textContent = `${Number(pct.toFixed(2))}%`;
     focus = { ...focus, swigluAccumReveal: pct / 100 };
-    rebuildSceneOnly(false);
+    rebuildSceneOnly(false, true);
   });
   swigluWrap.append(swigluSlider, swigluReadout);
 
@@ -799,7 +796,17 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   stepperWrap.setAttribute('role', 'group');
   stepperWrap.setAttribute('aria-label', 'Operation steps');
 
+  const pageButton = el('button', 'df-btn');
+  pageButton.type = 'button';
+  pageButton.dataset.testid = 'diffusion-query-page';
+  pageButton.addEventListener('click', () => {
+    focus = { ...focus, selectedTokenRow: focus.selectedTokenRow >= 16 ? 0 : 16,
+      hoveredCell: null, pinnedCell: null };
+    ropeScrubPosition = null;
+    rebuildSceneOnly(true);
+  });
   contextGroup.append(
+    pageButton,
     layerWrap,
     inspectLayerBtn,
     qHeadWrap,
@@ -828,13 +835,12 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   rePrefillConfirmBtn.dataset.testid = 'diffusion-reprefill-confirm-btn';
   rePrefillConfirmBtn.addEventListener('click', () => {
     if (tour.isActive() || !pendingRePrefill) return;
-    const targetPatch = pendingRePrefill.preset.patch;
-    const targetLabel = pendingRePrefill.preset.label;
+    const consent = pendingRePrefill;
     pendingRePrefill = null;
-    ropeScrubPosition = null;
-    session.updateConfig({ ...targetPatch, allowExplicitRePrefill: true });
-    rebuildFromSession(false);
-    announce(`Explicit re-prefill completed for ${targetLabel}`);
+    const state = session.getState();
+    if (consent.epoch !== epoch || consent.lane !== state.activeBranchId ||
+        consent.record !== state.activeRecordId) return;
+    executeIntent(consent.action, { ...consent.patch, allowExplicitRePrefill: true }, consent.label);
   });
   const rePrefillCancelBtn = el('button', 'df-btn', 'Cancel');
   rePrefillCancelBtn.type = 'button';
@@ -930,16 +936,21 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   tourNavBtns.append(tourPrevBtn, tourNextBtn);
   tourFooter.append(tourNavBtns, tourExitBtn);
 
-  tourHud.append(
-    tourActsRow,
+  const tourNote = el('p', 'df-tour-note');
+  const tourBody = el('div', 'df-tour-body');
+  tourBody.tabIndex = 0;
+  tourBody.setAttribute('role', 'region');
+  tourBody.setAttribute('aria-label', 'Tour explanation');
+  tourBody.append(
     tourMetaRow,
     tourTitleEl,
     tourSubtitleEl,
     tourNarrativeEl,
     tourTakeawayEl,
     tourMetricsEl,
-    tourFooter,
+    tourNote,
   );
+  tourHud.append(tourActsRow, tourBody, tourFooter);
 
   // 4b. Collapsible 3-Tab Editorial Inspector Drawer
   const inspectorDrawer = el('aside', 'df-inspector-drawer');
@@ -1172,16 +1183,16 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
 
   // 5. Unified Tri-Mode Event Timeline Dock (mounted between stage and formulaDock)
   const timelineDock = createDiffusionTimelineDock(shell, {
-    onSeekRecord(recordId: string) {
+    onSeekRecord(recordId: string, lane: string) {
       if (tour.isActive()) return;
       try {
-        const rec = session.seekRecord(recordId);
+        const rec = session.seekRecord(recordId, lane);
         pendingRePrefill = null;
         ropeScrubPosition = null;
         rebuildFromSession(false);
-        announce(`Timeline seek: record #${rec.recordIndex} on ${rec.branchId}`);
-      } catch {
-        // Ignore stale record clicks
+        announce(`Timeline seek: record #${rec.recordIndex} on ${lane}`);
+      } catch (error) {
+        announce(String(error));
       }
     },
     onDeleteBranch(branchId: string) {
@@ -1230,9 +1241,37 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   let flatFlowPass: FlatFlowRibbonsPass | null = null;
   let sheetsPass: SheetsPass | null = null;
 
-  try {
-    device = new RenderDevice(canvas);
-    const gl = device.gl;
+  let suspended = false;
+
+  function releasePasses(): void {
+    sheetsPass?.dispose(); sheetsPass = null;
+    flatFlowPass?.dispose(); flatFlowPass = null;
+    ribbonsPass?.dispose(); ribbonsPass = null;
+    linesPass?.dispose(); linesPass = null;
+    solidsPass?.dispose(); solidsPass = null;
+    floorPass?.dispose(); floorPass = null;
+    glassPass?.dispose(); glassPass = null;
+    residentAtlases.clear();
+    sceneUploadPending = true;
+    atlasWidth = atlasHeight = 0;
+  }
+
+  function suspendRendering(message: string): void {
+    suspended = true;
+    if (rafId !== null) window.cancelAnimationFrame(rafId);
+    rafId = null;
+    rafActive = false;
+    frameTime = 0;
+    releasePasses();
+    device?.markLost(true);
+    webglFallbackEl.hidden = false;
+    webglFallbackEl.textContent = message;
+    announce(message);
+  }
+
+  // Synchronous construction under mount-local ownership. Every successful
+  // allocation has a matching release even if a later pass cannot initialize.
+  function createPasses(gl: WebGL2RenderingContext): void {
     glassPass = new GlassSlabPass(gl);
     floorPass = new StudioFloorPass(gl);
     solidsPass = new SolidsPass(gl);
@@ -1240,38 +1279,44 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     ribbonsPass = new RibbonsPass(gl);
     flatFlowPass = new FlatFlowRibbonsPass(gl);
     sheetsPass = new SheetsPass(gl);
-  } catch (err) {
-    webglFallbackEl.hidden = false;
-    webglFallbackEl.textContent =
-      err instanceof Error ? `WebGL2 unavailable: ${err.message}` : 'WebGL2 unavailable.';
+  }
+
+  try {
+    device = new RenderDevice(canvas);
+    createPasses(device.gl);
+  } catch {
+    suspendRendering('WebGL2 unavailable. Enable WebGL2 and reload to retry.');
   }
 
   const onContextLost = (ev: Event) => {
     ev.preventDefault();
-    if (device) {
-      device.markLost(true);
-    }
-    lastUploadedAtlasKey = null;
-    sceneUploadPending = true;
+    device?.markLost(true);
+    suspendRendering('WebGL2 context lost. Waiting for the browser to restore it.');
   };
 
   const onContextRestored = () => {
-    if (!device) return;
-    device.markLost(false);
+    if (disposed || !device || !suspended) return;
     try {
-      glassPass = new GlassSlabPass(device.gl);
-      floorPass = new StudioFloorPass(device.gl);
-      solidsPass?.init();
-      linesPass?.init();
-      ribbonsPass?.init();
-      flatFlowPass?.init();
-      sheetsPass?.init();
+      const errorsBefore = glErrorCount;
+      device.markLost(false);
+      createPasses(device.gl);
+      device.ensureSize(measureViewport());
+      uploadSceneBuffersToGpu();
+      pollGlErrors();
+      if (device.isLost || sceneUploadPending || glErrorCount !== errorsBefore) {
+        throw new Error('Incomplete WebGL2 scene upload');
+      }
+      // Scheduling remains disabled until even lazy passes drew successfully.
+      renderFrame(performance.now());
+      if (device.isLost || glErrorCount !== errorsBefore) throw new Error('WebGL2 redraw failed');
+      webglFallbackEl.hidden = true;
+      webglFallbackEl.textContent = '';
+      suspended = false;
+      announce('WebGL2 context restored.');
+      if (frameTime) scheduleRaf();
     } catch {
-      glErrorCount++;
+      suspendRendering('Unable to restore WebGL2. Reload the page to retry.');
     }
-    lastUploadedAtlasKey = null;
-    sceneUploadPending = true;
-    markDirtyAndRender();
   };
 
   canvas.addEventListener('webglcontextlost', onContextLost, false);
@@ -1337,17 +1382,18 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
 
     // Atlas Content-Key Deduplication: ONLY upload RG32F texture when `scene.atlasKey` changes
     if (scene.valueAtlas && scene.valueAtlas.width > 0 && scene.valueAtlas.height > 0) {
-      const effectiveKey =
-        scene.atlasKey ??
-        `${scene.viewMode}:${scene.valueAtlas.width}x${scene.valueAtlas.height}`;
-      if (effectiveKey !== lastUploadedAtlasKey) {
+      const target = scene.glass ? glassPass : sheetsPass;
+      if (!target) throw new Error('Value atlas pass is not initialized');
+      const effectiveKey = scene.atlasKey;
+      if (!effectiveKey || effectiveKey !== residentAtlases.get(target)) {
         if (scene.glass) glassPass?.uploadValueAtlas(scene.valueAtlas);
         else sheetsPass.uploadValueAtlas(
           scene.valueAtlas.width,
           scene.valueAtlas.height,
           scene.valueAtlas.data,
         );
-        lastUploadedAtlasKey = effectiveKey;
+        if (effectiveKey) residentAtlases.set(target, effectiveKey);
+        else residentAtlases.delete(target);
         atlasUploadCount++;
       }
       atlasWidth = scene.valueAtlas.width;
@@ -1443,7 +1489,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   }
 
   function scheduleRaf(): void {
-    if (disposed || rafId !== null) return;
+    if (disposed || suspended || rafId !== null) return;
     rafActive = true;
     rafId = window.requestAnimationFrame((ts) => {
       rafId = null;
@@ -1475,9 +1521,10 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     const rec = resolvedCtx.record;
     const nfe = buildDiffusionNfeTpfReadout(
       resolvedCtx.modeAtRecord,
-      rec.counters,
-      rec.generatedTokenIds.length,
+      rec.segment.counters,
+      rec.segment.generatedTokens,
       resolvedCtx.causalContextAtRecord,
+      rec.segment.includesPrefill,
     );
 
     // 1. Provenance & Record Summary
@@ -1505,13 +1552,13 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     inspectBody.appendChild(provCard);
 
     // 2. Live 3-Counter NFE & TPF Readout (D12 Honest Accounting)
-    const nfeCard = makeCard('Live 3-Counter NFE & TPF (D12)', nfe.modeLabel);
+    const nfeCard = makeCard('Method segment · NFE & TPF (D12)', nfe.modeLabel);
     const nfeGrid = el('div', 'df-ins-nfe-grid');
     const nfeCells: [string, string, string][] = [
       ['Actual Fwd', String(nfe.actualForwardPasses), `TPF ${nfe.tpfActualLabel}`],
       ['Decode Fwd', String(nfe.decodeForwardPasses), `TPF ${nfe.tpfDecodeLabel}`],
       ['Ref NFE (D12)', String(nfe.referenceMethodNfe), `TPF ${nfe.tpfRefLabel}`],
-      ['Generated', `${nfe.generatedTokens} tok`, 'Live'],
+      ['Generated', `${nfe.generatedTokens} tok`, 'Segment'],
     ];
     for (const [label, big, sub] of nfeCells) {
       const cell = el('div', 'df-ins-stat-box');
@@ -1523,6 +1570,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
       nfeGrid.appendChild(cell);
     }
     nfeCard.append(
+      el('p', 'df-ins-note', `Lifetime: ${rec.counters.actualForwardPasses} actual · ${rec.counters.decodeForwardPasses} decode · ${rec.counters.referenceMethodNfe} reference · ${rec.generatedTokenIds.length} tokens`),
       nfeGrid,
       el('p', 'df-ins-note', nfe.methodNote),
       el('p', 'df-ins-note df-ins-note--muted', nfe.d12ComparisonNote),
@@ -1610,8 +1658,8 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     const bundle = buildDiffusionArchReadouts({
       mode: resolvedCtx.modeAtRecord,
       causalContext: resolvedCtx.causalContextAtRecord,
-      counters: rec.counters,
-      generatedTokens: rec.generatedTokenIds.length,
+      counters: rec.segment.counters,
+      generatedTokens: rec.segment.generatedTokens,
       memoryReport: cachedMemoryReport,
       activeAtlasBytes: scene.valueAtlas ? scene.valueAtlas.width * scene.valueAtlas.height * 8 : undefined,
       activeAtlasWidth: scene.valueAtlas?.width,
@@ -1672,7 +1720,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     const famCard = makeCard('7-Variant Family Matrix', 'HF Collection');
     const famTable = el('table', 'df-ins-table');
     famTable.innerHTML =
-      '<thead><tr><th>ID</th><th>Layers</th><th>d / d_ff</th><th>YaRN / θ</th><th>Backbone</th><th>LoRA</th></tr></thead>';
+      '<thead><tr><th>ID</th><th>Layers</th><th>d / d_ff</th><th>YaRN / θ</th><th>Backbone</th><th>LoRA</th><th>EOS sources</th></tr></thead>';
     const famTbody = el('tbody');
     for (const v of bundle.familyVariants) {
       const tr = el('tr', v.isCanonical ? 'is-canonical' : undefined);
@@ -1683,6 +1731,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
         el('td', 'df-mono-cell', `${v.yarnLabel} · ${v.ropeThetaLabel}`),
         el('td', 'df-mono-cell', v.backboneParamsFormatted),
         el('td', 'df-mono-cell', v.loraSummary),
+        el('td', 'df-mono-cell', v.eosSummary),
       );
       famTbody.appendChild(tr);
     }
@@ -1713,7 +1762,8 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     kvTable.appendChild(kvTbody);
     const kvScroll = el('div', 'df-ins-table-scroll');
     kvScroll.appendChild(kvTable);
-    kvCard.appendChild(kvScroll);
+    kvCard.append(kvScroll, el('p', 'df-ins-note',
+      'Tier 4 is theoretical KV scaling at batch 1, beyond the configured context.'));
     archBody.appendChild(kvCard);
 
     // 5. 4-Way Memory Boundary Table
@@ -1862,7 +1912,8 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   // GUIDED TOUR LIFECYCLE (ISOLATED SESSION + EXACT FREE-EXPLORE RESTORE)
   // ==========================================================================
 
-  function applyTourBeat(beat: DiffusionTourBeatSnapshot): void {
+  function applyTourBeat(beat: DiffusionTourBeatSnapshot, entering = false): void {
+    tourBody.scrollTop = 0;
     const prevView = focus.viewMode;
     focus = cloneFocusState(beat.focus);
     ropeScrubPosition = beat.ropeScrubPosition;
@@ -1871,7 +1922,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     scene = buildDiffusionSpatialScene(resolvedCtx, focus);
     sceneUploadPending = true;
     syncChromeUi();
-    if (prevView !== focus.viewMode) {
+    if (entering || prevView !== focus.viewMode) {
       fitCameraToScene(true);
     } else {
       markDirtyAndRender();
@@ -1893,7 +1944,10 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     };
     pendingRePrefill = null;
     const firstBeat = tour.enter(snapshot);
-    applyTourBeat(firstBeat);
+    freePanel = { open: phasorOpen, width: stage.clientWidth, height: stage.clientHeight };
+    inspectorOpen = false;
+    applyTourBeat(firstBeat, true);
+    tourNextBtn.focus({ preventScroll: true });
   }
 
   function exitGuidedTour(): void {
@@ -1901,9 +1955,12 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     const restored = tour.exit();
     pendingRePrefill = null;
     if (restored) {
-      if (restored.activeRecordId) {
+      if (freePanel) phasorOpen = freePanel.open;
+      const state = session.getState();
+      if (restored.activeRecordId && (state.activeRecordId !== restored.activeRecordId ||
+          state.activeBranchId !== restored.activeBranchId)) {
         try {
-          session.seekRecord(restored.activeRecordId);
+          session.seekRecord(restored.activeRecordId, restored.activeBranchId);
         } catch {
           ensureSessionHasActiveRecord(session);
         }
@@ -1919,7 +1976,13 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     scene = buildDiffusionSpatialScene(resolvedCtx, focus);
     sceneUploadPending = true;
     syncChromeUi();
-    markDirtyAndRender();
+    if (freePanel && (stage.clientWidth !== freePanel.width || stage.clientHeight !== freePanel.height)) {
+      fitCameraToScene(false);
+    } else {
+      markDirtyAndRender();
+    }
+    freePanel = null;
+    tourToggleBtn.focus({ preventScroll: true });
     announce('Exited Guided Tour and restored Free-Explore session');
   }
 
@@ -1952,6 +2015,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     tourProvenanceEl.textContent = beat.provenanceSummary;
     tourTitleEl.textContent = beat.title;
     tourSubtitleEl.textContent = beat.subtitle;
+    tourNote.textContent = beat.epistemicNote;
     tourNarrativeEl.textContent = beat.narrative;
     tourTakeawayEl.textContent = `Key takeaway: ${beat.takeaway}`;
 
@@ -2065,8 +2129,9 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
 
     const arcR = 34;
     const a0 = Math.atan2(qPreNorm[1], qPreNorm[0]);
-    const sweep = Math.min(Math.PI * 1.85, Math.abs(angleRad));
-    if (sweep > 0.04) {
+    const turns = Math.trunc(angleRad / (2 * Math.PI));
+    const sweep = Math.abs(angleRad % (2 * Math.PI));
+    if (sweep > 1e-9) {
       const a1 = a0 + (angleRad >= 0 ? sweep : -sweep);
       const sx = Math.cos(a0) * arcR;
       const sy = -Math.sin(a0) * arcR;
@@ -2088,7 +2153,8 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     phasorTelemetryEl.textContent =
       `${formatLayerCode(focus.selectedLayerIndex)} ${formatQHeadCode(focus.selectedQHead)}/KV${focus.selectedKvHead} · ` +
       `plane ${ROTARY_PLANE_LABELS[plane]} · inv_freq=${invFreq} · ` +
-      `φ=${angleRad.toFixed(3)} rad · s_L4=${llama4Scale.toFixed(4)} (${scaleFlag})`;
+      `${ropeScrubPosition === null ? 'live' : 'scrub'} pQ=${activePos}, pK=${ropeScrubPosition ?? tel?.keyPosition ?? activePos} · ` +
+      `φ=${angleRad.toFixed(3)} rad (${turns} turns + ${(Math.sign(angleRad)*sweep).toFixed(3)}) · s_L4=${llama4Scale.toFixed(4)} (${scaleFlag})`;
   }
 
   // ==========================================================================
@@ -2112,7 +2178,8 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     }
 
     // 2. Mode switcher (disabled during Tour so Free-Explore cannot drift)
-    const curModeId = activeModePresetId(resolvedCtx.modeAtRecord, resolvedCtx.causalContextAtRecord);
+    const intent = tourActive ? rec.configAtStep : state.config;
+    const curModeId = activeModePresetId(intent.mode, intent.causalContext);
     for (const [id, btn] of modeButtons.entries()) {
       const isActive = id === curModeId;
       btn.classList.toggle('is-active', isActive);
@@ -2141,6 +2208,10 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     const showMasks = focus.viewMode === 'mask_explorer';
     const showSwiglu = focus.viewMode === 'swiglu';
 
+    const total = rec.primaryPassCheckpoint.inputTokenIds.length;
+    pageButton.hidden = total <= 16 || !['gqa_rope','swiglu','embedding','output'].includes(focus.viewMode);
+    pageButton.textContent = focus.selectedTokenRow >= 16
+      ? `Rows 17–${total} of ${total} · Previous` : `Rows 1–16 of ${total} · Next`;
     layerWrap.hidden = !showLayer;
     layerSelect.value = String(focus.selectedLayerIndex);
     inspectLayerBtn.hidden = focus.viewMode !== 'macro';
@@ -2161,8 +2232,8 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     }
 
     swigluWrap.hidden = !showSwiglu;
-    swigluSlider.value = String(Math.round(focus.swigluAccumReveal * 100));
-    swigluReadout.textContent = `${Math.round(focus.swigluAccumReveal * 100)}%`;
+    swigluSlider.value = String(focus.swigluAccumReveal * 100);
+    swigluReadout.textContent = `${Number((focus.swigluAccumReveal * 100).toFixed(2))}%`;
 
     // The Mask Explorer exposes its five steps through the roving tablist above.
     const restoreStepFocus = stepperWrap.contains(document.activeElement);
@@ -2208,7 +2279,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     if (pendingRePrefill && !tourActive) {
       rePrefillBanner.hidden = false;
       rePrefillText.textContent =
-        `KV provenance guard (${pendingRePrefill.preset.label}): ${pendingRePrefill.errorMessage}`;
+        `KV provenance guard (${pendingRePrefill.label}): ${pendingRePrefill.errorMessage}`;
     } else {
       rePrefillBanner.hidden = true;
     }
@@ -2233,7 +2304,10 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
       buildDiffusionTimelineDockState(activeSession, { isReadOnly: tourActive }),
     );
 
-    // 9. Docked Formula Inspector bar
+    syncFormula();
+  }
+
+  function syncFormula(): void {
     const f = scene.activeFormula;
     if (f) {
       formulaTensorEl.textContent = f.tensorLabel;
@@ -2280,10 +2354,14 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   // ==========================================================================
 
   function rebuildFromSession(refitCamera: boolean): void {
+    epoch++;
+    pendingRePrefill = null;
     resolvedCtx = tour.isActive()
       ? tour.getTourContext()
       : resolveDiffusionSessionContext(session);
     refreshMemoryReport();
+    focus = { ...focus, pinnedCell: null, hoveredCell: null,
+      selectedTokenRow: Math.min(focus.selectedTokenRow, resolvedCtx.record.primaryPassCheckpoint.inputTokenIds.length - 1) };
     scene = buildDiffusionSpatialScene(resolvedCtx, focus);
     sceneUploadPending = true;
     syncChromeUi();
@@ -2294,10 +2372,16 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     }
   }
 
-  function rebuildSceneOnly(refitCamera: boolean): void {
+  function rebuildSceneOnly(refitCamera: boolean, cellOnly = false): void {
     scene = buildDiffusionSpatialScene(resolvedCtx, focus);
     sceneUploadPending = true;
-    syncChromeUi();
+    if (cellOnly) {
+      syncFormula();
+      if (inspectorOpen) syncInspectorUi();
+      if (focus.viewMode === 'gqa_rope') updateRopePhasorDock();
+    } else {
+      syncChromeUi();
+    }
     if (refitCamera) {
       fitCameraToScene(true);
     } else {
@@ -2325,28 +2409,35 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   }
 
   function handleModeSwitch(preset: ModePreset): void {
+    executeIntent('switch', preset.patch, preset.label);
+  }
+
+  function executeIntent(
+    action: 'step' | 'run' | 'switch',
+    patch?: DiffusionSessionConfigPatch,
+    label: string = action,
+  ): void {
     if (tour.isActive()) return;
     pendingRePrefill = null;
+    const state = session.getState();
+    // updateConfig validates before mutation. Recheck the resulting lifecycle in
+    // step/runToCompletion; a re-prefill may itself have completed the stream.
     try {
-      session.updateConfig(preset.patch);
-      ropeScrubPosition = null;
-      rebuildFromSession(false);
-      announce(`Execution mode switched to ${preset.label}`);
+      session.updateConfig(patch ?? state.config);
+      if (action === 'step') session.step();
+      if (action === 'run') session.runToCompletion();
     } catch (err) {
-      if (err instanceof KvProvenanceMismatchError) {
-        pendingRePrefill = {
-          preset,
-          errorMessage: err.message,
-        };
-        syncChromeUi();
-      } else {
-        pendingRePrefill = {
-          preset,
-          errorMessage: err instanceof Error ? err.message : String(err),
-        };
-        syncChromeUi();
-      }
+      if (!(err instanceof KvProvenanceMismatchError)) throw err;
+      pendingRePrefill = {
+        patch: { ...state.config, ...patch }, action, label, epoch,
+        record: state.activeRecordId, lane: state.activeBranchId, errorMessage: err.message,
+      };
+      syncChromeUi();
+      return;
     }
+    ropeScrubPosition = null;
+    rebuildFromSession(false);
+    announce(`${label}: ${resolvedCtx.record.lifecyclePhase}, KV length ${resolvedCtx.kvSnapshot.seqLen}`);
   }
 
   // ==========================================================================
@@ -2423,7 +2514,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
         hoveredPartId: nextHoverPart,
         hoveredCell: picked,
       };
-      rebuildSceneOnly(false);
+      rebuildSceneOnly(false, true);
     },
     pick(point) {
       const picked = pickAtClient(point.clientX, point.clientY);
@@ -2431,7 +2522,8 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
         const nextLayer =
           picked.layerIndex !== null ? picked.layerIndex : focus.selectedLayerIndex;
         const nextQ =
-          picked.qHeadIndex !== null ? picked.qHeadIndex : focus.selectedQHead;
+          picked.qHeadIndex ?? (picked.kvHeadIndex !== null && Math.floor(focus.selectedQHead/4) !== picked.kvHeadIndex
+            ? picked.kvHeadIndex * 4 : focus.selectedQHead);
         const nextKv =
           picked.kvHeadIndex !== null
             ? picked.kvHeadIndex
@@ -2441,7 +2533,8 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
         const nextPlane =
           picked.rotaryPlane !== null ? picked.rotaryPlane : focus.selectedRotaryPlane;
         const nextTokenRow =
-          picked.tokenIndex !== null ? picked.tokenIndex : focus.selectedTokenRow;
+          picked.tokenIndex !== null && !['k_full','v_full','rope_cos','rope_sin','llama4_scale'].includes(picked.tensorKey ?? '')
+            ? picked.tokenIndex + (focus.selectedTokenRow >= 16 ? 16 : 0) : focus.selectedTokenRow;
 
         focus = {
           ...focus,
@@ -2483,7 +2576,6 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     resizeObserver.observe(stage);
   }
   const onBreakpointChange = () => {
-    phasorOpen = !compactScreen.matches;
     updateRopePhasorDock();
     fitCameraToScene(false);
   };
@@ -2631,13 +2723,11 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
       canvas.removeEventListener('dblclick', onDoubleClick);
       timelineDock.dispose();
       modelSwitcher.destroy();
-      floorPass?.dispose();
-      glassPass?.dispose();
-      solidsPass?.dispose();
-      linesPass?.dispose();
-      ribbonsPass?.dispose();
-      flatFlowPass?.dispose();
-      sheetsPass?.dispose();
+      overlay.clearMetricCache();
+      clearSpecPreview(session);
+      clearSpecPreview(tour.getTourSession());
+      shell.remove();
+      releasePasses();
       device?.dispose();
       if (typeof window !== 'undefined') {
         const host = window as unknown as DiffusionWindowHost;

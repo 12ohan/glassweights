@@ -161,7 +161,7 @@ export function runLinearSpecCycle(
   const warnings: string[] = [];
 
   for (let passIndex = 0; passIndex < maxPasses; passIndex++) {
-    if (countToken(block, maskTokenId, 0, blockLength) === 0) {
+    if (countToken(block, maskTokenId, 1, blockLength) === 0) {
       break;
     }
 
@@ -178,6 +178,7 @@ export function runLinearSpecCycle(
         });
 
     const draftRes = runSamplerBDraftStep({
+      seedLocked: true,
       draftLogits: draftForward.logits,
       blockTokens: blockBefore,
       seqLen: blockLength,
@@ -223,7 +224,7 @@ export function runLinearSpecCycle(
     }
   }
 
-  const remainingMasksAfterDraft = countToken(block, maskTokenId, 0, blockLength);
+  const remainingMasksAfterDraft = countToken(block, maskTokenId, 1, blockLength);
   if (
     draftGuardTriggered === 'none' &&
     samplerBConfig.threshold > 0 &&
@@ -326,11 +327,25 @@ export function runLinearSpecCycle(
     }
   }
 
-  const baseCrop = computeSpecCropProvenance(
+  const budget = input.maxEmissions ?? Infinity;
+  if (emittedTokens.length > budget) {
+    emittedTokens = emittedTokens.slice(0, budget);
+    eosHit = false;
+    nextSeedToken = null;
+    lifecyclePhase = 'completed_max_tokens';
+    if (firstEosOffset !== null && firstEosOffset > budget) {
+      firstEosOffset = null;
+    }
+  }
+  const rawCrop = computeSpecCropProvenance(
     kvSnapshot.seqLen,
     acceptedCount,
     firstEosOffset,
   );
+  const baseCrop = {
+    ...rawCrop,
+    browserPostEosCropLen: Math.min(rawCrop.browserPostEosCropLen, kvSnapshot.seqLen + 1 + budget),
+  };
   const postCropKvSnapshot = cropKvSnapshot(
     preCropKvSnapshot,
     baseCrop.browserPostEosCropLen,
@@ -350,7 +365,7 @@ export function runLinearSpecCycle(
   const residualMasksCommittedCount = countToken(
     draftedBlockTokens,
     maskTokenId,
-    0,
+    1,
     keptCycleTokens,
   );
   if (residualMasksCommittedCount > 0) {

@@ -21,6 +21,7 @@ import {
   appendNewKvsToSnapshot,
   assertKvProvenanceCompatible,
   assertKvSnapshotIntegrity,
+  cropKvSnapshot,
   createEmptyKvSnapshot,
   materializePastKvs,
 } from './kvCache';
@@ -224,10 +225,11 @@ function hasMaskBeforeFirstEos(
   block: Int32Array,
   maskTokenId: number,
   eosTokenId: number,
+  start: number,
 ): boolean {
   const firstEos = findFirstTokenIndex(block, eosTokenId);
   const limit = firstEos >= 0 ? firstEos : block.length;
-  for (let i = 0; i < limit; i++) {
+  for (let i = start; i < limit; i++) {
     if (block[i] === maskTokenId) return true;
   }
   return false;
@@ -239,6 +241,7 @@ function hasMaskBeforeFirstEos(
 
 export interface DlmBlockCycleInput {
   readonly kvSnapshot: PersistentKvSnapshot;
+  readonly maxEmissions?: number;
   readonly blockIndex: number;
   readonly blockLength: number;
   readonly causalContext: boolean;
@@ -291,11 +294,13 @@ export function runDlmBlockCycle(
 
   let block = new Int32Array(blockLength);
   block.fill(maskTokenId);
-  if (causalContext && initialSeedToken !== null) {
+  const seedLocked = causalContext && initialSeedToken !== null;
+  const firstEligible = seedLocked ? 1 : 0;
+  if (seedLocked) {
     block[0] = initialSeedToken;
   }
 
-  const initialMaskedCount = countTokenInRange(block, maskTokenId, 0, blockLength);
+  const initialMaskedCount = countTokenInRange(block, maskTokenId, firstEligible, blockLength);
   const quotas =
     samplerAThreshold === null
       ? computeStaticTransferQuota(initialMaskedCount, blockLength)
@@ -307,7 +312,7 @@ export function runDlmBlockCycle(
   let blockCounters = createZeroCounters();
 
   for (let step = 0; step < blockLength; step++) {
-    const currentMaskedCount = countTokenInRange(block, maskTokenId, 0, blockLength);
+    const currentMaskedCount = countTokenInRange(block, maskTokenId, firstEligible, blockLength);
     if (currentMaskedCount === 0) {
       break;
     }
@@ -330,6 +335,7 @@ export function runDlmBlockCycle(
 
     const quota = quotas !== null ? quotas[step]! : currentMaskedCount;
     const transferRes = runSamplerATransferStep({
+      seedLocked,
       logits: denoiseForward.logits,
       blockTokens: blockBefore,
       seqLen: blockLength,
@@ -360,7 +366,7 @@ export function runDlmBlockCycle(
     );
 
     // Mid-block EOS / full-unmask early break (checked AFTER pass 0 -> exact D21 parity)
-    if (!hasMaskBeforeFirstEos(block, maskTokenId, eosTokenId)) {
+    if (!hasMaskBeforeFirstEos(block, maskTokenId, eosTokenId, firstEligible)) {
       break;
     }
   }
@@ -375,7 +381,7 @@ export function runDlmBlockCycle(
     pastKvs,
     retainedTraceLayers,
   });
-  const commitKvSnapshot = appendNewKvsToSnapshot(
+  const fullKv = appendNewKvsToSnapshot(
     kvSnapshot,
     commitForward.newKvs,
     finalBlockTokens,
@@ -387,17 +393,22 @@ export function runDlmBlockCycle(
     referenceMethodNfe: 1,
   });
 
-  const firstEosIdx = findFirstTokenIndex(finalBlockTokens, eosTokenId);
+  // D21 keeps the complete block after EOS, but never commit beyond a
+  // shorter output budget. The forward pass and B-slot capacity check stay full.
+  const budget = input.maxEmissions ?? Infinity;
+  const slots = Math.min(blockLength, budget);
+  const commitKvSnapshot = slots === blockLength ? fullKv : cropKvSnapshot(fullKv, kvSnapshot.seqLen + slots);
+  const firstEosIdx = findFirstTokenIndex(finalBlockTokens.subarray(0, slots), eosTokenId);
   const firstEosOffset = firstEosIdx >= 0 ? firstEosIdx : null;
   const eosHit = firstEosOffset !== null;
 
   const residualMasksCommittedCount =
     firstEosOffset === null
-      ? countTokenInRange(finalBlockTokens, maskTokenId, 0, blockLength)
-      : countTokenInRange(finalBlockTokens, maskTokenId, 0, firstEosOffset);
+      ? countTokenInRange(finalBlockTokens, maskTokenId, firstEligible, slots)
+      : countTokenInRange(finalBlockTokens, maskTokenId, firstEligible, firstEosOffset);
   const trailingMasksAfterEosCount =
     firstEosOffset !== null
-      ? countTokenInRange(finalBlockTokens, maskTokenId, firstEosOffset + 1, blockLength)
+      ? countTokenInRange(finalBlockTokens, maskTokenId, firstEosOffset + 1, slots)
       : 0;
 
   const warnings: string[] = [];
@@ -415,10 +426,10 @@ export function runDlmBlockCycle(
   const emittedTokens =
     firstEosOffset !== null
       ? finalBlockTokens.slice(0, firstEosOffset + 1)
-      : new Int32Array(finalBlockTokens);
+      : finalBlockTokens.slice(0, slots);
 
   let nextSeedToken: number | null = null;
-  if (causalContext && !eosHit) {
+  if (causalContext && !eosHit && blockLength < budget) {
     const nextSample = sampleCausalToken(
       sliceLastLogitsRow(commitForward, vocabSize),
       temperature,
@@ -659,6 +670,7 @@ export function runDlmGeneration(
       blockIndex,
       blockLength,
       causalContext,
+      maxEmissions: maxNewTokens - generated.length,
       initialSeedToken: pendingSeed,
       temperature,
       samplerAThreshold,
@@ -790,6 +802,7 @@ export function runLinearSpecGeneration(
     const cycleIdx = specCycles.length;
     const cycle = runLinearSpecCycle(model, {
       kvSnapshot: kv,
+      maxEmissions: maxNewTokens - generated.length,
       seedToken: pendingSeed,
       blockLength,
       loraEnabled,

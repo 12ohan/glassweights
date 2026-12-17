@@ -15,6 +15,7 @@
  *
  * Deterministic, sibling-isolated implementation with strictly finite UI strings.
  */
+import { draftRanWithLora } from '../scene/provenance';
 
 import { shouldDeferActivationKey as shouldDeferGlobalShortcut } from '../../shared/a11y';
 import type { DiffusionSession } from '../session';
@@ -121,11 +122,11 @@ export function buildDiffusionTimelineDockState(
       const guardSummary = buildGuardSummary(rec);
       const hasGuardWarning = guardSummary !== null;
       const loraActiveOnDraft =
-        rec.configAtStep.mode === 'linear_spec_lora' && rec.kind === 'spec_cycle';
+        draftRanWithLora(rec);
       return Object.freeze({
         recordId: rec.recordId,
         parentRecordId: rec.parentRecordId,
-        branchId: rec.branchId,
+        branchId: branch.branchId,
         recordIndex: rec.recordIndex,
         kind: rec.kind,
         kindBadge: formatTimelineRecordKindBadge(rec.kind),
@@ -239,7 +240,8 @@ function isEditableOrTablistTarget(target: EventTarget | null): boolean {
       tag === 'SELECT' ||
       cur.isContentEditable === true ||
       role === 'tab' ||
-      role === 'tablist'
+      role === 'tablist' ||
+      role === 'slider'
     ) {
       return true;
     }
@@ -313,7 +315,7 @@ export function isReducedMotionPreferred(
 // ============================================================================
 
 export interface DiffusionTimelineDockCallbacks {
-  onSeekRecord(recordId: string): void;
+  onSeekRecord(recordId: string, branchId: string): void;
   onDeleteBranch(branchId: string): void;
 }
 
@@ -408,6 +410,9 @@ export function createDiffusionTimelineDock(
       const idChip = el('span', 'df-timeline-branch-id', branch.branchId);
       meta.appendChild(idChip);
 
+      if (branch.nodes[0]?.recordIndex > 0) {
+        meta.appendChild(el('span', 'df-timeline-fork-tag', 'Earlier history trimmed'));
+      }
       if (branch.forkRecordId) {
         const forkTag = el('span', 'df-timeline-fork-tag', `↳ ${shortForkLabel(branch.forkRecordId)}`);
         forkTag.title = `Forked from ${branch.forkRecordId} (${branch.parentBranchId ?? 'root'})`;
@@ -437,7 +442,7 @@ export function createDiffusionTimelineDock(
         btn.type = 'button';
         btn.dataset.testid = `diffusion-timeline-node-${node.recordId}`;
         btn.classList.add(`df-node--${node.kind}`);
-        if (node.mode === 'linear_spec_lora') btn.classList.add('is-lora');
+        if (node.loraActiveOnDraft) btn.classList.add('is-lora');
         if (node.kvProvenance === 'block_bidirectional') btn.classList.add('is-bidir');
         if (node.isActive) {
           btn.classList.add('is-active');
@@ -465,7 +470,7 @@ export function createDiffusionTimelineDock(
 
         btn.addEventListener('click', () => {
           if (!state.isReadOnly) {
-            callbacks.onSeekRecord(node.recordId);
+            callbacks.onSeekRecord(node.recordId, branch.branchId);
           }
         });
         nodesTrack.appendChild(btn);

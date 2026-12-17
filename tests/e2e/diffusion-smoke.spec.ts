@@ -455,3 +455,286 @@ test.describe('Nemotron-Labs-Diffusion-14B · Full Chromium WebGL2 E2E Suite', (
     guards.assertClean();
   });
 });
+
+test('Rewind: separate recorded mode, pending intent and epoch-bound consent', async ({page}) => {
+  const guards = attachRuntimeGuards(page);
+  await page.goto(ROOT_BASE_URL + '/diffusion/');
+  await waitForDiffusionSettled(page);
+  const id = (name:string) => page.getByTestId('diffusion-'+name);
+  const click = (name:string) => id(name).click();
+  const banner = id('reprefill-banner');
+  await click('mode-linear_spec_lora');
+  await expect(id('mode-linear_spec_lora')).toHaveAttribute('aria-pressed','true');
+  expect((await getDiffusionDebug(page)).mode).toBe('ar');
+  await click('mode-dlm_bidir');
+  await click('reprefill-confirm-btn');
+  await click('step-back-btn');
+  await click('step-btn');
+  await expect(banner).toBeVisible();
+  await click('reprefill-cancel-btn');
+  await click('run-btn');
+  await expect(banner).toBeVisible();
+  await click('step-forward-btn');
+  await expect(banner).toBeHidden();
+  await id('reprefill-confirm-btn').evaluate(b=>(b as HTMLButtonElement).click());
+  expect((await getDiffusionDebug(page)).recordCount).toBe(2);
+  await page.locator('.df-timeline-node').first().click();
+  await click('step-btn');
+  await click('reprefill-confirm-btn');
+  expect((await getDiffusionDebug(page)).recordCount).toBe(4);
+  await click('step-back-btn');
+  await click('step-back-btn');
+  await click('timeline-delete-branch-1');
+  expect((await getDiffusionDebug(page)).activeBranchId).toBe('branch-2');
+  await click('run-btn');
+  await click('reprefill-confirm-btn');
+  await expect(banner).toBeHidden();
+  await expect(page.locator('.df-timeline-node.is-active').first()).toHaveAttribute('title',/block_bidirectional/);
+  guards.assertClean();
+});
+
+import { createDefaultDiffusionModel, createDiffusionSession } from '../../src/diffusion';
+import { buildDiffusionSpatialScene, DEFAULT_DIFFUSION_FOCUS_STATE, resolveDiffusionSessionContext } from '../../src/diffusion/scene';
+import { buildCameraSnapshot, fitPerspectiveToBounds, makeViewportMetrics, DEFAULT_FOV_DEG, projectWorldToClientCss } from '../../src/render/camera';
+import { localToWorldOnFrame } from '../../src/render/sheetFrame';
+import { clientPointToRay, pickMacroBay } from '../../src/render/pick';
+
+for (const [width,height] of [[1440,900],[1280,330]]) {
+  test(`Real WebGL2 verifier pick and phasor ${width}x${height}`, async ({page}) => {
+    const guards=attachRuntimeGuards(page);
+    await page.setViewportSize({width,height});
+    await page.emulateMedia({reducedMotion:'reduce'});
+    await page.goto(ROOT_BASE_URL+'/diffusion/');
+    await waitForDiffusionSettled(page);
+    const id=(s:string)=>page.getByTestId('diffusion-'+s);
+    for (const s of ['mode-linear_spec_lora','step-btn','view-gqa_rope']) await id(s).click();
+    await waitForDiffusionSettled(page);
+    const s=createDiffusionSession(createDefaultDiffusionModel());
+    s.step(); s.updateConfig({mode:'linear_spec_lora'}); s.step();
+    const ctx=resolveDiffusionSessionContext(s);
+    const scene=buildDiffusionSpatialScene(ctx,{...DEFAULT_DIFFUSION_FOCUS_STATE,viewMode:'gqa_rope'});
+    const rect=(await id('canvas').boundingBox())!;
+    const metrics=makeViewportMetrics(rect.x,rect.y,rect.width,rect.height);
+    const pose=fitPerspectiveToBounds(scene.fitBounds,scene.defaultCameraAzimuthDeg,
+      scene.defaultCameraElevationDeg,rect.width,rect.height,DEFAULT_FOV_DEG,.84);
+    const snap=buildCameraSnapshot(pose,scene.fitBounds,metrics);
+    const b=scene.solidPickBoxes.find(v=>v.tensorKey==='q_rot')!;
+    const center=projectWorldToClientCss(localToWorldOnFrame(b.frame!,0,.5,0),snap);
+    const x=Math.round(center.x), y=Math.round(center.y);
+    const hit=pickMacroBay(clientPointToRay(x,y,snap),scene.solidPickBoxes,scene.fasciaPickBoxes)!;
+    expect(hit.tensorKey).toBe('q_rot');
+    const p=8+hit.hitRow!;
+    const value=ctx.resolveLayerTrace(0).attention.qRot[hit.hitRow!*256+hit.hitCol!];
+    // A shorter hover formula must not resize the viewport between move,
+    // pointerdown (hover cleared) and pointerup (pin).
+    await page.mouse.move(x, y);
+    await waitFrames(page, 2);
+    await expect(id('formula-dock')).toContainText(value.toPrecision(6));
+    expect(await id('canvas').boundingBox()).toEqual(rect);
+    await page.mouse.down();
+    await waitFrames(page, 2);
+    expect(await id('canvas').boundingBox()).toEqual(rect);
+    await page.mouse.up();
+    await waitFrames(page, 2);
+    expect(await id('canvas').boundingBox()).toEqual(rect);
+    await expect(id('formula-dock')).toContainText(value.toPrecision(6));
+    await expect(id('formula-dock')).toContainText('q_rot');
+    await expect(id('formula-dock')).toContainText('p='+p);
+    await expect(id('rope-phasor')).toContainText(`pQ=${p}, pK=${p}`);
+    const arcs=new Set<string|null>();
+    for(const pos of [15,16,17,31]) {
+      await id('rope-pos-scrubber').evaluate((e,v)=>{
+        (e as HTMLInputElement).value=String(v);
+        e.dispatchEvent(new Event('input'));
+      },pos);
+      arcs.add(await page.locator('.df-ph-arc').getAttribute('d'));
+    }
+    expect(arcs.size).toBe(4);
+    expect((await getDiffusionDebug(page)).glErrorCount).toBe(0);
+    guards.assertClean();
+  });
+}
+
+for (const [width, height] of [[1440, 900], [1280, 330], [390, 844]]) {
+  test(`Compact tour and joint phasor controls ${width}x${height}`, async ({ page }) => {
+    const guards = attachRuntimeGuards(page);
+    await page.setViewportSize({ width, height });
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.goto(ROOT_BASE_URL + '/diffusion/');
+    await waitForDiffusionSettled(page);
+    const id = (s: string) => page.getByTestId('diffusion-' + s);
+    const trigger = page.getByTestId('model-switcher-trigger');
+    await trigger.press('ArrowDown');
+    await page.keyboard.press('End');
+    const last = page.getByTestId('model-switcher-menu').locator('a').last();
+    await expect(last).toBeFocused();
+    await expect(last).toBeInViewport({ ratio: .99 });
+    await last.click({ trial: true });
+    await page.keyboard.press('Escape');
+    await id('view-gqa_rope').click();
+    const toggle = id('rope-phasor-toggle');
+    for (const open of [true, false]) {
+      if ((await toggle.getAttribute('aria-expanded') === 'true') !== open) await toggle.click();
+      if (open) {
+        await expect(page.locator('.df-phasor-svg')).toBeInViewport({ ratio: .98 });
+        const scrub = id('rope-pos-scrubber');
+        await expect(scrub).toBeInViewport({ ratio: .98 });
+        await scrub.click();
+        await scrub.press('End');
+        await expect(scrub).toHaveValue('31');
+      }
+      const before = await getDiffusionDebug(page);
+      await id('tour-toggle').click();
+      for (const name of ['tour-next', 'tour-exit', 'tour-act-2']) {
+        await expect(id(name)).toBeInViewport({ ratio: .98 });
+        await id(name).click({ trial: true });
+      }
+      await expect(id('tour-hud')).toContainText('NOT 14B checkpoint weights');
+      await id('tour-next').press('Enter');
+      await expect(id('tour-hud')).toContainText('Beat 2 / 26');
+      await id('tour-act-2').click();
+      await toggle.click();
+      if (!open) {
+        await page.setViewportSize({ width: width > 800 ? 390 : 1280, height: 830 });
+        await waitFrames(page, 2);
+      }
+      await id('tour-exit').click();
+      await expect(toggle).toHaveAttribute('aria-expanded', String(open));
+      await expect(id('tour-toggle')).toBeFocused();
+      const after = await getDiffusionDebug(page);
+      expect(after.activeRecordId).toBe(before.activeRecordId);
+      expect(after.glErrorCount).toBe(0);
+    }
+    guards.assertClean();
+  });
+}
+
+for (const fail of [false, true]) {
+  test('Recover WebGL2 context ' + (fail ? 'with injected program failure' : 'and upload before drawing'),
+    async ({ page, browser }) => {
+      const guards = attachRuntimeGuards(page);
+      await page.goto(PAGES_BASE_URL + 'diffusion/');
+      await waitForDiffusionSettled(page);
+      const canvas = page.getByTestId('diffusion-canvas');
+      await page.getByTestId('diffusion-view-gqa_rope').click();
+      await waitForDiffusionSettled(page);
+      const initial = await canvas.screenshot();
+      const before = await getDiffusionDebug(page);
+      const renderer = await canvas.evaluate((c, fail) => {
+        const gl = (c as HTMLCanvasElement).getContext('webgl2')!;
+        const ext = gl.getExtension('WEBGL_lose_context')!;
+        const info = gl.getExtension('WEBGL_debug_renderer_info')!;
+        const renderer = gl.getParameter(info.UNMASKED_RENDERER_WEBGL);
+        Object.assign(window, { restoreTestContext: () => ext.restoreContext() });
+        if (fail) {
+          const create = gl.createProgram.bind(gl);
+          Object.assign(gl, { createProgram() { gl.createProgram = create; return null; } });
+        }
+        ext.loseContext();
+        return renderer;
+      }, fail);
+      console.log('Chromium', browser.version(), renderer);
+      const notice = page.locator('.df-webgl-fallback');
+      await expect(notice).toBeVisible();
+      await expect(page.getByTestId('diffusion-live-region')).toContainText(/context lost/i);
+      await page.evaluate(() => (window as unknown as Window & { restoreTestContext(): void }).restoreTestContext());
+      if (fail) {
+        await expect(notice).toContainText(/reload/i);
+        await waitFrames(page, 5);
+        const after = await getDiffusionDebug(page);
+        expect(after.rafActive).toBe(false);
+        expect(after.atlasUploadCount).toBe(before.atlasUploadCount);
+        await expect(notice).toBeVisible();
+      } else {
+        await expect(notice).toBeHidden();
+        await waitForDiffusionSettled(page);
+        const after = await getDiffusionDebug(page);
+        expect(after.atlasUploadCount).toBeGreaterThan(before.atlasUploadCount);
+        expect(after.glErrorCount).toBe(0);
+        expect((await canvas.screenshot()).equals(initial)).toBe(true);
+      }
+      guards.assertClean();
+    });
+}
+
+test('SwiGLU visible-count boundaries and ten live reveal inputs', async ({ page }) => {
+  const guards = attachRuntimeGuards(page);
+  await page.goto(ROOT_BASE_URL + '/diffusion/');
+  await waitForDiffusionSettled(page);
+  const id = (s: string) => page.getByTestId('diffusion-' + s);
+  await id('mode-linear_spec_lora').click();
+  await id('step-btn').click();
+  await id('view-swiglu').click();
+  await waitForDiffusionSettled(page);
+  const set = async (v: number) => {
+    await id('swiglu-reveal').evaluate((el, pct) => {
+      (el as HTMLInputElement).value = String(pct);
+      el.dispatchEvent(new Event('input'));
+    }, v);
+    await waitFrames(page, 2);
+  };
+  const pixels = [];
+  for (const amount of [0, 100 / (4 * 24), 50, 100]) {
+    await set(amount);
+    const val = await id('formula-dock').locator('.df-formula-val').textContent();
+    if (amount) expect(val).toMatch(/= [+-]?\d/);
+    else expect(val).toContain('uncomputed');
+    pixels.push(await id('canvas').screenshot());
+  }
+  for (let i = 1; i < pixels.length; i++) expect(pixels[i].equals(pixels[i-1])).toBe(false);
+
+  await id('canvas').evaluate(c => {
+    const gl = (c as HTMLCanvasElement).getContext('webgl2')!;
+    const counts = { buffers: 0, bytes: 0, textures: 0, timelineMutations: 0 };
+    Object.assign(window, { counts });
+    gl.bufferData = new Proxy(gl.bufferData, { apply(target, receiver, args) {
+      counts.buffers++;
+      counts.bytes += args[1]?.byteLength ?? 0;
+      return Reflect.apply(target, receiver, args);
+    }});
+    gl.texImage2D = new Proxy(gl.texImage2D, { apply(target, receiver, args) {
+      counts.textures++;
+      return Reflect.apply(target, receiver, args);
+    }});
+    new MutationObserver(m => counts.timelineMutations += m.length)
+      .observe(document.querySelector('[data-testid="diffusion-timeline-dock"]')!,
+        { subtree: true, childList: true, attributes: true });
+  });
+  for (let i = 0; i < 10; i++) await set(i * 10);
+  const counts = await page.evaluate(() => (window as unknown as Window & {counts: Record<string, number>}).counts);
+  console.log('10 reveal inputs', counts);
+  expect(counts.textures).toBe(0);
+  expect(counts.timelineMutations).toBe(0);
+  expect((await getDiffusionDebug(page)).glErrorCount).toBe(0);
+  guards.assertClean();
+});
+
+test('Bidir header clears numeric cells; architecture separates VLM EOS and theoretical KV', async ({ page }) => {
+  const guards = attachRuntimeGuards(page);
+  await page.goto(ROOT_BASE_URL + '/diffusion/');
+  await waitForDiffusionSettled(page);
+  const id = (s: string) => page.getByTestId('diffusion-' + s);
+  await id('view-mask_explorer').click();
+  await id('mask-tab-block_bidir').click();
+  await waitForDiffusionSettled(page);
+  const header = page.locator('.df-ov-axis-header:visible').filter({ hasText: /^Q=4$/ });
+  await expect(header).toBeInViewport({ ratio: .98 });
+  const collisions = await header.evaluate(h => {
+    const r = h.getBoundingClientRect();
+    const nums = Array.from(document.querySelectorAll('.df-ov-cell-num'))
+      .map(n => n.getBoundingClientRect()).filter(n => n.width > 0);
+    return { count: nums.length, overlaps: nums.filter(n =>
+      r.left < n.right && n.left < r.right && r.top < n.bottom && n.top < r.bottom).length };
+  });
+  expect(collisions.count).toBeGreaterThan(0);
+  expect(collisions.overlaps).toBe(0);
+  await id('inspector-toggle').click();
+  await id('inspector-tab-architecture').click();
+  const drawer = id('inspector-drawer');
+  await expect(drawer).toContainText('cfg=11 · gen=[11,2] · tok=11');
+  await expect(drawer).toContainText('80.00 GiB');
+  await expect(drawer).toContainText('160.00 GiB');
+  await expect(drawer).toContainText('theoretical KV');
+  expect((await getDiffusionDebug(page)).glErrorCount).toBe(0);
+  guards.assertClean();
+});
