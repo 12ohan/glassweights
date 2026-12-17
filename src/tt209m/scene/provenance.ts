@@ -5,6 +5,7 @@
  * Strictly zero DOM, zero WebGL, zero Node built-ins, zero `Math.random()`.
  */
 
+import { sha256Hex, utf8Bytes } from '../prng';
 import type { AABB, CameraPose } from '../../render/camera';
 import type { GlassSlab, GlassTube, StudioFloor } from '../../render/glassPasses';
 import type { PickBox } from '../../render/pick';
@@ -53,6 +54,7 @@ export interface Tt209mSceneBuilder {
     readonly values: Float32Array | readonly number[];
     readonly mode: 0 | 1;
     readonly minScaleFloor?: number;
+    readonly unitScale?: boolean;
   }): { readonly texRect: TexRect; readonly scale: number };
   build(meta: {
     readonly viewId: Tt209mSpatial3DViewId;
@@ -72,6 +74,8 @@ export function createTt209mSceneBuilder(
   const paths: GlassTube[] = [];
   const contacts: StudioFloor['contacts'][number][] = [];
   const atlasWriter = createRg32fAtlas(atlasWidth, atlasHeight);
+  // Include only actual packed inputs and coordinates, not the unused atlas padding.
+  const inputs: Uint8Array[] = [];
   const atlasRects: Tt209mSceneAtlasRect[] = [];
   const pickBoxes: PickBox[] = [];
   const landmarks: LandmarkAnchor[] = [];
@@ -128,12 +132,13 @@ export function createTt209mSceneBuilder(
         }
       }
       const arr = values instanceof Float32Array ? values : Float32Array.from(values);
+      if (arr.length !== cols * rows || !arr.every(Number.isFinite)) throw Error(`Invalid atlas payload: ${id}`);
+      inputs.push(utf8Bytes(`${x0},${y0},${cols},${rows}\n`), new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength));
       const maxAbs = computeMaxAbs(arr, minScaleFloor);
-      const scale = mode === 1 ? Math.min(1.0 / maxAbs, 1.0 / minScaleFloor) : 1.0 / maxAbs;
+      const scale = opts.unitScale ? 1 : mode === 1 ? Math.min(1.0 / maxAbs, 1.0 / minScaleFloor) : 1.0 / maxAbs;
       for (let r = 0; r < rows; r++) {
         for (let c = 0; c < cols; c++) {
-          const val = arr[r * cols + c] ?? 0;
-          atlasWriter.setTexel(x0 + c, y0 + r, Number.isFinite(val) ? val : 0, false);
+          atlasWriter.setTexel(x0 + c, y0 + r, arr[r * cols + c], false);
         }
       }
       const texRect = atlasWriter.makeRect(x0, y0, cols, rows);
@@ -164,7 +169,7 @@ export function createTt209mSceneBuilder(
           height: atlasWriter.height,
           data: atlasWriter.data,
         },
-        atlasKey: meta.atlasKey,
+        atlasKey: `${meta.atlasKey}:${sha256Hex(inputs)}`,
         atlasRects,
         bounds,
         defaultCameraPose: meta.defaultCameraPose,

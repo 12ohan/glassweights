@@ -10,6 +10,7 @@ export function buildTt209mMacroScene(
   spec: Tt209mSpecBundle,
   state: Tt209mSessionState,
   traces: Tt209mTracesBundle | null,
+  tracesError?: string | null,
 ): Tt209mSpatialScene {
   const desc = getTt209mViewDescriptor('macro');
   const b = createTt209mSceneBuilder(desc.atlasWidth, desc.atlasHeight);
@@ -21,6 +22,7 @@ export function buildTt209mMacroScene(
   const trace = traces?.niahTrace.conditions.spliced_4x240.byArm[state.activeArmId];
   // Attention is the denoiser's read from frozen KV. The checkpoint only
   // exports a summary (not individual head values) for Tower A's own sink.
+  const status = tracesError ? 'Replay unavailable' : traces ? 'Missing replay' : 'Replay pending';
   const sink = trace && unpackFlatTensor2D(trace.sinkMassPos0);
   const needle = trace && unpackFlatTensor2D(trace.needleAttnMass);
   const mechanism = learned.bridges?.tanhAlpha ?? learned.d4?.beta;
@@ -52,7 +54,7 @@ export function buildTt209mMacroScene(
       frost: 0.22, texRect: sinkPack && b.atlasWriter.makeRect(16, l, 12, 1), valueScale: sinkPack?.scale,
     }, {
       bayId: l, partId: `towerA_L${l}`, towerRole: 'context',
-      semanticTag: `Tower A · L${l}${sink ? ' · KV read sink ' + (read[l] * 100).toFixed(4) + '%' : ''}`,
+      semanticTag: `Tower A · L${l}${sink ? ' · KV read sink ' + (read[l] * 100).toFixed(4) + '%' : ' · ' + status}`,
     });
     b.addSolid({
       center: [x, y, 0], extent: [width, hB, depth],
@@ -88,7 +90,7 @@ export function buildTt209mMacroScene(
   const attnVMean = divSource.submoduleMeans.attn_v.relL2;
   const gateLabel = learned.bridges ? 'Rank-256 bridge' : learned.d4 ? 'D4 depth gate' : 'Read-only KV';
   b.landmarks.push(
-    { id: 'tower-a-spine', label: 'Tower A · Causal AR', sublabel: 'Frozen · KV sink', world: [-x, 10.5, 0], tone: 'cyan' },
+    { id: 'tower-a-spine', label: 'Tower A · Causal AR', sublabel: trace ? 'Frozen · KV sink' : status, world: [-x, 10.5, 0], tone: 'cyan' },
     { id: 'tower-b-spine', label: 'Tower B · Denoiser', sublabel: 'Bidirectional · L2 drift', world: [x, 10.5, 0], tone: 'default' },
     { id: 'interface-spine', label: `${gateLabel} · L${l}`,
       sublabel: `Mean drift ${(deltas[l] * 100).toFixed(2)}%`, world: [0, 0.15, 2.6], tone: 'gold', tier: 'detail' },
@@ -96,7 +98,7 @@ export function buildTt209mMacroScene(
   b.summaryMetrics.push(
     { label: 'Active Arm', value: armSpec.displayName, tone: 'accent' },
     { label: 'Tower A → B', value: `${armSpec.towerABackboneId} → ${armSpec.towerBInitBackboneId}` },
-    { label: `L${l} · KV sink / needle`, value: needle ? `${(read[l] * 100).toFixed(3)}% / ${(meanRow(needle.data, l, 12) * 100).toFixed(3)}%` : 'Waiting for trace' },
+    { label: `L${l} · KV sink / needle`, value: needle ? `${(read[l] * 100).toFixed(3)}% / ${(meanRow(needle.data, l, 12) * 100).toFixed(3)}%` : status },
     { label: `Drift (24L mean ${usingVsTowerBInit ? 'vs Tower B Init' : 'vs Tower A'})`,
       value: `ln_2 ${(ln2Mean * 100).toFixed(2)}% · attn.v ${(attnVMean * 100).toFixed(2)}%`,
       tone: usingVsTowerBInit ? 'warn' : 'neutral' },
@@ -104,9 +106,9 @@ export function buildTt209mMacroScene(
   );
   return b.build({
     viewId: 'macro', title: 'Cross-tower divergence',
-    subtitle: trace ? '24 layers per tower · Link width shows needle mass' : 'Checkpoint drift · waiting for attention trace',
+    subtitle: trace ? '24 layers per tower · Link width shows needle mass' : `Checkpoint drift · ${status}`,
     epistemicBadge: trace ? 'T4' : 'T1',
-    atlasKey: `macro:${state.activeArmId}:${state.divergenceRef}:${traces ? 'T' : 'S'}`,
+    atlasKey: `macro:${state.activeArmId}:${usingVsTowerBInit ? 'vsTowerBInit' : 'vsTowerA'}:${trace ? 'T' : 'S'}`,
     defaultCameraPose: desc.defaultCameraPose,
   });
 }

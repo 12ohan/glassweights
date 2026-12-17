@@ -5,7 +5,6 @@
  * Strictly zero DOM, zero WebGL, zero Node built-ins.
  */
 
-import { cloneCameraPose } from '../../render/camera';
 import type {
   Tt209mFreeExploreRestoreSnapshot,
   Tt209mGuidedTourController,
@@ -28,7 +27,7 @@ export const TT209M_TOUR_BEATS: readonly Tt209mTourBeat[] = Object.freeze([
     actId: 'act1',
     title: '2×24L Dual-Tower Comparator (4 Core + 2 Bonus)',
     narration:
-      'Every arm pairs a frozen 24-layer Royer-209M Tower A context encoder with a trained 24-layer Tower B block denoiser across 500M tokens.',
+      'Every arm pairs a frozen 24-layer Royer-209M Tower A context encoder with a trained 24-layer Tower B block denoiser (nominal 500M tokens; Case B 475,004,928; B32 includes an additional ~150M).',
     badge: 'T1',
     viewId: 'macro',
     activeArmId: 'arm1_rope',
@@ -214,7 +213,7 @@ export const TT209M_TOUR_BEATS: readonly Tt209mTourBeat[] = Object.freeze([
     actId: 'act4',
     title: 'T1 0 B-Diff Safetensors & Zero-Weight-Redistribution Proof',
     narration:
-      'All 9 checkpoints reconcile with 0 B header/payload diff; only 14,815 diagnostic scalars (0.000781% of 1.896B params) are exported with zero weight matrices.',
+      'All 9 checkpoints reconcile with 0 B header/payload diff; 14,815 learned-parameter numbers. Spec 18,055 + traces 57,423 = 75,478 numeric entries including metadata and IDs (~0.00398% of 1,895,932,224 parameters by count, not weights).',
     badge: 'T1',
     viewId: 'scoreboard',
     activeArmId: 'arm3_dilution',
@@ -243,6 +242,10 @@ export function createTt209mGuidedTour(): Tt209mGuidedTourController {
 
   const snapshotState = (): Tt209mTourRuntimeState => ({
     active,
+    // Each branch owns a dedicated logits slab, cloned again on tour entry.
+    retainedLogitBytes: restoreSnapshot?.workspace?.branches.reduce(
+      (total, branch) => total + branch.lastLogitsSnapshot.byteLength, 0,
+    ) ?? 0,
     currentIndex,
     totalBeats: TT209M_TOUR_BEATS.length,
     currentBeat: TT209M_TOUR_BEATS[currentIndex]!,
@@ -250,12 +253,8 @@ export function createTt209mGuidedTour(): Tt209mGuidedTourController {
 
   return {
     start(snapshot) {
-      restoreSnapshot = {
-        sessionState: { ...snapshot.sessionState },
-        drawerOpen: snapshot.drawerOpen,
-        drawerTab: snapshot.drawerTab,
-        cameraPose: snapshot.cameraPose ? cloneCameraPose(snapshot.cameraPose) : null,
-      };
+      if (active) return snapshotState();
+      restoreSnapshot = structuredClone(snapshot);
       active = true;
       currentIndex = 0;
       return snapshotState();
@@ -277,7 +276,7 @@ export function createTt209mGuidedTour(): Tt209mGuidedTourController {
       return snapshotState();
     },
     goTo(index) {
-      if (!active) return snapshotState();
+      if (!active || !Number.isFinite(index)) return snapshotState();
       currentIndex = Math.max(0, Math.min(TT209M_TOUR_BEATS.length - 1, Math.round(index)));
       return snapshotState();
     },

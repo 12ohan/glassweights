@@ -10,7 +10,7 @@
  */
 
 import type { MiniSamplerRunResult } from '../miniEngine';
-import type { Tt209mSessionState } from '../session';
+import { toCoreArm as toCoreArmId, type Tt209mSessionState } from '../session';
 import {
   ALL_ARM_IDS,
   CORE_ARM_IDS,
@@ -18,7 +18,6 @@ import {
   formatRollbackDrift,
   formatSafeFixed,
   type Tt209mArmId,
-  type Tt209mCoreArmId,
   type Tt209mSpecBundle,
   type Tt209mTracesBundle,
 } from '../types';
@@ -26,7 +25,7 @@ import {
 // Keep the stored numeric precision in the accessible name. The chart itself
 // uses rounded labels to fit small screens. One tab stop per series.
 function metric(index: number, ...lines: string[]): string {
-  return `tabindex="${index === 0 ? 0 : -1}" data-metric aria-label="${escapeHtml(lines.join('\n'))}"`;
+  return `tabindex="${index === 0 ? 0 : -1}" data-metric aria-keyshortcuts="Enter" aria-label="${escapeHtml(lines.join('\n'))}"`;
 }
 
 function sampleBands(left: number, right: number, top: number, bottom: number, labels: string[][]): string {
@@ -36,32 +35,59 @@ function sampleBands(left: number, right: number, top: number, bottom: number, l
   ).join('');
 }
 
-function attachMetrics(host: HTMLElement, root: HTMLElement): void {
+function attachMetrics(host: HTMLElement, root: HTMLElement): () => void {
   const tip = document.createElement('div');
   tip.className = 'tt209m-metric-tip';
   tip.setAttribute('role', 'tooltip');
   tip.hidden = true;
-  root.append(tip);
-
-  const hide = () => { tip.hidden = true; };
+  document.body.append(tip);
+  tip.tabIndex = -1;
+  let expanded = false;
+  let source: HTMLElement | SVGElement | null = null;
+  const hide = () => {
+    expanded = false;
+    tip.hidden = true;
+    tip.classList.remove('is-expanded');
+  };
+  function escape(event: KeyboardEvent) {
+    if (event.key !== 'Escape' || tip.hidden) return;
+    event.stopPropagation();
+    event.preventDefault();
+    if (expanded) source?.focus({ preventScroll: true });
+    hide();
+  }
+  window.addEventListener('keydown', escape, true);
+  window.addEventListener('resize', hide);
   const target = (e: Event) => e.target instanceof Element
     ? e.target.closest<HTMLElement | SVGElement>('[data-metric]') : null;
   function show(e: Event) {
     const mark = target(e);
     if (!mark) return hide();
+    if (expanded) return;
+    source = mark;
     const rect = mark.getBoundingClientRect();
+    const drawer = host.parentElement?.querySelector('.tt209m-drawer:not([hidden])')?.getBoundingClientRect();
+    const gap = 8;
+    const limit = drawer ? drawer.left : innerWidth;
+    if (limit < 120 || document.querySelector('[data-testid="model-switcher-trigger"][aria-expanded="true"]')) return hide();
+    const top = Math.max(gap, host.getBoundingClientRect().top);
+    const bottom = Math.min(innerHeight - gap, host.getBoundingClientRect().bottom);
+    tip.style.maxWidth = Math.min(410, limit - gap * 2) + 'px';
+    tip.style.maxHeight = Math.max(36, bottom - top) + 'px';
     tip.textContent = mark.getAttribute('aria-label');
     tip.hidden = false;
-    const gap = 10;
+    tip.scrollTop = 0;
     const x = e instanceof PointerEvent ? e.clientX : rect.left + rect.width / 2;
-    const y = rect.top > tip.offsetHeight + gap * 2 ? rect.top - tip.offsetHeight - gap : rect.bottom + gap;
-    tip.style.left = Math.max(gap, Math.min(innerWidth - tip.offsetWidth - gap, x - tip.offsetWidth / 2)) + 'px';
-    tip.style.top = Math.max(gap, Math.min(innerHeight - tip.offsetHeight - gap, y)) + 'px';
+    const y = rect.top - tip.offsetHeight > top + gap ? rect.top - tip.offsetHeight - gap : rect.bottom + gap;
+    tip.style.left = Math.max(gap, Math.min(limit - tip.offsetWidth - gap, x - tip.offsetWidth / 2)) + 'px';
+    tip.style.top = Math.max(top, Math.min(bottom - tip.offsetHeight, y)) + 'px';
   }
+  const leave = () => { if (!expanded) hide(); };
+  tip.addEventListener('focusout', hide);
   root.addEventListener('pointerover', show);
-  root.addEventListener('pointerleave', hide);
+  root.addEventListener('pointerleave', leave);
   root.addEventListener('focusin', show);
-  root.addEventListener('focusout', hide);
+  root.addEventListener('focusout', leave);
   host.onscroll = hide;
   root.addEventListener('scroll', hide, true);
   root.addEventListener('keydown', e => {
@@ -70,6 +96,16 @@ function attachMetrics(host: HTMLElement, root: HTMLElement): void {
       return hide();
     }
     const mark = target(e);
+    if (e.key === 'Enter' && mark) {
+      e.preventDefault();
+      show(e);
+      if (!tip.hidden) {
+        expanded = true;
+        tip.classList.add('is-expanded');
+        tip.focus({ preventScroll: true });
+      }
+      return;
+    }
     const direction = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
     if (!direction || !mark?.parentElement) return;
     e.stopPropagation();
@@ -82,12 +118,17 @@ function attachMetrics(host: HTMLElement, root: HTMLElement): void {
       next.focus();
     }
   });
+  return () => {
+    window.removeEventListener('keydown', escape, true);
+    window.removeEventListener('resize', hide);
+    host.onscroll = null;
+    tip.remove();
+  };
 }
 
-function toCoreArmId(armId: Tt209mArmId): Tt209mCoreArmId {
-  if (armId === 'arm2_nope_option2c') return 'arm2_nope';
-  if (armId === 'arm3_b32_mbe') return 'arm3_dilution';
-  return armId;
+function spellToken(text: string) {
+  return text.trim() ? JSON.stringify(text) : Array.from(text).map(c =>
+    c === ' ' ? '[space]' : c === '\n' ? '[newline]' : c === '\t' ? '[tab]' : JSON.stringify(c)).join(' ');
 }
 
 function visibleArmsForState(state: Tt209mSessionState): readonly Tt209mArmId[] {
@@ -97,6 +138,14 @@ function visibleArmsForState(state: Tt209mSessionState): readonly Tt209mArmId[] 
 // ============================================================================
 // VIEW 5: BIDIRECTIONAL REPAIR (E3a REVERSAL + T=16 UNMASKING + E3b MINI-CRB)
 // ============================================================================
+
+export function entropyStatus(value?: number): 'PASS' | 'CANARY' | null {
+  return value == null || !Number.isFinite(value) ? null : value < 4 ? 'CANARY' : 'PASS';
+}
+
+function replayNotice(error?: string | null) {
+  return error ? `<details class="tt209m-warning"><summary>Trace Load Warning · Retry in controls or reload</summary>${escapeHtml(error)}</details>` : '';
+}
 
 export function buildRepairViewHtml(
   spec: Tt209mSpecBundle,
@@ -139,7 +188,7 @@ export function buildRepairViewHtml(
 
   // 2. Iterative T=16 Unmasking Step & Entropy Curve (honest per-item handling; never silently swap #100 -> #0)
   const e3aItems = traces?.diffusionRepairTrace.e3a.items ?? [];
-  const item = e3aItems[state.e3aItemIdx] ?? e3aItems[0];
+  const item = e3aItems[state.e3aItemIdx];
   const armE3a = item?.byArm[activeArm];
   const iter = armE3a?.iterativeUnmasking ?? null;
   const steps = iter?.steps ?? [];
@@ -158,8 +207,8 @@ export function buildRepairViewHtml(
     const maxH = Math.max(7.5, ...steps.map((s) => s.meanEntropy));
     steps.forEach((s, idx) => {
       const px = 38 + (idx / Math.max(1, steps.length - 1)) * (curveW - 60);
-      const pyMean = curveH - 28 - (s.meanEntropy / maxH) * (curveH - 48);
-      const pyMin = curveH - 28 - (s.minEntropy / maxH) * (curveH - 48);
+      const pyMean = curveH - 28 - (s.meanEntropy / maxH) * (curveH - 60);
+      const pyMin = curveH - 28 - (s.minEntropy / maxH) * (curveH - 60);
       ptsMean.push(`${px.toFixed(1)},${pyMean.toFixed(1)}`);
       ptsMin.push(`${px.toFixed(1)},${pyMin.toFixed(1)}`);
     });
@@ -167,32 +216,35 @@ export function buildRepairViewHtml(
       steps.length > 1 ? 38 + (stepIdx / (steps.length - 1)) * (curveW - 60) : 38;
     unmaskSvg = `<svg data-testid="tt209m-e3a-unmask-svg" viewBox="0 0 ${curveW} ${curveH}" width="100%" height="155" role="group" aria-label="T=16 Iterative Unmasking Entropy Trajectory">
       <line x1="38" y1="${curveH - 28}" x2="${curveW - 22}" y2="${curveH - 28}" stroke="#CBD5E1" stroke-width="1.2" />
-      <line x1="${activeStepX.toFixed(1)}" y1="12" x2="${activeStepX.toFixed(1)}" y2="${curveH - 28}" stroke="#D97706" stroke-width="1.5" stroke-dasharray="4 3" />
+      <line x1="${activeStepX.toFixed(1)}" y1="32" x2="${activeStepX.toFixed(1)}" y2="${curveH - 28}" stroke="#D97706" stroke-width="1.5" stroke-dasharray="4 3" />
       <polyline fill="none" stroke="#3861BD" stroke-width="2.2" points="${ptsMean.join(' ')}" />
       <polyline fill="none" stroke="#1A8A7A" stroke-width="2.0" points="${ptsMin.join(' ')}" />
       <text x="42" y="18" font-size="10.5" font-weight="600" fill="#3861BD">Mean H(p_B)</text>
       <text x="132" y="18" font-size="10.5" font-weight="600" fill="#1A8A7A">Min H(p_B) (argmin pick)</text>
-      <text x="${curveW - 24}" y="${curveH - 10}" text-anchor="end" font-size="10" fill="#475569">Item #${item?.itemIndex ?? 0} · Step ${stepIdx + 1} / ${steps.length}</text>
-      ${sampleBands(38, curveW - 22, 16, curveH - 28, steps.map((s, i) => [
+      <text x="${curveW - 24}" y="${curveH - 10}" text-anchor="end" font-size="10" fill="#475569">Item #${item.itemIndex} · Step ${stepIdx + 1} / ${steps.length}</text>
+      ${sampleBands(38, curveW - 22, 32, curveH - 28, steps.map((s, i) => [
         `${armMeta[activeArm].shortLabel} · Step ${i + 1}`, `Mean H · ${s.meanEntropy}`, `Min H · ${s.minEntropy}`
       ]))}
     </svg>`;
-    unmaskSub = `Item #${item?.itemIndex ?? 0} · Step ${stepIdx + 1}: unmasked ${curStep.unmaskedSlots.join(', ') || 'none'} · mean H = ${formatSafeFixed(curStep.meanEntropy, 3)} nats`;
+    unmaskSub = `Item #${item.itemIndex} · Step ${stepIdx + 1}: unmasked ${curStep.unmaskedSlots.join(', ') || 'none'} · mean H = ${formatSafeFixed(curStep.meanEntropy, 3)} nats`;
     tokenGridHtml = curStep.slotTokenIds
       .map((tid, slot) => {
         const isMask = tid === 50257;
         const isNew = curStep.unmaskedSlots.includes(slot);
         const tokStr = iter?.tokenTextVocab[String(tid)] ?? (isMask ? '[MASK]' : `#${tid}`);
-        const prob = curStep.slotTop1Prob[slot] ?? 0;
+        // Only the newly sampled slot has a recorded rank-1 token.
+        const rank = isNew ? curStep.pickedTop3TokenIds[0] : null;
+        const prediction = rank == null ? '' :
+          `Sampled #${tid} · top-1 before update #${rank} · p ${curStep.pickedTop3Probs[0]}`;
         return `<div class="tt209m-slot-pill ${isMask ? 'is-masked' : isNew ? 'is-new' : 'is-unmasked'}">
           <span class="tt209m-slot-idx">s${slot}</span>
-          <span class="tt209m-slot-tok">${escapeHtml(tokStr)}</span>
-          <span class="tt209m-slot-prob">${(prob * 100).toFixed(1)}%</span>
+          <span class="tt209m-slot-tok">${escapeHtml(spellToken(tokStr))}</span>
+          ${prediction ? `<span class="tt209m-slot-prob">${prediction}</span>` : ''}
         </div>`;
       })
       .join('');
   } else if (item && armE3a) {
-    // Item #100 (paired_tag) has single-pass logits only (no T=16 iterative trajectory)
+    // Item #100 (paired_tag) has single-pass predictions (no T=16 iterative trajectory)
     const top5 = armE3a.top5Predictions.slice(0, 5);
     const maxP = Math.max(0.05, ...top5.map((p) => p.prob));
     const topBars = top5
@@ -201,10 +253,10 @@ export function buildRepairViewHtml(
         const x = 44 + idx * 96;
         const bh = Math.max(8, (pred.prob / maxP) * 86);
         const y = 122 - bh;
-        return `<rect ${metric(idx, `${armMeta[activeArm].shortLabel} · #${pred.tokenId} ${pred.text}`,
-          `Probability · ${pred.prob}`, `Logit · ${pred.logit}`)} x="${x}" y="${y.toFixed(1)}" width="${bw}" height="${bh.toFixed(1)}" rx="4" fill="${idx === 0 ? '#1A8A7A' : '#3861BD'}" />
+        return `<rect ${metric(idx, `${armMeta[activeArm].shortLabel} · #${pred.tokenId} ${spellToken(pred.text)}`,
+          `Probability · ${pred.prob}`, `Log probability · ${pred.logProb}`)} x="${x}" y="${y.toFixed(1)}" width="${bw}" height="${bh.toFixed(1)}" rx="4" fill="${idx === 0 ? '#1A8A7A' : '#3861BD'}" />
           <text x="${x + bw / 2}" y="${(y - 5).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="700" fill="#0F172A">${(pred.prob * 100).toFixed(1)}%</text>
-          <text x="${x + bw / 2}" y="138" text-anchor="middle" font-size="9.5" fill="#334155">${escapeHtml(pred.text.trim() || `#${pred.tokenId}`)}</text>`;
+          <text x="${x + bw / 2}" y="138" text-anchor="middle" font-size="9.5" fill="#334155">${escapeHtml(pred.text.trim() || spellToken(pred.text))}</text>`;
       })
       .join('');
     unmaskSvg = `<svg data-testid="tt209m-e3a-unmask-svg" viewBox="0 0 ${curveW} ${curveH}" width="100%" height="155" role="group" aria-label="Single-Pass Item Top-5 Predictions">
@@ -212,21 +264,17 @@ export function buildRepairViewHtml(
       <text x="38" y="18" font-size="10.5" font-weight="600" fill="#475569">Item #${item.itemIndex} (${escapeHtml(item.category)}) · Single-Pass Top-5 Probs (no T=16 trajectory recorded)</text>
       ${topBars}
     </svg>`;
-    unmaskSub = `Item #${item.itemIndex} (${escapeHtml(item.category)}) has single-pass logits only — select Fact Reversal (#0) for T=16 step replay`;
+    unmaskSub = `Item #${item.itemIndex} (${escapeHtml(item.category)}) has single-pass predictions — select Fact Reversal (#0) for T=16 step replay`;
     tokenGridHtml = `<div class="tt209m-empty-note">Single-pass Tower B margin: ${formatSafeFixed(armE3a.towerBMarginNats, 3)} nats (${armE3a.towerBCorrect ? 'correct' : 'incorrect'}) vs Causal Tower A: ${formatSafeFixed(armE3a.towerACausalMarginNats, 3)} nats (${armE3a.towerACausalCorrect ? 'correct' : 'incorrect'}).</div>`;
   } else {
-    const loadMsg = tracesError
-      ? `Trace load failed: ${escapeHtml(tracesError)}`
-      : 'Loading real E3a T=16 trace from traces.json...';
-    unmaskSvg = `<svg data-testid="tt209m-e3a-unmask-svg" viewBox="0 0 ${curveW} ${curveH}" width="100%" height="155" role="group" aria-label="Loading E3a Unmasking Trajectory">
+    const loadMsg = tracesError ? 'Replay unavailable' : traces ? 'Missing replay' : 'Replay pending';
+    unmaskSvg = `<svg data-testid="tt209m-e3a-unmask-svg" viewBox="0 0 ${curveW} ${curveH}" width="100%" height="155" role="group" aria-label="${loadMsg}">
       <rect x="24" y="20" width="${curveW - 48}" height="${curveH - 40}" rx="6" fill="#F8FAFC" stroke="#CBD5E1" />
       <line x1="38" y1="${curveH - 36}" x2="${curveW - 38}" y2="${curveH - 36}" stroke="#E2E8F0" stroke-width="1.2" />
       <text x="${curveW / 2}" y="${curveH / 2}" text-anchor="middle" font-size="11" fill="${tracesError ? '#B45309' : '#64748B'}">${loadMsg}</text>
       <text x="${curveW / 2}" y="${curveH / 2 + 18}" text-anchor="middle" font-size="9.5" fill="#94A3B8">No synthetic fallback plotted</text>
     </svg>`;
-    unmaskSub = tracesError
-      ? `Trace Load Warning: ${escapeHtml(tracesError)}`
-      : 'Waiting for traces.json E3a T=16 trajectory...';
+    unmaskSub = loadMsg;
     tokenGridHtml = `<div class="tt209m-empty-note">${loadMsg}</div>`;
   }
 
@@ -234,8 +282,8 @@ export function buildRepairViewHtml(
   const e3b = traces?.diffusionRepairTrace.e3b.byArm[activeArm];
   const crbW = 560;
   const crbH = 165;
-  const corruptIdx = e3b?.corruptSlotIndex ?? 0;
-  const localizedIdx = e3b?.localizedSlot ?? 0;
+  const corruptIdx = e3b?.corruptSlotIndex;
+  const localizedIdx = e3b?.localizedSlot;
   let e3bSvg = '';
   if (e3b) {
     const crbBars: string[] = [];
@@ -256,10 +304,8 @@ export function buildRepairViewHtml(
       ${crbBars.join('')}
     </svg>`;
   } else {
-    const e3bMsg = tracesError
-      ? `Trace load failed: ${escapeHtml(tracesError)}`
-      : 'Loading real E3b Mini-CRB-Text Pass-1 confidence trace...';
-    e3bSvg = `<svg data-testid="tt209m-e3b-crb-svg" viewBox="0 0 ${crbW} ${crbH}" width="100%" height="165" role="group" aria-label="Loading E3b Mini-CRB-Text Trace">
+    const e3bMsg = tracesError ? 'Replay unavailable' : traces ? 'Missing replay' : 'Replay pending';
+    e3bSvg = `<svg data-testid="tt209m-e3b-crb-svg" viewBox="0 0 ${crbW} ${crbH}" width="100%" height="165" role="group" aria-label="${e3bMsg}">
       <rect x="24" y="20" width="${crbW - 48}" height="${crbH - 40}" rx="6" fill="#F8FAFC" stroke="#CBD5E1" />
       <line x1="38" y1="128" x2="${crbW - 38}" y2="128" stroke="#E2E8F0" stroke-width="1.2" />
       <text x="${crbW / 2}" y="78" text-anchor="middle" font-size="11" fill="${tracesError ? '#B45309' : '#64748B'}">${e3bMsg}</text>
@@ -274,14 +320,14 @@ export function buildRepairViewHtml(
         <div class="tt209m-card-head">
           <div>
             <h3>E3a Suffix-Forced Reversal · Bidirectional Tower B vs Causal Tower A</h3>
-            <p class="tt209m-card-sub">Stage D 400-pair suite + real trace item #${item?.itemIndex ?? 0} (${escapeHtml(item?.category ?? 'fact_reversal')})</p>
+            <p class="tt209m-card-sub">Stage D 400-pair suite${item && armE3a ? ` + real trace item #${item.itemIndex} (${escapeHtml(item.category)})` : ''}</p>
           </div>
-          <span class="tt209m-badge tt209m-badge-t4">T4 MEASURED-EMPIRICAL</span>
+          <span class="tt209m-badge tt209m-badge-t4">Stage D aggregate</span>
         </div>
-        ${e3aMarginSvg}
+        ${replayNotice(tracesError)}${e3aMarginSvg}
         <div class="tt209m-kpi-row">
-          <div class="tt209m-kpi"><span>Active Arm Bidir Margin</span><strong>${formatSafeFixed(armE3a?.towerBMarginNats ?? p3Active.e3a_reversal.tower_b_margin_nats, 3)} nats</strong></div>
-          <div class="tt209m-kpi"><span>Causal Tower A Margin</span><strong>${formatSafeFixed(armE3a?.towerACausalMarginNats ?? 0, 3)} nats</strong></div>
+          <div class="tt209m-kpi"><span>Active Arm Bidir Margin</span><strong>${armE3a ? formatSafeFixed(armE3a.towerBMarginNats, 3) + ' nats' : 'Not measured here'}</strong></div>
+          <div class="tt209m-kpi"><span>Causal Tower A Margin</span><strong>${armE3a ? formatSafeFixed(armE3a.towerACausalMarginNats, 3) + ' nats' : 'Not measured here'}</strong></div>
           <div class="tt209m-kpi"><span>Stage D Reversal Acc</span><strong>${(p3Active.e3a_reversal.tower_b_acc * 100).toFixed(1)}% (+${p3Active.e3a_reversal.bidir_gain_over_ar_pp.toFixed(1)} pp)</strong></div>
         </div>
       </section>
@@ -289,10 +335,10 @@ export function buildRepairViewHtml(
       <section class="tt209m-card">
         <div class="tt209m-card-head">
           <div>
-            <h3>${iter ? 'T=16 Iterative Unmasking (argmin H, temp=0.9)' : `Item #${item?.itemIndex ?? 0} Single-Pass Reversal Logits`}</h3>
+            <h3>${iter ? 'T=16 Iterative Unmasking (argmin H, temp=0.9)' : armE3a ? `Item #${item.itemIndex} Single-Pass Predictions` : 'E3a replay'}</h3>
             <p class="tt209m-card-sub">${unmaskSub}</p>
           </div>
-          <span class="tt209m-badge tt209m-badge-t4">${iter ? 'T4 REPLAY' : 'T4 SINGLE-PASS'}</span>
+          <span class="tt209m-badge tt209m-badge-t4">${iter ? 'T4 REPLAY' : armE3a ? 'T4 SINGLE-PASS' : unmaskSub}</span>
         </div>
         ${unmaskSvg}
         <div class="tt209m-slot-grid">${tokenGridHtml}</div>
@@ -305,7 +351,7 @@ export function buildRepairViewHtml(
             <p class="tt209m-card-sub">${
               e3b
                 ? `Corrupt slot s${corruptIdx}: "${escapeHtml(e3b.corruptedTokenText)}" -> localized s${localizedIdx} -> repaired "${escapeHtml(e3b.repairedTokenText)}" (orig "${escapeHtml(e3b.originalTokenText)}")`
-                : 'Stage D 2-Pass Corruption Localization & Repair (traces loading...)'
+                : tracesError ? 'Replay unavailable' : traces ? 'Missing replay' : 'Replay pending'
             }</p>
           </div>
           <span class="tt209m-badge tt209m-badge-t4">AUROC ${(p3Active.e3b_mini_crb.detection_auroc * 100).toFixed(1)}%</span>
@@ -343,44 +389,33 @@ export function buildSamplersViewHtml(
     .map((sk) => {
       const stageD = decoders[sk];
       const run = traceSamplers?.[sk];
-      const corpusMinH = stageD?.chunk_256_entropy_min_bits ?? run?.minTokenEntropyH ?? 0;
-      const replayMinH = run?.minTokenEntropyH ?? corpusMinH;
-      const corpusTripped = corpusMinH < 4.0;
-      const replayTripped = replayMinH < 4.0;
-      const canaryTripped = corpusTripped || replayTripped;
-      const minH = canaryTripped ? Math.min(corpusMinH, replayMinH) : corpusMinH;
-      const scopeTag =
-        corpusTripped && replayTripped
-          ? '74-doc + 1-doc'
-          : corpusTripped
-            ? '74-doc'
-            : replayTripped
-              ? '1-doc'
-              : '74-doc';
+      const status = (label: string, min?: number) => {
+        const result = entropyStatus(min);
+        if (!result) return `<span>${label} ${label === 'Aggregate' || tracesError ? 'unavailable' : traces ? 'missing' : 'pending'}</span>`;
+        return `<span class="tt209m-canary-pill ${result === 'PASS' ? 'is-safe' : 'is-tripped'}">${label} ${result} min H=${min} bits</span>`;
+      };
       const isSelected = state.samplerKind === sk;
       return `
         <div class="tt209m-sampler-kpi ${isSelected ? 'is-selected' : ''}" data-testid="tt209m-sampler-card-${sk}">
           <div class="tt209m-sampler-title">
             <strong>${escapeHtml(run?.samplerLabel ?? sk)}</strong>
-            <span class="tt209m-canary-pill ${canaryTripped ? 'is-tripped' : 'is-safe'}">
-              ${canaryTripped ? `CANARY min H=${formatSafeFixed(minH, 3)} &lt; 4.0 (${scopeTag})` : `PASS min H=${formatSafeFixed(minH, 3)} bits (${scopeTag})`}
-            </span>
           </div>
           <div class="tt209m-sampler-scope-row">
-            <span class="tt209m-scope-tag">74-doc Stage D Corpus</span>
-            <span>OLMo GenPPL: <b>${formatSafeFixed(stageD?.olmo_cross_family_genppl ?? 0, 2)}</b></span>
-            <span>min H: <b>${formatSafeFixed(corpusMinH, 3)}</b></span>
-            <span>D-4: <b>${formatSafeFixed(stageD?.distinct_4gram ?? 0, 3)}</b></span>
+            <span class="tt209m-scope-tag">Stage D E4 aggregate</span>
+            ${status('Aggregate', stageD?.chunk_256_entropy_min_bits)}
+            <span>OLMo GenPPL: <b>${stageD ? formatSafeFixed(stageD.olmo_cross_family_genppl, 2) : '—'}</b></span>
+            <span>D-4: <b>${stageD ? formatSafeFixed(stageD.distinct_4gram, 3) : '—'}</b></span>
           </div>
           <div class="tt209m-sampler-scope-row">
-            <span class="tt209m-scope-tag is-replay">1-doc 256-tok Replay</span>
-            <span>NFE: <b>${run ? run.totalNfe : 'loading'}</b></span>
-            <span>D-4: <b>${run ? formatSafeFixed(run.distinct4gram, 3) : 'loading'}</b></span>
+            <span class="tt209m-scope-tag is-replay">1-document, 256-token replay</span>
+            ${status('Replay', run?.minTokenEntropyH)}
+            <span>NFE: <b>${run?.totalNfe ?? '—'}</b></span>
+            <span>D-4: <b>${run ? formatSafeFixed(run.distinct4gram, 3) : '—'}</b></span>
             <span>${
               sk === 'edlm_k8'
-                ? `ESS: <b>${formatSafeFixed(run?.meanEss ?? stageD?.edlm_mean_ess ?? 1.0, 3)}</b>`
+                ? `ESS: <b>${run?.meanEss == null ? '—' : formatSafeFixed(run.meanEss, 3)}</b>`
                 : sk === 's2d2_reject_only'
-                  ? `Accept: <b>${((run?.acceptRate ?? stageD?.s2d2_accept_rate ?? 0) * 100).toFixed(1)}%</b>`
+                  ? `Accept: <b>${run?.acceptRate == null ? '—' : (run.acceptRate * 100).toFixed(1) + '%'}</b>`
                   : '16 steps/blk'
             }</span>
           </div>
@@ -392,7 +427,7 @@ export function buildSamplersViewHtml(
   // Block-0 & 16-block Entropy / ESS SVG
   const activeRun = traceSamplers?.[state.samplerKind];
   const blockSums = activeRun?.blockSummaries ?? [];
-  const drafts = traceSamplers?.edlm_k8.block0Drafts ?? [];
+  const drafts = traceSamplers?.edlm_k8?.block0Drafts ?? [];
   const svgW = 620;
   const svgH = 190;
   const svgShapes: string[] = [];
@@ -428,9 +463,7 @@ export function buildSamplersViewHtml(
       );
     }
   } else {
-    const smpMsg = tracesError
-      ? `Trace load failed: ${escapeHtml(tracesError)}`
-      : 'Loading 1-doc 256-token replay from traces.json...';
+    const smpMsg = tracesError ? 'Replay unavailable' : traces ? 'Missing replay' : 'Replay pending';
     svgShapes.push(
       `<rect x="28" y="24" width="${svgW - 56}" height="114" rx="6" fill="#F8FAFC" stroke="#CBD5E1" />`,
       `<text x="${svgW / 2}" y="76" text-anchor="middle" font-size="11" fill="${tracesError ? '#B45309' : '#64748B'}">${smpMsg}</text>`,
@@ -444,25 +477,18 @@ export function buildSamplersViewHtml(
   </svg>`;
 
   const selBlockSummary = blockSums[state.samplerBlockIdx];
-  const promptPreview = traces
-    ? traces.samplerTrace.promptTokenTexts.slice(-18).join('')
-    : tracesError
-      ? `Trace Load Warning: ${tracesError}`
-      : 'Prompt loading...';
-  const genText = activeRun
-    ? activeRun.generatedText
-    : tracesError
-      ? `Trace load failed (${tracesError}). 74-doc Stage D metrics above remain available from spec_and_telemetry.json.`
-      : 'Loading 256-token continuation replay...';
+  const promptPreview = traces?.samplerTrace.promptTokenTexts.slice(-18).join('') ?? '—';
+  const genText = activeRun?.generatedText ?? (tracesError ? 'Replay unavailable' : traces ? 'Missing replay' : 'Replay pending');
 
   const expectedCoreArm = toCoreArmId(activeArm);
-  const miniMatchesActiveArm = liveMiniSampler != null && liveMiniSampler.armId === expectedCoreArm;
+  const miniMatchesActiveArm = liveMiniSampler != null && liveMiniSampler.armId === expectedCoreArm &&
+    liveMiniSampler.samplerKind === state.samplerKind;
   const miniBlockHtml = miniMatchesActiveArm
     ? `<div class="tt209m-mini-callout" data-testid="tt209m-mini-sampler-callout">
         <span class="tt209m-badge tt209m-badge-t3">T3 LIVE MINI SAMPLER</span>
         <span>${escapeHtml(liveMiniSampler.armId)}${
           activeArm !== expectedCoreArm ? ` (core mini regime for ${escapeHtml(activeArm)})` : ''
-        } · ${escapeHtml(liveMiniSampler.samplerKind)}: tokens [${liveMiniSampler.tokens.join(', ')}], NFE=${liveMiniSampler.nfe}, ESS=${formatSafeFixed(liveMiniSampler.ess, 3)}</span>
+        } · ${escapeHtml(liveMiniSampler.samplerKind)}: tokens [${liveMiniSampler.tokens.join(', ')}], NFE=${liveMiniSampler.nfe}${liveMiniSampler.samplerKind === 'edlm_k8' ? ' batch-equivalent (32 denoises + 1 scoring batch; 8 serial Tower A calls)' : ''}, ESS=${formatSafeFixed(liveMiniSampler.ess, 3)}</span>
       </div>`
     : `<div class="tt209m-mini-callout is-idle" data-testid="tt209m-mini-sampler-callout">
         <span class="tt209m-badge tt209m-badge-t3">T3 MINI READY</span>
@@ -475,11 +501,11 @@ export function buildSamplersViewHtml(
         <div class="tt209m-card-head">
           <div>
             <h3>256-Token FineWeb-Edu Inference Superpowers · ${escapeHtml(armMeta.displayName)}</h3>
-            <p class="tt209m-card-sub">74-doc Stage D min H &lt; 4.0 bits repetition canary flags S2D2 reject_only across 5/6 arms; EDLM k=8 clears &gt;= 4.0 on Core Arms 1–3 (4.31–4.78 bits) but still dips &lt; 4.0 on Case B (1.31), Arm 2 Opt2C (3.19), and Arm 3 B=32 (3.66).</p>
+            <p class="tt209m-card-sub">Stage D E4 aggregate min H &lt; 4.0 bits repetition canary flags S2D2 reject_only across 5/6 arms; EDLM k=8 clears &gt;= 4.0 on Core Arms 1–3 (4.31–4.78 bits) but still dips &lt; 4.0 on Case B (1.31), Arm 2 Opt2C (3.19), and Arm 3 B=32 (3.66).</p>
           </div>
-          <span class="tt209m-badge tt209m-badge-t4">T4 74-DOC STAGE D + 1-DOC REPLAY</span>
+          <span class="tt209m-badge tt209m-badge-t4">Stage D E4 aggregate${activeRun ? ' + T4 replay' : ''}</span>
         </div>
-        <div class="tt209m-sampler-cards">${cardsHtml}</div>
+        ${replayNotice(tracesError)}<div class="tt209m-sampler-cards">${cardsHtml}</div>
         ${miniBlockHtml}
       </section>
 
@@ -489,7 +515,7 @@ export function buildSamplersViewHtml(
             <h3>${state.samplerKind === 'edlm_k8' ? 'Block-0 EDLM k=8 Residual Importance Weights' : `16-Block Telemetry (Block ${state.samplerBlockIdx} active)`}</h3>
             <p class="tt209m-card-sub">${
               selBlockSummary
-                ? `Block ${selBlockSummary.blockIndex}: NFE=${selBlockSummary.nfeCount}, accepted=${selBlockSummary.acceptedCount}, rejected=${selBlockSummary.rejectedCount}, meanH=${formatSafeFixed(selBlockSummary.meanEntropy, 3)}`
+                ? `Block ${selBlockSummary.blockIndex}: NFE=${selBlockSummary.nfeCount}, accepted=${selBlockSummary.acceptedCount}, rejected=${selBlockSummary.rejectedCount}, meanH=${formatSafeFixed(selBlockSummary.meanEntropy, 3)}${selBlockSummary.ess == null ? '' : `, ESS=${selBlockSummary.ess}`}`
                 : 'Block-level NFE, accept/reject, and entropy summary'
             }</p>
           </div>
@@ -656,6 +682,14 @@ export function buildScoreboardViewHtml(
     return `${x.toFixed(1)},${Math.max(18, Math.min(wsdH - 32, y)).toFixed(1)}`;
   });
   const wsdSvg = `<svg data-testid="tt209m-wsd-scaling-svg" viewBox="0 0 ${wsdW} ${wsdH}" width="100%" height="165" role="group" aria-label="EXPLORATORY Arm 1 WSD 1B-3B Scaling Scout">
+    <text x="44" y="13" fill="#3861bd" font-size="10">Spliced NLL (nats)</text>
+    <text x="${wsdW - 44}" y="13" text-anchor="end" font-size="10" fill="#475569">Training tokens (steps)</text>
+    <line x1="36" x2="36" y1="24" y2="${wsdH - 32}" stroke="#94A3B8" />
+    ${[3.4, 3.8, 4.2].map(tick => {
+      const y = wsdH - 32 - ((tick - 3.4) / 0.8) * (wsdH - 56);
+      return `<text x="30" y="${y + 3}" text-anchor="end" font-size="9" fill="#475569">${tick}</text>
+        <line x1="32" x2="${wsdW - 24}" y1="${y}" y2="${y}" stroke="#e2e8f0" />`;
+    }).join('')}
     <line x1="36" y1="${wsdH - 32}" x2="${wsdW - 24}" y2="${wsdH - 32}" stroke="#CBD5E1" stroke-width="1.2" />
     <polyline fill="none" stroke="#3861BD" stroke-width="2.4" points="${wsdPtsNll.join(' ')}" />
     ${wsdList
@@ -712,7 +746,7 @@ export function buildScoreboardViewHtml(
       <section class="tt209m-card tt209m-card-wide">
         <div class="tt209m-card-head">
           <div>
-            <h3>Stage D 4+2 Arm Comparative Scoreboard (500M Tokens)</h3>
+            <h3>Stage D 4+2 Arm Comparative Scoreboard (nominal 500M; Case B 475,004,928 tokens; B32 +~150M)</h3>
             <p class="tt209m-card-sub">2×2 Factorization (Option 2C vs Dilution) + Case B Bridge + 33-Slot MBE Rescue</p>
           </div>
           <span class="tt209m-badge tt209m-badge-t4">T4 STAGE D VERIFIED</span>
@@ -776,7 +810,7 @@ export function buildScoreboardViewHtml(
         </div>
         <div class="tt209m-kpi-row">
           <div class="tt209m-kpi"><span>Raw Checkpoint Weights</span><strong>${String(proof.rawCheckpointWeightsIncluded)}</strong></div>
-          <div class="tt209m-kpi"><span>Exported Diagnostic Scalars</span><strong>${proof.exportedScalarTelemetryCount.toLocaleString('en-US')} / ${proof.totalUniqueCheckpointParams.toLocaleString('en-US')}</strong></div>
+          <div class="tt209m-kpi"><span>Learned-parameter telemetry only</span><strong>${proof.exportedScalarTelemetryCount.toLocaleString('en-US')} / ${proof.totalUniqueCheckpointParams.toLocaleString('en-US')}</strong></div>
           <div class="tt209m-kpi"><span>Max Numeric Array</span><strong>${proof.maxNumericArrayLength} &lt;= 4096</strong></div>
           <div class="tt209m-kpi"><span>MBE Exact Rollback Ref</span><strong>${formatRollbackDrift(refRollbackErr)}</strong></div>
         </div>
@@ -803,7 +837,7 @@ export function renderTt209mNative2DView(
   traces: Tt209mTracesBundle | null,
   liveMiniSampler?: MiniSamplerRunResult | null,
   tracesError?: string | null,
-): void {
+): () => void {
   const testId =
     viewId === 'repair'
       ? 'tt209m-view-repair'
@@ -818,7 +852,7 @@ export function renderTt209mNative2DView(
         : buildScoreboardViewHtml(spec, state);
 
   host.innerHTML = `<div class="tt209m-2d-container" data-testid="${testId}">${built.html}</div>`;
-  attachMetrics(host, host.querySelector<HTMLElement>('.tt209m-2d-container')!);
+  return attachMetrics(host, host.querySelector<HTMLElement>('.tt209m-2d-container')!);
 }
 
 export function collectCharts2DTextAudit(

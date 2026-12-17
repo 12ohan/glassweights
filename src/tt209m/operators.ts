@@ -56,6 +56,7 @@ export function softmaxRowInPlace(
  * Exact orthonormal DCT-II basis `Phi` of shape `[nSlots, nSlots]` (`cond(Phi) === 1.0`).
  */
 export function buildDct2Basis(nSlots: number): Float32Array {
+  if (!Number.isSafeInteger(nSlots) || nSlots < 1) throw Error('Invalid slot count');
   const phi = new Float32Array(nSlots * nSlots);
   const scaleAll = Math.sqrt(2.0 / nSlots);
   const c0 = 1.0 / Math.sqrt(2.0);
@@ -78,6 +79,8 @@ export function computeDctSlotTable(
   nSlots: number,
   dModel: number,
 ): Float32Array {
+  if (![nSlots, dModel].every(n => Number.isSafeInteger(n) && n > 0) || phi.length !== nSlots ** 2 ||
+      delta.length !== nSlots * dModel || wSlot.length !== delta.length) throw Error('Invalid DCT shape');
   const out = new Float32Array(nSlots * dModel);
   for (let n = 0; n < nSlots; n++) {
     for (let d = 0; d < dModel; d++) {
@@ -102,6 +105,9 @@ export function assembleMbeSlotTable(
   isOption2c: boolean,
   nopeZeroRightSlot: boolean,
 ): Float32Array {
+  if (![slotCap, blockSize, dModel].every(n => Number.isSafeInteger(n) && n > 0) ||
+      slotTable.length !== slotCap * dModel || slotCap < blockSize + Number(isOption2c))
+    throw Error('Insufficient MBE slot capacity');
   const winLen = isOption2c ? 2 * blockSize + 1 : 2 * blockSize;
   const out = new Float32Array(winLen * dModel);
   const leftRows = isOption2c ? blockSize + 1 : blockSize;
@@ -755,6 +761,12 @@ export function forwardCaseBCrossAttention(
   return out;
 }
 
+function validateDistribution(logits: Float32Array, rows: number, stride: number, temp: number, vocab: number) {
+  if (![rows, stride, vocab].every(n => Number.isSafeInteger(n) && n > 0) ||
+      vocab > stride || logits.length !== rows * stride || !Number.isFinite(temp) || temp < 0 ||
+      !logits.every(v => Number.isFinite(v / (temp || 1)))) throw Error('Invalid sampling distribution');
+}
+
 /**
  * Exact Shannon entropy `H(p)` in nats over `[0..vReal-1]` in FP32.
  */
@@ -765,6 +777,7 @@ export function exactEntropyFp32(
   temp: number,
   vReal: number,
 ): Float32Array {
+  validateDistribution(logits2d, rows, vocabStride, temp, vReal);
   const tEff = temp <= 0 ? 1.0 : temp;
   const out = new Float32Array(rows);
   const scaled = new Float64Array(vReal);
@@ -803,6 +816,9 @@ export function sampleCategoricalFp64(
   temp: number,
   vReal: number,
 ): { readonly tokens: Int32Array; readonly probs: Float32Array } {
+  validateDistribution(logits2d, rows, vocabStride, temp, vReal);
+  if ((uDraws.length !== rows && !(temp === 0 && uDraws.length === 0)) ||
+      !uDraws.every(u => Number.isFinite(u) && u >= 0 && u < 1)) throw Error('Invalid categorical draw');
   const tokens = new Int32Array(rows);
   const probs = new Float32Array(rows);
   const p = new Float64Array(vReal);
@@ -836,7 +852,7 @@ export function sampleCategoricalFp64(
       continue;
     }
 
-    const u = uDraws[r] ?? 0.5;
+    const u = uDraws[r]!;
     let cum = 0;
     let chosen = vReal - 1;
     for (let v = 0; v < vReal; v++) {
@@ -860,6 +876,8 @@ export function computeEdlmImportanceWeights(
   logPb: readonly number[],
 ): { readonly weights: Float64Array; readonly essExactFp64: number } {
   const k = logPa.length;
+  if (k === 0 || logPb.length !== k || !logPa.every((a, i) => Number.isFinite(a - logPb[i])))
+    throw Error('Invalid importance weights');
   const lw = new Float64Array(k);
   let maxLw = -Infinity;
   for (let i = 0; i < k; i++) {

@@ -2,7 +2,7 @@
 import { GlassCameraController } from '../../render/glassCamera';
 import { GlassSlabPass, StudioFloorPass } from '../../render/glassPasses';
 import {
-  buildCameraSnapshot, fitPerspectiveToBounds, makeViewportMetrics,
+  aabbCorners, buildCameraSnapshot, fitPerspectiveToBounds, makeViewportMetrics, projectWorldToHostCss,
   type CameraPose, type CameraSnapshot,
 } from '../../render/camera';
 import { RenderDevice } from '../../render/device';
@@ -17,14 +17,13 @@ import { mountModelSwitcher, type ModelSwitcherHandle } from '../../shared/model
 import { loadTt209mTraces } from '../dataLoader';
 import { buildTt209mSpatialScene, isTt209mSpatial3DView, TT209M_VIEW_DESCRIPTORS } from '../scene';
 import type { Tt209mSpatialScene } from '../scene/types';
-import { createTt209mSession, type TwoTower209mSession } from '../session';
-import { createTt209mGuidedTour } from '../story/guidedTour';
+import { createTt209mSession, toCoreArm as toCoreArmId, liveRollbackMatches, TT209M_SESSION_RAM_CAP_BYTES, type TwoTower209mSession } from '../session';
+import { createTt209mGuidedTour, TT209M_TOUR_ACTS } from '../story/guidedTour';
 import {
   ALL_ARM_IDS,
   CORE_ARM_IDS,
   escapeHtml,
   type Tt209mArmId,
-  type Tt209mCoreArmId,
   type Tt209mTracesBundle,
   type Tt209mViewId,
 } from '../types';
@@ -181,17 +180,29 @@ export function createTt209mSpatialApp(
   let currentSceneKey = '';
   let uploadedSceneKey = '';
   let currentSnapshot: CameraSnapshot | null = null;
+  // A pan/orbit invalidates the ray, not the viewport. Keep accepting all
+  // deltas before the next paint, even for coalesced pinch streams.
+  let gestureMetrics: CameraSnapshot['metrics'] | undefined;
   let hoverHit: PickHit | null = null;
   const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
   const camera = new GlassCameraController(TT209M_VIEW_DESCRIPTORS[0].defaultCameraPose, motion.matches);
   let frameTime = 0, flowStart: number | null = null;
   let homeKey = '', homeWidth = 0, homeHeight = 0;
-  let home: CameraPose | null = null, restorePose: CameraPose | null = null;
-
-  const toCoreArmId = (armId: Tt209mArmId): Tt209mCoreArmId => {
-    if (armId === 'arm2_nope_option2c') return 'arm2_nope';
-    if (armId === 'arm3_b32_mbe') return 'arm3_dilution';
-    return armId;
+  let home: CameraPose | null = null;
+  let poseGeneration = 0;
+  let pendingPose: { pose: CameraPose; key: string; generation: number } | null = null;
+  const poseKey = () => {
+    const state = session.getState();
+    return state.viewId === 'bridge_dct' ? state.bridgeSubmode : state.viewId;
+  };
+  let previousKey = poseKey();
+  const resetPose = () => {
+    poseGeneration++;
+    pendingPose = null;
+    home = null;
+    frameTime = 0;
+    flowStart = null;
+    camera.snap(camera.pose);
   };
 
   const syncLiveMiniForArmChange = (): void => {
@@ -219,7 +230,7 @@ export function createTt209mSpatialApp(
   brand.className = 'tt209m-brand';
   brand.innerHTML = `
     <span class="tt209m-brand-title">Royer · TwoTower 209M</span>
-    <span class="tt209m-brand-sub">4+2 arms · 500M tokens</span>
+    <span class="tt209m-brand-sub">4+2 arms · staged training</span>
   `;
 
   const viewTablist = document.createElement('div');
@@ -343,7 +354,37 @@ export function createTt209mSpatialApp(
   const telemetryCard = document.createElement('section');
   telemetryCard.className = 'tt209m-telemetry-card';
   telemetryCard.dataset.testid = 'tt209m-telemetry-card';
+  telemetryCard.id = 'tt209m-stats';
+  telemetryCard.tabIndex = 0;
+  telemetryCard.setAttribute('aria-label', 'Scene statistics');
+  mobileTelToggle.setAttribute('aria-controls', telemetryCard.id);
   stage3d.appendChild(telemetryCard);
+
+  // Compare the unconstrained card at home with actual pickable slabs, not
+  // the entire world AABB. The disclosure itself must never affect the fit.
+  let measuredKey = '';
+  const fitStats = (scene: Tt209mSpatialScene, snapshot: CameraSnapshot) => {
+    const { hostWidth: w, hostHeight: h } = snapshot.metrics;
+    const key = `${w}:${h}:${drawer.isOpen()}:${currentSceneKey}`;
+    if (key === measuredKey || !home) return;
+    measuredKey = key;
+    const atHome = buildCameraSnapshot(home, scene.bounds, snapshot.metrics);
+    const r = stage3d.getBoundingClientRect();
+    const card = telemetryCard.getBoundingClientRect();
+    const x0 = card.left - r.left, x1 = card.right - r.left;
+    const y1 = h - 12, y0 = y1 - telemetryCard.scrollHeight - 2;
+    const intersects = (box: typeof scene.pickBoxes[number]) => {
+      const pts = aabbCorners(box).map(p => projectWorldToHostCss(p, atHome)).filter(p => p.visible);
+      return pts.length > 0 && Math.max(...pts.map(p => p.x)) > x0 && Math.min(...pts.map(p => p.x)) < x1 &&
+        Math.max(...pts.map(p => p.y)) > y0 && Math.min(...pts.map(p => p.y)) < y1;
+    };
+    const compact = w < 520 || h < 300 || y0 < 10 || (drawer.isOpen() && scene.pickBoxes.some(intersects));
+    stage3d.classList.toggle('is-compact', compact);
+    if (!compact) mobileTelemetryOpen = false;
+    telemetryCard.classList.toggle('is-mobile-open', mobileTelemetryOpen);
+    mobileTelToggle.setAttribute('aria-expanded', String(mobileTelemetryOpen));
+    mobileTelToggle.textContent = mobileTelemetryOpen ? 'Hide Stats' : 'Stats';
+  };
 
   const stage2d = document.createElement('div');
   stage2d.className = 'tt209m-2d-stage';
@@ -369,12 +410,18 @@ export function createTt209mSpatialApp(
   stageWrap.append(stageViewport, tourBanner, controlDock);
 
   const drawer: Tt209mResearchDrawerHandle = createTt209mResearchDrawer(stageViewport, session, {
+    retainedLogitBytes: () => tour.getState().retainedLogitBytes,
     onStateChanged: () => {
+      const state = session.getState();
+      if (state.mbeLiveSimMode && !liveRollbackMatches(state, session.getActiveBranch().mbeRollback)) {
+        session.patchState({ mbeLiveSimMode: false });
+      }
       syncUi();
       scheduleRender();
     },
     onCloseRequested: () => {
       drawer.setOpen(false);
+      drawerToggleBtn.focus();
       syncUi();
       scheduleRender();
     },
@@ -384,14 +431,20 @@ export function createTt209mSpatialApp(
   let passes: { glass: GlassSlabPass; floor: StudioFloorPass } | null = null;
 
   const initWebGl = (): void => {
+    let glass: GlassSlabPass | null = null;
     try {
       device = new RenderDevice(canvas);
       const gl = device.gl;
-      passes = { glass: new GlassSlabPass(gl), floor: new StudioFloorPass(gl) };
+      glass = new GlassSlabPass(gl);
+      passes = { glass, floor: new StudioFloorPass(gl) };
       webglFallback.hidden = true;
       uploadedSceneKey = '';
       atlasTracker.clear();
     } catch (error) {
+      if (device && !device.gl.isContextLost()) {
+        glass?.dispose();
+        device.dispose();
+      }
       console.warn('TT209M renderer unavailable', error);
       webglFallback.hidden = false;
       webglFallback.textContent = 'WebGL2 context unavailable on this device.';
@@ -401,6 +454,20 @@ export function createTt209mSpatialApp(
   };
   initWebGl();
 
+  let hoverPoint: { clientX: number; clientY: number } | null = null;
+  let generation = 0, renderedGeneration = -1;
+  let chartCleanup: (() => void) | null = null;
+  const invalidatePick = () => {
+    generation++;
+    currentSnapshot = null;
+    hoverHit = null;
+    overlay.update({ visible: false, scene: null, snapshot: null, hoverHit: null });
+  };
+  const hitAt = (point: typeof hoverPoint) => {
+    if (disposed || contextLost || !device || !point || !currentSnapshot || !currentScene ||
+        generation !== renderedGeneration || document.elementFromPoint(point.clientX, point.clientY) !== canvas) return null;
+    return pickMacroBay(clientPointToRay(point.clientX, point.clientY, currentSnapshot), currentScene.pickBoxes, []);
+  };
   // --- Scene Rebuild & Render Frame ---
   const ensure3DScene = (): Tt209mSpatialScene | null => {
     const state = session.getState();
@@ -412,7 +479,10 @@ export function createTt209mSpatialApp(
       return null;
     }
     const activeBranch = session.getActiveBranch();
-    const key = [
+    // The fixed Case B bridge is independent of the requested arm. Its
+    // selected-arm explanation is in the dock, refreshed even on a cache hit.
+    const key = state.viewId === 'bridge_dct' && state.bridgeSubmode === 'bridge'
+      ? `bridge:case_b:${state.selectedLayer}` : [
       state.viewId,
       state.activeArmId,
       state.compareArmId,
@@ -424,18 +494,20 @@ export function createTt209mSpatialApp(
       state.mbePolicy,
       state.mbeRollbackMode,
       state.mbeLiveSimMode ? `1:${activeBranch.id}:${activeBranch.armId}:${activeBranch.stepCount}` : '0',
-      traces ? 'T' : 'S',
+      traces ? 'T' : tracesError ? 'E' : 'S',
     ].join('|');
 
     if (currentScene && currentSceneKey === key) {
       return currentScene;
     }
+    invalidatePick();
     currentScene = buildTt209mSpatialScene(
       state.viewId,
       spec,
       state,
       traces,
       activeBranch.mbeRollback,
+      tracesError,
     );
     currentSceneKey = key;
     return currentScene;
@@ -456,12 +528,14 @@ export function createTt209mSpatialApp(
     }
 
     const rect = stage3d.getBoundingClientRect();
-    const hostW = Math.max(1, Math.round(rect.width || host.clientWidth || 1280));
-    const hostH = Math.max(1, Math.round(rect.height || host.clientHeight || 720));
+    if (!rect.width || !rect.height) return;
+    const hostW = Math.max(1, Math.round(rect.width));
+    const hostH = Math.max(1, Math.round(rect.height));
     const dpr = typeof window !== 'undefined' ? Math.min(2, window.devicePixelRatio || 1) : 1;
     const metrics = makeViewportMetrics(rect.left || 0, rect.top || 0, hostW, hostH, dpr, 0, 0);
     const now = performance.now();
-    const nextKey = state.viewId === 'bridge_dct' ? state.bridgeSubmode : state.viewId;
+    const nextKey = poseKey();
+    const restorePose = pendingPose?.key === nextKey && pendingPose.generation === poseGeneration ? pendingPose.pose : null;
     if (!home || homeKey !== nextKey || hostW !== homeWidth || hostH !== homeHeight || restorePose) {
       const preset = scene.defaultCameraPose;
       const bounds = scene.bounds;
@@ -484,11 +558,10 @@ export function createTt209mSpatialApp(
       homeKey = nextKey;
       homeWidth = hostW;
       homeHeight = hostH;
-      restorePose = null;
+      pendingPose = null;
     }
     camera.advance(frameTime ? (now - frameTime) / 1000 : 1 / 60);
     const snapshot = buildCameraSnapshot(camera.pose, scene.bounds, metrics);
-    currentSnapshot = snapshot;
     const fb = device.ensureSize(metrics);
     if (uploadedSceneKey !== currentSceneKey) {
       passes.glass.uploadSlabs([...scene.solids, ...scene.sheets], scene.paths);
@@ -514,6 +587,11 @@ export function createTt209mSpatialApp(
       glErrorCount += 1;
     }
     frameCount += 1;
+    currentSnapshot = snapshot;
+    gestureMetrics = metrics;
+    renderedGeneration = ++generation;
+    fitStats(scene, snapshot);
+    hoverHit = hitAt(hoverPoint);
 
     overlay.update({
       visible: true,
@@ -528,7 +606,7 @@ export function createTt209mSpatialApp(
   });
 
   const scheduleRender = (): void => {
-    if (disposed) return;
+    if (disposed || contextLost || !device) return;
     if (!isTt209mSpatial3DView(session.getState().viewId)) {
       rafScheduler.stop();
       return;
@@ -557,7 +635,7 @@ export function createTt209mSpatialApp(
       )
       .join('');
     const traceWarnHtml = tracesError
-      ? `<div class="tt209m-tel-row" data-tone="warn"><span>Trace Load Warning</span><strong>${escapeHtml(tracesError)}</strong></div>`
+      ? `<div class="tt209m-tel-row" data-tone="warn"><span>Trace Load Warning</span><details class="tt209m-warning"><summary>Details</summary>${escapeHtml(tracesError)}</details></div>`
       : '';
     telemetryCard.innerHTML = `
       <div class="tt209m-tel-head">
@@ -573,6 +651,8 @@ export function createTt209mSpatialApp(
     const state = session.getState();
     const visibleArms = session.getVisibleArmIds();
     const activeCoreArm = toCoreArmId(state.activeArmId);
+    const mini = session.getActiveBranch();
+    const live = liveRollbackMatches(state, mini.mbeRollback);
 
     if (state.viewId === 'macro') {
       controlDock.innerHTML = `
@@ -582,11 +662,13 @@ export function createTt209mSpatialApp(
         </label>
         <div class="tt209m-dock-group">
           <button type="button" class="tt209m-dock-btn ${state.divergenceRef === 'vsTowerA' ? 'is-active' : ''}" data-testid="tt209m-ctrl-div-towera" data-dock-act="div:vsTowerA">vs Tower A</button>
-          <button type="button" class="tt209m-dock-btn ${state.divergenceRef === 'vsTowerBInit' ? 'is-active' : ''}" data-testid="tt209m-ctrl-div-init" data-dock-act="div:vsTowerBInit">vs Case B Init (2.88× ln_2 vs Arm 1)</button>
+          <button type="button" class="tt209m-dock-btn ${state.divergenceRef === 'vsTowerBInit' ? 'is-active' : ''}" data-testid="tt209m-ctrl-div-init" data-dock-act="div:vsTowerBInit"
+            ${state.activeArmId === 'case_b' ? '' : 'disabled'}>${state.activeArmId === 'case_b'
+              ? 'vs Case B Init (2.88× ln_2 vs Arm 1)' : 'Init available on Case B only'}</button>
         </div>
       `;
     } else if (state.viewId === 'splicing') {
-      const compareOptions = visibleArms
+      const compareOptions = visibleArms.filter(id => id !== state.activeArmId)
         .map(
           (id) =>
             `<option value="${escapeHtml(id)}" ${id === state.compareArmId ? 'selected' : ''}>Compare: ${escapeHtml(spec.architectureSpec.arms[id].shortLabel)}</option>`,
@@ -604,7 +686,7 @@ export function createTt209mSpatialApp(
     } else if (state.viewId === 'bridge_dct') {
       controlDock.innerHTML = `
         <div class="tt209m-dock-group">
-          <button type="button" class="tt209m-dock-btn ${state.bridgeSubmode === 'bridge' ? 'is-active' : ''}" data-testid="tt209m-ctrl-sub-bridge" data-dock-act="sub:bridge">Case B Rank-256 Bridge</button>
+          <button type="button" class="tt209m-dock-btn ${state.bridgeSubmode === 'bridge' ? 'is-active' : ''}" data-testid="tt209m-ctrl-sub-bridge" data-dock-act="sub:bridge">Case B Rank-256 Bridge${state.activeArmId === 'case_b' ? '' : ' (fixed reference)'}</button>
           <button type="button" class="tt209m-dock-btn ${state.bridgeSubmode === 'dct_d4' ? 'is-active' : ''}" data-testid="tt209m-ctrl-sub-dct" data-dock-act="sub:dct_d4">DCT-II Slots &amp; D4 beta/tau</button>
         </div>
         <label class="tt209m-dock-field">
@@ -636,19 +718,20 @@ export function createTt209mSpatialApp(
           <button type="button" class="tt209m-dock-btn ${state.mbeRollbackMode === 'exact' ? 'is-active' : ''}" data-testid="tt209m-ctrl-rb-exact" data-dock-act="rb:exact">Exact prev_block_delta_c</button>
           <button type="button" class="tt209m-dock-btn ${state.mbeRollbackMode === 'naive' ? 'is-active' : ''}" data-testid="tt209m-ctrl-rb-naive" data-dock-act="rb:naive">Naive Truncation</button>
         </div>
-        <button type="button" class="tt209m-dock-btn ${state.mbeLiveSimMode ? 'is-active' : ''}" data-testid="tt209m-ctrl-mbe-livesim" data-dock-act="toggle:mbeLive">T3 Live Mini Rollback (${escapeHtml(activeCoreArm)})</button>
+        <button type="button" class="tt209m-dock-btn ${live ? 'is-active' : ''}" aria-pressed="${live}" data-testid="tt209m-ctrl-mbe-livesim" data-dock-act="toggle:mbeLive">T3 Live Mini Rollback (${escapeHtml(activeCoreArm)})</button>
+        ${mini.armId === activeCoreArm ? '' : '<span class="tt209m-dock-note">Different mini arm; live rollback off. Activate to sync.</span>'}
       `;
     } else if (state.viewId === 'repair') {
-      const hasIterTrace = state.e3aItemIdx === 0;
+      const hasIterTrace = state.e3aItemIdx === 0 && !!traces?.diffusionRepairTrace.e3a.items[0].byArm[state.activeArmId]?.iterativeUnmasking;
       controlDock.innerHTML = `
         <div class="tt209m-dock-group">
           <button type="button" class="tt209m-dock-btn ${state.e3aItemIdx === 0 ? 'is-active' : ''}" data-testid="tt209m-ctrl-e3a-item0" data-dock-act="e3aItem:0">Fact Reversal (#0)</button>
           <button type="button" class="tt209m-dock-btn ${state.e3aItemIdx === 1 ? 'is-active' : ''}" data-testid="tt209m-ctrl-e3a-item1" data-dock-act="e3aItem:1">Paired Tag (#100)</button>
         </div>
         <label class="tt209m-dock-field ${hasIterTrace ? '' : 'is-disabled'}" ${
-          hasIterTrace ? '' : 'title="Item #100 has single-pass logits only — select Fact Reversal (#0) for T=16 replay"'
+          hasIterTrace ? '' : !traces ? 'title="Replay not loaded"' : 'title="Item #100 has single-pass predictions — select Fact Reversal (#0) for T=16 replay"'
         }>
-          <span>${hasIterTrace ? `T=16 Step <b>${state.e3aStep + 1}</b>` : 'Single-Pass Only'}</span>
+          <span>${hasIterTrace ? `T=16 Step <b>${state.e3aStep + 1}</b>` : !traces ? 'No replay' : 'Single-pass predictions'}</span>
           <input type="range" min="0" max="15" value="${state.e3aStep}" data-testid="tt209m-ctrl-e3a-step" data-dock-range="e3aStep" ${
             hasIterTrace ? '' : 'disabled'
           } />
@@ -669,11 +752,12 @@ export function createTt209mSpatialApp(
       `;
     } else {
       controlDock.innerHTML = `
-        <span class="tt209m-dock-note">Stage D 4+2 Arm Matrix · EXPLORATORY Arm 1 WSD 1B–3B · T1 0 B-Diff Safetensors &amp; Zero-Weight Proof${
-          tracesError ? ` · Trace warning: ${escapeHtml(tracesError)}` : ''
-        }</span>
+        <span class="tt209m-dock-note">Stage D 4+2 Arm Matrix · EXPLORATORY Arm 1 WSD 1B–3B · T1 0 B-Diff Safetensors &amp; Zero-Weight Proof</span>
       `;
     }
+    if (tracesError) controlDock.insertAdjacentHTML('afterbegin', `
+      <button type="button" class="tt209m-dock-btn" data-testid="tt209m-retry" data-dock-act="retry">Retry replay</button>
+      <button type="button" class="tt209m-dock-btn" data-dock-act="reload">Reload page</button>`);
     if (isTt209mSpatial3DView(state.viewId)) {
       controlDock.insertAdjacentHTML('beforeend', `
         <div class="tt209m-dock-group tt209m-camera-tools">
@@ -691,10 +775,13 @@ export function createTt209mSpatialApp(
       return;
     }
     const beat = tState.currentBeat;
+    const act = TT209M_TOUR_ACTS.find(a => a.id === beat.actId)!;
+    const focused = document.activeElement;
+    const action = focused instanceof HTMLElement && tourBanner.contains(focused) ? focused.dataset.tourAct : null;
     tourBanner.innerHTML = `
       <div class="tt209m-tour-meta">
         <span class="tt209m-badge tt209m-badge-${escapeHtml(beat.badge.toLowerCase())}">${escapeHtml(beat.badge)}</span>
-        <strong>Beat ${tState.currentIndex + 1} / ${tState.totalBeats} · ${escapeHtml(beat.title)}</strong>
+        <strong>${escapeHtml(act.title)} · Beat ${tState.currentIndex + 1} / ${tState.totalBeats} · ${escapeHtml(beat.title)}</strong>
       </div>
       <p class="tt209m-tour-text">${escapeHtml(beat.narration)}</p>
       <div class="tt209m-tour-btns">
@@ -703,10 +790,27 @@ export function createTt209mSpatialApp(
         <button type="button" class="tt209m-dock-btn" data-testid="tt209m-tour-exit" data-tour-act="exit">Exit Tour</button>
       </div>
     `;
+    if (action) tourBanner.querySelector<HTMLButtonElement>(`[data-tour-act="${action}"]`)?.focus({ preventScroll: true });
   };
 
   const syncUi = (opts?: { readonly preserveDock?: boolean }): void => {
     const state = session.getState();
+
+    chartCleanup?.();
+    chartCleanup = null;
+    invalidatePick();
+    const key = poseKey();
+    if (key !== previousKey) {
+      if (pendingPose?.key !== key) {
+        poseGeneration++;
+        pendingPose = null;
+      }
+      previousKey = key;
+      if (!isTt209mSpatial3DView(state.viewId)) resetPose();
+    }
+    const beat = tour.getState().currentBeat;
+    bonusToggleBtn.disabled = tour.getState().active &&
+      [beat.activeArmId, beat.compareArmId].some(id => id && !CORE_ARM_IDS.some(core => core === id));
 
     // Tabs & roving tabindex
     const activeTabIdx = TT209M_VIEW_DESCRIPTORS.findIndex((d) => d.id === state.viewId);
@@ -750,6 +854,7 @@ export function createTt209mSpatialApp(
     } else {
       rafScheduler.stop();
       homeKey = '';
+      gestureMetrics = undefined;
       frameTime = 0;
       atlasTracker.clear();
       currentScene = null;
@@ -761,7 +866,7 @@ export function createTt209mSpatialApp(
       telemetryCard.hidden = true;
       mobileTelToggle.hidden = true;
       overlay.update({ visible: false, scene: null, snapshot: null, hoverHit: null });
-      renderTt209mNative2DView(
+      chartCleanup = renderTt209mNative2DView(
         stage2d,
         state.viewId,
         spec,
@@ -773,7 +878,10 @@ export function createTt209mSpatialApp(
     }
 
     if (!opts?.preserveDock) {
+      const focused = document.activeElement;
+      const id = focused instanceof HTMLElement && controlDock.contains(focused) ? focused.dataset.testid : null;
       renderControlDock();
+      if (id) controlDock.querySelector<HTMLElement>(`[data-testid="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
     }
     renderTourBanner();
     drawer.update(traces, tracesError);
@@ -793,12 +901,15 @@ export function createTt209mSpatialApp(
     const beat = tour.getState().currentBeat;
     const prevView = session.getState().viewId;
     session.patchState({
+      showBonusArms: session.getState().showBonusArms ||
+        [beat.activeArmId, beat.compareArmId].some(id => id != null && !CORE_ARM_IDS.some(core => core === id)),
       viewId: beat.viewId,
       activeArmId: beat.activeArmId,
       ...(beat.compareArmId ? { compareArmId: beat.compareArmId } : {}),
       ...beat.statePatch,
     });
     syncLiveMiniForArmChange();
+    if (tour.getState().currentIndex === 0) resetPose();
     if (prevView !== beat.viewId) {
       hoverHit = null;
     }
@@ -841,6 +952,7 @@ export function createTt209mSpatialApp(
   const onArmSelect = (): void => applyArmChange(armSelect.value as Tt209mArmId);
 
   const onBonusToggle = (): void => {
+    if (bonusToggleBtn.disabled) return;
     session.patchState({ showBonusArms: !session.getState().showBonusArms });
     syncLiveMiniForArmChange();
     syncUi();
@@ -862,21 +974,28 @@ export function createTt209mSpatialApp(
   const onTourToggle = (): void => {
     if (tour.getState().active) {
       const restore = tour.exit();
-      if (restore) {
-        session.patchState(restore.sessionState);
-        drawer.setTab(restore.drawerTab);
-        drawer.setOpen(restore.drawerOpen);
-        restorePose = restore.cameraPose ?? null;
+      if (restore?.workspace && restore.drawerState) {
+        session.restore(restore.workspace);
+        mobileTelemetryOpen = !!restore.statsOpen;
+        drawer.restore(restore.drawerState, restore.drawerTab, restore.drawerOpen);
+        resetPose();
+        if (restore.cameraPose) pendingPose = { pose: restore.cameraPose, key: poseKey(), generation: poseGeneration };
       }
       syncUi();
+      tourBtn.focus({ preventScroll: true });
       scheduleRender();
     } else {
       tour.start({
         sessionState: session.getState(),
+        workspace: session.snapshot(),
+        statsOpen: mobileTelemetryOpen,
+        drawerState: drawer.snapshot(),
         drawerOpen: drawer.isOpen(),
         drawerTab: drawer.getTab(),
-        cameraPose: isTt209mSpatial3DView(session.getState().viewId) ? camera.destination : null,
+        cameraPose: home && homeKey === poseKey() && isTt209mSpatial3DView(session.getState().viewId)
+          ? camera.pose : null,
       });
+      mobileTelemetryOpen = false;
       applyTourBeat();
     }
   };
@@ -929,7 +1048,11 @@ export function createTt209mSpatialApp(
     const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-dock-act]');
     if (!btn || !btn.dataset.dockAct || btn.disabled) return;
     const act = btn.dataset.dockAct;
+    if (act === 'retry') return requestReplay();
+    if (act === 'reload') return location.reload();
     if (act === 'flow' || act === 'home') {
+      if (!device || contextLost) return;
+      invalidatePick();
       if (act === 'flow' && !motion.matches) flowStart = performance.now();
       if (act === 'home' && home) camera.preset(home);
       scheduleRender();
@@ -966,19 +1089,22 @@ export function createTt209mSpatialApp(
     scheduleRender();
   };
 
-  const hitAt = (point: { clientX: number; clientY: number } | null) =>
-    point && currentSnapshot && currentScene
-      ? pickMacroBay(clientPointToRay(point.clientX, point.clientY, currentSnapshot), currentScene.pickBoxes, [])
-      : null;
-
   const onMotionChange = () => {
+    if (disposed || contextLost) return;
     camera.setReducedMotion(motion.matches);
     scheduleRender();
   };
 
   const onContextLost = (ev: Event): void => {
     ev.preventDefault();
+    if (disposed || contextLost) return;
     contextLost = true;
+    releaseGestures();
+    hoverPoint = null;
+    invalidatePick();
+    camera.snap(camera.pose);
+    flowStart = null;
+    frameTime = 0;
     rafScheduler.stop();
     // Do NOT invoke gl.delete*() on invalidated lost-context handles; drop references cleanly
     device?.markLost(true);
@@ -991,8 +1117,12 @@ export function createTt209mSpatialApp(
   };
 
   const onContextRestored = (): void => {
+    if (disposed || !contextLost) return;
     contextLost = false;
     initWebGl();
+    if (!device) return;
+    camera.setReducedMotion(motion.matches);
+    bindGestures();
     syncUi();
     scheduleRender();
   };
@@ -1005,6 +1135,7 @@ export function createTt209mSpatialApp(
       if (drawer.isOpen()) {
         ev.preventDefault();
         drawer.setOpen(false);
+        drawerToggleBtn.focus();
         syncUi();
         scheduleRender();
       } else if (tour.getState().active) {
@@ -1026,6 +1157,8 @@ export function createTt209mSpatialApp(
       return;
     }
     if (keyLower === 'r') {
+      if (!device || contextLost) return;
+      invalidatePick();
       const viewId = session.getState().viewId;
       if (isTt209mSpatial3DView(viewId)) {
         ev.preventDefault();
@@ -1072,9 +1205,21 @@ export function createTt209mSpatialApp(
     }
   };
 
+  let observedSize = '';
   const onResize = (): void => {
+    if (disposed) return;
+    const rect = stage3d.getBoundingClientRect();
+    const size = [rect.x, rect.y, rect.width, rect.height, window.devicePixelRatio, telemetryCard.scrollHeight].join(':');
+    if (size === observedSize) return;
+    observedSize = size;
+    gestureMetrics = undefined;
+    measuredKey = '';
+    invalidatePick();
     scheduleRender();
   };
+  const observer = new ResizeObserver(onResize);
+  observer.observe(stage3d);
+  observer.observe(telemetryCard);
 
   viewTablist.addEventListener('click', onViewTabClick);
   viewTablist.addEventListener('keydown', onViewTabKeydown);
@@ -1090,24 +1235,49 @@ export function createTt209mSpatialApp(
   controlDock.addEventListener('change', onControlDockInput);
   controlDock.addEventListener('click', onControlDockClick);
   motion.addEventListener('change', onMotionChange);
-  const unbindGestures = camera.bind(canvas, {
-    metrics: () => currentSnapshot?.metrics,
-    invalidate: scheduleRender,
-    hover(point) {
-      const hit = hitAt(point);
-      if (hit?.partId === hoverHit?.partId) return;
-      hoverHit = hit;
-      overlay.update({ visible: true, scene: currentScene, snapshot: currentSnapshot, hoverHit });
-    },
-    pick(point) {
-      if (currentScene?.viewId !== 'macro') return;
-      const hit = hitAt(point);
-      if (!hit?.towerRole) return;
-      session.patchState({ selectedLayer: hit.bayId % 100 });
-      syncUi();
-      scheduleRender();
-    },
-  });
+  let unbindGestures: (() => void) | null = null;
+  const captured = new Set<number>();
+  const capture = (event: PointerEvent) => captured.add(event.pointerId);
+  const release = (event: PointerEvent) => captured.delete(event.pointerId);
+  // Pointer capture becomes effective at pointerdown, before the browser
+  // delivers gotpointercapture on the next event.
+  canvas.addEventListener('pointerdown', capture);
+  canvas.addEventListener('pointercancel', release);
+  canvas.addEventListener('pointerup', release);
+  canvas.addEventListener('lostpointercapture', release);
+  const releaseGestures = () => {
+    unbindGestures?.();
+    unbindGestures = null;
+    for (const id of captured) if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+    captured.clear();
+    gestureMetrics = undefined;
+  };
+  const bindGestures = () => {
+    if (unbindGestures || !device || contextLost || disposed) return;
+    unbindGestures = camera.bind(canvas, {
+      metrics: () => gestureMetrics,
+      invalidate() {
+        invalidatePick();
+        scheduleRender();
+      },
+      hover(point) {
+        hoverPoint = point && { clientX: point.clientX, clientY: point.clientY };
+        const hit = hitAt(hoverPoint);
+        if (hit?.partId === hoverHit?.partId && hit?.semanticTag === hoverHit?.semanticTag) return;
+        hoverHit = hit;
+        overlay.update({ visible: true, scene: currentScene, snapshot: currentSnapshot, hoverHit });
+      },
+      pick(point) {
+        if (currentScene?.viewId !== 'macro') return;
+        const hit = hitAt(point);
+        if (!hit?.towerRole) return;
+        session.patchState({ selectedLayer: hit.bayId % 100 });
+        syncUi();
+        scheduleRender();
+      },
+    });
+  };
+  bindGestures();
   canvas.addEventListener('webglcontextlost', onContextLost);
   canvas.addEventListener('webglcontextrestored', onContextRestored);
   if (typeof window !== 'undefined') {
@@ -1119,7 +1289,7 @@ export function createTt209mSpatialApp(
   const getSnapshot = (): Tt209mSpatialDebugSnapshot => {
     const state = session.getState();
     const tState = tour.getState();
-    const mem = session.measureMemoryBytes();
+    const mem = session.measureMemoryBytes() + tState.retainedLogitBytes;
     return {
       viewId: state.viewId,
       viewKind: isTt209mSpatial3DView(state.viewId) ? '3d' : '2d',
@@ -1139,7 +1309,7 @@ export function createTt209mSpatialApp(
       tourActive: tState.active,
       tourBeatIndex: tState.currentIndex,
       memoryTotalBytes: mem,
-      memoryWithin12MiB: mem <= 12 * 1024 * 1024,
+      memoryWithin12MiB: mem <= TT209M_SESSION_RAM_CAP_BYTES,
     };
   };
 
@@ -1156,24 +1326,38 @@ export function createTt209mSpatialApp(
   // Initial sync & render + lazy dynamic import of traces.json
   syncUi();
   scheduleRender();
-  void loadTt209mTraces()
-    .then((loaded) => {
-      if (disposed) return;
-      traces = loaded;
-      if (currentScene?.viewId === 'splicing' || currentScene?.viewId === 'mbe_rollback') home = null;
+  let requestId = 0;
+  let pending = false;
+  function requestReplay(): void {
+    if (disposed || pending || traces) return;
+    const generation = ++requestId;
+    pending = true;
+    if (tracesError) {
       tracesError = null;
       syncUi();
       scheduleRender();
-    })
-    .catch((err) => {
-      if (disposed) return;
-      tracesError = err instanceof Error ? err.message : 'Failed to load traces.json';
+    }
+    void loadTt209mTraces().then(
+      bundle => settle(bundle, null),
+      error => settle(null, error instanceof Error ? error.message : 'Failed to load traces.json'),
+    );
+    function settle(bundle: Tt209mTracesBundle | null, error: string | null) {
+      if (disposed || generation !== requestId) return;
+      pending = false;
+      traces = bundle;
+      tracesError = error;
+      // Refit late bounds once; preserve relative pan, orbit and zoom.
+      if (currentScene?.viewId === 'splicing' || currentScene?.viewId === 'mbe_rollback') homeWidth = 0;
       syncUi();
-    });
+      scheduleRender();
+    }
+  }
+  requestReplay();
 
   const destroy = (): void => {
     if (disposed) return;
     disposed = true;
+    requestId++;
     rafScheduler.dispose();
     viewTablist.removeEventListener('click', onViewTabClick);
     viewTablist.removeEventListener('keydown', onViewTabKeydown);
@@ -1188,7 +1372,14 @@ export function createTt209mSpatialApp(
     controlDock.removeEventListener('input', onControlDockInput);
     controlDock.removeEventListener('change', onControlDockInput);
     controlDock.removeEventListener('click', onControlDockClick);
-    unbindGestures();
+    releaseGestures();
+    canvas.removeEventListener('pointerdown', capture);
+    canvas.removeEventListener('pointercancel', release);
+    canvas.removeEventListener('pointerup', release);
+    canvas.removeEventListener('lostpointercapture', release);
+    observer.disconnect();
+    chartCleanup?.();
+    invalidatePick();
     motion.removeEventListener('change', onMotionChange);
     canvas.removeEventListener('webglcontextlost', onContextLost);
     canvas.removeEventListener('webglcontextrestored', onContextRestored);
@@ -1212,8 +1403,9 @@ export function createTt209mSpatialApp(
     destroy,
     dispose: destroy,
     getSnapshot,
-    setView: applyViewChange,
+    setView: (id) => { if (!disposed) applyViewChange(id); },
     setArm: (armId) => {
+      if (disposed) return;
       session.patchState({ activeArmId: armId });
       syncLiveMiniForArmChange();
       syncUi();

@@ -1,9 +1,13 @@
+import mlxCpuOracle from './tt209m-mlx-cpu-oracle-v1.json';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   computeCanonicalWeightsDigest,
+  flattenCanonicalTensors,
+  rollbackForMiniModel,
+  sampleMiniWithDraws,
   createMiniModelForArm,
   denoiseSingleBlock,
   prefillPromptForMiniModel,
@@ -134,6 +138,7 @@ interface ParityFixture {
     readonly miniBlockDecode: {
       readonly staticTokens: number[];
       readonly s2d2RejectTokens: number[];
+      readonly s2d2RejectStats: { steps: number; verifications: number; accepted: number; rejected: number };
       readonly edlmK4Tokens: number[];
       readonly edlmK4Ess: number;
     };
@@ -156,22 +161,25 @@ interface ParityFixture {
 }
 
 function flatten(nested: unknown): number[] {
-  const out: number[] = [];
-  const walk = (x: unknown): void => {
-    if (typeof x === 'number') {
-      out.push(x);
-    } else if (Array.isArray(x)) {
-      for (const item of x) walk(item);
+  function shape(value: unknown, path: string): string {
+    if (Array.isArray(value)) {
+      const dims = value.map((v, i) => shape(v, `${path}[${i}]`));
+      if (new Set(dims).size !== 1) throw new Error(`Inconsistent shape at ${path}`);
+      return `${value.length}:${dims[0]}`;
     }
-  };
-  walk(nested);
-  return out;
+    if (!Number.isFinite(value)) throw new Error(`Nonfinite fixture value at ${path}`);
+    return '';
+  }
+  shape(nested, 'fixture');
+  return [nested].flat(Infinity) as number[];
 }
 
 function maxAbsDiff(actual: ArrayLike<number>, expected: ArrayLike<number>): number {
   expect(actual.length).toBe(expected.length);
   let maxErr = 0;
   for (let i = 0; i < actual.length; i++) {
+    if (!Number.isFinite(actual[i])) throw new Error(`Nonfinite actual[${i}]`);
+    if (!Number.isFinite(expected[i])) throw new Error(`Nonfinite expected[${i}]`);
     const d = Math.abs(actual[i]! - expected[i]!);
     if (d > maxErr) maxErr = d;
   }
@@ -191,6 +199,7 @@ describe('TT209M Reference Math Parity (MLX-Vector Checks + Frozen-Fixture Contr
 
     const parityShaNode = createHash('sha256').update(parityBytes).digest('hex');
     const tracesShaNode = createHash('sha256').update(tracesBytes).digest('hex');
+    expect(sha(specBytes)).toBe('7ce0445b7b2d3a95a249e8ea4b7acb8236746bd542566491e36596c7bd895a9a');
     expect(spec.provenance.companionFiles.parityFixtureSha256).toBe(parityShaNode);
     expect(spec.provenance.companionFiles.tracesSha256).toBe(tracesShaNode);
     expect(traces.parityFixtureSha256).toBe(parityShaNode);
@@ -296,6 +305,13 @@ describe('TT209M Reference Math Parity (MLX-Vector Checks + Frozen-Fixture Contr
     expect(maxAbsDiff(contig.cBlk, flatten(c3.contiguous.cBlk))).toBeLessThan(5e-4);
     expect(c3.contiguous.block0MaxAbsCBlk).toBe(0.0);
     expect(c3.contiguous.paddedKeyMaxCBlk).toBe(0.0);
+    for (let h = 0; h < 4; h++) {
+      const first = contig.cBlk.subarray(h * 16, h * 16 + 8);
+      const second = contig.cBlk.subarray(h * 16 + 8, h * 16 + 16);
+      expect(first.every(x => x === 0)).toBe(true);
+      expect(second.some(x => x > 0)).toBe(true);
+      for (const [i, valid] of c3.validMask.entries()) if (!valid) expect(second[i]).toBe(0);
+    }
 
     const spliced = dilutionTowerALayerPrefill(
       qA,
@@ -373,6 +389,14 @@ describe('TT209M Reference Math Parity (MLX-Vector Checks + Frozen-Fixture Contr
     // Note: Apple Silicon M5 Ultra `mx.gpu` matmul (`(x_flat @ a) @ b` and `-w_dil @ u_a`) uses ~10-bit Metal tensor precision
     // (~1.24e-3 on kTilde, ~3.29e-3 on vTilde, and ~2.49e-3 on crossD4Bias vs exact IEEE-754 FP32 CPU).
     const { kTilde, vTilde } = projectCaseBBridgeKv(kA, vA, weights, 1, 4, 4, 4, 4, 4, 4);
+    for (const tensor of [c5.kTilde, c5.vTilde, c5.crossD4Bias, c5.gatedCrossWithPrior]) {
+      expect(tensor).toHaveLength(1);
+      expect(tensor[0]).toHaveLength(4);
+      expect(tensor[0].every(h => h.length === 4 && h.every(r => r.length === 4))).toBe(true);
+    }
+    const swapped = structuredClone(c5.kTilde);
+    swapped[0].reverse();
+    expect(maxAbsDiff(kTilde, flatten(swapped))).toBeGreaterThan(2e-3);
     expect(maxAbsDiff(kTilde, flatten(c5.kTilde))).toBeLessThan(2e-3);
     expect(maxAbsDiff(vTilde, flatten(c5.vTilde))).toBeLessThan(5e-3);
 
@@ -464,7 +488,7 @@ describe('TT209M Reference Math Parity (MLX-Vector Checks + Frozen-Fixture Contr
     expect(Math.abs(edlm.essExactFp64 - c7.edlmFormulaVector.essExactFp64)).toBeLessThan(1e-12);
 
     // Frozen Step 1 fixture (Option A) omits uniform RNG draws for stochastic/edlmK4 miniBlockDecode;
-    // verify TS miniature block samplers across static_t16, s2d2_reject_only, and edlm_k8 (kDrafts=8, 1 batched Tower A pass => 8*4+1 = 33 NFEs).
+    // verify TS miniature block samplers across static_t16, s2d2_reject_only, and edlm_k8 (kDrafts=8, 8 serial calls counted as one logical batch => 33 NFEs).
     expect(c7.miniBlockDecode.edlmK4Tokens).toHaveLength(4);
     for (const sk of ['static_t16', 's2d2_reject_only', 'edlm_k8'] as const) {
       const res = runMiniSamplerBlock('arm3_dilution', sk);
@@ -509,4 +533,166 @@ describe('TT209M Reference Math Parity (MLX-Vector Checks + Frozen-Fixture Contr
       expect(maxAbsDiff(logits, logitsRepeat)).toBe(0.0);
     }
   });
+});
+
+it('rejects a single nonfinite interior value on either side and detects same-shape corruption', () => {
+  const good = [1, 2, 3];
+  for (const bad of [NaN, Infinity, -Infinity]) {
+    expect(() => maxAbsDiff([1, bad, 3], good)).toThrow(/actual\[1\]/);
+    expect(() => maxAbsDiff(good, [1, bad, 3])).toThrow(/expected\[1\]/);
+  }
+  expect(maxAbsDiff(good, [1, 7, 3])).toBe(5);
+  expect(() => flatten([[1], [2, 3]])).toThrow(/shape/);
+  expect(() => flatten([[1, null]])).toThrow(/finite/);
+});
+
+// Frozen producer inputs only. This comparator is deliberately NOT a new
+// cross-backend tolerance or a claim of a fresh CPU/Metal run.
+const inputs = readFileSync(resolve(__dirname, 'tt209m-synthetic-v1.bin'));
+const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+
+function syntheticModels() {
+  expect(sha(inputs)).toBe('b8350935376ec482a00f48eacc21b44a6d228da0d55a5a0b1cfebaaec85266da');
+  let cursor = 0;
+  function line(value: string) {
+    const end = cursor + value.length + 1;
+    expect(inputs.toString('ascii', cursor, end)).toBe(value + '\n');
+    cursor = end;
+  }
+  const models = CORE_ARM_IDS.map((arm, i) => {
+    const model = createMiniModelForArm(arm);
+    const weights = flattenCanonicalTensors(model);
+    expect(weights.length).toBe([32, 34, 36, 52][i]);
+    const start = cursor;
+    line('TT209M-MINI-F32-V1');
+    for (const { key, shape, data } of weights) {
+      line(key + '|' + shape.join(','));
+      expect(data.length).toBe(shape.reduce((a, b) => a * b));
+      for (let j = 0; j < data.length; j++, cursor += 4) data[j] = inputs.readFloatLE(cursor);
+    }
+    const digest = parity.cat08_mini_dual_tower_4arm_forward.arms[arm].weightsSha256;
+    expect(sha(inputs.subarray(start, cursor))).toBe(digest);
+    expect(computeCanonicalWeightsDigest(model)).toBe(digest);
+    if (model.dctSlot) {
+      const { phi, wSlot, delta, nSlots, eSlot } = model.dctSlot;
+      eSlot.set(computeDctSlotTable(phi, wSlot, delta, nSlots, 16));
+    }
+    return { ...model, weightsDigestSha256: digest };
+  });
+  const floats = (n: number) => Float32Array.from({ length: n }, () => {
+    cursor += 4;
+    return inputs.readFloatLE(cursor - 4);
+  });
+  const q = floats(64), k = floats(64), v = floats(64), c = floats(16);
+  const tapes = Array.from({ length: 4 }, () => Array.from({ length: 32 }, () => {
+    cursor += 8;
+    return inputs.readDoubleLE(cursor - 8);
+  }));
+  const k8Tape = Array.from({ length: 33 }, () => {
+    cursor += 8;
+    return inputs.readDoubleLE(cursor - 8);
+  });
+  expect(cursor).toBe(inputs.length);
+  expect(sha(inputs)).toBe(mlxCpuOracle.inputsSha256);
+  return { models, q, k, v, c, tapes, k8Tape };
+}
+
+it('cat01/02: canonical bytes, digest perturbation, Option 2C anchor, zero-right and native slots', () => {
+  const { models } = syntheticModels();
+  const model = models[2];
+  expect(model.weightsDigestSha256).toBe(parity.cat01_config_and_digest.canonicalWeightsSha256);
+  model.towerA.wteWeight[1] += 1;
+  expect(computeCanonicalWeightsDigest(model)).not.toBe(model.weightsDigestSha256);
+  const slots = (cap: number, option: boolean, zero: boolean) =>
+    Array.from(assembleMbeSlotTable(Float32Array.from({ length: cap }, (_, i) => i + 1), cap, 4, 1, option, zero));
+  expect(slots(5, true, false)).toEqual([1, 2, 3, 4, 5, 2, 3, 4, 5]);
+  expect(slots(5, true, true)).toEqual([1, 2, 3, 4, 5, 0, 0, 0, 0]);
+  expect(slots(9, true, true)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  expect(slots(4, false, false)).toEqual([1, 2, 3, 4, 1, 2, 3, 4]);
+});
+
+it('cat04: nonzero D2-reg on producer inputs, with independent c and V interventions', () => {
+  const { q, k, v, c } = syntheticModels();
+  const c3 = parity.cat03_dilution_attention_cblk;
+  const prefix = (rows: number[][][][]) => Float32Array.from(rows[0].flatMap(head => head.slice(0, 4).flat()));
+  const run = () => d2RegTwoTowerAttention(q, prefix(c3.kA), prefix(c3.vA), k, v, c,
+    Array(32).fill(true), Array(4).fill(true), 1, 4, 4, 4, 4, 4, 0.5).y;
+  const y = run();
+  // Exact IEEE-754 FP32 parity against native Apple Silicon MLX 0.32.4 mx.cpu oracle
+  expect(maxAbsDiff(y, flatten(mlxCpuOracle.cat04.d2RegOutput))).toBeLessThan(1e-6);
+  // Frozen Apple Metal GPU baseline (separate backend precision)
+  expect(maxAbsDiff(y, flatten(parity.cat04_option2c_d4_bias.d2RegOutput))).toBeLessThan(5e-4);
+  const old = c[0];
+  c[0] += 1;
+  expect(maxAbsDiff(y, run())).toBeGreaterThan(0);
+  c[0] = old;
+  v[3] += 1;
+  expect(maxAbsDiff(y, run())).toBeGreaterThan(0);
+});
+
+it('cat06: verifies read-only SHA equality and drift on the actual Arm 3 synthetic inputs', () => {
+  const result = rollbackForMiniModel(syntheticModels().models[2]);
+  const ref = parity.cat06_mbe_k2_rollback;
+  expect(result.prevTokens).toEqual(ref.commitPrevIds);
+  expect(result.sha1Before).toBe(result.sha1AfterReadonly);
+  expect(ref.sha1Before).toBe(ref.sha1AfterReadonly);
+  expect(result.maxKvErr).toBe(ref.max_kv_err);
+  expect(result.maxCommittedErr).toBeLessThan(1e-5);
+  expect(result.naiveTruncationCommittedErr).toBeGreaterThan(0.5);
+});
+
+it('cat07: checks producer categorical draws, Static, reject-only, EDLM K4, and 4-arm matched EDLM K8 against MLX 0.32.4 mx.cpu', () => {
+  const { models, tapes, k8Tape } = syntheticModels();
+  const c7 = parity.cat07_samplers_s2d2_edlm;
+  const ref = c7.miniBlockDecode;
+  const sampled = sampleCategoricalFp64(Float32Array.from(flatten(c7.sampleLogits)), 4, 60, tapes[0].slice(0, 4), 0.9, 60);
+  expect(Array.from(sampled.tokens)).toEqual(c7.categoricalTemp09Tokens);
+  expect(maxAbsDiff(sampled.probs, c7.categoricalTemp09Probs)).toBeLessThan(1e-6);
+  const run = (kind: 'static_t16' | 's2d2_reject_only' | 'edlm_k4', tape: number) => {
+    let next = 0;
+    return sampleMiniWithDraws(models[2], kind, () => tapes[tape][next++]);
+  };
+  expect(run('static_t16', 1).tokens).toEqual(ref.staticTokens);
+  const reject = run('s2d2_reject_only', 2);
+  expect(reject.tokens).toEqual(ref.s2d2RejectTokens);
+  expect(reject).toMatchObject(ref.s2d2RejectStats);
+  const k4 = run('edlm_k4', 3);
+  expect(k4.tokens).toEqual(mlxCpuOracle.cat07.edlmK4Tokens);
+  expect(k4.tokens).toEqual(ref.edlmK4Tokens);
+  expect(Math.abs(k4.ess - mlxCpuOracle.cat07.edlmK4Ess)).toBeLessThan(1e-5);
+  expect(ref.edlmK4Ess).toBeCloseTo(2.952542550267534, 10);
+  expect(k4.nfe).toBe(17);
+
+  // Matched EDLM K=8 (33 draws, 33 NFEs) across all 4 core arms vs Apple Silicon MLX 0.32.4 mx.cpu
+  for (const model of models) {
+    const id = model.regime.armId;
+    const expectedK8 = mlxCpuOracle.cat07.edlmK8Arms[id];
+    let drawIdx = 0;
+    const k8 = sampleMiniWithDraws(model, 'edlm_k8', () => k8Tape[drawIdx++]);
+    expect(drawIdx, `${id} k8 draw count`).toBe(33);
+    expect(k8.nfe, `${id} k8 nfe`).toBe(expectedK8.nfe);
+    expect(k8.tokens, `${id} k8 tokens`).toEqual(expectedK8.tokens);
+    expect(Math.abs(k8.ess - expectedK8.ess), `${id} k8 ESS vs MLX mx.cpu`).toBeLessThan(1e-5);
+  }
+});
+
+it('cat08: certifies all 960 finite real logits and ordered top-5 directly against MLX 0.32.4 mx.cpu', () => {
+  const c8 = parity.cat08_mini_dual_tower_4arm_forward;
+  for (const model of syntheticModels().models) {
+    const id = model.regime.armId;
+    const { cache, anchorTok } = prefillPromptForMiniModel(model, c8.promptIds);
+    const output = denoiseSingleBlock(model, c8.blockInputIds, cache, { blockOffset: 4, anchorTok });
+    const ref = c8.arms[id];
+    expect(ref.logitsRealVocab.map(row => row.length)).toEqual([60, 60, 60, 60]);
+    const cpuExpected = flatten(mlxCpuOracle.cat08.logits[id]);
+    const maxCpu = maxAbsDiff(output, cpuExpected);
+    expect(maxCpu, `${id} max|TS - MLX_cpu|`).toBeLessThan(1e-6);
+    for (let i = 0; i < 4; i++) {
+      const row = output.subarray(i * 60, (i + 1) * 60);
+      const ids = Array.from(row.keys()).sort((a, b) => row[b] - row[a]).slice(0, 5);
+      expect(ids, `${id} / row ${i}`).toEqual(ref.top5Indices[i]);
+      expect(ids.map(j => ref.logitsRealVocab[i][j])).toEqual(ref.top5Logits[i]);
+      expect(maxAbsDiff(ids.map(j => row[j]), ids.map(j => cpuExpected[i * 60 + j]))).toBeLessThan(1e-6);
+    }
+  }
 });

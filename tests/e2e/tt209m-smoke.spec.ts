@@ -476,6 +476,7 @@ test.describe('Small TwoTower 209M (4+2 Arms) · Chromium WebGL2 E2E Suite', () 
     page,
   }) => {
     const guards = attachRuntimeGuards(page);
+    await page.emulateMedia({ reducedMotion: 'reduce' });
     await page.goto(`${ROOT_BASE_URL}/tt209m/`, { waitUntil: 'networkidle' });
     await expect
       .poll(async () => (await getTt209mDebug(page)).tracesLoaded, { timeout: 6000 })
@@ -657,3 +658,215 @@ test('Rollback keeps the same framing after a delayed trace or a tour from a cha
   await openRollback();
   expect(await projectedLabels()).toEqual(ready);
 });
+
+for (const base of [ROOT_BASE_URL + '/', PAGES_BASE_URL]) {
+  test(`Replay failure, explicit single-flight retry and current selection · ${base}`, async ({ page }) => {
+    let calls = 0;
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    await page.route(/tracesLoader[^/]*\.js/, async route => {
+      if (++calls === 1) return route.fulfill({ status: 503, body: 'offline' });
+      await pending;
+      await route.continue();
+    });
+    await page.goto(`${base}tt209m/`);
+    const retry = page.getByTestId('tt209m-retry');
+    await expect(retry).toBeVisible();
+    await page.getByTestId('tt209m-view-tab-repair').click();
+    await expect(page.getByTestId('tt209m-view-repair')).not.toContainText('T4 REPLAY');
+    await page.getByTestId('tt209m-view-tab-samplers').click();
+    await expect(page.getByTestId('tt209m-sampler-card-edlm_k8')).toContainText('Replay unavailable');
+    await retry.evaluate(btn => { (btn as HTMLElement).click(); (btn as HTMLElement).click(); });
+    await page.getByTestId('tt209m-arm-btn-case_b').click();
+    release();
+    await expect.poll(async () => (await getTt209mDebug(page)).tracesLoaded).toBe(true);
+    expect((await getTt209mDebug(page)).activeArmId).toBe('case_b');
+    await expect(page.getByTestId('tt209m-sampler-card-edlm_k8')).toContainText('Replay PASS');
+    expect(calls).toBe(2);
+  });
+}
+
+for (const base of [ROOT_BASE_URL + '/', PAGES_BASE_URL]) {
+  test(`Tour keyboard, bonus requirements and isolated drawer edits · ${base}`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.goto(`${base}tt209m/`);
+    const id = (name: string) => page.getByTestId('tt209m-' + name);
+    await id('drawer-toggle').click();
+    await id('drawer-tab-ledger').click();
+    const filter = page.locator('[data-ledger-filter="core_hypothesis"]');
+    await filter.click();
+    await id('tour-toggle').click();
+    const next = id('tour-next');
+    await next.focus();
+    for (const key of ['Enter', 'Enter', 'Space']) {
+      await page.keyboard.press(key);
+      await expect(next).toBeFocused();
+    }
+    expect(await getTt209mDebug(page)).toMatchObject({ tourBeatIndex: 3, activeArmId: 'arm2_nope_option2c' });
+    await expect(id('ctrl-bonus-toggle')).toBeDisabled();
+    await id('tour-prev').click();
+    await id('ctrl-bonus-toggle').click();
+    for (let i = 2; i < 11; i++) await next.click();
+    expect(await getTt209mDebug(page)).toMatchObject({ tourBeatIndex: 11, activeArmId: 'arm3_b32_mbe' });
+    await page.keyboard.press('End');
+    await id('drawer-tab-sim').focus();
+    await page.keyboard.press('ArrowLeft');
+    await expect(id('drawer-tab-ledger')).toBeFocused();
+    await expect(id('drawer').locator('[role=tab][tabindex="0"]')).toHaveCount(1);
+    await page.locator('[data-ledger-filter="ablation_2x2"]').click();
+    await id('drawer-tab-sim').click();
+    await id('mini-fork').click();
+    expect((await getTt209mDebug(page)).tourBeatIndex).toBe(15);
+    await page.keyboard.press('Escape');
+    await expect(id('drawer')).toBeHidden();
+    await page.keyboard.press('Escape');
+    await expect(id('tour-toggle')).toBeFocused();
+    await expect(filter).toHaveClass(/is-active/);
+    await id('drawer-tab-sim').click();
+    await expect(id('mini-fork')).toContainText('1/3');
+  });
+}
+
+for (const base of [ROOT_BASE_URL + '/', PAGES_BASE_URL]) {
+  test(`Short-stage picking, loss mid-gesture and one restored upload · ${base}`, async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 330 });
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.goto(`${base}tt209m/`);
+    await expect.poll(async () => (await getTt209mDebug(page)).tracesLoaded).toBe(true);
+    await waitForTt209mSettled(page);
+    const canvas = getAppCanvasLocator(page, 'tt209m');
+    const stats = page.getByTestId('tt209m-mobile-tel-toggle');
+    await expect(stats).toBeVisible({ timeout: 2500 });
+    await stats.focus();
+    await page.keyboard.press('Enter');
+    const card = page.getByTestId('tt209m-telemetry-card');
+    const stage = await canvas.boundingBox();
+    expect((await card.boundingBox())!.y).toBeGreaterThanOrEqual(stage!.y);
+    await card.focus();
+    await page.keyboard.press('End');
+    await expect.poll(() => card.evaluate(c => c.scrollHeight - c.scrollTop - c.clientHeight)).toBeLessThan(2);
+    await stats.click();
+    const pill = page.locator('.tt209m-hover-pill');
+    await page.mouse.move(662, 155);
+    await expect(pill).toContainText('L23');
+    await expect(pill).toBeVisible();
+    const first = await pill.textContent();
+    await page.getByTestId('tt209m-arm-btn-arm1_rope').evaluate(b => (b as HTMLElement).click());
+    await expect(pill).not.toHaveText(first!);
+    await expect(pill).toBeVisible();
+    await page.mouse.click(662, 155);
+    expect((await getTt209mDebug(page)).selectedLayer).toBe(23);
+    await page.mouse.down();
+    await page.mouse.move(668, 160);
+    const before = await getTt209mDebug(page);
+    await canvas.evaluate(c => {
+      const ext = (c as HTMLCanvasElement).getContext('webgl2')!.getExtension('WEBGL_lose_context')!;
+      Object.assign(window, { restoreMini: () => ext.restoreContext() });
+      ext.loseContext();
+    });
+    const fallback = page.getByTestId('tt209m-webgl-fallback');
+    await expect(fallback).toBeVisible();
+    await expect(pill).toBeHidden();
+    expect(await canvas.evaluate(c => c.hasPointerCapture(1))).toBe(false);
+    await page.mouse.up();
+    await page.mouse.click(662, 155);
+    expect((await getTt209mDebug(page)).selectedLayer).toBe(23);
+    await page.getByTestId('tt209m-view-tab-repair').click();
+    await expect(page.getByTestId('tt209m-view-repair')).toBeVisible();
+    await page.evaluate(() => (window as typeof window & { restoreMini(): void }).restoreMini());
+    await page.getByTestId('tt209m-view-tab-macro').click();
+    await expect(fallback).toBeHidden();
+    await waitForTt209mSettled(page);
+    expect(await getTt209mDebug(page)).toMatchObject({ glErrorCount: 0, rafActive: false,
+      atlasUploadCount: before.atlasUploadCount + 1 });
+    await assertCanvasNonBlank(canvas, 'restored short-stage canvas');
+  });
+}
+
+for (const base of [ROOT_BASE_URL + '/', PAGES_BASE_URL]) {
+  test(`RG32F residency, payload hashes and effective arm · ${base}`, async ({ page }) => {
+    await page.addInitScript(() => {
+      const uploads: string[] = [];
+      Object.assign(window, { miniUploads: uploads });
+      const gl = WebGL2RenderingContext.prototype;
+      gl.texImage2D = new Proxy(gl.texImage2D, {
+        apply(target, context, args) {
+          const data = args[8];
+          if (args[2] === context.RG32F && data instanceof Float32Array) {
+            let hash = 2166136261;
+            for (const byte of new Uint8Array(data.buffer, data.byteOffset, data.byteLength))
+              hash = Math.imul(hash ^ byte, 16777619);
+            uploads.push(`${data.byteLength}:${hash >>> 0}`);
+          }
+          return Reflect.apply(target, context, args);
+        },
+      });
+    });
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.goto(`${base}tt209m/`);
+    await expect.poll(async () => (await getTt209mDebug(page)).tracesLoaded).toBe(true);
+    const list = async () => {
+      await waitForTt209mSettled(page);
+      return page.evaluate(() => (window as typeof window & { miniUploads: string[] }).miniUploads);
+    };
+    const id = (name: string) => page.getByTestId('tt209m-' + name);
+    await expect(id('ctrl-div-init')).toBeDisabled();
+    await id('arm-btn-case_b').click();
+    const ref = await list();
+    await id('ctrl-div-init').click();
+    const changed = await list();
+    expect(changed).toHaveLength(ref.length + 1);
+    expect(changed.at(-1)).not.toBe(ref.at(-1));
+    await id('view-tab-mbe_rollback').click();
+    const tiled = await list();
+    for (const action of ['ctrl-rb-naive', 'ctrl-rb-exact', 'ctrl-mbe-livesim']) {
+      await id(action).click();
+      expect(await list()).toEqual(tiled);
+    }
+    await id('ctrl-mbe-zero').click();
+    const zero = await list();
+    expect(zero).toHaveLength(tiled.length + 1);
+    expect(zero.at(-1)).not.toBe(tiled.at(-1));
+    await id('view-tab-bridge_dct').click();
+    const bridge = await list();
+    await id('arm-btn-arm1_rope').click();
+    expect(await list()).toEqual(bridge);
+    await expect(id('telemetry-card')).toContainText('Case B');
+  });
+}
+
+for (const base of [ROOT_BASE_URL + '/', PAGES_BASE_URL]) {
+  test(`Coalesced orbit reversal and retained tour buffers · ${base}`, async ({ page }) => {
+    const guards = attachRuntimeGuards(page);
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.goto(`${base}tt209m/`, { waitUntil: 'networkidle' });
+    await waitForTt209mSettled(page);
+    const landmarks = () => page.locator('.tt209m-landmark-pill:visible').evaluateAll(labels =>
+      labels.map(el => {
+        const { x, y } = el.getBoundingClientRect();
+        return [Math.round(x), Math.round(y)];
+      }),
+    );
+    const initial = await landmarks();
+    expect(initial.length).toBeGreaterThan(1);
+    // Two opposite samples in one frame. Dropping the second delta on
+    // pick invalidation leaves a non-zero orbit.
+    await getAppCanvasLocator(page, 'tt209m').evaluate(c => {
+      for (const [type, x] of [
+        ['pointerdown', 720], ['pointermove', 890], ['pointermove', 720], ['pointerup', 720],
+      ] as const) {
+        c.dispatchEvent(new PointerEvent(type, { pointerId: 205, clientX: x, clientY: 450, button: 0 }));
+      }
+    });
+    await waitForTt209mSettled(page);
+    expect(await landmarks()).toEqual(initial);
+    const { memoryTotalBytes } = await getTt209mDebug(page);
+    await page.getByTestId('tt209m-tour-toggle').click();
+    expect((await getTt209mDebug(page)).memoryTotalBytes).toBe(2 * memoryTotalBytes);
+    await page.getByTestId('tt209m-tour-exit').click();
+    await waitForTt209mSettled(page);
+    expect((await getTt209mDebug(page)).memoryTotalBytes).toBe(memoryTotalBytes);
+    expect(await landmarks()).toEqual(initial);
+    guards.assertClean();
+  });
+}

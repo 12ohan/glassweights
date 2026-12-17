@@ -174,7 +174,7 @@ function makeBackboneWeights(rng: DeterministicPrng): MiniBackboneWeights {
   return { wteWeight, lnFWeight, layers };
 }
 
-function flattenCanonicalTensors(
+export function flattenCanonicalTensors(
   model: Omit<MiniTwoTowerModel, 'weightsDigestSha256'>,
 ): { readonly key: string; readonly shape: readonly number[]; readonly data: Float32Array }[] {
   const { dModel, nHeads, headDim, ffnHidden, vocabSize, nLayers, bridgeRank } = TT209M_MINI_CONFIG;
@@ -312,6 +312,22 @@ export function createMiniModelForArm(
   };
 }
 
+function checkTokens(ids: readonly number[], masked = false) {
+  const { vReal, maskId } = TT209M_MINI_CONFIG;
+  if (!ids.length || !ids.every(i => Number.isInteger(i) && i >= 0 && (i < vReal || (masked && i === maskId))))
+    throw Error('Invalid mini token sequence');
+}
+
+function checkCache(cache: readonly MiniKvCacheLayer[], dilution: boolean) {
+  const { nLayers, nHeads, headDim } = TT209M_MINI_CONFIG;
+  const n = cache[0]?.seqLen;
+  if (cache.length !== nLayers || !Number.isSafeInteger(n) || n <= 0 ||
+      !cache.every(layer => layer.seqLen === n && layer.k.length === nHeads * n * headDim &&
+        layer.v.length === layer.k.length &&
+        (dilution ? layer.committed?.length === n * nHeads : layer.committed === null)))
+    throw Error('Invalid mini cache shape');
+}
+
 function embedTokenIds(wte: Float32Array, ids: readonly number[], dModel: number): Float32Array {
   const out = new Float32Array(ids.length * dModel);
   for (let t = 0; t < ids.length; t++) {
@@ -399,6 +415,7 @@ export function towerAPrefillPrompt(
   promptIds: readonly number[],
 ): { readonly cache: MiniKvCacheLayer[]; readonly lastLogits: Float32Array } {
   const { dModel, nHeads, headDim, ffnHidden } = TT209M_MINI_CONFIG;
+  checkTokens(promptIds);
   const seq = promptIds.length;
   const scale = 1.0 / Math.sqrt(headDim);
   const posIds = Array.from({ length: seq }, (_, i) => i);
@@ -522,6 +539,8 @@ export function towerAReadonlyStep(
   cacheA: readonly MiniKvCacheLayer[],
 ): TowerAStepOutput {
   const { dModel, nHeads, headDim, ffnHidden } = TT209M_MINI_CONFIG;
+  checkTokens(newIds);
+  checkCache(cacheA, model.regime.towerAUseDilution);
   const sLen = newIds.length;
   const pLen = cacheA[0]!.seqLen;
   const totalLen = pLen + sLen;
@@ -722,6 +741,12 @@ export function rollbackCacheBeforePrev(
   nPrevStart: number,
 ): MiniKvCacheLayer[] {
   const { nHeads, headDim } = TT209M_MINI_CONFIG;
+  checkCache(cacheAfterPrev, !!cacheAfterPrev[0]?.committed);
+  if (!Number.isSafeInteger(nPrevStart) || nPrevStart < 0 || nPrevStart > cacheAfterPrev[0].seqLen ||
+      prevDeltaC.length !== cacheAfterPrev.length ||
+      !cacheAfterPrev.every((layer, i) => layer.committed
+        ? prevDeltaC[i]?.length === nHeads * nPrevStart : prevDeltaC[i] == null))
+    throw Error('Invalid rollback boundary');
   return cacheAfterPrev.map((layer, li) => {
     const pLen = layer.seqLen;
     const kSlice = new Float32Array(nHeads * nPrevStart * headDim);
@@ -785,6 +810,13 @@ export function denoiseSingleBlock(
   const blockSize = opts.blockSize ?? TT209M_MINI_CONFIG.blockSize;
   const nOut = blockIds.length;
   const hasAnchor = opts.anchorTok !== undefined && opts.anchorTok !== null;
+  checkTokens(blockIds, true);
+  checkCache(cacheA, model.regime.towerAUseDilution);
+  if (hasAnchor) checkTokens([opts.anchorTok!]);
+  if (hasAnchor !== (model.regime.logitMode === 'option2c') || opts.blockOffset !== cacheA[0].seqLen ||
+      !Number.isSafeInteger(blockSize) || blockSize <= 0 || nOut > 2 * blockSize ||
+      (model.dctSlot && blockSize + Number(hasAnchor) > model.dctSlot.nSlots))
+    throw Error('Invalid mini block boundary');
   const bIds = hasAnchor ? [opts.anchorTok!, ...blockIds] : [...blockIds];
   const slotLen = bIds.length;
 
@@ -965,7 +997,11 @@ export function runMiniMbeRollbackCheck(
   armId: Tt209mCoreArmId,
   seed = 20261204,
 ): MiniMbeRollbackCheckResult {
-  const model = createMiniModelForArm(armId, seed);
+  return rollbackForMiniModel(createMiniModelForArm(armId, seed));
+}
+
+export function rollbackForMiniModel(model: MiniTwoTowerModel): MiniMbeRollbackCheckResult {
+  const { armId } = model.regime;
   const { blockSize } = TT209M_MINI_CONFIG;
   const promptIds = [3, 11, 27, 42];
   const { cache: cacheBefore, anchorTok } = prefillPromptForMiniModel(model, promptIds);
@@ -1049,9 +1085,26 @@ export function runMiniSamplerBlock(
   armId: Tt209mCoreArmId,
   samplerKind: 'static_t16' | 's2d2_reject_only' | 'edlm_k8',
   seed = 7777,
+  modelSeed = 20261204,
 ): MiniSamplerRunResult {
-  const model = createMiniModelForArm(armId, 20261204);
+  if (!Number.isSafeInteger(seed) || !Number.isSafeInteger(modelSeed) ||
+      !['static_t16', 's2d2_reject_only', 'edlm_k8'].includes(samplerKind)) throw Error('Invalid sampler config');
+  const model = createMiniModelForArm(armId, modelSeed);
   const rng = new DeterministicPrng(seed);
+  return sampleMiniWithDraws(model, samplerKind, () => rng.nextFloat64());
+}
+
+// A shared execution path for live seeds and external replay tapes. K4 is
+// distinct from the UI K8 regime; callers cannot label a K4 result as K8.
+export function sampleMiniWithDraws<K extends MiniSamplerRunResult['samplerKind'] | 'edlm_k4'>(
+  model: MiniTwoTowerModel, samplerKind: K, next: () => number,
+): Omit<MiniSamplerRunResult, 'samplerKind'> & { samplerKind: K; steps?: number; verifications?: number } {
+  const { armId } = model.regime;
+  const draw = () => {
+    const u = next();
+    if (!(u >= 0 && u < 1)) throw Error('Invalid or exhausted sampler tape');
+    return u;
+  };
   const { blockSize, maskId, vReal, vocabSize } = TT209M_MINI_CONFIG;
   const promptIds = [3, 11, 27, 42];
   const temp = 0.9;
@@ -1083,7 +1136,7 @@ export function runMiniSamplerBlock(
         logits.subarray(bestPos * vReal, (bestPos + 1) * vReal),
         1,
         vReal,
-        [rng.nextFloat64()],
+        [draw()],
         temp,
         vReal,
       );
@@ -1097,6 +1150,7 @@ export function runMiniSamplerBlock(
     const gamma = 0.9;
     const xB = new Int32Array(blockSize).fill(maskId);
     let nfe = 0;
+    let steps = 0;
     let acceptedCount = 0;
     let rejectedCount = 0;
     for (let step = 0; step < blockSize; step++) {
@@ -1109,7 +1163,8 @@ export function runMiniSamplerBlock(
         blockSize,
         anchorTok,
       });
-      const uDraws = mPos.map(() => rng.nextFloat64());
+      steps++;
+      const uDraws = mPos.map(() => draw());
       const mLogits = new Float32Array(mPos.length * vReal);
       for (let j = 0; j < mPos.length; j++) {
         mLogits.set(logits.subarray(mPos[j]! * vReal, (mPos[j]! + 1) * vReal), j * vReal);
@@ -1153,7 +1208,7 @@ export function runMiniSamplerBlock(
           const verRow = getVerRow(k);
           const qSel = Math.fround(Math.exp(logProbFp64(verRow, hatX[i]!, vReal, temp)));
           const ratio = qSel / Math.max(pFull[i]!, 1e-12);
-          if (rng.nextFloat64() < Math.min(1.0, ratio)) {
+          if (draw() < Math.min(1.0, ratio)) {
             accepted.push([i, hatX[i]!]);
             acceptedCount += 1;
           } else {
@@ -1185,7 +1240,7 @@ export function runMiniSamplerBlock(
               blended,
               1,
               vReal,
-              [rng.nextFloat64()],
+              [draw()],
               temp,
               vReal,
             );
@@ -1213,6 +1268,7 @@ export function runMiniSamplerBlock(
       samplerKind,
       tokens: Array.from(xB),
       nfe,
+      steps, verifications: nfe - steps,
       accepted: acceptedCount,
       rejected: rejectedCount,
       ess: 1.0,
@@ -1220,7 +1276,7 @@ export function runMiniSamplerBlock(
   }
 
   // Exact Unbiased Chain-Rule TwoTower-EDLM (k=8, matching inference.py:561-666)
-  const kDrafts = 8;
+  const kDrafts = samplerKind === 'edlm_k4' ? 4 : 8;
   const drafts: Int32Array[] = Array.from({ length: kDrafts }, () =>
     new Int32Array(blockSize).fill(maskId),
   );
@@ -1247,7 +1303,7 @@ export function runMiniSamplerBlock(
         logits.subarray(bestPos * vReal, (bestPos + 1) * vReal),
         1,
         vReal,
-        [rng.nextFloat64()],
+        [draw()],
         temp,
         vReal,
       );
@@ -1256,7 +1312,7 @@ export function runMiniSamplerBlock(
     }
   }
 
-  // ONE batched [k, B] Tower A pass scores ALL k drafts in FP64 (inference.py:628-652)
+  // One batch-equivalent NFE; this mini executes k serial Tower A read-only calls.
   nfe += 1;
   for (let d = 0; d < kDrafts; d++) {
     const xD = drafts[d]!;
@@ -1279,7 +1335,7 @@ export function runMiniSamplerBlock(
   }
 
   const { weights, essExactFp64 } = computeEdlmImportanceWeights(logPa, logPb);
-  const uSel = rng.nextFloat64();
+  const uSel = draw();
   let cum = 0;
   let jStar = kDrafts - 1;
   for (let d = 0; d < kDrafts; d++) {

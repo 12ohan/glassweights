@@ -155,7 +155,7 @@ describe('TT209M 4-View 3D WebGL2 Scenes & RG32F Atlas Budget', () => {
     expect(mbeNoTracesArm1.subtitle).toContain('traces loading');
     expect(
       mbeNoTracesArm1.summaryMetrics.find((m) => m.label === 'Naive Truncation Gap')!.value,
-    ).toBe('0.000');
+    ).toBe('traces loading');
 
     session.patchState({ activeArmId: 'arm3_dilution', mbePolicy: 'tiled', mbeLiveSimMode: false });
     const mbeNoTracesArm3 = buildTt209mSpatialScene('mbe_rollback', spec, session.getState(), null);
@@ -190,4 +190,76 @@ describe('TT209M 4-View 3D WebGL2 Scenes & RG32F Atlas Budget', () => {
       expect(rail.landmarks.find(l => l.id === 'mbe-rollback-vault')!.sublabel).toContain('KV drift · 0.0');
     }
   });
+});
+
+it('separates read-only Gate 0 from numerical rollback and rollback bytes', async () => {
+  const s = createTt209mSession();
+  const t = await loadTt209mTraces();
+  const metric = (traces: typeof t | null, label: string) => buildTt209mSpatialScene(
+    'mbe_rollback', s.getSpec(), { ...s.getState(), activeArmId: 'arm3_dilution' }, traces
+  ).summaryMetrics.find(m => m.label === label)?.value;
+  expect(metric(t, 'Read-only SHA-1')).toBe('Invariant PASS');
+  expect(metric(t, 'Rollback SHA-1')).toBe('Changed');
+  expect(metric(t, 'Rollback tolerance')).toBe('PASS');
+  expect(metric(null, 'Read-only SHA-1')).toBe('Unknown');
+});
+
+it('failed replay has no ghost banks, error columns, T4 claims or fake measured zeros', () => {
+  const s = createTt209mSession();
+  for (const id of ['macro', 'splicing', 'mbe_rollback'] as const) {
+    const scene = buildTt209mSpatialScene(id, s.getSpec(), s.getState(), null, null, 'HTTP 503');
+    expect(scene.subtitle).toContain('unavailable');
+    expect(scene.epistemicBadge).not.toBe('T4');
+    if (id !== 'macro') expect(scene.floor.contacts).toHaveLength(0);
+  }
+});
+
+it('keys actual RG32F inputs, not rollback controls; uses absolute cosine and a distinct comparator', async () => {
+  const traces = await loadTt209mTraces();
+  const s = createTt209mSession({ activeArmId: 'arm1_rope', divergenceRef: 'vsTowerBInit' });
+  expect(s.getState().divergenceRef).toBe('vsTowerA');
+  expect(s.getState().compareArmId).not.toBe('arm1_rope');
+  const scene = (view: 'mbe_rollback' | 'macro', t = traces) =>
+    buildTt209mSpatialScene(view, s.getSpec(), s.getState(), t, s.getActiveBranch().mbeRollback);
+  expect(scene('mbe_rollback').summaryMetrics.some(m => m.value.includes('not applicable'))).toBe(true);
+  s.patchState({ activeArmId: 'arm3_b32_mbe' });
+  const base = scene('mbe_rollback');
+  expect(base.sheets.at(-1)?.valueScale).toBe(1);
+  s.patchState({ mbeRollbackMode: 'naive', mbeLiveSimMode: true });
+  const rerender = scene('mbe_rollback');
+  expect(base.atlasKey).toBe(rerender.atlasKey);
+  expect(Buffer.from(base.atlas.data.buffer)).toEqual(Buffer.from(rerender.atlas.data.buffer));
+  const edited = structuredClone(traces);
+  (edited.mbeBoundaryTrace.byArm.arm3_b32_mbe.k2SlotConfidence as number[])[0] += 0.01;
+  expect(scene('mbe_rollback', edited).atlasKey).not.toBe(base.atlasKey);
+  s.patchState({ activeArmId: 'case_b', compareArmId: 'arm2_nope' });
+  const macro = scene('macro'), tiled = scene('mbe_rollback');
+  s.patchState({ divergenceRef: 'vsTowerBInit', mbePolicy: 'zero_right_slot' });
+  expect(scene('macro').atlasKey).not.toBe(macro.atlasKey);
+  expect(scene('mbe_rollback').atlasKey).not.toBe(tiled.atlasKey);
+  expect(s.getState().compareArmId).toBe('arm2_nope');
+  s.patchState({ activeArmId: 'arm1_rope', compareArmId: 'arm2_nope_option2c', showBonusArms: false });
+  expect(s.getState().compareArmId).not.toBe('arm1_rope');
+});
+
+it('never substitutes an opposite policy for a missing boundary replay', async () => {
+  const t = structuredClone(await loadTt209mTraces());
+  const s = createTt209mSession({ activeArmId: 'case_b', mbePolicy: 'tiled' });
+  Reflect.deleteProperty(t.mbeBoundaryTrace.alternateSlotPolicyByArm, 'case_b');
+  const scene = buildTt209mSpatialScene('mbe_rollback', s.getSpec(), s.getState(), t);
+  expect(scene.subtitle).toContain('Missing replay');
+  expect(scene.summaryMetrics.find(m => m.label === 'Boundary Repair')).toMatchObject({
+    tone: 'neutral', value: 'Missing replay',
+  });
+  expect(scene.floor.contacts).toHaveLength(0);
+});
+
+it('does not normalize a missing primary bank to zero', async () => {
+  const t = structuredClone(await loadTt209mTraces());
+  const s = createTt209mSession();
+  Reflect.deleteProperty(t.niahTrace.conditions.spliced_4x240.byArm, 'arm3_dilution');
+  const scene = buildTt209mSpatialScene('splicing', s.getSpec(), s.getState(), t);
+  expect(scene.floor.contacts).toHaveLength(1);
+  expect(scene.landmarks.find(m => m.id === 'compare-sink')?.sublabel).toBe('Missing replay');
+  expect(scene.summaryMetrics.find(m => m.label === 'Chunk starts')?.tone).toBe('neutral');
 });
