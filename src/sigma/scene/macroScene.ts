@@ -261,13 +261,11 @@ function resolveActiveMaskKind(
     case 'D':
       return 'M5';
     case 'A_prime':
-      return branch.policy.useFusedM4 ? 'M4' : 'M2';
     case 'A': {
-      if (branch.lastModeATrace && branch.lastModeATrace.steps.length > 0) {
-        const lastStepMask = branch.lastModeATrace.steps[0]!.maskKind;
-        if (lastStepMask !== 'M3_alt') {
-          return lastStepMask;
-        }
+      const trace = branch.lastModeATrace;
+      if (trace) {
+        const snapshot = trace.steps[branch.lastCoord.stepIndex];
+        return snapshot?.maskKind ?? 'M2'; // terminal conditional MAP, not the last transition
       }
       if (showUQuarantineLane) {
         return branch.policy.useFusedM4 && branch.pendingCleanTokenIds.length > 0 ? 'M4' : 'M3';
@@ -311,20 +309,12 @@ function runMacroLiveProbe(
   let gamma: number;
   let guidanceScaleEff = includeUncondInProbe ? 2.0 : 1.0;
 
-  const trace = branch.lastModeATrace;
+  const trace = branch.mode === 'A' || branch.mode === 'A_prime' ? branch.lastModeATrace : undefined;
   if (trace && trace.steps.length > 0) {
-    const snap = trace.steps[trace.steps.length - 1]!;
-    zT = Float64Array.from(snap.zT.subarray(0, lPrime * dE));
-    // Prefer carried unsteered e_c as live feedback preview when eFbIn is zero (step 0).
-    let fbNorm = 0;
-    for (let i = 0; i < Math.min(lPrime * dE, snap.eFbIn.length); i += 1) {
-      fbNorm += snap.eFbIn[i]! * snap.eFbIn[i]!;
-    }
-    eFb =
-      fbNorm > 1e-10
-        ? Float32Array.from(snap.eFbIn.subarray(0, lPrime * dE))
-        : Float32Array.from(snap.eCond.subarray(0, lPrime * dE));
-    gamma = Number.isFinite(snap.gammaT) ? snap.gammaT : weights.gammaBounds[1];
+    const snap = trace.steps[branch.lastCoord.stepIndex];
+    zT = Float64Array.from((snap?.zT ?? trace.finalZT).subarray(0, lPrime * dE));
+    eFb = Float32Array.from((snap?.eFbIn ?? trace.finalEFb).subarray(0, lPrime * dE));
+    gamma = snap?.gammaT ?? trace.terminalGamma;
     guidanceScaleEff = trace.guidanceScale;
   } else {
     const prng = createSigmaPrng(
@@ -657,7 +647,7 @@ export function buildSigmaMacroScene(
   // 1. Resolve options cleanly with strict bounds clamping.
   const defaultFocusLayer = numLayers === 34 ? 17 : 13;
   const focusLayerIndex = Math.trunc(
-    clamp(options?.focusLayerIndex ?? defaultFocusLayer, 1, numLayers),
+    clamp(options?.focusLayerIndex ?? defaultFocusLayer, 1, numLayers - 2),
   );
 
   const resolvedAblateLayer: number | null =
@@ -769,11 +759,13 @@ export function buildSigmaMacroScene(
     0,
     { layerIndex: focusLayerIndex },
   );
+  const penultValues =
+    resolvedAblateLayer === numLayers - 1 ? probe.noisyDeltaGrid : probe.penultHiddenNoisy;
   const slicePenultAct = atlasPacker.packScalarGrid(
     'macro_penult_act',
     dMini,
     lPrime,
-    resolvedAblateLayer === numLayers - 1 ? probe.noisyDeltaGrid : probe.penultHiddenNoisy,
+    penultValues,
     null,
     resolvedAblateLayer === numLayers - 1 ? 1 : 0,
     { layerIndex: numLayers - 1 },
@@ -861,7 +853,8 @@ export function buildSigmaMacroScene(
     const vLayer = branch.kvCache.values[l]!;
     for (let c = 0; c < kvGridCols; c += 1) {
       const slot = kvStartSlot + c;
-      const idx = l * kvGridCols + c;
+      // The sheet's +V axis points down. L1 is at the foot of the tower.
+      const idx = (numLayers - 1 - l) * kvGridCols + c;
       if (slot < kvMatLen) {
         const off = slot * cfg.kvProjOutDim;
         const kn = l2NormSlice(kLayer, off, cfg.kvProjOutDim);
@@ -1577,6 +1570,18 @@ export function buildSigmaMacroScene(
         stepIndex: branch.stepIndex,
         semanticTag: penultPick.semanticTag ?? `view=macro;role=spine_layer;layer=${l}`,
         title: `Penultimate Layer L${l} (ALL 10 Ops Required Live)`,
+        cellGrid: {
+          originWorld: penultSheetFrame.center,
+          extent: penultSheetFrame.extent,
+          axisU: penultSheetFrame.axisU,
+          axisN: penultSheetFrame.axisN,
+          cols: dMini,
+          rows: lPrime,
+          values: penultValues,
+          format: isAblatedHere ? 'prob' : 'signed',
+          colDimLabel: `d=${dMini}`,
+          rowDimLabel: `L'=${lPrime}`,
+        },
         summary: isAblatedHere
           ? `Premature zero-out at Layer L${l} corrupted Layer-L${numLayers} KV writes and noisy readout outputs because h_R^(L${l}) feeds K^(L${numLayers}) and V^(L${numLayers}).`
           : `Click to run live premature zero-out ablation at Layer L${l} and contrast non-zero corruption against lossless Layer-L${numLayers} pruning.`,
@@ -1825,7 +1830,7 @@ export function buildSigmaMacroScene(
         semanticTag: capPick.semanticTag ?? `view=macro;role=layer_nl_cap;layer=${numLayers}`,
         title: `Layer-L${numLayers} Pruned Cap — Live Zero-Out Ablation (A-25)`,
         summary:
-          'On clean M4/M1 history rows at final Layer N_L, only Ops 1–3 (Norm_1, W_K+RoPE, W_V -> KV write) have downstream consumers; Ops 4–10 (W_Q..Head) yield exact 0.000000 delta when zeroed. (Note: Mode C III-A Row 0 keeps all 10 ops live for ar_head.)',
+          'Fixed two-token M4 ablation probe, not historical execution. On clean M4/M1 history rows at final Layer N_L, only Ops 1–3 (Norm_1, W_K+RoPE, W_V -> KV write) have downstream consumers; Ops 4–10 (W_Q..Head) yield exact 0.000000 delta when zeroed. (Note: Mode C III-A Row 0 keeps all 10 ops live for ar_head.)',
         badge: probe.ablation.isLosslessLayerNL
           ? `LOSSLESS 0.000000 DELTA · ${formatSigmaFixed(probe.ablation.deadDenseFraction * 100, 2)}% SAVED`
           : branch.policy.pruneLayerNL
@@ -2386,6 +2391,8 @@ export function buildSigmaMacroScene(
       axisN: kvSheetFrame.axisN,
       cols: kvGridCols,
       rows: numLayers,
+      rowLabels: Array.from({ length: numLayers }, (_, r) => 'L' + (numLayers - r)),
+      colLabels: Array.from({ length: kvGridCols }, (_, c) => 'T' + (kvStartSlot + c)),
       values: kvVals,
       masked: Uint8Array.from(kvMask, (m) => (m === 0 ? 1 : 0)),
       format: 'prob',
@@ -2499,7 +2506,7 @@ export function buildSigmaMacroScene(
     weightHash: weights.weightHash,
     trajectorySource: branch.trajectorySource,
   });
-  pickBoxes.push(packSigmaPickBoxFromAabb(auxX, 0.75, auxZ, 3.04, 1.9, 1.54, auxPick));
+  pickBoxes.push(packSigmaPickBoxFromFrame(auxSheetFrame, auxPick));
   registerPickMeta({
     partId: SIGMA_MACRO_PART_IDS.auxStrip,
     viewId: 'macro',
@@ -2514,6 +2521,12 @@ export function buildSigmaMacroScene(
     summary:
       'Continuous diffusion auxiliary parameters (E, schedule, bounds, A_z, A_c, A_t) represent strictly < 0.06% of whole 3VD production weights — separated cleanly from the untied diffusion_head (9.50% / 5.95%).',
     badge: 'SPEC FORMULA · DUAL DENOMINATOR',
+    cellGrid: {
+      originWorld: auxSheetFrame.center, extent: auxSheetFrame.extent,
+      axisU: auxSheetFrame.axisU, axisN: auxSheetFrame.axisN,
+      cols: 12, rows: 4, values: auxVals, format: 'prob',
+      colDimLabel: 'components', rowDimLabel: 'share',
+    },
     metrics: Object.freeze([
       {
         label: `Prod ${scale.toUpperCase()} Aux (Whole 3VD)`,
@@ -2813,7 +2826,7 @@ export function buildSigmaMacroScene(
       trajectorySource: branch.trajectorySource,
       extraTags: { prefix_conservation: '1x', mask: 'M3' },
     });
-    pickBoxes.push(packSigmaPickBoxFromAabb(uX, uMidY, uZ, uW + 0.2, uH + 0.2, uD + 0.3, uPick));
+    pickBoxes.push(packSigmaPickBoxFromFrame(uSheetFrame, uPick));
     registerPickMeta({
       partId: SIGMA_MACRO_PART_IDS.uQuarantineLane,
       viewId: 'macro',
@@ -3097,7 +3110,7 @@ export function buildSigmaMacroScene(
     weightHash: weights.weightHash,
     mode: branch.mode,
     windowIndex: branch.windowIndex,
-    stepIndex: branch.stepIndex,
+    stepIndex: branch.lastCoord.stepIndex,
     gamma: probe.gamma,
     streamBranch: branch.mode === 'B' || branch.mode === 'C' ? 'R' : 'C',
     committedLen: branch.kvCache.committedLen,
@@ -3155,4 +3168,14 @@ export function buildSigmaMacroScene(
   }
 
   return scene;
+}
+
+/** Dedicated bays have their own actions, even when they share the spine role. */
+export function macroClickAction(
+  id: string | undefined, role: string, layer: number | null, layers: number, shift: boolean,
+): { ablate: number } | { focus: number } | null {
+  if (id === SIGMA_MACRO_PART_IDS.layerNMinus1) return { ablate: layers - 1 };
+  if (role === 'layer_nl_cap') return { ablate: layers };
+  if (role !== 'spine_layer' || layer === null || layer < 1 || layer > layers - 2) return null;
+  return shift ? { ablate: layer } : { focus: layer };
 }

@@ -40,6 +40,8 @@ import type {
 // ============================================================================
 
 export interface SigmaTimelineDockStateEx extends SigmaTimelineDockState {
+  readonly atCapacity?: boolean;
+  readonly terminal?: boolean;
   /** Optional continuous play-loop state indicator for the Play/Step action button. */
   readonly isPlaying?: boolean;
 }
@@ -122,28 +124,22 @@ function formatModeShort(mode: SigmaMode): string {
   return MODE_SHORT_LABEL[mode] ?? 'A';
 }
 
-function computeBranchKPend(branch: SigmaBranchState): 0 | 1 {
-  const diff = branch.kvCache.committedLen - branch.kvCache.materializedLen;
-  if (diff === 1 || branch.pendingBonusTokenId !== null) {
-    return 1;
-  }
-  return 0;
+function computeBranchKPend(branch: SigmaBranchState): number {
+  return branch.pendingCleanTokenIds.length + Number(branch.pendingBonusTokenId !== null);
 }
 
 export function computeBranchMaxStep(branch: SigmaBranchState): number {
-  if (branch.mode === 'A' || branch.mode === 'A_prime') {
-    const stepsLen = branch.lastModeATrace?.steps.length ?? 0;
-    return Math.max(branch.stepIndex, stepsLen > 0 ? stepsLen - 1 : 0);
+  switch (branch.mode) {
+    case 'A': case 'A_prime': return branch.lastModeATrace?.steps.length ?? 0; // includes MAP
+    case 'D': return Math.max(0, (branch.lastModeDResult?.diffDraws.length ?? 0) - 1);
+    case 'B': return branch.lastModeBTrace?.steps.length ?? 0;
+    case 'C': return branch.windowIndex;
   }
-  if (branch.mode === 'D') {
-    const draws = branch.lastModeDResult?.diffDraws.length ?? 0;
-    return Math.max(branch.stepIndex, draws);
-  }
-  if (branch.mode === 'B') {
-    const stepsLen = branch.lastModeBTrace?.steps.length ?? 0;
-    return Math.max(branch.stepIndex, stepsLen > 0 ? stepsLen - 1 : 0);
-  }
-  return Math.max(0, branch.stepIndex);
+}
+
+export function sigmaAtCapacity(b: SigmaBranchState): boolean {
+  return b.isFaultBranch || (b.mode !== 'D' && b.committedTokens.length >= b.kvCache.capacity &&
+    !(b.mode === 'B' && b.pendingBonusTokenId !== null));
 }
 
 /**
@@ -178,16 +174,13 @@ export function buildTimelineDockStateFromSession(
 
   const committedLen = Math.max(active.kvCache.committedLen, active.kvCache.materializedLen);
   const kvMaterializedLen = Math.min(active.kvCache.materializedLen, committedLen);
-  const kPend: 0 | 1 = committedLen - kvMaterializedLen >= 1 ? 1 : 0;
+  const kPend = computeBranchKPend(active);
 
   const maxWindowIndex = Math.max(
     active.windowIndex,
     opts?.maxWindowIndex ?? active.windowIndex,
   );
-  const maxStepIndex = Math.max(
-    active.stepIndex,
-    opts?.maxStepIndex ?? computeBranchMaxStep(active),
-  );
+  const maxStepIndex = opts?.maxStepIndex ?? computeBranchMaxStep(active);
   const gamma = Number.isFinite(active.lastCoord.gamma)
     ? active.lastCoord.gamma
     : session.getWeightsForScale(active.modelScale).gammaBounds[1];
@@ -195,7 +188,9 @@ export function buildTimelineDockStateFromSession(
   return Object.freeze({
     windowIndex: Math.max(0, active.windowIndex),
     maxWindowIndex: Math.max(0, maxWindowIndex),
-    stepIndex: Math.max(0, active.stepIndex),
+    stepIndex: maxStepIndex,
+    atCapacity: sigmaAtCapacity(active),
+    terminal: (active.mode === 'A' || active.mode === 'A_prime') && maxStepIndex > 0,
     maxStepIndex: Math.max(0, maxStepIndex),
     gamma,
     committedLen,
@@ -664,19 +659,23 @@ export function createSigmaTimelineDock(
     stepSlider.disabled = state.tourActive || state.modeDRunning || maxS === 0;
 
     const gammaStr = formatSigmaFixed(state.gamma, 2, '0.00');
-    const text = sanitizeUiText(`${prefix}${curS}/${maxS} · g=${gammaStr}`);
+    const label = isModeD ? 'MC' + (curS + 1) + '/' + (maxS + 1)
+      : state.terminal ? 'MAP' : prefix + curS + '/' + maxS;
+    const text = sanitizeUiText(label + ' · g=' + gammaStr);
     if (stepVal.textContent !== text) {
       stepVal.textContent = text;
     }
     stepSlider.setAttribute(
       'aria-valuetext',
-      sanitizeUiText(`${labelStr} ${curS} of ${maxS}, gamma ${gammaStr}`),
+      sanitizeUiText(`${labelStr} ${isModeD ? curS+1 : curS} of ${isModeD ? maxS+1 : maxS}, gamma ${gammaStr}`),
     );
 
     const locked = state.tourActive || state.modeDRunning;
     btnStepBack.disabled = locked || (curS <= 0 && state.windowIndex <= 0);
-    btnStepFwd.disabled = locked;
-    btnPlayOrStep.disabled = locked;
+    const full = state.atCapacity && curS === maxS && state.windowIndex === state.maxWindowIndex;
+    btnStepFwd.disabled = btnPlayOrStep.disabled = locked || Boolean(full);
+    btnStepFwd.title = full ? 'Capacity reached. Inspect history or reset to continue.' : 'Step forward';
+    btnStepFwd.setAttribute('aria-label', btnStepFwd.title);
 
     const playLabel = callbacks.onTogglePlay
       ? state.isPlaying
@@ -692,12 +691,12 @@ export function createSigmaTimelineDock(
 
   function syncPrefixInPlace(state: SigmaTimelineDockStateEx): void {
     const maxCtx = Math.max(1, clampInt(state.maxVizContextLen, 1, 65_536));
-    const tCurr = clampInt(state.committedLen, 0, maxCtx);
-    const kPend: 0 | 1 = state.kPend === 1 ? 1 : 0;
+    const tCurr = Math.max(0, state.committedLen);
+    const kPend = state.kPend;
     const tHist = clampInt(
       Math.min(state.kvMaterializedLen, Math.max(0, tCurr - kPend)),
       0,
-      maxCtx,
+      tCurr,
     );
 
     const histPct = Math.min(100, (tHist / maxCtx) * 100);
@@ -708,10 +707,10 @@ export function createSigmaTimelineDock(
     prefixPendFill.hidden = pendPct <= 0.01;
 
     const labelText =
-      kPend === 1
-        ? `T_curr ${tCurr} · T_hist ${tHist} (k_pend=1)`
+      kPend > 0
+        ? `T_curr ${tCurr} · T_hist ${tHist} (k_pend=${kPend})`
         : `T_curr ${tCurr} · T_hist ${tHist} / ${maxCtx}`;
-    const safeLabel = sanitizeUiText(labelText);
+    const safeLabel = sanitizeUiText(labelText + (tCurr > maxCtx ? ' · truncated visual history' : ''));
     if (prefixVal.textContent !== safeLabel) {
       prefixVal.textContent = safeLabel;
     }

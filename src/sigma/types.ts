@@ -861,6 +861,9 @@ export interface SigmaProgressiveAccumResult {
  * `modeling_nemotron_labs_sigma.py` behaviors (`S10–S16`).
  */
 export interface SigmaExecutionPolicy {
+  readonly hfRevision?: 'november' | 'december' | null;
+  /** December Phased DMD checkpoint selection, independent of learned schedule. */
+  readonly nativeNfe?: 2 | 4 | 8 | 16;
   /** `true` = packed `M3` (`1x` prefix); `false` = HF sequential 2-pass CFG (`S14`). */
   readonly usePackedM3: boolean;
   /** `true` = fused `M4` commit+denoise; `false` = HF separate `_encode_clean()` (`S14`). */

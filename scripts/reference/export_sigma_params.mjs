@@ -447,6 +447,33 @@ try {
     ...a68Bundle,
   };
 
+  // Inputs for verify_sigma_hf_contract.py. Keep these out of Cat 10 and the
+  // parity fixture: they exercise versioned upstream implementations directly.
+  const fw = await server.ssrLoadModule('/src/sigma/forward.ts');
+  const { buildSigmaAttentionMask } = await server.ssrLoadModule('/src/sigma/attention.ts');
+  const prompt = [10, 11, 12, 13];
+  const noise = Array.from({ length: 3 }, (_, j) =>
+    Array.from({ length: 128 }, (_, i) => Math.sin(i * 1.7 + j * 5.3)));
+  function execution(weights) {
+    const kvCache = fw.createKvCacheSlab(weights);
+    fw.encodeCleanTokensToKvCache(prompt, kvCache, weights);
+    const [initialZ, ...stepNoises] = noise.map(row => Float64Array.from(row));
+    const dmd = fw.runModeAPrimeWindow({ weights, kvCache, initialZ, stepNoises,
+      policy: specMod.SIGMA_POLICY_HF_DECEMBER });
+    const positions = Int32Array.of(16383, 16384);
+    const mask = buildSigmaAttentionMask({ kind: 'M2', cachedPrefixLen: 0, blockSize: 2 });
+    const long = fw.runBackboneForward({ weights, positionIds: positions, mask,
+      inputHidden: weights.embedTokens.slice(0, 2 * weights.config.hiddenSize) });
+    return { greedy: [...fw.runModeBSequence(prompt, 3, weights).generatedTokenIds],
+      dmd: [...dmd.committedTokenIds], long: [...long.finalHidden] };
+  }
+  const contract = {
+    november: specMod.SIGMA_CHECKPOINT_INVENTORY,
+    december: specMod.SIGMA_DECEMBER_INVENTORY,
+    prompt, noise, c1: execution(c1), c2: execution(c2),
+  };
+  writeFileSync(resolve(outDir, 'sigma_hf_contract.json'), JSON.stringify(contract, null, 2));
+
   const manifest = {
     schemaVersion: 'sigma-params-export-v1',
     format: SIGMA_WEIGHT_DIGEST_MAGIC,

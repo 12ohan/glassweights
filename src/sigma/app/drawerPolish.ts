@@ -1937,7 +1937,7 @@ const C4_SHORT_NAMES: Readonly<Record<SigmaSchedulePresetId, string>> = Object.f
   ms_susreg_3b: 'MS-SUSReg 3B',
   ms_susreg_8b: 'MS-SUSReg 8B',
   sigma_unreg_3b: 'Sigma-unreg-3B',
-  hf_bug_a_fallback: 'HF Bug-A',
+  hf_bug_a_fallback: 'Nov HF Bug-A',
 });
 
 /**

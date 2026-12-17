@@ -525,30 +525,29 @@ function resolveRepresentationState(
   const dE = cfg.latentDim;
   const V = cfg.vocabSize;
   const outputPriorEnabled = !branch.policy.disableOutputPrior;
-  const terminalMapBypassed = branch.policy.terminalMapBypass;
+  const draw = opts.modeDDraw;
+  const terminalMapBypassed = !draw && branch.policy.terminalMapBypass;
+  const trace = draw ? undefined : branch.lastModeATrace;
 
-  const trace = branch.lastModeATrace;
-
-  if (trace !== undefined && trace.steps.length > 0) {
-    const blockSize = trace.blockSize;
-    const slotIndex = clamp(Math.trunc(opts.slotIndex ?? 0), 0, Math.max(0, blockSize - 1));
-    const stepIndex =
-      branch.lastCoord.stepIndex >= 0 && branch.lastCoord.stepIndex < trace.steps.length
-        ? branch.lastCoord.stepIndex
-        : trace.steps.length - 1;
-    const step = trace.steps[stepIndex]!;
-    const gamma = step.gamma;
-    const alpha = step.alpha;
-    const sigma = step.sigma;
-    const hasReverseNoise = step.signFlip.noiseStd > 1e-5;
-    const stepNoiseStd = hasReverseNoise ? step.signFlip.noiseStd : sigma;
-    const noiseShellLabel = hasReverseNoise
-      ? 'Reverse-step sigma_step * sqrt(3)'
-      : 'VP state sigma_t * sqrt(3) (DDIM det.)';
-
-    const zTAll = step.zT;
-    const eFbAll = step.eFbIn;
-    const headLogitsAll = step.headLogits;
+  if (draw || (trace !== undefined && trace.steps.length > 0)) {
+    const blockSize = draw ? draw.zT.length / dE : trace!.blockSize;
+    const slotIndex = clamp(Math.trunc(opts.slotIndex ?? 0), 0, blockSize - 1);
+    const stepIndex = draw?.drawIndex ?? clamp(
+      opts.inspectionStep ?? Math.min(branch.lastCoord.stepIndex, trace!.steps.length - 1),
+      0, trace!.steps.length,
+    );
+    const step = trace?.steps[stepIndex];
+    const gamma = draw?.gamma ?? step?.gammaT ?? trace!.terminalGamma;
+    const alpha = draw?.alpha ?? step?.alpha ?? alphaFromGammaFp64(gamma);
+    const sigma = draw?.sigma ?? step?.sigma ?? sigmaFromGammaFp64(gamma);
+    const noiseStd = step?.signFlip.noiseStd ?? 0;
+    const stepNoiseStd = noiseStd > 1e-5 ? noiseStd : sigma;
+    const noiseShellLabel = noiseStd > 1e-5 ? 'Reverse-step sigma_step * sqrt(3)' : 'VP state sigma_t * sqrt(3)';
+    const zTAll = draw?.zT ?? step?.zT ?? trace!.finalZT;
+    const eFbAll = draw ? (draw.readoutPass2 ? draw.readoutPass1.expectedEmbed : new Float32Array(blockSize*dE))
+      : step?.eFbIn ?? trace!.finalEFb;
+    const headLogitsAll = draw ? (draw.readoutPass2 ?? draw.readoutPass1).headLogits
+      : step?.headLogits ?? trace!.terminalReadout.headLogits;
 
     const zTSlot = new Float64Array(dE);
     const zOff = slotIndex * dE;
@@ -565,8 +564,10 @@ function resolveRepresentationState(
     // Recompute exact slot hidden state `h^(N_L)` ONLY when Stage 1 (`readout`) needs Plinth A,
     // keeping Stage 3 (`geometry`) `A-06` pointermove drag strictly Tier-A (`< 1 ms`).
     let hiddenSlot = new Float32Array(d);
-    if (needHiddenSlot) {
-      const prefixLen = Math.min(step.coord.kvMaterializedLen, branch.kvCache.materializedLen);
+    if (draw) {
+      hiddenSlot.set(draw.finalHidden.subarray(slotIndex*d, (slotIndex+1)*d));
+    } else if (needHiddenSlot) {
+      const prefixLen = Math.min((step ?? trace!.steps.at(-1)!).coord.kvMaterializedLen, branch.kvCache.materializedLen);
       const kvView = makeReadOnlyKvView(branch.kvCache, prefixLen);
       const hasSc = l2NormArray(eFbAll, 0, blockSize * dE) > 1e-8;
       const l0 = assembleLayer0Continuous(
@@ -608,7 +609,7 @@ function resolveRepresentationState(
     );
 
     const uncondEmbedSlot = new Float64Array(dE);
-    if (step.eU !== null && step.eU.length >= (slotIndex + 1) * dE) {
+    if (step && step.eU !== null && step.eU.length >= (slotIndex + 1) * dE) {
       for (let j = 0; j < dE; j += 1) {
         uncondEmbedSlot[j] = step.eU[zOff + j]!;
       }
@@ -627,12 +628,14 @@ function resolveRepresentationState(
       uncondEmbedSlot.set(priorOnly.expectedEmbedSlot);
     }
 
+    if (draw) readout.expectedEmbedSlot.set(draw.ePred.subarray(zOff, zOff+dE));
+
     // Build trajectory & steering vectors in FP64 for `Q_3` basis construction.
     const trajectoryVectors: Float64Array[] = [
       Float64Array.from(readout.expectedEmbedSlot),
       Float64Array.from(zTSlot),
     ];
-    for (let sIdx = 0; sIdx < trace.steps.length; sIdx += 1) {
+    for (let sIdx = 0; trace && sIdx < trace.steps.length; sIdx += 1) {
       const st = trace.steps[sIdx]!;
       if (sIdx === stepIndex) continue;
       const vecZ = new Float64Array(dE);
@@ -1468,16 +1471,15 @@ function buildReadoutStage(ctx: StageBuildContext): void {
 
   const maxSpikeHeight = 2.05;
   const probScale = maxSpikeHeight / Math.max(0.08, state.argmaxProb);
-  const gridSpan = 3.2;
-  const cellPitch = gridSpan / 16;
+  const [spanX, , spanZ] = probsFrame.extent;
   const spikeBaseY = 0.23;
 
   // Render ALL 256 discrete vocabulary probabilities as crisp discrete vertical needles/bars (ZERO smooth curve!)
   for (let v = 0; v < V; v += 1) {
     const col = v & 15;
     const row = v >> 4;
-    const sx = 2.25 + (col - 7.5) * cellPitch;
-    const sz = 0.0 + (row - 7.5) * cellPitch;
+    const sx = probsFrame.center[0] + (col - 7.5) * spanX / 16;
+    const sz = probsFrame.center[2] + (row - 7.5) * spanZ / 16;
     const p = state.probsSlot[v]!;
     const h = Math.max(0.03, Math.min(maxSpikeHeight, p * probScale));
     const topInfo = topSpikeByToken.get(v);
@@ -3455,6 +3457,7 @@ export function buildSigmaRepresentationScene(
     stage,
     unfoldT,
     basisMode,
+    modeDDraw: opts?.modeDDraw, candidateId: opts?.candidateId, inspectionStep: opts?.inspectionStep,
     ...(opts?.lockedBasis !== undefined ? { lockedBasis: opts.lockedBasis } : {}),
     slotIndex: opts?.slotIndex ?? DEFAULT_SIGMA_REPRESENTATION_SCENE_OPTIONS.slotIndex ?? 0,
     showA11Proof: a11Enabled,
@@ -3724,7 +3727,7 @@ export function buildSigmaRepresentationScene(
   const coord = createExecutionCoord({
     modelScale: state.branch.modelScale,
     weightHash: weights.weightHash,
-    mode: state.branch.mode,
+    mode: resolvedOpts.modeDDraw ? 'D' : state.branch.mode,
     windowIndex: state.branch.windowIndex,
     stepIndex: state.stepIndex,
     gamma: state.gamma,
@@ -3748,7 +3751,9 @@ export function buildSigmaRepresentationScene(
   const provenanceBadges: SigmaProvenanceBadge[] = [
     Object.freeze({
       id: 'repr_stage_badge',
-      label: stageBadgeLabel,
+      label: resolvedOpts.modeDDraw
+        ? `A-60 · ${resolvedOpts.candidateId} · Draw ${state.stepIndex+1} · Token ${state.slotIndex+1}`
+        : stageBadgeLabel,
       tone: 'canonical',
       detail: 'Single-canvas 3-stage A-05 morph on #F7F8FA drafting table (zero side-by-side overcrowding).',
     }),

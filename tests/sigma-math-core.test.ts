@@ -2557,3 +2557,63 @@ describe('SIGMA1 Clean-Room Isolation & Barrel Completeness', () => {
     }
   });
 });
+
+describe('Revision-qualified sampling contracts', () => {
+  it('keeps 14 separate pins and just eight native DMD samplers', () => {
+    const dec = SigmaBarrel.SIGMA_DECEMBER_INVENTORY;
+    expect(dec).toHaveLength(14);
+    expect(dec.filter(x => x.samplingBounds)).toHaveLength(8);
+    for (const [i, x] of dec.entries()) {
+      expect(x.pinnedCommitSha).toMatch(/^[0-9a-f]{40}$/);
+      expect(x.pinnedCommitSha).not.toBe(SigmaBarrel.SIGMA_CHECKPOINT_INVENTORY[i].pinnedCommitSha);
+      expect(x.samplingBounds).toEqual(/-nfe/.test(x.repoId) ? [-3, 6] : null);
+    }
+  });
+
+  it('resolves native NFE, explicit bounds, learned fallback and separate draft bypass', () => {
+    for (const weights of [W_C1, W_C2]) {
+      const kvCache = createKvCacheSlab(weights, 32);
+      encodeCleanTokensToKvCache([10,11,12,13], kvCache, weights);
+      const policy = SigmaBarrel.SIGMA_POLICY_HF_DECEMBER;
+      const options = { weights, kvCache, policy };
+      expect(() => runModeAPrimeWindow({ ...options, numPhases: 3 })).toThrow(/native NFE/);
+      const dmd = runModeAPrimeWindow(options);
+      expect([dmd.totalForwardPasses, dmd.scoreTemp, dmd.terminalGamma]).toEqual([3, 1, -3]);
+      expect(dmd.steps[0].gammaT).toBe(6);
+      expect(runModeAPrimeWindow({ ...options, gammaBounds: [-1, 2] }).terminalGamma).toBe(-1);
+      const win = runModeAWindow({ ...options, sampler: 'U1_ddpm', numSteps: 2 });
+      expect(win.timeGrid).toBe('G2_uniform_gamma');
+      expect(win.terminalGamma).toBe(weights.gammaBounds[0]);
+      const round = runModeCRound(options);
+      expect(round.forwardCallCount).toBe(2);
+      expect(round.divergence.draftTerminalMapBypassed).toBe(true);
+      expect(policy.terminalMapBypass).toBe(false);
+    }
+  });
+
+  it('uses absolute unconditional HF positions without expanding the session horizon', () => {
+    const weights = W_C1;
+    const kvCache = createKvCacheSlab(weights, 32);
+    encodeCleanTokensToKvCache([10,11,12,13], kvCache, weights);
+    const options = { weights, kvCache, policy: SigmaBarrel.SIGMA_POLICY_HF_DECEMBER, guidanceScale: 2, numSteps: 1 };
+    const u = (uncondPositionOffset?: number) => runModeAWindow({ ...options, uncondPositionOffset }).steps[0].eUncond;
+    expect(u()).toEqual(u(4));
+    expect(u(16384)).not.toEqual(u(0));
+  });
+});
+
+it('preflights the final KV layer and preserves raw slab identity on rejection/success', () => {
+  const kv = createKvCacheSlab(W_C1, 32);
+  const rows = kv.keys.map(() => new Float32Array(kv.kvDim).fill(1));
+  const bad = [...rows];
+  bad[bad.length-1] = new Float32Array(0);
+  expect(() => SigmaBarrel.appendKvCacheSlab(kv, rows, bad, 1)).toThrow();
+  expect(kv.keys[0][0]).toBe(0);
+  expect(() => runModeBStep(11, kv, W_C1, undefined, {targetTokenId:-1})).toThrow();
+  expect(kv.materializedLen).toBe(0);
+  expect(runModeBStep(11, kv, W_C1).kvCache).toBe(kv);
+  const before = cloneKvCacheSlab(kv);
+  expect(() => runModeAWindow({ weights:W_C1, kvCache:kv, pendingCleanTokenIds:[12],
+    numSteps:1, sampler:'U1_ddpm', stepNoises:[new Float64Array(1)] })).toThrow();
+  expect(kv).toEqual(before);
+});

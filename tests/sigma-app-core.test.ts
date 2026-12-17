@@ -443,11 +443,11 @@ interface MockDomNode {
   removeChild(child: MockDomNode): MockDomNode;
   remove(): void;
   focus(): void;
-  getContext?: () => null;
+  getContext?: () => WebGL2RenderingContext | null;
   innerHTML: string;
 }
 
-function createMockDomHarness(): {
+function createMockDomHarness(gl?: WebGL2RenderingContext): {
   readonly makeNode: (tag: string) => MockDomNode;
   readonly getCreateElementCount: () => number;
   readonly getCreateElementNsCount: () => number;
@@ -696,7 +696,7 @@ function createMockDomHarness(): {
       focus(): void {
         // no-op
       },
-      ...(tag.toLowerCase() === 'canvas' ? { getContext: () => null } : {}),
+      ...(tag.toLowerCase() === 'canvas' ? { getContext: () => gl ?? null } : {}),
       get innerHTML(): string {
         return rawInnerHtml;
       },
@@ -2480,6 +2480,14 @@ describe('7. Core app-shell component invariants (spatialOverlay, timelineDock, 
       expect(iiiABtn.attributes['aria-pressed']).toBe('false');
       debug.openDrawer(false);
 
+      debug.openDrawer(true, 'ledger');
+      harness.findByTestId(appHost, 'sigma-drawer-policy-december')!.click();
+      expect(app.getSession().getActiveBranch().policy.hfRevision).toBe('december');
+      expect(iiiABtn.attributes['aria-pressed']).toBe('true');
+      harness.findByTestId(appHost, 'sigma-drawer-policy-hf')!.click();
+      expect(app.getSession().getActiveBranch().policy.hfRevision).toBe('november');
+      debug.openDrawer(false);
+
       // 3. Mode B Timeline Dock scrub + step-forward (zero wedge)
       debug.setMode('B');
       app.getSession().stepModeB();
@@ -2488,10 +2496,15 @@ describe('7. Core app-shell component invariants (spatialOverlay, timelineDock, 
       const stepBackBtn = harness.findByTestId(appHost, 'sigma-dock-step-back')!;
       const modeBMax = buildTimelineDockStateFromSession(app.getSession()).maxStepIndex;
       expect(modeBMax).toBeGreaterThanOrEqual(2);
+      const b = app.getSession().getActiveBranch();
+      const beforeB = JSON.stringify(b);
       stepBackBtn.click();
-      const afterBackB = app.getSession().getActiveBranch().stepIndex;
+      expect(JSON.stringify(b) === beforeB).toBe(true);
       stepFwdBtn.click();
-      expect(app.getSession().getActiveBranch().stepIndex).toBe(afterBackB + 1);
+      expect(JSON.stringify(b) === beforeB).toBe(true);
+      const len = b.committedTokens.length;
+      stepFwdBtn.click();
+      expect(b.committedTokens.length).toBe(len + 1);
 
       // 4. Mode D Timeline Dock scrub + step-forward (zero wedge across diffDraws 1..K_diff)
       debug.setView('mode_d');
@@ -2500,13 +2513,11 @@ describe('7. Core app-shell component invariants (spatialOverlay, timelineDock, 
       const branchD = app.getSession().getActiveBranch();
       const dockD = buildTimelineDockStateFromSession(app.getSession());
       expect(branchD.mode).toBe('D');
-      expect(dockD.maxStepIndex).toBe(branchD.lastModeDResult!.diffDraws.length);
-      expect(dockD.maxStepIndex).toBeGreaterThan(branchD.stepIndex);
-
-      const beforeStepD = branchD.stepIndex;
+      expect(dockD.maxStepIndex).toBe(branchD.lastModeDResult!.diffDraws.length - 1);
+      const beforeD = JSON.stringify(branchD);
+      stepBackBtn.click();
       stepFwdBtn.click();
-      expect(app.getSession().getActiveBranch().stepIndex).toBe(beforeStepD + 1);
-      expect(app.getSession().getActiveBranch().lastCoord.stepIndex).toBe(beforeStepD + 1);
+      expect(JSON.stringify(branchD) === beforeD).toBe(true);
 
       app.destroy();
     } finally {
@@ -2898,5 +2909,332 @@ describe('8. SIGMA5 Visual Gate 2 & Code Audit regression guardrails', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+it('rejects pre-run shuffle and cannot reattach View 7 after teardown', async () => {
+  const h = createMockDomHarness();
+  h.stubGlobalDocument();
+  h.stubGlobalWindow();
+  try {
+    const host = h.makeNode('div');
+    const app = createSigmaSpatialApp(host as unknown as HTMLElement,{initialView:'mode_d'});
+    const stage = h.findByTestId(host,'sigma-2d-stage')!;
+    const action = h.makeNode('button');
+    action.setAttribute('data-action','run-shuffle');
+    stage.dispatchEvent('click',{target:action});
+    expect.soft(stage.innerHTML.includes('Draw-Order Shuffle:')).toBe(false);
+    const pending = app.getDebugHandle().runModeDAsync({sliceBudgetMs:0});
+    app.destroy();
+    const html = stage.innerHTML;
+    await pending;
+    expect(stage.listeners.get('click')?.size ?? 0).toBe(0);
+    expect(stage.innerHTML === html).toBe(true);
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it('exposes the full pending suffix and within-window clock, including terminal MAP', () => {
+  const s = createSigmaSession({promptTokenIds:[7,8],kvCapacity:18});
+  s.stepModeA({numSteps:2,deferCommitToNextM4:true});
+  s.stepModeA({numSteps:2,deferCommitToNextM4:true});
+  const state = buildTimelineDockStateFromSession(s);
+  expect(state.kPend).toBe(8);
+  expect(state.maxStepIndex).toBe(2);
+  expect(state.stepIndex).toBe(2);
+  expect(state.atCapacity).toBe(true);
+});
+
+for (const mode of ['A','A_prime','C'] as const) {
+  it(mode + ' inspects the previous window without touching execution or the next seed', () => {
+    const h=createMockDomHarness();
+    h.stubGlobalDocument(); h.stubGlobalWindow();
+    try {
+      const host=h.makeNode('div');
+      const app=createSigmaSpatialApp(host as unknown as HTMLElement,{initialMode:mode});
+      const s=app.getSession();
+      const b=s.getActiveBranch();
+      const next=h.findByTestId(host,'sigma-dock-step-forward')!;
+      next.click();
+      const before=JSON.stringify(b);
+      h.findByTestId(host,'sigma-dock-step-back')!.click();
+      next.click();
+      expect(JSON.stringify(b) === before).toBe(true);
+      const win=h.findByTestId(host,'sigma-clock-window-slider')!;
+      win.value='1'; win.dispatchEvent('input',{target:win});
+      expect(JSON.stringify(b) === before).toBe(true);
+      win.value=String(b.windowIndex); win.dispatchEvent('input',{target:win});
+      expect(JSON.stringify(b) === before).toBe(true);
+      app.destroy();
+    } finally { vi.unstubAllGlobals(); }
+  });
+}
+
+it('renews lazy passes on each generation including a 2D restore and releases all device names', () => {
+  type Handle = {generation:number; kind:string};
+  const live = new Set<Handle>();
+  let generation=1, stale=0, lost=false;
+  const gl = new Proxy({}, {get(_,key:string) {
+    if (key===key.toUpperCase()) return key;
+    return (...args:Handle[])=>{
+      if(key.startsWith('create')) {
+        const h={kind:key.slice(6),generation};
+        live.add(h);
+        return h;
+      }
+      if(args.some(h=>h?.generation && h.generation!==generation)) stale++;
+      if(key.startsWith('delete') && !live.delete(args[0])) stale++;
+      if(key==='getError') return 'NO_ERROR';
+      if(key==='getInternalformatParameter') return new Int32Array([4,2]);
+      if(key==='checkFramebufferStatus') return 'FRAMEBUFFER_COMPLETE';
+      if(key==='getProgramParameter'||key==='getShaderParameter') return true;
+      if(key==='isContextLost') return lost;
+    };
+  }}) as WebGL2RenderingContext;
+  const h=createMockDomHarness(gl);
+  h.stubGlobalDocument(); const w=h.stubGlobalWindow();
+  try {
+    const host=h.makeNode('div');
+    const app=createSigmaSpatialApp(host as unknown as HTMLElement,{initialView:'steering'});
+    const debug=app.getDebugHandle();
+    const canvas=h.findByTestId(host,'sigma-webgl-canvas')!;
+    w.flushRaf();
+    const programs=()=>[...live].filter(x=>x.kind==='Program').length;
+    expect(programs()).toBe(7);
+    for (const background of [false,true,false]) {
+      lost=true; live.clear(); generation++;
+      canvas.dispatchEvent('webglcontextlost');
+      if (background) debug.setView('mode_d');
+      lost=false; canvas.dispatchEvent('webglcontextrestored');
+      if (background) debug.setView('steering');
+      w.flushRaf();
+      expect.soft(programs()).toBe(7);
+    }
+    expect([...live].some(x=>x.kind==='Framebuffer')).toBe(true);
+    app.destroy();
+    expect(stale).toBe(0);
+    expect(live.size).toBe(0);
+    expect(w.getQueuedRafCount()).toBe(0);
+  } finally {vi.unstubAllGlobals();}
+});
+
+describe('Chart input ownership, A-60 and tour isolation', () => {
+  const charts=(session:ReturnType<typeof createSigmaSession>)=>{
+    const state={...createDefaultSigmaAppState(session.activeBranchId), masksKind:'M3' as const};
+    const ctx={session,state,cachedPrefixLen:6};
+    return {head:buildMasksStrideModel(ctx).attentionWeights!, spec:buildSpecKvModel(ctx)};
+  };
+  it('keys both views on six-token content, with equivalent attention reusable past T=6', () => {
+    const a=createSigmaSession({promptTokenIds:[1,8,9,10,11,12]});
+    const b=createSigmaSession({promptTokenIds:[1,9,8,11,10,13]});
+    const x=charts(a), y=charts(b);
+    expect.soft(x.head.some((v,i)=>v!==y.head[i])).toBe(true);
+    expect.soft(x.spec.round.vStarLogits.some((v,i)=>v!==y.spec.round.vStarLogits[i])).toBe(true);
+    expect(y.spec.round.tCurr).toBe(6);
+    const cold=charts(createSigmaSession({promptTokenIds:[1,9,8,11,10,13]}));
+    expect(cold.head).toEqual(y.head);
+    expect(cold.spec.round.vStarLogits).toEqual(y.spec.round.vStarLogits);
+    a.stepModeA({numSteps:2});
+    expect(charts(a).head).toBe(x.head);
+  });
+  it('keeps exact T beyond sixteen, flushes the pending suffix privately and handles a full prefix', () => {
+    const s=createSigmaSession({promptTokenIds:Array.from({length:17},(_,i)=>i+1),kvCapacity:25});
+    expect(charts(s).spec.round.tHist).toBe(17);
+    for(const T of [21,25]) {
+      s.stepModeA({numSteps:2,commitStride:4,deferCommitToNextM4:true});
+      const before=JSON.stringify(s.getActiveBranch());
+      const m=charts(s).spec;
+      expect([m.round.tHist,m.round.tCurr]).toEqual([T,T]);
+      expect(buildSpecKvMarkup(m)).toContain('T_hist='+T);
+      expect(JSON.stringify(s.getActiveBranch())===before).toBe(true);
+    }
+  });
+  it('does not need spare KV space for a full healthy branch', () => {
+    const s=createSigmaSession({promptTokenIds:[1,8,9,10,11,12,13],kvCapacity:7});
+    const model=charts(s).spec;
+    expect(model.round.tHist).toBe(7);
+    expect(buildSpecKvMarkup(model)).toMatch(/data-action="run-modec-round"[^>]*disabled/);
+  });
+  it('A-60 only opens a completed candidate, decoupling the draw from token position', async () => {
+    const h=createMockDomHarness(); h.stubGlobalDocument(); h.stubGlobalWindow();
+    try {
+      const host=h.makeNode('div');
+      const app=createSigmaSpatialApp(host as unknown as HTMLElement,{initialView:'mode_d'});
+      const debug=app.getDebugHandle();
+      const stage=h.findByTestId(host,'sigma-2d-stage')!;
+      const click=(cid:string,draw:number)=>{
+        const b=h.makeNode('button');
+        b.setAttribute('data-action','drilldown-sphere');
+        b.setAttribute('data-candidate-id',cid);
+        const td = h.makeNode('td');
+        const i=h.makeNode('input'), j=h.makeNode('input');
+        i.setAttribute('data-sigma-draw',''); i.value=String(draw+1);
+        j.setAttribute('data-sigma-slot',''); j.value='3';
+        td.append(i,j,b);
+        stage.dispatchEvent('click',{target:b});
+      };
+      click('cand_active',0);
+      expect(debug.getState().activeView).toBe('mode_d');
+      const out=await debug.runModeDAsync({lCand:8,kappaFb:1,sliceBudgetMs:25});
+      const {reconstructModeDDiffDrawState}=await import('../src/sigma/modeD');
+      const result=out.result as import('../src/sigma/modeD').SigmaModeDResultEx;
+      expect(result.cancelled).toBe(false);
+      click('cand_short_6',0);
+      expect(debug.getState().activeView).toBe('mode_d');
+      for(const draw of [0,3]) {
+        click('cand_active',draw);
+        const v=debug.getActiveScene()!.viewData;
+        if (v.kind!=='representation') throw Error('missing geometry');
+        const expected=reconstructModeDDiffDrawState({...result.drawInputs,weights:app.getSession().getWeightsForScale('3b')},draw);
+        expect(v.slotIndex).toBe(2);
+        expect(v.gamma).toBe(expected.gamma);
+        expect(v.zt16dNorm).toBeCloseTo(Math.hypot(...expected.zT.subarray(32,48)),10);
+        expect(v.expectedEmbed16dNorm).toBeCloseTo(Math.hypot(...expected.ePred.subarray(32,48)),6);
+        debug.setView('mode_d');
+        expect(stage.innerHTML).toContain('Complete · L_var =');
+      }
+      app.destroy();
+    } finally {vi.unstubAllGlobals();}
+  });
+  it('prevents local mutations on beats 17 and 19, reports actual samples and selects FLOPs on 20',()=>{
+    const h=createMockDomHarness(); h.stubGlobalDocument(); h.stubGlobalWindow();
+    try {
+      const host=h.makeNode('div');
+      const app=createSigmaSpatialApp(host as unknown as HTMLElement);
+      const debug=app.getDebugHandle();
+      const stage=h.findByTestId(host,'sigma-2d-stage')!;
+      debug.startTour(16);
+      const simulate=(action:string,attr:string,val:string)=>{
+        const b=h.makeNode('button'); b.setAttribute('data-action',action); b.setAttribute(attr,val);
+        const before=stage.innerHTML;
+        stage.dispatchEvent('click',{target:b});
+        expect.soft(stage.innerHTML===before).toBe(true);
+      };
+      simulate('select-scissor','data-scissor','1');
+      debug.goToTourBeat(17); debug.goToTourBeat(18);
+      expect.soft(stage.innerHTML.includes('L_diff (K=16)')).toBe(true);
+      simulate('select-candidate','data-candidate-id','cand_short_6');
+      debug.goToTourBeat(19);
+      expect(/is-active" data-action="select-roofline-metric" data-metric="flops"/.test(stage.innerHTML)).toBe(true);
+      debug.exitTour(); app.destroy();
+    } finally {vi.unstubAllGlobals();}
+  });
+});
+
+it('switches the shell from paper A-prime to December native sampling and back by replay', () => {
+  const h=createMockDomHarness(); h.stubGlobalDocument(); h.stubGlobalWindow();
+  try {
+    const host=h.makeNode('div');
+    const app=createSigmaSpatialApp(host as unknown as HTMLElement,{initialMode:'A_prime'});
+    app.getDebugHandle().openDrawer(true,'ledger');
+    h.findByTestId(host,'sigma-drawer-policy-december')!.click();
+    const b=app.getSession().getActiveBranch();
+    expect(b.lastModeATrace!.terminalGamma).toBe(-3);
+    expect(b.lastModeATrace!.steps.length).toBe(2);
+    h.findByTestId(host,'sigma-drawer-policy-hf')!.click();
+    expect(b.policy.hfRevision).toBe('november');
+    expect(b.lastModeATrace!.terminalGamma).not.toBe(-3);
+    app.destroy();
+  } finally {vi.unstubAllGlobals();}
+});
+
+it('inspects B and D clocks without changing committed bytes; debug and scene share the active coordinate', () => {
+  const h=createMockDomHarness(); h.stubGlobalDocument(); h.stubGlobalWindow();
+  try {
+    const host=h.makeNode('div');
+    const app=createSigmaSpatialApp(host as unknown as HTMLElement,{initialMode:'B'});
+    const d=app.getDebugHandle(),s=app.getSession();
+    const forward=h.findByTestId(host,'sigma-dock-step-forward')!;
+    for(const mode of ['B','D'] as const) {
+      if(mode==='B') forward.click();
+      else {
+        s.runModeDSyncOnBranch({candidateTokenIds:[4,5,6,7],kDiff:4,kRec:1});
+        d.setView('macro');
+      }
+      const b=s.getActiveBranch();
+      const before=JSON.stringify(b);
+      const end=mode==='B'?2:3;
+      h.findByTestId(host,'sigma-dock-step-back')!.click();
+      expect.soft(d.getSnapshot().coord?.stepIndex).toBe(end-1);
+      expect.soft(d.getActiveScene()?.coord.stepIndex).toBe(end-1);
+      forward.click();
+      expect(JSON.stringify(b)===before).toBe(true);
+      expect.soft(d.getSnapshot().coord?.stepIndex).toBe(end);
+    }
+    app.destroy();
+  } finally {vi.unstubAllGlobals();}
+});
+
+it('does not reuse a local shuffle or drilldown after an out-of-band prefix revision', () => {
+  const h=createMockDomHarness(); h.stubGlobalDocument(); h.stubGlobalWindow();
+  try {
+    const host=h.makeNode('div');
+    const app=createSigmaSpatialApp(host as unknown as HTMLElement,{initialView:'mode_d'});
+    const d=app.getDebugHandle(),s=app.getSession();
+    const stage=h.findByTestId(host,'sigma-2d-stage')!;
+    s.runModeDSyncOnBranch({candidateTokenIds:[64,65,67,68,70,71,75,76],kDiff:4,kRec:1});
+    d.setView('mode_d');
+    expect(stage.innerHTML.includes('Complete · L_var =')).toBe(true);
+    s.stepModeB();
+    const action=h.makeNode('button');
+    action.setAttribute('data-action','run-shuffle');
+    stage.dispatchEvent('click',{target:action});
+    expect(stage.innerHTML.includes('Draw-Order Shuffle:')).toBe(false);
+    expect(stage.innerHTML.includes('Complete · L_var =')).toBe(false);
+    app.destroy();
+  } finally {vi.unstubAllGlobals();}
+});
+
+it('makes the paired quadrant controls read-only before any local rerender', () => {
+  const h=createMockDomHarness(); h.stubGlobalDocument(); h.stubGlobalWindow();
+  try {
+    const host=h.makeNode('div');
+    const app=createSigmaSpatialApp(host as unknown as HTMLElement);
+    const d=app.getDebugHandle();
+    d.startTour(12);
+    const button=h.makeNode('button');
+    button.setAttribute('data-action','select-time-grid');
+    button.setAttribute('data-grid','G1_uniform_t');
+    const panel=host.querySelectorAll('div').find(n=>n.innerHTML.includes('data-action="select-time-grid"'));
+    expect(panel).toBeDefined();
+    const before=panel!.innerHTML;
+    panel!.dispatchEvent('click',{target:button});
+    expect(panel!.innerHTML===before).toBe(true);
+    app.destroy();
+  } finally {vi.unstubAllGlobals();}
+});
+
+describe('Sigma polish regressions (View 6 Mode C->B fast path, standalone macro coord.stepIndex)', () => {
+  it('invalidates lastModeCRound fast path after stepModeB consumes pending bonus without changing committedLen', () => {
+    const s = createSigmaSession({ modelScale: '3b', mode: 'C' });
+    s.prefillPrompt([1, 2, 3, 4]);
+    s.stepModeC({ schedule: 'III-A' });
+    s.stepModeB();
+    const b = s.getActiveBranch();
+    expect(b.mode).toBe('B');
+    const baseState = createDefaultSigmaAppState(s.activeBranchId);
+    const model = buildSpecKvModel({
+      session: s,
+      state: {
+        ...baseState,
+        modelScale: '3b',
+        policy: { ...baseState.policy, modeCSchedule: 'III-A', modeCDrafter: 'paper_lora' },
+      },
+    });
+    expect(model.round).not.toBe(b.lastModeCRound);
+  });
+
+  it('stamps standalone buildSigmaMacroScene coord.stepIndex from branch.lastCoord.stepIndex', async () => {
+    const { buildSigmaMacroScene } = await import('../src/sigma/scene/macroScene');
+    const s = createSigmaSession({ modelScale: '3b', mode: 'A' });
+    s.stepModeA();
+    s.stepModeA();
+    const b = s.getActiveBranch();
+    const overridden = { ...b, lastCoord: { ...b.lastCoord, stepIndex: 0 } };
+    const proxy = Object.assign(Object.create(Object.getPrototypeOf(s)), s, {
+      getActiveBranch: () => overridden,
+      getBranch: (id: string) => (id === overridden.branchId ? overridden : s.getBranch(id)),
+    });
+    const scene = buildSigmaMacroScene(proxy, { focusLayerIndex: 12 });
+    expect(scene.coord.stepIndex).toBe(0);
   });
 });

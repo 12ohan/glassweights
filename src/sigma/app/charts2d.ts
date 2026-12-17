@@ -61,7 +61,6 @@ import {
 } from '../attention';
 import {
   assembleLayer0Continuous,
-  cloneKvCacheSlab,
   createKvCacheSlab,
   embedCleanTokens,
   encodeCleanTokensToKvCache,
@@ -73,7 +72,7 @@ import {
   runModeCRound,
   type SigmaModeCDrafterMode,
   type SigmaModeCKvToLatentMetrics,
-  type SigmaModeCRoundResultEx,
+  type SigmaModeCRoundSnapshot,
   type SigmaModeCSchedule,
   type SigmaModeCScissorResultEx,
 } from '../modeC';
@@ -834,7 +833,7 @@ export interface SigmaMasksStrideModel {
 export interface SigmaSpecKvContext {
   readonly session: SigmaSession;
   readonly state: SigmaAppState;
-  readonly round?: SigmaModeCRoundResultEx | null;
+  readonly round?: SigmaModeCRoundSnapshot | null;
   readonly forcedScissorA?: number | null;
   readonly kvTailRail?: readonly SigmaKvTailRailEntry[];
   readonly bHistBytes?: SigmaKvHistBytes;
@@ -854,7 +853,9 @@ export interface SigmaSpecKvModel {
   readonly schedule: SigmaModeCSchedule;
   readonly drafterMode: SigmaModeCDrafterMode;
   readonly bHistBytes: SigmaKvHistBytes;
-  readonly round: SigmaModeCRoundResultEx;
+  readonly atCapacity: boolean;
+  readonly sourceLabel: string;
+  readonly round: SigmaModeCRoundSnapshot;
   readonly scissor: SigmaModeCScissorResultEx;
   readonly forcedScissorA: number | null;
   readonly pairParity: SigmaModeCPairParityResult;
@@ -891,6 +892,7 @@ export interface SigmaModeDRooflinesContext {
 }
 
 export interface SigmaModeDRooflinesCallbacks {
+  readonly onSourceChanged?: () => void;
   readonly onRunModeD?: (req?: {
     readonly lCand?: SigmaModeDCandidateLen;
     readonly kappaFb?: SigmaModeDKappaFb;
@@ -907,7 +909,7 @@ export interface SigmaModeDRooflinesCallbacks {
   readonly onSelectRooflineMetric?: (metric: 'bytes' | 'flops' | 'calls') => void;
   readonly onSelectCandidate?: (candidateId: string, tokenIds: readonly number[]) => void;
   readonly onRunCandidateRanker?: () => void;
-  readonly onDrilldownToSphere?: (candidateId: string, drawIndex?: number) => void;
+  readonly onDrilldownToSphere?: (candidateId: string, drawIndex: number, slotIndex: number) => void;
 }
 
 export interface SigmaModeDRooflinesModel {
@@ -927,6 +929,8 @@ export interface SigmaModeDRooflinesModel {
   readonly instantLPrior: number;
   readonly snrPrimeMid: number;
   readonly snrPrimeCurve: readonly { readonly t: number; readonly snrPrime: number }[];
+  readonly kDiff: number;
+  readonly kRec: number;
   readonly contractionCountActive: number;
   readonly forwardPassCountActive: number;
   readonly contractionCountK2: number;
@@ -950,6 +954,7 @@ export interface SigmaModeDRooflinesModel {
 // ---- View 3 Paired 2D Panels ----
 
 export interface SigmaSteeringDisk2DContext {
+  readonly readOnly?: boolean;
   readonly disk: SigmaCoplanarDisk2D | SigmaCoplanarDisk2DExtended;
   readonly cone?: SigmaSteeringConeGeometry;
   readonly guidanceScale: number;
@@ -993,6 +998,7 @@ export interface SigmaSteeringDisk2DModel {
 }
 
 export interface SigmaUnitPowerQuadrant2DContext {
+  readonly readOnly?: boolean;
   readonly bernsteinIncrements: Float64Array | readonly number[];
   readonly gammaBounds: readonly [number, number];
   readonly samplerKind: SigmaSamplerKind;
@@ -1074,11 +1080,9 @@ const DEFAULT_PREVIEW_PROMPT: readonly number[] = Object.freeze([
   75, // 'sphere'
 ]);
 
-const MAX_ATTENTION_CACHE_ENTRIES = 16;
-const lazyHeadAttentionCache = new Map<string, Float32Array>();
-
-const MAX_MODEC_PREVIEW_CACHE_ENTRIES = 8;
-const readOnlyModeCPreviewCache = new Map<string, SigmaModeCRoundResultEx>();
+// One entry per live owner: detaching a branch also releases its previews.
+const attentionCache = new WeakMap<SigmaBranchState, { key: string; head: Float32Array }>();
+const roundCache = new WeakMap<SigmaBranchState, { key: string; round: SigmaModeCRoundSnapshot }>();
 
 const CONTAINER_CLEANUP = new WeakMap<HTMLElement, () => void>();
 
@@ -1116,22 +1120,22 @@ function computeLazyHeadAttentionWeights(
   const safeHead = clamp(Math.trunc(headIndex), 0, cfg.numAttentionHeads - 1);
   const captureLayer = layerMode === 'focus' ? Math.max(1, Math.floor(cfg.numHiddenLayers / 2)) : cfg.numHiddenLayers;
 
-  const cacheKey = `${weights.weightHash}|${mask.kind}|T=${T}|Q=${qRows}|m=${layerMode}|h=${safeHead}|p=${prunedRows.join(',')}`;
-  const cached = lazyHeadAttentionCache.get(cacheKey);
-  if (cached) return cached;
+  const materialized = branch.kvCache.scale === weights.scale && branch.kvCache.materializedLen >= T;
+  const seedSrc = getPreviewPromptForBranch(branch, T);
+  const promptTokens = materialized
+    ? branch.kvCache.tokenIds.subarray(0, T)
+    : Int32Array.from({length: T}, (_, i) => seedSrc[i % seedSrc.length] % cfg.vocabSize);
+  const key = JSON.stringify([weights.weightHash, mask.kind, T, qRows, mask.queryRoles, layerMode,
+    safeHead, prunedRows, promptTokens, materialized ? branch.kvCache.positionIds.subarray(0,T) : null,
+    branch.policy.pruneLayerNL]);
+  const cached = attentionCache.get(branch);
+  if (cached?.key === key) return cached.head;
 
-  // Build isolated read-only KV cache of length T if active branch lacks T materialized entries.
   let kvSlab = branch.kvCache;
-  if (T > 0 && (kvSlab.scale !== weights.scale || kvSlab.materializedLen < T)) {
+  if (T > 0 && !materialized) {
     const tempSlab = createKvCacheSlab(weights, Math.max(T + 4, 16), {
-      branchId: 'charts2d_preview_kv',
-      weightHash: weights.weightHash,
+      branchId: 'charts2d_preview_kv', weightHash: weights.weightHash,
     });
-    const promptTokens = new Int32Array(T);
-    const seedSrc = getPreviewPromptForBranch(branch, T);
-    for (let i = 0; i < T; i++) {
-      promptTokens[i] = seedSrc[i % seedSrc.length] % cfg.vocabSize;
-    }
     encodeCleanTokensToKvCache(promptTokens, tempSlab, weights, {
       pruneLayerNL: true,
       keepLastRowLive: false,
@@ -1186,7 +1190,7 @@ function computeLazyHeadAttentionWeights(
     inputHidden,
     mask,
     positionIds,
-    kvCache: T > 0 ? kvSlab : null,
+    kvCache: T > 0 ? { ...kvSlab, materializedLen: T, committedLen: T } : null,
     useDrafterLora: false,
     zeroOutPrunedRowMask: zeroOutMask,
     captureHeadIndex: safeHead,
@@ -1196,19 +1200,15 @@ function computeLazyHeadAttentionWeights(
   const weightsArr =
     bb.inspectedHeadWeights ?? new Float32Array(mask.numQueries * mask.numKeys);
 
-  if (lazyHeadAttentionCache.size >= MAX_ATTENTION_CACHE_ENTRIES) {
-    const oldest = lazyHeadAttentionCache.keys().next().value;
-    if (oldest !== undefined) lazyHeadAttentionCache.delete(oldest);
-  }
-  lazyHeadAttentionCache.set(cacheKey, weightsArr);
+  attentionCache.set(branch, { key, head: weightsArr });
   return weightsArr;
 }
 
 /**
  * Resolves a Mode C round for View 6 without EVER mutating the user's active session branch.
- * Uses `ctx.round` or matching `branch.lastModeCRound` when present; otherwise runs a cached
- * read-only preview round on a cloned KV slab with `k_pend = 1` so both `III-A` and `III-B`
- * exhibit authentic steady-state Round `nu > 1` pending-bonus behavior.
+ * An actual completed round remains inspectable. A preview privately encodes
+ * the complete logical prefix, never inventing an incoming bonus. Scratch
+ * headroom is not part of the branch and never authorizes another commit.
  */
 function resolveReadOnlyModeCRound(
   session: SigmaSession,
@@ -1216,11 +1216,14 @@ function resolveReadOnlyModeCRound(
   scale: SigmaModelScale,
   schedule: SigmaModeCSchedule,
   drafterMode: SigmaModeCDrafterMode,
-  explicitRound?: SigmaModeCRoundResultEx | null,
-): SigmaModeCRoundResultEx {
+  explicitRound?: SigmaModeCRoundSnapshot | null,
+): SigmaModeCRoundSnapshot {
   if (explicitRound) return explicitRound;
   if (
+    branch.mode === 'C' &&
     branch.lastModeCRound &&
+    branch.lastModeCRound.committedLenEnd === branch.committedTokens.length &&
+    branch.lastModeCRound.kvMaterializedEnd === branch.kvCache.materializedLen &&
     branch.lastModeCRound.scale === scale &&
     branch.lastModeCRound.schedule === schedule &&
     branch.lastModeCRound.drafterMode === drafterMode
@@ -1229,52 +1232,34 @@ function resolveReadOnlyModeCRound(
   }
 
   const weights = session.getWeightsForScale(scale);
-  const baseT = Math.max(4, Math.min(16, branch.kvCache.materializedLen || 6));
-  const cacheKey = `${weights.weightHash}|${schedule}|${drafterMode}|T=${baseT}|seed=${branch.crnSeed}`;
-  const cached = readOnlyModeCPreviewCache.get(cacheKey);
-  if (cached) return cached;
+  const tokens = branch.committedTokens.length ? branch.committedTokens : DEFAULT_PREVIEW_PROMPT;
+  const pending = branch.pendingBonusTokenId;
+  const materialized = pending === null ? tokens : tokens.slice(0, -1);
+  const key = JSON.stringify([weights.weightHash, schedule, drafterMode, tokens, pending,
+    branch.crnSeed, branch.policy, branch.windowIndex, branch.kvCache.materializedLen]);
+  const cached = roundCache.get(branch);
+  if (cached?.key === key) return cached.round;
 
-  let previewKv: ReturnType<typeof createKvCacheSlab>;
-  let pendingBonus: number | null;
-  let prefixLastLogits: Float32Array | null = null;
-
-  if (branch.kvCache.scale === scale && branch.kvCache.materializedLen >= 2) {
-    previewKv = cloneKvCacheSlab(branch.kvCache, 'charts2d_modec_clone');
-    pendingBonus =
-      schedule === 'hf_eager'
-        ? null
-        : branch.pendingBonusTokenId ??
-          DEFAULT_PREVIEW_PROMPT[previewKv.materializedLen % DEFAULT_PREVIEW_PROMPT.length];
-    prefixLastLogits = schedule === 'hf_eager' ? branch.prefixLastLogits : null;
-  } else {
-    previewKv = createKvCacheSlab(weights, Math.max(32, baseT + weights.config.blockSize + 4), {
-      branchId: 'charts2d_modec_preview',
-      weightHash: weights.weightHash,
-    });
-    const prompt = DEFAULT_PREVIEW_PROMPT.slice(0, Math.min(DEFAULT_PREVIEW_PROMPT.length, baseT));
-    encodeCleanTokensToKvCache(prompt, previewKv, weights, {
-      pruneLayerNL: true,
+  const previewKv = createKvCacheSlab(weights, tokens.length + weights.config.blockSize + 1, {
+    branchId: 'charts2d_modec_preview',
+  });
+  if (materialized.length) {
+    encodeCleanTokensToKvCache(materialized, previewKv, weights, {
+      pruneLayerNL: branch.policy.pruneLayerNL,
       keepLastRowLive: true,
     });
-    pendingBonus = schedule === 'hf_eager' ? null : 65; // 'token'
   }
-
+  if (pending !== null) {
+    previewKv.tokenIds[previewKv.materializedLen] = pending;
+    previewKv.committedLen = tokens.length;
+  }
   const round = runModeCRound({
-    weights,
-    kvCache: previewKv,
-    schedule,
-    drafterMode,
-    pendingBonusTokenId: pendingBonus,
-    prefixLastLogits,
-    roundIndex: 2,
+    weights, kvCache: previewKv, policy: branch.policy,
+    schedule, drafterMode, pendingBonusTokenId: pending,
+    roundIndex: branch.windowIndex + 1,
     seed: deriveSigmaSeed(branch.crnSeed, 'charts2d_modeC_preview', scale),
   });
-
-  if (readOnlyModeCPreviewCache.size >= MAX_MODEC_PREVIEW_CACHE_ENTRIES) {
-    const oldest = readOnlyModeCPreviewCache.keys().next().value;
-    if (oldest !== undefined) readOnlyModeCPreviewCache.delete(oldest);
-  }
-  readOnlyModeCPreviewCache.set(cacheKey, round);
+  roundCache.set(branch, {key, round});
   return round;
 }
 
@@ -2054,7 +2039,7 @@ export function buildMasksStrideMarkup(model: SigmaMasksStrideModel): string {
           </div>
           <div class="sigma-c2d-callout" style="margin-top:8px;">Prod Spec (L'=32, T=4,096): M3 conserves <strong>+${fmtInt(
             model.prodM3ConservedAt4096,
-          )}</strong> prefix attention pairs/step. HBM-bound batch-1 overhead is +1.8% (GB200) / +4.2% (H100) vs. compute-bound browser CPU 1.50x-1.62x.</div>
+          )}</strong> prefix attention pairs/step. Single H100, BF16, batch 1, Sigma-unreg-3B L′=32: +1.8% transformer / +4.2% per NFE vs. compute-bound browser CPU 1.50x-1.62x.</div>
         </section>
 
         <section class="sigma-c2d-card">
@@ -2091,6 +2076,19 @@ export function buildMasksStrideMarkup(model: SigmaMasksStrideModel): string {
 </div>`;
 }
 
+function mountChart(container: HTMLElement, markup: string, readOnly: boolean): void {
+  const prev = document.activeElement as HTMLElement | null;
+  const action = prev?.dataset?.action;
+  const index = action ? Array.from(container.querySelectorAll('[data-action]')).indexOf(prev!) : -1;
+  container.innerHTML = markup;
+  if (readOnly) {
+    container.querySelectorAll<HTMLButtonElement | HTMLInputElement>('button,input').forEach(el => el.disabled = true);
+  } else if (index >= 0) {
+    const next = container.querySelectorAll<HTMLElement>('[data-action]')[index];
+    if (next?.dataset.action === action && !next.hasAttribute('disabled')) next.focus({preventScroll:true});
+  }
+}
+
 export function renderMasksStrideView2D(
   container: HTMLElement,
   ctx: SigmaMasksStrideContext,
@@ -2099,7 +2097,7 @@ export function renderMasksStrideView2D(
   ensureCharts2DStyles();
   const model = buildMasksStrideModel(ctx);
   const markup = buildMasksStrideMarkup(model);
-  container.innerHTML = markup;
+  mountChart(container, markup, ctx.state.tourActive);
 
   const updateCellInspector = (row: number, col: number, notify: boolean): void => {
     const cell = inspectMaskCell(model, row, col);
@@ -2125,6 +2123,7 @@ export function renderMasksStrideView2D(
   };
 
   const onClick = (ev: MouseEvent): void => {
+    if (ctx.state.tourActive) return;
     const target = ev.target as Element | null;
     if (!target) return;
     const cellEl = target.closest('[data-mask-row][data-mask-col]');
@@ -2164,6 +2163,7 @@ export function renderMasksStrideView2D(
   };
 
   const onPointerOver = (ev: PointerEvent): void => {
+    if (ctx.state.tourActive) return;
     const target = ev.target as Element | null;
     const cellEl = target?.closest('[data-mask-row][data-mask-col]');
     if (!cellEl) return;
@@ -2275,6 +2275,9 @@ export function buildSpecKvModel(ctx: SigmaSpecKvContext): SigmaSpecKvModel {
     schedule,
     drafterMode,
     bHistBytes,
+    atCapacity: branch.committedTokens.length >= branch.kvCache.capacity,
+    sourceLabel: round === branch.lastModeCRound || round === ctx.round ? 'Recorded round'
+      : branch.committedTokens.length ? 'Logical-prefix preview' : 'Illustrative prompt preview',
     round,
     scissor,
     forcedScissorA,
@@ -2652,7 +2655,7 @@ export function buildSpecKvMarkup(model: SigmaSpecKvModel): string {
         <h2 class="sigma-c2d-title">View 6 · Spec &amp; KV — Mode C Draft-and-Verify Transaction Inspector</h2>
         <div class="sigma-c2d-subtitle">Native-2D SVG · WebGL2 Idle · Config ${escapeHtml(
           model.configId,
-        )} (${model.scale.toUpperCase()}) · ${escapeHtml(round.divergence.badge)}</div>
+        )} (${model.scale.toUpperCase()}) · ${model.sourceLabel} · ${round.activeRows} rows / ${round.callCount} calls · ${escapeHtml(round.divergence.badge)}</div>
       </div>
     </header>
 
@@ -2666,7 +2669,7 @@ export function buildSpecKvMarkup(model: SigmaSpecKvModel): string {
             a === 0 ? 'a = 0 Bonus-Origin Wire (Row 0)' : `Retain +${a} / Evict ${L - a}`,
           )}</span>
           <button type="button" class="sigma-c2d-btn-action" data-action="reset-scissor">Reset Natural (a=${scissor.naturalAcceptedLen})</button>
-          <button type="button" class="sigma-c2d-btn-action is-primary" data-action="run-modec-round">Step Mode C Round</button>
+          <button type="button" class="sigma-c2d-btn-action is-primary" data-action="run-modec-round"${model.atCapacity ? ' disabled' : ''}>Step Mode C Round</button>
         </div>
       </div>
       <div class="sigma-c2d-svg-wrap" data-role="speckv-svg-host">${buildSpecKvTransactionSvg(model)}</div>
@@ -2679,7 +2682,7 @@ export function buildSpecKvMarkup(model: SigmaSpecKvModel): string {
     <div class="sigma-c2d-grid-eq">
       <section class="sigma-c2d-card">
         <div class="sigma-c2d-card-head">
-          <h3 class="sigma-c2d-card-title">Schedule III-A &lt;-&gt; III-B Parity Odometer &amp; Drafter Card</h3>
+          <h3 class="sigma-c2d-card-title">Hypothetical steady state (incoming bonus): III-A &lt;-&gt; III-B Parity Odometer &amp; Drafter Card</h3>
           <span class="sigma-c2d-badge" data-tone="${pairParity.exactParity ? 'emerald' : 'crimson'}">${escapeHtml(
             pairParity.exactParity ? 'EXACT WORK PARITY VERIFIED' : 'PARITY CHECK',
           )}</span>
@@ -2803,7 +2806,7 @@ export function renderSpecKvView2D(
   let currentBHist: SigmaKvHistBytes = ctx.bHistBytes ?? ctx.state.specKvBHistBytes;
   let model = buildSpecKvModel({ ...ctx, forcedScissorA: currentForcedA, bHistBytes: currentBHist });
   let markup = buildSpecKvMarkup(model);
-  container.innerHTML = markup;
+  mountChart(container, markup, ctx.state.tourActive);
 
   let draggingScissor = false;
 
@@ -2812,7 +2815,7 @@ export function renderSpecKvView2D(
     currentBHist = nextBHist;
     model = buildSpecKvModel({ ...ctx, forcedScissorA: currentForcedA, bHistBytes: currentBHist });
     markup = buildSpecKvMarkup(model);
-    container.innerHTML = markup;
+    mountChart(container, markup, ctx.state.tourActive);
   };
 
   const computeScissorFromClientX = (clientX: number): number | null => {
@@ -2833,6 +2836,7 @@ export function renderSpecKvView2D(
   };
 
   const onWindowPointerMove = (ev: PointerEvent): void => {
+    if (ctx.state.tourActive) return;
     if (!draggingScissor) return;
     const nextA = computeScissorFromClientX(ev.clientX);
     if (nextA !== null && nextA !== model.scissor.acceptedLen) {
@@ -2851,6 +2855,7 @@ export function renderSpecKvView2D(
   };
 
   const onPointerDown = (ev: PointerEvent): void => {
+    if (ctx.state.tourActive) return;
     const target = ev.target as Element | null;
     if (!target?.closest('[data-role="scissor-handle"]')) return;
     ev.preventDefault();
@@ -2863,9 +2868,11 @@ export function renderSpecKvView2D(
   };
 
   const onClick = (ev: MouseEvent): void => {
+    if (ctx.state.tourActive) return;
     const target = ev.target as Element | null;
     const btn = target?.closest<HTMLElement>('[data-action]');
     if (!btn) return;
+    if (btn.getAttribute('disabled') !== null) return;
     const action = btn.getAttribute('data-action');
     if (action === 'select-schedule') {
       const sch = btn.getAttribute('data-schedule') as SigmaModeCSchedule | null;
@@ -3020,13 +3027,6 @@ export function buildModeDRooflinesModel(
   const midEval = evalBernsteinDeCasteljauFp64(0.5, weights.bernsteinIncrements, weights.gammaBounds, cfg.latentDim);
   const snrPrimeMid = computeModeDSnrPrimeFp64(midEval, 'D');
 
-  const kDiff = SIGMA_MODE_D_DEFAULT_K_DIFF; // 128
-  const kRec = SIGMA_MODE_D_DEFAULT_K_REC;   // 8
-  const contractionCountK2 = 2 * kDiff + kRec; // 264
-  const forwardPassCountK2 = 2 * (kDiff + kRec); // 272
-  const contractionCountK1 = kDiff; // 128
-  const forwardPassCountK1 = kDiff + kRec; // 136
-
   const expectedOutputPrior = !branch.policy.disableOutputPrior;
   const rawResult = ctx.result !== undefined ? ctx.result : branch.lastModeDResult ?? null;
   let result: SigmaModeDResult | null = null;
@@ -3046,13 +3046,21 @@ export function buildModeDRooflinesModel(
     }
   }
 
+  const kDiff = result?.kDiff ?? SIGMA_MODE_D_DEFAULT_K_DIFF;
+  const kRec = result?.kRec ?? SIGMA_MODE_D_DEFAULT_K_REC;
+  const contractionCountK2 = 2 * kDiff + kRec;
+  const forwardPassCountK2 = 2 * (kDiff + kRec);
+  const contractionCountK1 = kDiff;
+  const forwardPassCountK1 = kDiff + kRec;
+
   const rawReplicate = ctx.replicateResult ?? null;
   const replicateResult =
     rawReplicate !== null &&
     !rawReplicate.cancelled &&
     rawReplicate.scale === scale &&
     rawReplicate.kappaFb === kappaFb &&
-    rawReplicate.candidateLen === selectedCandidate.tokenIds.length
+    rawReplicate.replicateResults.length > 0 &&
+    tokenIdsEqual(rawReplicate.replicateResults[0].candidateTokenIds, selectedCandidate.tokenIds)
       ? rawReplicate
       : null;
 
@@ -3096,6 +3104,7 @@ export function buildModeDRooflinesModel(
     instantLPrior,
     snrPrimeMid,
     snrPrimeCurve: Object.freeze(snrPrimeCurve),
+    kDiff, kRec,
     contractionCountActive: kappaFb === 2 ? contractionCountK2 : contractionCountK1,
     forwardPassCountActive: kappaFb === 2 ? forwardPassCountK2 : forwardPassCountK1,
     contractionCountK2,
@@ -3105,7 +3114,7 @@ export function buildModeDRooflinesModel(
     progress: ctx.progress ?? null,
     result,
     replicateResult,
-    shuffleResult: ctx.shuffleResult ?? null,
+    shuffleResult: result && result.diffDraws.length && !ctx.state.modeDRunning ? ctx.shuffleResult ?? null : null,
     candidates,
     rankedCandidates: ctx.rankedCandidates ?? null,
     selectedCandidateId,
@@ -3580,6 +3589,10 @@ export function buildModeDRooflinesMarkup(model: SigmaModeDRooflinesModel): stri
   const pctRec = res ? clamp((lRecVal / denomSum) * 100, 1, 100 - pctPrior) : 0;
   const pctDiff = res ? Math.max(0, 100 - pctPrior - pctRec) : 0;
 
+  // Display one-based identities, then convert exactly once at the boundary.
+  const drawControls = (count: number, positions: number) =>
+    `Rep 1 · <label>Draw <input type="number" data-sigma-draw min="1" max="${count}" value="1" style="width:4em"></label>
+     <label>Token <input type="number" data-sigma-slot min="1" max="${positions}" value="1" style="width:4em"></label>`;
   // Candidate ranker rows (`A-59` + `A-60` click-to-sphere button; 5 compact columns: # merged into Candidate)
   const rankRowsHtml = model.rankedCandidates
     ? model.rankedCandidates
@@ -3598,7 +3611,8 @@ export function buildModeDRooflinesMarkup(model: SigmaModeDRooflinesModel): stri
             }</td>
             <td class="sigma-c2d-mono">${fmtFixed(cand.nelboPerChar, 4)}</td>
             <td class="sigma-c2d-mono">${fmtFixed(cand.causalNllPerChar, 4)}</td>
-            <td><button type="button" class="sigma-c2d-btn-action sigma-c2d-btn-action--sm" data-action="drilldown-sphere" data-candidate-id="${escapeHtml(
+            <td>${drawControls(cand.result.kDiff, cand.tokenLength)}
+            <button type="button" class="sigma-c2d-btn-action sigma-c2d-btn-action--sm" data-action="drilldown-sphere" data-candidate-id="${escapeHtml(
               cand.id,
             )}">16D Sphere -&gt;</button></td>
           </tr>`,
@@ -3635,7 +3649,8 @@ export function buildModeDRooflinesMarkup(model: SigmaModeDRooflinesModel): stri
                 <button type="button" class="sigma-c2d-btn-action sigma-c2d-btn-action--sm" data-action="select-candidate" data-candidate-id="${escapeHtml(
                   cand.id,
                 )}">Use</button>
-                <button type="button" class="sigma-c2d-btn-action sigma-c2d-btn-action--sm" data-action="drilldown-sphere" data-candidate-id="${escapeHtml(
+                ${matchesRes ? drawControls(model.kDiff, cand.tokenIds.length) : ''}
+                <button type="button" class="sigma-c2d-btn-action sigma-c2d-btn-action--sm"${matchesRes && !model.running ? '' : ' disabled title="Score this candidate to inspect its draw."'} data-action="drilldown-sphere" data-candidate-id="${escapeHtml(
                   cand.id,
                 )}">16D Sphere -&gt;</button>
               </div>
@@ -3668,7 +3683,7 @@ export function buildModeDRooflinesMarkup(model: SigmaModeDRooflinesModel): stri
 
   const shuffleHtml = model.shuffleResult
     ? `<span class="sigma-c2d-badge" data-tone="${model.shuffleResult.passed ? 'emerald' : 'crimson'}">${escapeHtml(
-        `Draw-Order Shuffle: maxDiff=${fmtSci(model.shuffleResult.maxNormalizedDiff, 2)} < 1e-14 (${
+        `Draw-Order Shuffle: maxDiff=${fmtSci(model.shuffleResult.maxNormalizedDiff, 2)} ${model.shuffleResult.passed ? '<' : '>='} ${model.shuffleResult.tolerance} (${
           model.shuffleResult.passed ? 'PASS' : 'CHECK'
         })`,
       )}</span>`
@@ -3706,7 +3721,7 @@ export function buildModeDRooflinesMarkup(model: SigmaModeDRooflinesModel): stri
             <h3 class="sigma-c2d-card-title">A-57 · Cooperative &lt;= 8 ms/Slice FP64 NELBO Calorimeter</h3>
             <div class="sigma-c2d-row">
               <span class="sigma-c2d-badge" data-tone="violet">MODE-D EXCLUSIVE d/dt SNR'(t)</span>
-              <span class="sigma-c2d-badge" data-tone="teal">K_diff=${SIGMA_MODE_D_DEFAULT_K_DIFF} + K_rec=${SIGMA_MODE_D_DEFAULT_K_REC}</span>
+              <span class="sigma-c2d-badge" data-tone="teal">K_diff=${model.kDiff} + K_rec=${model.kRec}</span>
             </div>
           </div>
 
@@ -3719,7 +3734,7 @@ export function buildModeDRooflinesMarkup(model: SigmaModeDRooflinesModel): stri
                 ? `<button type="button" class="sigma-c2d-btn-action is-danger" data-action="cancel-moded" data-testid="sigma-moded-cancel-btn">Cancel (gen #${model.requestGenId})</button>`
                 : ''
             }
-            <button type="button" class="sigma-c2d-btn-action" data-action="run-shuffle" data-testid="sigma-moded-shuffle-btn">Draw-Order Shuffle (&lt; 1e-14)</button>
+            <button type="button" class="sigma-c2d-btn-action" data-action="run-shuffle" data-testid="sigma-moded-shuffle-btn"${!res?.diffDraws.length || model.running ? ' disabled' : ''}>Shuffle stored integrands</button>
             <button type="button" class="sigma-c2d-btn-action" data-action="run-replicate-se" data-testid="sigma-moded-replicate-btn"${
               model.running ? ' disabled' : ''
             }>4x Replicate SE</button>
@@ -3752,11 +3767,11 @@ export function buildModeDRooflinesMarkup(model: SigmaModeDRooflinesModel): stri
               <span class="sigma-c2d-kpi-val">${fmtFixed(lPriorVal, 5)} nats</span>
             </div>
             <div class="sigma-c2d-kpi">
-              <span class="sigma-c2d-kpi-label">L_rec (K=8, g_0)</span>
+              <span class="sigma-c2d-kpi-label">L_rec (K=${model.kRec}, g_0)</span>
               <span class="sigma-c2d-kpi-val">${res ? `${fmtFixed(lRecVal, 4)} nats` : 'pending'}</span>
             </div>
             <div class="sigma-c2d-kpi">
-              <span class="sigma-c2d-kpi-label">L_diff (K=128)</span>
+              <span class="sigma-c2d-kpi-label">L_diff (K=${model.kDiff})</span>
               <span class="sigma-c2d-kpi-val">${res ? `${fmtFixed(lDiffVal, 4)} nats` : 'pending'}</span>
             </div>
             <div class="sigma-c2d-kpi">
@@ -3894,6 +3909,8 @@ export function renderModeDRooflinesView2D(
   let localShuffle: SigmaModeDDrawOrderInvarianceResult | null = ctx.shuffleResult ?? null;
   let localSelectedCandId: string | undefined = ctx.selectedCandidateId ?? undefined;
   let localResultOverride: SigmaModeDResult | null | undefined = undefined;
+  const owner = ctx.session.getActiveBranch();
+  const revision = owner.revision;
 
   let model = buildModeDRooflinesModel({
     ...ctx,
@@ -3902,10 +3919,10 @@ export function renderModeDRooflinesView2D(
     selectedCandidateId: localSelectedCandId,
   });
   let markup = buildModeDRooflinesMarkup(model);
-  container.innerHTML = markup;
+  mountChart(container, markup, ctx.state.tourActive);
 
   const rerenderLocal = (): void => {
-    if (isDisposed) return;
+    if (isDisposed || ctx.state.tourActive) return;
     model = buildModeDRooflinesModel({
       ...ctx,
       ...(localResultOverride !== undefined ? { result: localResultOverride } : {}),
@@ -3914,14 +3931,29 @@ export function renderModeDRooflinesView2D(
       selectedCandidateId: localSelectedCandId,
     });
     markup = buildModeDRooflinesMarkup(model);
-    container.innerHTML = markup;
+    mountChart(container, markup, ctx.state.tourActive);
   };
 
   const onClick = (ev: MouseEvent): void => {
-    if (isDisposed) return;
+    if (isDisposed || ctx.state.tourActive) return;
+    // A host may change its active prefix without first unmounting the chart.
+    // Never publish a cached shuffle or reconstruct a draw from the old owner.
+    if (ctx.session.getActiveBranch() !== owner || owner.revision !== revision) {
+      if (callbacks.onSourceChanged) {
+        callbacks.onSourceChanged();
+      } else {
+        const cleared = buildModeDRooflinesModel({
+          ...ctx, progress: null, result: null, replicateResult: null,
+          shuffleResult: null, rankedCandidates: null,
+        });
+        mountChart(container, buildModeDRooflinesMarkup(cleared), false);
+      }
+      return;
+    }
     const target = ev.target as Element | null;
     const btn = target?.closest<HTMLElement>('[data-action]');
     if (!btn) return;
+    if (btn.getAttribute('disabled') !== null) return;
     const action = btn.getAttribute('data-action');
     if (action === 'run-moded') {
       const selCand = model.candidates.find((c) => c.id === model.selectedCandidateId);
@@ -3935,15 +3967,9 @@ export function renderModeDRooflinesView2D(
     } else if (action === 'run-replicate-se') {
       callbacks.onRunReplicateSE?.(4);
     } else if (action === 'run-shuffle') {
-      if (model.result && model.result.diffDraws.length > 0) {
+      if (!model.running && model.result && !model.result.cancelled && model.result.diffDraws.length > 0) {
         const vals = model.result.diffDraws.map((d) => d.integrand);
         localShuffle = verifyDrawOrderShuffleInvariance(vals, 0x5164d00d);
-        callbacks.onRunDrawOrderShuffle?.(localShuffle);
-        rerenderLocal();
-      } else {
-        // Synthetic deterministic positive integrands fallback check if clicked before running Mode D
-        const probeVals = model.snrPrimeCurve.map((p) => Math.abs(p.snrPrime) * 0.5);
-        localShuffle = verifyDrawOrderShuffleInvariance(probeVals, 0x5164d00d);
         callbacks.onRunDrawOrderShuffle?.(localShuffle);
         rerenderLocal();
       }
@@ -3984,7 +4010,10 @@ export function renderModeDRooflinesView2D(
       callbacks.onRunCandidateRanker?.();
     } else if (action === 'drilldown-sphere') {
       const cid = btn.getAttribute('data-candidate-id') ?? model.selectedCandidateId;
-      callbacks.onDrilldownToSphere?.(cid, 0);
+      const td = btn.closest('td');
+      const draw = Number(td?.querySelector<HTMLInputElement>('[data-sigma-draw]')?.value ?? 1) - 1;
+      const slot = Number(td?.querySelector<HTMLInputElement>('[data-sigma-slot]')?.value ?? 1) - 1;
+      callbacks.onDrilldownToSphere?.(cid, draw, slot);
     }
   };
 
@@ -4646,7 +4675,7 @@ export function renderView3SteeringDisk2D(
   let dragging = false;
 
   const invertAtClientPoint = (clientX: number, clientY: number): void => {
-    if (!currentModel.canInvert2D) return;
+    if (ctx.readOnly || !currentModel.canInvert2D) return;
     const svg = container.querySelector<SVGSVGElement>('[data-testid="sigma-a16-disk-svg"]');
     if (!svg) return;
     const rect = svg.getBoundingClientRect();
@@ -4708,7 +4737,7 @@ export function renderView3SteeringDisk2D(
   };
 
   const onPointerDown = (ev: PointerEvent): void => {
-    if (!currentModel.canInvert2D) return;
+    if (ctx.readOnly || !currentModel.canInvert2D) return;
     const target = ev.target as Element | null;
     if (!target?.closest('[data-testid="sigma-a16-disk-svg"]')) return;
     ev.preventDefault();
@@ -5046,6 +5075,7 @@ export function renderView3UnitPowerQuadrant2D(
   container.innerHTML = markup;
 
   const onClick = (ev: MouseEvent): void => {
+    if (ctx.readOnly) return;
     const target = ev.target as Element | null;
     const gridEl = target?.closest<Element>('[data-action="select-time-grid"]');
     if (!gridEl) return;

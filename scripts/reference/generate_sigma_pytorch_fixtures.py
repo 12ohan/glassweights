@@ -2415,12 +2415,12 @@ def build_cat14_a68_repulsion(a68_w: dict[str, torch.Tensor], a68_meta: dict[str
                 angles = omega * torch.matmul(e_var, slices.T)  # [V, M]
                 cos_m = torch.cos(angles).mean(dim=0)
                 sin_m = torch.sin(angles).mean(dim=0)
-                l_b = scale_w * torch.mean((cos_m - target) ** 2 + sin_m**2)
+                l_b = scale_w * torch.mean((cos_m - target) ** 2 + sin_m**2) / math.sqrt(beta)
                 unif_val += float(l_b.item())
                 if need_grad:
                     assert total_g is not None
                     gb = torch.autograd.grad(l_b, e_var)[0]
-                    total_g = total_g + gb / math.sqrt(beta)
+                    total_g = total_g + gb
 
             rep_val = 0.0
             if reg_kind == "ms_susreg":

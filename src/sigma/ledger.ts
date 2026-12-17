@@ -187,7 +187,7 @@ export const SIGMA_LEDGER_ENTRIES: readonly SigmaLedgerEntry[] = Object.freeze([
     paperBehavior:
       'Uses lazy k_pend = 1 Pending Bonus Shuttle where fused 2-call Schedule III-A (1 + L_prime Call 1, L_prime Call 2) matches decoupled 3-call Schedule III-B in exact active rows (2*L_prime + 1) and attention pairs.',
     hfBehavior:
-      'Runs eager k_pend = 0 committing the bonus token immediately via a separate 1-token _encode_clean(bonus) call (3 calls/round, always materialized before next draft).',
+      'December: Lazy pending bonus, two calls in a complete single-draft round. November: Runs eager k_pend = 0 committing the bonus token immediately via a separate 1-token _encode_clean(bonus) call (3 calls/round, always materialized before next draft).',
     texCitation: 'arxiv.tex:934, 4750, 4773',
     hfCitation: 'modeling_nemotron_labs_sigma.py:914-922',
     uiBadge: 'III-A (k_pend=1) vs. HF EAGER (k_pend=0)',
@@ -217,7 +217,7 @@ export const SIGMA_LEDGER_ENTRIES: readonly SigmaLedgerEntry[] = Object.freeze([
     paperBehavior:
       'Runs single-branch conditional logits only (with Op-LogitPost) on terminal MAP argmax and Mode C draft, bypassing softmax, p @ E_tilde contraction, and unconditional U-branch evaluation.',
     hfBehavior:
-      'Eager _denoise_block() always computes and discards softmax @ E_tilde, and on terminal step i == steps with guidance_scale != 1.0 executes and discards an entire unconditional U-branch forward pass.',
+      'December: Unguided final draft can skip expectation; generation still has a terminal readout. November: Eager _denoise_block() always computes and discards softmax @ E_tilde, and on terminal step i == steps with guidance_scale != 1.0 executes and discards an entire unconditional U-branch forward pass.',
     texCitation: 'arxiv.tex:504-530, 1433-1446',
     hfCitation: 'modeling_nemotron_labs_sigma.py:512, 515-530, 705-723, 873-884',
     uiBadge: 'MAP BYPASS SHUTTER vs. HF EAGER',
@@ -281,7 +281,7 @@ export const SIGMA_LEDGER_ENTRIES: readonly SigmaLedgerEntry[] = Object.freeze([
     paperBehavior:
       'Trained MS-SUSReg 3B and 8B checkpoints use projected_bernstein (P_B = 32) with learned endpoints [-5.4150, 4.8549] (3B) and [-5.0565, 4.9070] (8B).',
     hfBehavior:
-      'All 4 base/instruct repos ship Bernstein tensors on disk yet omit schedule_parameterization in config.json; AutoModel.from_pretrained falls back to legacy, silently drops trained gamma_bounds.endpoint_values, and samples with hardcoded [-3.0, 6.0].',
+      'December: Native DMD sampling bounds [-3,6] are independent of Bug A and learned endpoints. November: All 4 base/instruct repos ship Bernstein tensors on disk yet omit schedule_parameterization in config.json; AutoModel.from_pretrained falls back to legacy, silently drops trained gamma_bounds.endpoint_values, and samples with hardcoded [-3.0, 6.0].',
     texCitation: 'arxiv.tex:1613-1616; provenance.json',
     hfCitation: 'configuration_nemotron_labs_sigma.py:81; modeling:382-389; 4 base/instruct config.json',
     uiBadge: 'HF BUG A · CRITICAL',
@@ -296,7 +296,7 @@ export const SIGMA_LEDGER_ENTRIES: readonly SigmaLedgerEntry[] = Object.freeze([
     paperBehavior:
       'Phased DMD distilled checkpoints require uniform log_snr grid (G2) and unit score temperature score_temp = 1.0.',
     hfBehavior:
-      'generate() overrides steps, sampler="fresh_x0", and block_length=32 for native_family == "phased_dmd", but forgets to override time_schedule="edm_sigma" and score_temp=0.75.',
+      'December: Native DMD enforces NFE and defaults to fresh_x0 with unit temperature; grid defaults to log-SNR. November: generate() overrides steps, sampler="fresh_x0", and block_length=32 for native_family == "phased_dmd", but forgets to override time_schedule="edm_sigma" and score_temp=0.75.',
     texCitation: 'arxiv.tex:3521-3591; generation_config.json',
     hfCitation: 'modeling_nemotron_labs_sigma.py:573-575, 625-639, 734-758',
     uiBadge: 'HF BUG B · CRITICAL',
@@ -371,7 +371,7 @@ export const SIGMA_LEDGER_ENTRIES: readonly SigmaLedgerEntry[] = Object.freeze([
     paperBehavior:
       'Requires valid DeepSeek-V3 YaRN rotary frequencies and finite Llama-4 query temperature scaling across all context positions.',
     hfBehavior:
-      'Under transformers 5.x (e.g., 5.23.0), rope_scaling / llama_4_scaling_beta compatibility breaks and emits non-finite / not-a-number activations; shipped trust_remote_code requires transformers >= 4.55 and < 5.',
+      'December: Source includes rotary initialization repair; compatibility depends on device, loader and Transformers release. November: Under transformers 5.x (e.g., 5.23.0), rope_scaling / llama_4_scaling_beta compatibility breaks and emits non-finite / not-a-number activations; shipped trust_remote_code requires transformers >= 4.55 and < 5.',
     texCitation: 'Not applicable (serving ecosystem dependency)',
     hfCitation: 'configuration_nemotron_labs_sigma.py:8-11, 78-80; donvito/notebooks PR #77',
     uiBadge: 'SECONDARY · BUG G CAVEAT',
@@ -435,7 +435,7 @@ export const SIGMA_LEDGER_ENTRIES: readonly SigmaLedgerEntry[] = Object.freeze([
     paperBehavior:
       'Reports 3.0-3.5 AR decode steps per speculative round without specifying whether SGLang fuses the pending bonus row into Call 1 (III-A) or keeps 3 calls (III-B).',
     hfBehavior:
-      'HF eager generate_speculative() uses 3 calls with k_pend = 0; no upstream SGLang Sigma PR exists.',
+      'December: Lazy fused scheduling does not imply paper LoRA or paper generation. November: HF eager generate_speculative() uses 3 calls with k_pend = 0; no upstream SGLang Sigma PR exists.',
     texCitation: 'arxiv.tex:934, 4750, 4789',
     hfCitation: 'No upstream SGLang PR; modeling:825-935',
     uiBadge: 'OPEN SWITCH · III-A = III-B',

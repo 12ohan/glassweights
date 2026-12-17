@@ -2334,6 +2334,23 @@ export function buildSigmaSteeringScene(
   // ZONE D — `A-41` CRN `U1 / U2 / U3` 3D TRAJECTORY COMPARATOR (RIGHT WING)
   // STRICTLY PIECEWISE-LINEAR (`U1`/`U2`) & DISCRETE JUMP STEMS (`U3`) — ZERO SPLINES!
   // ============================================================================
+  // Avoid a single overlapping bounding volume around each trajectory. Bound
+  // short spans of the actual polyline, keeping one shared identity per track.
+  const addTrackHits = (points: readonly Vec3[], meta: ReturnType<typeof encodeSigmaPickMetadata>) => {
+    for (let i = 1; i < points.length; i++) {
+      const a = points[i - 1]!, b = points[i]!;
+      const dx = b[0]-a[0], dy = b[1]-a[1], dz = b[2]-a[2];
+      const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy, dz) / 0.09));
+      let start = a;
+      for (let j = 1; j <= steps; j++) {
+        const t = j / steps;
+        const end: Vec3 = [a[0]+t*dx, a[1]+t*dy, a[2]+t*dz];
+        const { min, max } = computeSigmaBoundsFromPoints([start, end], 0.035);
+        pickBoxes.push({ ...meta, min, max });
+        start = end;
+      }
+    }
+  };
   const trackClipR = 1.65;
   const toSamplerWorld = (p3: readonly [number, number, number]): Vec3 => {
     const c = clampNorm3D(p3, trackClipR);
@@ -2442,7 +2459,6 @@ export function buildSigmaSteeringScene(
       alpha: isActive ? 0.88 : 0.45,
     });
 
-    const trackBounds = computeSigmaBoundsFromPoints(ptsW, 0.2);
     const trackPick = encodeSigmaPickMetadata({
       viewId: 'steering',
       role: 'sampler_track',
@@ -2457,11 +2473,7 @@ export function buildSigmaSteeringScene(
     });
     const threshSymbol = track.sampler === 'U1_ddpm' ? 'kappa' : 'eta';
     registerPick(
-      {
-        ...trackPick,
-        min: trackBounds.min,
-        max: trackBounds.max,
-      },
+      packSigmaPickBoxFromAabb(SAMPLER_STAGE_ORIGIN[0] + legIdx, 0.22, SAMPLER_STAGE_ORIGIN[2] + 0.92, 0.42, 0.08, 0.14, trackPick),
       {
         partId,
         viewId: 'steering',
@@ -2485,6 +2497,7 @@ export function buildSigmaSteeringScene(
         ],
       },
     );
+    addTrackHits(ptsW, trackPick);
   };
 
   emitPiecewiseTrack(
@@ -2511,7 +2524,6 @@ export function buildSigmaSteeringScene(
   const u3Alpha = (u3Active ? 0.94 : 0.56) * samplerEmphasis;
   const u3PtsW = trackU3.points3D.map((p) => toSamplerWorld(p));
   const u3PredsW = crnData.u3JumpPreds3D.map((p) => toSamplerWorld(p));
-  const u3BoundPts: Vec3[] = [...u3PtsW, ...u3PredsW];
 
   for (let j = 0; j < u3PredsW.length; j += 1) {
     const zCur = u3PtsW[j]!;
@@ -2586,7 +2598,6 @@ export function buildSigmaSteeringScene(
     alpha: u3Active ? 0.88 : 0.45,
   });
 
-  const u3Bounds = computeSigmaBoundsFromPoints(u3BoundPts, 0.22);
   const u3Pick = encodeSigmaPickMetadata({
     viewId: 'steering',
     role: 'sampler_track',
@@ -2600,11 +2611,7 @@ export function buildSigmaSteeringScene(
     extraTags: { sampler: 'U3_phased_dmd', dmdVariant },
   });
   registerPick(
-    {
-      ...u3Pick,
-      min: u3Bounds.min,
-      max: u3Bounds.max,
-    },
+    packSigmaPickBoxFromAabb(SAMPLER_STAGE_ORIGIN[0] + 0.78, 0.22, SAMPLER_STAGE_ORIGIN[2] + 0.92, 0.42, 0.08, 0.14, u3Pick),
     {
       partId: SIGMA_STEERING_PART_IDS.trackU3,
       viewId: 'steering',
@@ -2629,6 +2636,10 @@ export function buildSigmaSteeringScene(
       ],
     },
   );
+
+  for (let j = 0; j < u3PredsW.length; j++) {
+    addTrackHits([u3PtsW[j]!, u3PredsW[j]!, u3PtsW[j+1]!], u3Pick);
+  }
 
   // ============================================================================
   // LANDMARKS (`<= 7` AIRY, WELL-SPACED ANCHORS) & DIMENSION CALIPERS

@@ -1909,3 +1909,69 @@ describe('5. Clean-Room Isolation & Clean UI Strings Audit (src/sigma/scene/*.ts
     }
   });
 });
+
+describe('Macro and readout physical frames', () => {
+  for (const scale of ['3b','8b'] as const) {
+    it(scale + ' maps the top KV row to the last layer and decodes U, auxiliary and penultimate corners', () => {
+      const s = makeSession({scale,prefill:true});
+      s.stepModeA({numSteps:2, guidanceScale:2});
+      const scene = buildSigmaMacroScene(s);
+      const slab = s.getActiveBranch().kvCache;
+      const n = slab.keys.length;
+      const width = s.getWeightsForScale(scale).config.kvProjOutDim;
+      const kv = scene.pickMetaByPartId[SIGMA_MACRO_PART_IDS.kvSlab].cellGrid!;
+      let max = 1e-8;
+      for (let l=0;l<n;l++) for(let c=0;c<slab.materializedLen;c++) {
+        const norm = (a: Float32Array) => l2Norm(a.subarray(c*width,(c+1)*width));
+        max=Math.max(max,(norm(slab.keys[l])+norm(slab.values[l]))/2);
+      }
+      for (let r=0;r<n;r++) {
+        const l = n-1-r;
+        const expected = (l2Norm(slab.keys[l].subarray(0,width)) + l2Norm(slab.values[l].subarray(0,width)))/2;
+        expect(kv.values[r*16]).toBeCloseTo(expected/max,5);
+        expect(kv.rowLabels![r]).toBe('L'+(l+1));
+        expect(kv.masked![r*16+15]).toBe(1);
+      }
+      for (const id of [SIGMA_MACRO_PART_IDS.uQuarantineLane, SIGMA_MACRO_PART_IDS.auxStrip, SIGMA_MACRO_PART_IDS.layerNMinus1]) {
+        const b = scene.pickBoxes.find(p=>p.partId===id)!;
+        const g = scene.pickMetaByPartId[id].cellGrid!;
+        expect(b.frame).toBeDefined();
+        for(let row=0;row<g.rows;row++) for(const col of [0,g.cols-1]) {
+          const hit = pickMacroBay(makeRayAtPickBox(b,{row,col,clearance:0.04}), scene.pickBoxes, []);
+          const picked = pickHitToSigmaCell(hit,scene)!;
+          expect([picked.partId, picked.row, picked.col]).toEqual([id,row,col]);
+          expect(picked.cellGrid!.values[row*g.cols+col]).toBe(g.values[row*g.cols+col]);
+        }
+      }
+    });
+  }
+  it('centres highlighted spikes on the rendered probability texels', () => {
+    const scene = buildSigmaRepresentationScene(makeSession({prefill:true}),{stage:'readout'});
+    const spikes=scene.pickBoxes.filter(p=>p.partId?.startsWith('repr_prob_spike_'));
+    expect(spikes.length).toBeGreaterThan(0);
+    for (const spike of spikes) {
+      const v=Number(spike.partId!.split('_').at(-1));
+      expect((spike.min[0]+spike.max[0])/2).toBeCloseTo(2.25+((v%16)-7.5)*3.4/16,5);
+      expect((spike.min[2]+spike.max[2])/2).toBeCloseTo((Math.floor(v/16)-7.5)*3.4/16,5);
+    }
+  });
+  it('routes penultimate to ablation, ignores layer zero and clamps ordinary focus', async () => {
+    const {macroClickAction} = await import('../src/sigma/scene/macroScene');
+    expect(macroClickAction('macro_layer_n_minus_1','spine_layer',25,26,false)).toEqual({ablate:25});
+    expect(macroClickAction('macro_layer0_weir','layer0_weir',0,26,false)).toBeNull();
+    expect(macroClickAction('x','spine_layer',0,26,false)).toBeNull();
+    const vd = buildSigmaMacroScene(makeSession(),{focusLayerIndex:26}).viewData;
+    expect(vd.kind === 'macro' && vd.focusLayerIndex).toBe(24);
+  });
+});
+
+it('distinguishes dock terminal latents and MAP logits from the last denoising transition', () => {
+  const s=makeSession({prefill:true});
+  s.stepModeA({numSteps:3});
+  const t=s.getActiveBranch().lastModeATrace!;
+  const v=buildSigmaRepresentationScene(s,{stage:'geometry', inspectionStep:3}).viewData;
+  if(v.kind!=='representation') throw Error('missing terminal');
+  expect(v.gamma).toBe(t.terminalGamma);
+  expect(v.zt16dNorm).toBeCloseTo(Math.hypot(...t.finalZT.subarray(0,16)),10);
+  expect(v.argmaxTokenId).toBe(t.terminalReadout.argmaxTokenIds[0]);
+});

@@ -35,6 +35,7 @@ import type { Rg32fValueAtlas } from '../../scene/atlasPacker';
 import type { ActiveSheetCellGrid, CellPopoverSpec } from '../../shared/overlayLayout';
 import type { SigmaIsolatedMaskedParadigmReference } from '../archReadouts';
 import type { SigmaA68RegKind } from '../fixtures';
+import type { SigmaModeDDrawDrilldownResult } from '../modeD';
 import type { SigmaSession } from '../session';
 import type {
   SigmaBasisMode,
@@ -836,6 +837,11 @@ export interface SigmaMacroSceneOptions {
 
 /** View 2 (`representation`) 3D scene builder options. */
 export interface SigmaRepresentationSceneOptions {
+  /** A-60: an actual M5 draw, independent of the candidate slot. */
+  readonly modeDDraw?: SigmaModeDDrawDrilldownResult;
+  /** Explicit dock position; N is terminal. Standalone previews default to a denoising transition. */
+  readonly inspectionStep?: number;
+  readonly candidateId?: string;
   readonly stage: SigmaRepresentationStage;
   /** Optional continuous `A-05` morph override in `[0, 1]`. */
   readonly unfoldT?: number;
