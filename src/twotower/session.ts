@@ -332,6 +332,8 @@ export interface TwoTowerSessionBranch {
   readonly label: string;
   readonly parentBranchId: string | null;
   readonly forkPointRecordId: string | null;
+  readonly forkPointRecordIndex: number | null;
+  /** Local address while the fork ancestor is retained. */
   readonly forkPointIndex: number | null;
   readonly createdAtSeq: number;
   readonly lastActiveSeq: number;
@@ -476,6 +478,7 @@ export interface RunTwoTowerDiffusionRefinementOptions {
 }
 
 export interface CommitTwoTowerRefinementConfidenceOptions {
+  readonly variateVersion?: 1 | 2;
   readonly confidenceThreshold?: number;
   readonly temperature?: number;
   readonly samplingSeed?: number;
@@ -576,7 +579,7 @@ function validateConfidenceThreshold(confidenceThreshold: number): number {
 }
 
 function validateTemperature(temperature: number): number {
-  if (!Number.isFinite(temperature) || temperature < 0) {
+  if (!Number.isFinite(temperature) || temperature < 0 || (temperature > 0 && !Number.isFinite(1 / temperature))) {
     throw new RangeError(`temperature must be finite >= 0, received ${temperature}`);
   }
   return temperature;
@@ -862,10 +865,12 @@ function enforceSessionBounds(params: {
       trimmedRecords.length > bounds.maxRecords
         ? Object.freeze(trimmedRecords.slice(0, bounds.maxRecords))
         : trimmedRecords;
+    const forkCursor = finalRecords.findIndex(r => r.identity.recordId === active.forkPointRecordId);
     const finalCursor = Math.min(newCursor, finalRecords.length - 1);
     branches[activeIdx] = Object.freeze({
       ...active,
       records: finalRecords,
+      forkPointIndex: forkCursor < 0 ? null : forkCursor,
       cursorIndex: finalCursor,
     });
     break;
@@ -953,9 +958,10 @@ function commitAppendedRecord(
     const forkedRecords = Object.freeze([...forkPrefix, newRecord]);
     const forkedBranch: TwoTowerSessionBranch = Object.freeze({
       branchId: targetBranchId,
-      label: `Branch ${nextBranchOrdinal - 1} (from ${sourceBranch.branchId}@${sourceBranch.cursorIndex})`,
+      label: `Branch ${nextBranchOrdinal - 1} (from ${sourceBranch.branchId}@${target.sourceRecord.identity.recordIndex})`,
       parentBranchId: sourceBranch.branchId,
       forkPointRecordId: target.sourceRecord.identity.recordId,
+      forkPointRecordIndex: target.sourceRecord.identity.recordIndex,
       forkPointIndex: sourceBranch.cursorIndex,
       createdAtSeq: nextSeq,
       lastActiveSeq: nextSeq,
@@ -1246,6 +1252,7 @@ export function createTwoTowerSession(
     label: options?.initialBranchLabel ?? 'Main',
     parentBranchId: null,
     forkPointRecordId: null,
+    forkPointRecordIndex: null,
     forkPointIndex: null,
     createdAtSeq: 0,
     lastActiveSeq: 0,
@@ -1279,6 +1286,12 @@ export function updateTwoTowerSessionConfig(
 ): TwoTowerSession {
   const vocabSize = session.model.contextModel.config.vocabSize;
   const nextPendingConfig = validateAndMergeConfig(session.pendingConfig, patch, vocabSize);
+  const current = session.pendingConfig;
+  if (current.mode === nextPendingConfig.mode && current.blockSize === nextPendingConfig.blockSize &&
+      current.stepsPerBlock === nextPendingConfig.stepsPerBlock && current.temperature === nextPendingConfig.temperature &&
+      current.confidenceThreshold === nextPendingConfig.confidenceThreshold && current.samplingSeed === nextPendingConfig.samplingSeed &&
+      current.eosTokenIds.length === nextPendingConfig.eosTokenIds.length &&
+      current.eosTokenIds.every((id, i) => nextPendingConfig.eosTokenIds[i] === id)) return session;
   return Object.freeze({
     ...session,
     pendingConfig: nextPendingConfig,
@@ -1800,10 +1813,11 @@ export function runTwoTowerDiffusionRefinement(
   return commitAppendedRecord(session, target, record);
 }
 
-export function commitTwoTowerRefinementConfidence(
+/** Pure forecast. The target branch is allocated only by commitAppendedRecord. */
+export function planTwoTowerRefinementConfidence(
   session: TwoTowerSession,
   options?: CommitTwoTowerRefinementConfidenceOptions,
-): TwoTowerSession {
+) {
   const target = prepareMutatingTarget(session);
   const { sourceRecord, targetBranchId } = target;
 
@@ -1864,7 +1878,7 @@ export function commitTwoTowerRefinementConfidence(
           `uniformVariates[${i}] must be a finite value in [0, 1), received ${u}`,
         );
       }
-      clonedVariates[i] = u;
+      clonedVariates[i] = Math.fround(u) === 1 ? 1 - 2 ** -24 : u;
     }
     variateProvenance = Object.freeze({
       mode: 'caller_explicit' as const,
@@ -1875,6 +1889,7 @@ export function commitTwoTowerRefinementConfidence(
     });
   } else {
     const derived = deriveRefinementUniformVariates({
+      version: options?.variateVersion,
       samplingSeed,
       sessionId: session.sessionId,
       branchId: targetBranchId,
@@ -1899,6 +1914,7 @@ export function commitTwoTowerRefinementConfidence(
   const safeProbs = privateBufs ? privateBufs.probs : pendingPass.probs;
 
   const unmaskStep = runConfidenceUnmaskStep({
+    executedTimestep: pendingPass.tModel ?? undefined,
     xt: activeBlock.currentTokens,
     logits: safeLogits,
     vocabSize,
@@ -1934,6 +1950,22 @@ export function commitTwoTowerRefinementConfidence(
   const nextTokens = unmaskStep.xtNext;
   const nextLabels = resolveLabelsForTokens(nextTokens, session.model.vocab);
   const pendingEosTokenIds = collectMatchingEosTokens(nextTokens, configAtStep.eosTokenIds);
+  return Object.freeze({
+    target, sourceRecord, targetBranchId, activeBlock, blockId, r, pendingPass,
+    pendingConditioning, unmaskStep, samplerPresentation, variateProvenance,
+    configAtStep, nextTokens, nextLabels, pendingEosTokenIds,
+  });
+}
+
+export function commitTwoTowerRefinementConfidence(
+  session: TwoTowerSession,
+  options?: CommitTwoTowerRefinementConfidenceOptions,
+): TwoTowerSession {
+  const {
+    target, sourceRecord, targetBranchId, activeBlock, blockId, r, pendingPass,
+    pendingConditioning, unmaskStep, samplerPresentation, variateProvenance,
+    configAtStep, nextTokens, nextLabels, pendingEosTokenIds,
+  } = planTwoTowerRefinementConfidence(session, options);
   const isComplete = unmaskStep.isBlockComplete;
 
   const nextStatus: TwoTowerActiveBlockStatus = isComplete
@@ -2249,6 +2281,7 @@ export function forkTwoTowerSessionBranch(
     label: options?.label ?? `Branch ${ordinal}`,
     parentBranchId: sourceBranch.branchId,
     forkPointRecordId: forkRecord.identity.recordId,
+    forkPointRecordIndex: forkRecord.identity.recordIndex,
     forkPointIndex: fromCursorIndex,
     createdAtSeq: nextSeq,
     lastActiveSeq: nextSeq,
@@ -2487,4 +2520,18 @@ export function measureTwoTowerSessionRetainedBytes(
     uniqueContextSnapshotCount: uniqueContextSnapshots.size,
     uniqueBlockConditioningCount: uniqueBlockBases.size,
   });
+}
+
+/** Session objects are immutable, but the lazy trace stores they own can change in place. */
+export function sessionTraceRevision(session: TwoTowerSession): number {
+  let revision = 0;
+  for (const branch of session.branches) {
+    for (const record of branch.records) {
+      if (record.contextExecution) {
+        for (const segment of record.contextExecution.segments) revision += segment.retentionRevision();
+      }
+      revision += record.denoiserPass?.retentionRevision() ?? 0;
+    }
+  }
+  return revision;
 }

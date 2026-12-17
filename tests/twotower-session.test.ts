@@ -1510,3 +1510,61 @@ describe('Stage TT2 Wave 2: Immutable-by-Contract Interactive TwoTowerSession Ar
     });
   });
 });
+
+it('tracks the logical fork ancestor when trimming both original and nested forks', () => {
+  let s = createTwoTowerSession(createDefaultTwoTowerModel(), { maxRecords: 4, eosTokenIds: [] });
+  s = forkTwoTowerSessionBranch(stepTwoTowerSessionAr(stepTwoTowerSessionAr(s)));
+  for (let i = 0; i < 4; i++) s = stepTwoTowerSessionAr(s);
+  expect(getActiveBranch(s).forkPointIndex).toBeNull();
+  expect(getActiveBranch(s).forkPointRecordIndex).toBe(2);
+  s = forkTwoTowerSessionBranch(s, { fromCursorIndex: 1 });
+  expect(getActiveBranch(s).forkPointRecordIndex).toBe(4);
+  expect(getActiveBranch(s).forkPointIndex).toBe(1);
+});
+
+it('preserves executed t and canonicalizes explicit valid upper-edge variates before replay', () => {
+  const s = initTwoTowerDiffusionBlock(
+    createTwoTowerSession(createDefaultTwoTowerModel(), { temperature: 1 }),
+  );
+  for (const tOverride of [0.35, 0]) {
+    const ref = runTwoTowerDiffusionRefinement(s, { tOverride });
+    const u = new Array(4 * 34).fill(1 - 2 ** -25);
+    const commit = (uniformVariates: number[]) =>
+      getActiveRecord(commitTwoTowerRefinementConfidence(ref, { uniformVariates }));
+    const r = commit(u);
+    if (r.kind !== 'diffusion_confidence_commit') throw Error();
+    expect(r.samplerPresentation.tModel).toBe(tOverride);
+    expect(r.unmaskStep.tModel).toBe(tOverride);
+    expect(r.variateProvenance.variates![0]).toBe(1 - 2 ** -24);
+    expect(() => commit(u.fill(1))).toThrow();
+  }
+});
+
+it('keeps semantic no-ops referentially stable and invalidates memory on trace changes', () => {
+  const s = createTwoTowerSession(createDefaultTwoTowerModel(), {
+    retainedTraceBays: [1],
+    maxRetainedTraces: 2,
+  });
+  expect(
+    updateTwoTowerSessionConfig(s, {
+      ...s.pendingConfig,
+      eosTokenIds: [...s.pendingConfig.eosTokenIds],
+    }),
+  ).toBe(s);
+  const ref = runTwoTowerDiffusionRefinement(initTwoTowerDiffusionBlock(s));
+  const handles = [
+    getLatestContextExecution(ref)!.execution.segments[0],
+    getActiveRecord(ref).denoiserPass!,
+  ];
+  for (const h of handles) {
+    const initial = h.retentionRevision();
+    h.getLayerTrace(6);
+    const next = h.retentionRevision();
+    expect(next).toBeGreaterThan(initial);
+    h.getLayerTrace(13);
+    expect(h.retentionRevision()).toBeGreaterThan(next);
+    const last = h.retentionRevision();
+    h.releaseEagerTraces();
+    expect(h.retentionRevision()).toBeGreaterThan(last);
+  }
+});

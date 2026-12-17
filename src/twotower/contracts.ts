@@ -1237,6 +1237,9 @@ export function deriveRefinementConditioningView(
       `TwoTowerBlockConditioningBase requires mode "mask_diffusion", received "${String(src.mode)}"`,
     );
   }
+  if (computeConditioningDigest(src) !== src.conditioningDigest) {
+    throw new Error('Block conditioning base digest mismatch');
+  }
   if (refinementIndex === src.refinementIndex) {
     return src;
   }

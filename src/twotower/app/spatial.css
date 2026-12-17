@@ -627,13 +627,9 @@ body {
  * 4B. Floating Guided Educational Walkthrough HUD Card
  * ============================================================================ */
 .sp-tour-card {
-  position: absolute;
-  top: 52px;
-  left: 14px;
-  bottom: auto;
-  z-index: 11;
-  width: min(320px, calc(100% - 28px));
-  max-height: calc(100% - 138px);
+  flex: 0 0 min(320px, 30vw);
+  min-width: 0;
+  min-height: 0;
   background: rgba(255, 255, 255, 0.96);
   border: 1px solid var(--sp-border-strong);
   border-top: 3px solid var(--sp-navy);
@@ -744,15 +740,18 @@ body {
   color: var(--sp-ink-secondary);
 }
 
-.sp-tour-body {
+.sp-tour-narrative {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+
+.sp-tour-body {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding-right: 3px;
+  padding: 6px 3px 0 0;
 }
 
 .sp-tour-p {
@@ -2619,12 +2618,6 @@ body {
     display: none;
   }
 
-  .sp-tour-card {
-    top: 52px;
-    bottom: auto;
-    width: min(304px, calc(100% - 24px));
-    max-height: calc(100% - 138px);
-  }
 }
 
 @media (max-width: 1024px) {
@@ -2822,14 +2815,6 @@ body {
     width: 100%;
   }
 
-  .sp-tour-card {
-    top: var(--sp-canvas-hud-h, 54px);
-    left: 8px;
-    right: 8px;
-    bottom: auto;
-    width: auto;
-    max-height: min(46%, calc(100% - 136px));
-  }
 
   .tt-workbench-drawer {
     width: 100vw;
@@ -2847,5 +2832,42 @@ body {
   .tt-ov-pill,
   .tt-ov-sheet-label {
     transition: none !important;
+  }
+}
+
+.sp-table-cue {
+  display: block;
+  position: sticky;
+  left: 0;
+  font-size: 11px;
+  padding: 5px;
+  color: var(--sp-text);
+}
+.sp-mini-table-wrap:focus-visible { outline: 2px solid currentColor; }
+.sp-mini-table-wrap[role='region'] th { white-space: normal; }
+
+@media (max-width: 768px) {
+  .sp-stage-split:has(> .sp-tour-card:not([hidden])) {
+    flex-direction: column;
+  }
+  .sp-tour-card {
+    flex-basis: min(188px, 36%);
+    padding: 5px 8px;
+  }
+  .sp-tour-card:not([hidden]) + .sp-viewport-host {
+    flex: 1 1 0;
+    min-height: 0;
+  }
+}
+@media (max-height: 420px) {
+  .sp-tour-card {
+    padding: 4px;
+    gap: 2px;
+  }
+  .sp-tour-controls {
+    padding-top: 2px;
+  }
+  .sp-tour-controls .sp-btn {
+    padding: 0 4px;
   }
 }

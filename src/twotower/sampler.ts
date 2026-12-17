@@ -3,7 +3,7 @@
  *
  * Clean-room mathematical implementation of the MDLM / SUBS masked block-diffusion sampling step
  * (zero shift-by-1: logits row `j` directly predicts clean token `x_0[P + j]`):
- *   1. `mdlmConstrainLogProbs`: suppresses `maskTokenId` via `-1e12` pre-softmax (`xTheta[mask] = 0`)
+ *   1. `mdlmConstrainLogProbs`: excludes `maskTokenId` from softmax (`xTheta[mask] = 0`)
  *      and clamps already-unmasked positions to exact carry-over delta (`log = 0 / -1e12`, `p = 1 / 0`).
  *   2. `sampleBlockPredictions`: greedy argmax when `temperature <= 0`, or deterministic Gumbel-max
  *      using caller-provided uniform variates (`NEVER Math.random()`) when `temperature > 0`.
@@ -70,6 +70,8 @@ export const TWOTOWER_CONFIDENCE_PRESETS: readonly TwoTowerConfidencePreset[] = 
 ]);
 
 export interface DeriveRefinementUniformVariatesParams {
+  /** Default v1 preserves existing replay hashes. Opt in to full safe-integer keys with v2. */
+  readonly version?: 1 | 2;
   readonly samplingSeed: number;
   readonly sessionId: string;
   readonly branchId: string;
@@ -227,6 +229,7 @@ export interface SampleBlockPredictionsResult {
 }
 
 export interface ConfidenceUnmaskStepInput {
+  readonly executedTimestep?: number;
   /** Current noisy block token IDs of length `B >= 1`. */
   readonly xt: readonly number[];
   /** Unshifted denoiser logits `[B, vocabSize]` (row-major, Float32). */
@@ -254,7 +257,7 @@ export interface ConfidenceUnmaskStepResult {
   readonly logXTheta: Float32Array;
   /** Unscaled constrained probabilities `[B, vocabSize]` (`xTheta`). */
   readonly unscaledProbs: Float32Array;
-  /** Masked fraction `nMaskedBefore / B` fed into timestep conditioning for this step. */
+  /** Executed conditioning t, defaulting to the scheduled nMaskedBefore / B. */
   readonly tModel: number;
   readonly stepIndex: number;
   readonly stepsPerBlock: number;
@@ -360,7 +363,10 @@ function computeRowLogSoftmaxF64(
   const scaled = new Float64Array(vocabSize);
   let maxVal = -Infinity;
   for (let v = 0; v < vocabSize; v++) {
-    const val = v === maskTokenId ? MDLM_MASK_SUPPRESS_LOGIT : logits[rowStart + v] * invTemp;
+    // HF uses a finite suppression sentinel. At extreme logits it can outrank every
+    // eligible token, so the miniature excludes it exactly from both reductions.
+    if (v === maskTokenId) continue;
+    const val = logits[rowStart + v] * invTemp;
     if (!Number.isFinite(val)) {
       throw new RangeError(
         `Temperature-scaled logit overflowed to non-finite value at vocab index ${v}: ${val}`,
@@ -374,13 +380,14 @@ function computeRowLogSoftmaxF64(
 
   let sumExp = 0.0;
   for (let v = 0; v < vocabSize; v++) {
-    sumExp += Math.exp(scaled[v] - maxVal);
+    if (v !== maskTokenId) sumExp += Math.exp(scaled[v] - maxVal);
   }
-  const lse = maxVal + Math.log(sumExp);
+  const logDenominator = Math.log(sumExp);
 
   const logProbs = new Float64Array(vocabSize);
   for (let v = 0; v < vocabSize; v++) {
-    logProbs[v] = scaled[v] - lse;
+    logProbs[v] = v === maskTokenId ? MDLM_MASK_SUPPRESS_LOGIT
+      : (scaled[v] - maxVal) - logDenominator;
   }
   return logProbs;
 }
@@ -393,7 +400,7 @@ function computeRowLogSoftmaxF64(
  * Apply SUBS / MDLM log-probability constraints (unscaled `temperature = 1.0`):
  *   - Locked unmasked positions (`xt[j] !== maskTokenId`) receive an exact carry-over delta:
  *     `logXTheta = -1e12` everywhere except `0.0` at `xt[j]` (`xTheta = 1.0` at `xt[j]`, `0.0` elsewhere).
- *   - Masked positions (`xt[j] === maskTokenId`) suppress `maskTokenId` to `-1e12` before
+ *   - Masked positions (`xt[j] === maskTokenId`) exclude `maskTokenId` before
  *     numerically stable `log_softmax`, guaranteeing `xTheta[maskTokenId] === 0`.
  */
 export function mdlmConstrainLogProbs(
@@ -422,7 +429,8 @@ export function mdlmConstrainLogProbs(
     } else {
       const logProbs = computeRowLogSoftmaxF64(logits, rowStart, vocabSize, maskTokenId, 1.0);
       for (let v = 0; v < vocabSize; v++) {
-        const lp = Math.fround(logProbs[v]);
+        // Only the display buffer is bounded to the most negative finite Float32.
+        const lp = Math.fround(Math.max(-3.4028234663852886e38, logProbs[v]));
         logXTheta[rowStart + v] = lp;
         xTheta[rowStart + v] = v === maskTokenId ? 0 : Math.fround(Math.exp(logProbs[v]));
       }
@@ -447,7 +455,7 @@ export function sampleBlockPredictions(
   temperature: number,
   uniformVariates?: Float32Array | readonly number[],
 ): SampleBlockPredictionsResult {
-  if (!Number.isFinite(temperature)) {
+  if (!Number.isFinite(temperature) || (temperature > 0 && !Number.isFinite(1 / temperature))) {
     throw new RangeError(`temperature must be finite, received ${temperature}`);
   }
 
@@ -467,7 +475,7 @@ export function sampleBlockPredictions(
       let bestVal = -Infinity;
       for (let v = 0; v < vocabSize; v++) {
         if (v === maskTokenId) continue;
-        const val = logXTheta[rowStart + v];
+        const val = logits[rowStart + v];
         if (val > bestVal) {
           bestVal = val;
           bestV = v;
@@ -566,7 +574,7 @@ export function runConfidenceUnmaskStep(
       `confidenceThreshold must be finite, received ${confidenceThreshold}`,
     );
   }
-  if (!Number.isFinite(temperature)) {
+  if (!Number.isFinite(temperature) || (temperature > 0 && !Number.isFinite(1 / temperature))) {
     throw new RangeError(`temperature must be finite, received ${temperature}`);
   }
 
@@ -581,7 +589,9 @@ export function runConfidenceUnmaskStep(
 
   const nMaskedBefore = maskedIndices.length;
   const remainingSteps = Math.max(1, stepsPerBlock - stepIndex);
-  const tModel = nMaskedBefore / B;
+  const tModel = input.executedTimestep ?? nMaskedBefore / B;
+  if (!Number.isFinite(tModel)) throw new RangeError('Executed timestep must be finite');
+  if (uniformVariates !== undefined) validateUniformVariates(uniformVariates, B * vocabSize);
 
   // Early-exit no-op when the block already has zero masked positions
   if (nMaskedBefore === 0) {
@@ -598,7 +608,7 @@ export function runConfidenceUnmaskStep(
       confidence,
       logXTheta,
       unscaledProbs: xTheta,
-      tModel: 0,
+      tModel,
       stepIndex,
       stepsPerBlock,
       remainingSteps,
@@ -630,10 +640,13 @@ export function runConfidenceUnmaskStep(
 
   // Confidence is ALWAYS gathered from unscaled xTheta even when temperature > 0
   const confidence = new Float32Array(B);
+  const exact = new Float64Array(B);
   let numAboveThreshold = 0;
   for (let j = 0; j < B; j++) {
     if (isMasked[j]) {
-      const conf = xTheta[j * vocabSize + predicted[j]];
+      const row = computeRowLogSoftmaxF64(logits, j * vocabSize, vocabSize, maskTokenId, 1);
+      const conf = Math.exp(row[predicted[j]]);
+      exact[j] = conf;
       confidence[j] = conf;
       // Strict '>' comparison: conf === threshold does NOT count as above
       if (conf > confidenceThreshold) {
@@ -671,7 +684,7 @@ export function runConfidenceUnmaskStep(
 
   // Sort ONLY currently-masked indices by ascending confidence (deterministic lower-index tie-break)
   const sortedMaskedAsc = [...maskedIndices].sort((a, b) => {
-    const diff = confidence[a] - confidence[b];
+    const diff = exact[a] - exact[b];
     if (diff !== 0) return diff;
     return a - b;
   });
@@ -692,7 +705,7 @@ export function runConfidenceUnmaskStep(
   const floorCommitted: number[] = [];
   for (let i = 0; i < committed.length; i++) {
     const idx = committed[i];
-    if (confidence[idx] > confidenceThreshold) {
+    if (exact[idx] > confidenceThreshold) {
       thresholdCommitted.push(idx);
     } else {
       floorCommitted.push(idx);
@@ -797,8 +810,14 @@ export function deriveRefinementUniformVariates(
     throw new RangeError(`vocabSize must be an integer >= 2, received ${vocabSize}`);
   }
 
-  const derivationKey =
-    `twotower-variates-v1|seed=${samplingSeed}|session=${sessionId}|branch=${branchId}` +
+  const version = params.version ?? 1;
+  if (version !== 1 && version !== 2) throw new RangeError('Unknown variate derivation version');
+  if (version === 2 && ![samplingSeed, blockId, refinementIndex, blockSize, vocabSize].every(Number.isSafeInteger)) {
+    throw new RangeError('v2 requires safe integer keys');
+  }
+  const derivationKey = version === 2
+    ? 'twotower-variates-v2|' + JSON.stringify([samplingSeed,sessionId,branchId,blockId,refinementIndex,blockSize,vocabSize])
+    : `twotower-variates-v1|seed=${samplingSeed}|session=${sessionId}|branch=${branchId}` +
     `|block=${blockId}|ref=${refinementIndex}|B=${blockSize}|V=${vocabSize}`;
 
   // Four independent 32-bit keyed hash lanes with unambiguous length-prefixed framing
@@ -821,7 +840,10 @@ export function deriveRefinementUniformVariates(
     feedByte(u >>> 16);
     feedByte(u >>> 24);
   };
-  const feedI32 = (v: number) => feedU32(v | 0);
+  const feedInteger = (v: number) => {
+    feedU32(v);
+    if (version === 2) feedU32(Math.floor(v / 2 ** 32));
+  };
   const feedStr = (s: string) => {
     feedU32(s.length);
     for (let i = 0; i < s.length; i++) {
@@ -831,14 +853,14 @@ export function deriveRefinementUniformVariates(
     }
   };
 
-  feedStr('twotower-variates-v1');
-  feedI32(samplingSeed);
+  feedStr(`twotower-variates-v${version}`);
+  feedInteger(samplingSeed);
   feedStr(sessionId);
   feedStr(branchId);
-  feedU32(blockId);
-  feedU32(refinementIndex);
-  feedU32(blockSize);
-  feedU32(vocabSize);
+  feedInteger(blockId);
+  feedInteger(refinementIndex);
+  feedInteger(blockSize);
+  feedInteger(vocabSize);
 
   let s0 = fmix32(l0 ^ 0x13579bdf);
   let s1 = fmix32(l1 ^ 0x2468ace0);
@@ -1017,7 +1039,7 @@ export function buildSamplerStepPresentation(
       `confidenceThreshold must be finite, received ${confidenceThreshold}`,
     );
   }
-  if (!Number.isFinite(temperature)) {
+  if (!Number.isFinite(temperature) || (temperature > 0 && !Number.isFinite(1 / temperature))) {
     throw new RangeError(`temperature must be finite, received ${temperature}`);
   }
   if (
@@ -1199,7 +1221,7 @@ export function buildSamplerStepPresentation(
         kind: 'unscaled_probability' as const,
         unscaledConfidence: conf,
         displayText: `${(conf * 100).toFixed(1)}%`,
-        exceedsThreshold: conf > confidenceThreshold,
+        exceedsThreshold: thresholdSet.has(j),
       });
     }
 

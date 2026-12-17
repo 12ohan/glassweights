@@ -12,6 +12,7 @@ import {
   createDefaultTwoTowerModel,
   createTwoTowerSession,
   getActiveRecord,
+  navigateTwoTowerSession,
   initTwoTowerDiffusionBlock,
   runTwoTowerDiffusionRefinement,
   stepTwoTowerSessionAr,
@@ -736,4 +737,60 @@ describe('Stage TT3 Wave 3 · Session Non-Mutation & Zero DOM/WebGL/Math.random 
       }
     }
   });
+});
+
+it('forecasts the exact pending or forked transaction without writing history', () => {
+  for (const temperature of [1, 0]) {
+    let s = runTwoTowerDiffusionRefinement(
+      initTwoTowerDiffusionBlock(
+        createTwoTowerSession(createDefaultTwoTowerModel(), { eosTokenIds: [] }),
+      ),
+      { tOverride: 0.35 },
+    );
+    s = updateTwoTowerSessionConfig(s, { temperature, confidenceThreshold: 0.8, stepsPerBlock: 16 });
+    for (let i = 0; i < 2; i++) {
+      const diag = buildTwoTowerOutputScene(s, { towerRole: 'denoiser' })
+        .diagnostics as unknown as TwoTowerOutputDiagnostics;
+      const after = commitTwoTowerRefinementConfidence(s);
+      const rec = getActiveRecord(after);
+      if (rec.kind !== 'diffusion_confidence_commit') throw Error();
+      expect(diag.samplerPresentation).toEqual(rec.samplerPresentation);
+      expect(diag.variateDigest).toBe(rec.variateProvenance.variateDigest);
+      expect(s.branches.length).toBe(1);
+      s = navigateTwoTowerSession(after, 2);
+    }
+  }
+});
+
+it('selects the inspected logits column and identifies shifted Mock-AR independently', () => {
+  const mock = buildTwoTowerOutputScene(
+    stepTwoTowerSessionMockAr(createTwoTowerSession(createDefaultTwoTowerModel())),
+    { towerRole: 'denoiser' },
+  );
+  expect(JSON.stringify(mock.landmarks)).toContain('Denoiser Mock-AR');
+  expect(JSON.stringify(mock.stepperSteps)).toContain('Denoiser Mock-AR');
+  const s = makeActiveDiffusionSession();
+  const out = buildTwoTowerOutputScene(s, {
+    towerRole: 'denoiser',
+    focusToken: 3,
+    activeCell: { tensor: 'probs', row: 0, col: 0, tokenIndex: 0 },
+  });
+  expect(out.diagnostics!.focusToken).toBe(0);
+  expect(out.activeSelection?.absoluteTokenPosition).toBe(8);
+  expect(JSON.stringify(out.stepperSteps)).toContain('34');
+  const moe = buildTwoTowerMoeScene(s, {
+    bayId: 2,
+    towerRole: 'denoiser',
+    selectedCell: { tensor: 'u_mod', row: 0, col: 0 },
+  });
+  expect(JSON.stringify(moe.stepperSteps)).toContain('FP64');
+  expect(JSON.stringify(moe.stepperSteps)).toContain('U_mod');
+  expect(moe.activeFormula?.value).toBe(moe.valueAtlas!.data[112 * 2]);
+  const residual = buildTwoTowerMoeScene(s, {
+    bayId: 2,
+    towerRole: 'denoiser',
+    selectedCell: { tensor: 'residual', row: 0, col: 0 },
+  });
+  expect(residual.cellPopover?.badge).toContain('gate');
+  expect(residual.activeFormula?.value).toBe(getActiveRecord(s).denoiserPass!.getMoeTrace(2).Y[0]);
 });

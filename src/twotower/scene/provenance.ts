@@ -132,7 +132,8 @@ export interface TwoTowerSelectionIdentity {
   readonly expertId?: number;
   readonly tensorRole: string;
   readonly absoluteTokenPosition: number | null;
-  readonly absoluteTokenRange: readonly [number, number];
+  readonly absoluteTokenRange: readonly [number, number] | null;
+  readonly absoluteKeyPosition?: number;
   readonly traceOrigin: TwoTowerTraceOrigin;
   readonly historicalConfigAtStep: TwoTowerSessionConfig;
   readonly provenanceNote: string;
@@ -178,6 +179,8 @@ export interface TwoTowerDenoiserPassLookup {
    * digest and prefix length match the current record's `contextSnapshot` in the same active
    * block/mode. Strictly `false` after block commit (`P -> P+B`), mode switch, or new block init.
    */
+  /** Integrity of the active execution against its source, independent of post-step P. */
+  readonly sourceIntegrityValid: boolean | null;
   readonly matchesCurrentContextBoundary: boolean;
   /**
    * Explicit non-null warning whenever `isHistoricalInspection` is true (especially when
@@ -612,12 +615,12 @@ export function resolveTwoTowerSessionViewState(session: TwoTowerSession): TwoTo
     ? Object.freeze({
         status: 'available' as const,
         recordId: latestCtx.record.identity.recordId,
-        recordIndex: latestCtx.branchCursorIndex,
+        recordIndex: latestCtx.record.identity.recordIndex,
         execution: latestCtx.execution,
         reason:
           latestCtx.branchCursorIndex === branch.cursorIndex
-            ? `Live Context ${latestCtx.execution.operation} execution at record #${latestCtx.branchCursorIndex} (${latestCtx.execution.segments.length} segment${latestCtx.execution.segments.length === 1 ? '' : 's'}).`
-            : `Latest committed Context ${latestCtx.execution.operation} execution from record #${latestCtx.branchCursorIndex} (${latestCtx.execution.segments.length} segment${latestCtx.execution.segments.length === 1 ? '' : 's'}).`,
+            ? `Live Context ${latestCtx.execution.operation} execution at record #${latestCtx.record.identity.recordIndex} (${latestCtx.execution.segments.length} segment${latestCtx.execution.segments.length === 1 ? '' : 's'}).`
+            : `Latest committed Context ${latestCtx.execution.operation} execution from record #${latestCtx.record.identity.recordIndex} (${latestCtx.execution.segments.length} segment${latestCtx.execution.segments.length === 1 ? '' : 's'}).`,
       })
     : Object.freeze({
         status: 'pruned_unavailable' as const,
@@ -647,12 +650,39 @@ export function resolveTwoTowerSessionViewState(session: TwoTowerSession): TwoTo
       pass.mode === record.configAtStep.mode &&
       (record.activeBlock === null || record.activeBlock.blockId === pass.blockId);
 
+    const mock = record.kind === 'mock_ar_step';
+    const before = currentCtxPrefixLen - Number(mock);
+    const executedPrefix = before - Number(mock);
+    const parent = branch.records[branch.cursorIndex - 1];
+    const sourceIntegrityValid = snapshotIntegrity.valid &&
+      (!parent || (parent.identity.recordId === record.identity.parentRecordId &&
+        parent.contextSnapshot.snapshotDigest === record.identity.sourceSnapshotDigest)) &&
+      cond !== null && cond.ownerRole === 'context_tower' && cond.consumerRole === 'denoiser_tower' &&
+      cond.sourceModelId === session.model.contextModel.modelId &&
+      cond.targetModelId === session.model.denoiserModel.modelId &&
+      pass.mode === cond.mode && pass.mode === record.configAtStep.mode &&
+      pass.conditioningDigest === cond.conditioningDigest &&
+      pass.sourceStateDigest === cond.sourceStateDigest &&
+      pass.sourceStateDigest === record.identity.sourceCacheDigest &&
+      pass.blockId === cond.blockId && pass.refinementIndex === cond.refinementIndex &&
+      cond.sourceFullPrefixLen === before && cond.committedPrefixLen === executedPrefix &&
+      pass.committedPrefixLen === executedPrefix && pass.absoluteTokenStart === executedPrefix &&
+      cond.absoluteTokenStart === executedPrefix &&
+      (mock ? pass.mode === 'mock_ar' && pass.blockSize === 1 &&
+        record.contextExecution.prevStateDigest === pass.sourceStateDigest &&
+        record.identity.absoluteTokenStart === before
+        : (record.kind === 'diffusion_refinement' || record.kind === 'diffusion_confidence_commit') &&
+          pass.mode === 'mask_diffusion' && matchesCurrentContextBoundary &&
+          record.identity.blockId === pass.blockId && record.identity.refinementIndex === pass.refinementIndex &&
+          record.identity.sourceSnapshotDigest === record.contextSnapshot.snapshotDigest);
+
     denoiserLookup = Object.freeze({
+      sourceIntegrityValid,
       status: 'active_on_record' as const,
       pass,
       conditioning: cond,
       sourceRecordId: record.identity.recordId,
-      sourceRecordIndex: branch.cursorIndex,
+      sourceRecordIndex: record.identity.recordIndex,
       sourceBlockId: record.identity.blockId,
       sourceRefinementIndex: record.identity.refinementIndex,
       isHistoricalInspection: false,
@@ -680,7 +710,7 @@ export function resolveTwoTowerSessionViewState(session: TwoTowerSession): TwoTo
         priorPass = candidate.denoiserPass;
         priorCond = candidate.conditioning;
         priorRecordId = candidate.identity.recordId;
-        priorRecordIndex = idx;
+        priorRecordIndex = candidate.identity.recordIndex;
         priorBlockId = candidate.identity.blockId;
         priorRefinementIndex = candidate.identity.refinementIndex;
         priorRecordConfig = candidate.configAtStep;
@@ -716,7 +746,7 @@ export function resolveTwoTowerSessionViewState(session: TwoTowerSession): TwoTo
           ? ` (active Block b${record.activeBlock.blockId} has not been denoised yet)`
           : '';
       const boundaryMismatchDetail = !matchesCurrentContextBoundary
-        ? ` Current record #${branch.cursorIndex} (${record.kind}, mode=${record.configAtStep.mode}) is at Context P=${currentCtxPrefixLen} (cache ${shortCurDigest})${blockSwitchNote} — prior Denoiser KV/Mamba conditioning (P=${sourceContextPrefixLen}) does NOT belong to the current Context boundary.`
+        ? ` Current record #${record.identity.recordIndex} (${record.kind}, mode=${record.configAtStep.mode}) is at Context P=${currentCtxPrefixLen} (cache ${shortCurDigest})${blockSwitchNote} — prior Denoiser KV/Mamba conditioning (P=${sourceContextPrefixLen}) does NOT belong to the current Context boundary.`
         : '';
       const historicalProvenanceWarning =
         `Historical Denoiser pass inspection: showing prior ${priorPass.mode} pass from Record #${priorRecordIndex} ` +
@@ -724,6 +754,7 @@ export function resolveTwoTowerSessionViewState(session: TwoTowerSession): TwoTo
         `(cache ${shortSrcDigest}).${boundaryMismatchDetail}`;
 
       denoiserLookup = Object.freeze({
+        sourceIntegrityValid: null,
         status: 'historical_prior_record' as const,
         pass: priorPass,
         conditioning: priorCond,
@@ -738,10 +769,11 @@ export function resolveTwoTowerSessionViewState(session: TwoTowerSession): TwoTo
         matchesCurrentContextBoundary,
         historicalProvenanceWarning,
         traceOrigin: 'denoiser_scratch' as const,
-        note: `No Denoiser pass executed on record #${branch.cursorIndex} (${record.kind}); showing prior Denoiser pass from record #${priorRecordIndex} (${locTag}, ${priorPass.passExecutionId}, conditioned on Context P=${sourceContextPrefixLen}, cache ${shortSrcDigest}).`,
+        note: `No Denoiser pass executed on record #${record.identity.recordIndex} (${record.kind}); showing prior Denoiser pass from record #${priorRecordIndex} (${locTag}, ${priorPass.passExecutionId}, conditioned on Context P=${sourceContextPrefixLen}, cache ${shortSrcDigest}).`,
       });
     } else {
       denoiserLookup = Object.freeze({
+        sourceIntegrityValid: null,
         status: 'none_yet' as const,
         pass: null,
         conditioning: null,
@@ -864,7 +896,8 @@ export function buildTwoTowerSelectionIdentity(
     readonly traceOrigin: TwoTowerTraceOrigin;
     readonly executionId: string;
     readonly absoluteTokenPosition: number | null;
-    readonly absoluteTokenRange?: readonly [number, number];
+    readonly absoluteTokenRange?: readonly [number, number] | null;
+    readonly absoluteKeyPosition?: number;
     readonly headIndex?: number;
     readonly kvHeadIndex?: 0 | 1;
     readonly groupIndex?: number;
@@ -907,7 +940,8 @@ export function buildTwoTowerSelectionIdentity(
     ...(params.expertId !== undefined ? { expertId: params.expertId } : {}),
     tensorRole: params.tensorRole,
     absoluteTokenPosition: params.absoluteTokenPosition,
-    absoluteTokenRange: params.absoluteTokenRange ?? identity.absoluteTokenRange,
+    absoluteTokenRange: params.absoluteTokenRange === undefined ? identity.absoluteTokenRange : params.absoluteTokenRange,
+    ...(params.absoluteKeyPosition !== undefined ? {absoluteKeyPosition: params.absoluteKeyPosition} : {}),
     traceOrigin: params.traceOrigin,
     historicalConfigAtStep: historicalConfig,
     provenanceNote: params.provenanceNote,
@@ -963,10 +997,40 @@ export function resolvePickHitTowerIdentity(
     tensorRole: hit.tensorKey ?? hit.partId ?? hit.semanticTag ?? 'bay',
     traceOrigin,
     executionId,
-    absoluteTokenPosition: absPos,
+    absoluteTokenPosition: absPos === -1 ? null : absPos,
     headIndex: hit.headIndex,
     kvHeadIndex: hit.kvHeadIndex,
     groupIndex: hit.groupIndex,
     provenanceNote: `${towerRole.toUpperCase()} · ${bayId >= 1 && bayId <= 52 ? `Bay ${String(bayId).padStart(2, '0')} (layer ${bayId - 1})` : hit.partId ?? 'structure'} · origin=${traceOrigin}`,
   });
+}
+
+const plateDescriptions: Record<string, string> = {
+  'ctx-ssm-bank': 'Each cell averages the four state lanes for one head and channel of the displayed Context seed.',
+  'den-decayed-prev': 'Multiply the previous state by this step’s decay factor dA.',
+  'den-input-write': 'The current input contributes Δt × x × B to the state.',
+  'den-block-write': 'Each earlier write is multiplied by all subsequent decay factors through this position.',
+  'den-decay-bank-da': 'One current decay factor per Mamba head.',
+  'den-decay-bank-cum': 'Product of the decay factors from the block start through this position, per head.',
+  'den-skip-dx': 'The D skip term multiplies the current input and is added to the state readout.',
+  'den-rms-gate': 'Group RMS denominators after the internal SiLU gate, before the output projection.',
+  'den-y-ssm': 'Contract the current recurrent state against C before adding the D skip term.',
+  'den-gated': 'The internal SiLU gate acts on the Mamba readout before grouped RMS normalization.',
+};
+
+/** A plate may explain an operation without claiming a tensor cell or a computed value. */
+export function catalogPairedParts(catalog: Record<string, CutawayPartInfo>, boxes: readonly PickBox[]) {
+  for (const box of boxes) {
+    const id = box.partId;
+    if (!id || catalog[id]) continue;
+    const title = (box.semanticTag ?? id).replace(/[_-]/g, ' ');
+    const summary = plateDescriptions[id] ?? (
+      title.includes('capacity') ? 'Reserved KV capacity. Only occupied slots contain values.' :
+      title.includes('adaln') ? 'Apply shift and scale to X before RMSNorm. The residual path retains X.' :
+      box.tensorKey ? `Inspect ${box.tensorKey} on the ${box.towerRole} tower at Bay ${box.bayId}.` :
+      title.includes('awaiting') ? 'No pass has executed for this block.' : title);
+    catalog[id] = { id, title, summary, badge: box.towerRole ?? 'shared',
+      specs: [box.headIndex === undefined ? `Bay ${box.bayId}` : `Head ${box.headIndex}`] };
+  }
+  return catalog;
 }

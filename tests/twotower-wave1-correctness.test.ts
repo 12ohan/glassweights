@@ -35,6 +35,7 @@ import {
   type PairedMambaDiagnostics,
 } from '../src/twotower/scene/pairedMambaCutaway';
 import {
+  resolvePickHitTowerIdentity,
   resolveTwoTowerSessionViewState,
   TWOTOWER_MINI_MODEL_INVENTORY,
 } from '../src/twotower/scene/provenance';
@@ -638,4 +639,74 @@ describe('Stage TT4 Wave 1 · Presentation Correctness, Timestep Semantics, Hist
       }
     });
   });
+});
+
+it('validates live Mock-AR against its own source including after a block commit and trimming', () => {
+  for (const p of [1, 8, 12]) {
+    const base = createTwoTowerSession(createDefaultTwoTowerModel(), {
+      promptTokenIds: Array.from({ length: Math.min(p, 8) }, (_, i) => i),
+      maxRecords: 1,
+      eosTokenIds: [],
+    });
+    const s = stepTwoTowerSessionMockAr(
+      p === 12 ? commitTwoTowerActiveBlockToContext(completeBlockToUncommitted(base)) : base,
+    );
+    const view = resolveTwoTowerSessionViewState(s);
+    expect(view.denoiserLookup).toMatchObject({
+      sourceRecordIndex: view.identity.recordIndex,
+      sourceContextPrefixLen: p - 1,
+      matchesCurrentContextBoundary: false,
+      sourceIntegrityValid: true,
+    });
+    expect(view.latestContextTrace.recordIndex).toBe(view.identity.recordIndex);
+    const rec = getActiveRecord(s);
+    if (rec.kind !== 'mock_ar_step') throw Error();
+    const invalid = { ...rec, denoiserPass: { ...rec.denoiserPass, sourceStateDigest: 'invalid' } };
+    const corrupt = { ...s, branches: [{ ...s.branches[0], records: [invalid] }] };
+    expect(resolveTwoTowerSessionViewState(corrupt).denoiserLookup.sourceIntegrityValid).toBe(false);
+  }
+});
+
+it('converts local slots to absolute positions exactly once across all eight families', () => {
+  const s = runTwoTowerDiffusionRefinement(
+    initTwoTowerDiffusionBlock(createTwoTowerSession(createDefaultTwoTowerModel())),
+  );
+  const v = resolveTwoTowerSessionViewState(s);
+  for (const j of [0, 1, 3]) {
+    const boxes = [
+      ...buildTwoTowerMacroScene(s).solidPickBoxes,
+      ...buildTwoTowerPairedMambaScene(s, { localTokenIndex: j }).solidPickBoxes,
+    ];
+    const families = new Set<string>();
+    for (const box of boxes.filter((b) => b.tokenIndex === j && b.towerRole === 'denoiser')) {
+      families.add(box.semanticTag!);
+      const sel = resolvePickHitTowerIdentity(v, { ...box, t: 0, point: [0, 0, 0], isFascia: false });
+      expect(sel.absoluteTokenPosition, box.partId).toBe(8 + j - Number(box.tensorKey === 'h_prev'));
+    }
+    expect(families.size).toBeGreaterThanOrEqual(8);
+  }
+});
+
+it('bypasses old diffusion tensors on the next Context AR step', () => {
+  const s = stepTwoTowerSessionAr(
+    commitTwoTowerActiveBlockToContext(
+      completeBlockToUncommitted(
+        createTwoTowerSession(createDefaultTwoTowerModel(), { eosTokenIds: [] }),
+      ),
+    ),
+  );
+  for (const bayId of [1, 2, 6]) {
+    const scene = buildTwoTowerTimestepScene(s, {
+      bayId,
+      selectedCell: { tensor: 'residual_y', row: 0, col: 0 },
+    });
+    const ctx = getLatestContextExecution(s)!.execution.segments.at(-1)!;
+    expect(scene.activeSelection).toMatchObject({
+      towerRole: 'context',
+      absoluteTokenPosition: 12,
+      executionId: ctx.stepExecutionId,
+    });
+    expect(scene.activeFormula?.value).toBe(ctx.getLayerTrace(bayId).sim.Y[0]);
+    expect(scene.diagnostics!.hasLiveDenoiserTrace).toBe(false);
+  }
 });

@@ -416,6 +416,17 @@ export class TwoTowerSpatialOverlay {
       return false;
     };
 
+    // Floating contextual cell formula popover + curved provenance pointers
+    const popoverRect = this.renderCellPopover(
+      scene.cellPopover,
+      snapshot,
+      occupied,
+      minY,
+      maxY,
+      scene.activeCellGrids,
+      input.popoverAvoidRects,
+    );
+
     // Prioritize active part, participating op landmarks, gold/important badges, and primary tier
     const orderedLandmarks = [...scene.landmarks].sort((a, b) => {
       const aAct = a.partId !== undefined && a.partId === activePart ? 5 : 0;
@@ -515,7 +526,7 @@ export class TwoTowerSpatialOverlay {
       let ly = clamp(idealLy, minY, maxTopY);
 
       if (glassRects.length && !isAct && !isCloseZoom) {
-        if (hostWidth < 760) {
+        if (scene.viewMode === 'timestep' && hostWidth < 760) {
           // Place short captions along the unoccupied sides of the portrait deck.
           const right = lm.id === 'time-mlp' || lm.id === 'time-residual-highway';
           lx = right ? maxX : padX;
@@ -529,6 +540,22 @@ export class TwoTowerSpatialOverlay {
           else if (above >= minY) ly = above;
           else if (below <= maxTopY) ly = below;
         }
+      }
+
+      // Include the bridge and both projected wings. Only use real free
+      // margins, and leave lower-priority labels to the accessible legend.
+      if (scene.viewMode === 'paired_gqa' && glassRects.length) {
+        const blocked = [...occupied, ...glassRects];
+        const left = Math.min(...glassRects.map(r => r.x0)) - w - gap;
+        const right = Math.max(...glassRects.map(r => r.x1)) + gap;
+        const xs = [lx, left, right, padX, maxX].sort((a, b) => Math.abs(a - lx) - Math.abs(b - lx));
+        const ys = [ly, minY, maxTopY, ...occupied.flatMap(r => [r.y0 - h - 3, r.y1 + 3])];
+        const free = ys.flatMap(y => xs.map(x => ({x, y}))).find(({x, y}) =>
+          x >= padX && x <= maxX && y >= minY && y + h <= maxY &&
+          !overlapsAny(blocked, x, y, x + w, y + h));
+        if (!free) continue;
+        lx = free.x;
+        ly = free.y;
       }
 
       if (overlapsAny(occupied, lx, ly, lx + w, ly + h)) {
@@ -588,17 +615,6 @@ export class TwoTowerSpatialOverlay {
         if (seg) leaderSegs.push(seg);
       }
     }
-
-    // Floating contextual cell formula popover + curved provenance pointers
-    const popoverRect = this.renderCellPopover(
-      scene.cellPopover,
-      snapshot,
-      occupied,
-      minY,
-      maxY,
-      scene.activeCellGrids,
-      input.popoverAvoidRects,
-    );
 
     // KV Depth Ticks (1..24)
     const activeTokens = input.activeTokens ?? 0;

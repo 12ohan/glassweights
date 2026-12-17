@@ -25,6 +25,7 @@
  * ZERO runtime dependencies. ZERO Nano files modified. Quiet reciprocal navigation link back to Nano.
  */
 
+import { bindSamplerField } from './samplerFields';
 import { inferGqaCellHead, type GqaCellRef } from '../../math/gqaSim';
 import {
   formatMambaHeadId,
@@ -41,6 +42,8 @@ import { formatBayId } from '../../model/spec';
 import {
   buildCameraSnapshot,
   cloneCameraPose,
+  dot3,
+  sub3,
   DEFAULT_FOV_DEG,
   fitOpBoundsCamera,
   makeViewportMetrics,
@@ -49,6 +52,8 @@ import {
   type CameraSnapshot,
   type ViewportMetrics,
 } from '../../render/camera';
+import { ownTwoTowerResources } from './resources';
+import { localToWorldOnFrame } from '../../render/sheetFrame';
 import { RenderDevice } from '../../render/device';
 import { GlassCameraController } from '../../render/glassCamera';
 import { GlassSlabPass, StudioFloorPass } from '../../render/glassPasses';
@@ -91,6 +96,8 @@ import {
   navigateTwoTowerSessionBack,
   navigateTwoTowerSessionForward,
   restartTwoTowerSession,
+  sessionTraceRevision,
+  planTwoTowerRefinementConfidence,
   runTwoTowerDiffusionRefinement,
   stepTwoTowerSessionAr,
   stepTwoTowerSessionMockAr,
@@ -212,6 +219,9 @@ export interface TwoTowerTelemetrySnapshot {
   readonly recordIndex: number;
   readonly branchId: string;
   readonly glErrorCount: number;
+  readonly contextLosses: number;
+  readonly contextRestores: number;
+  readonly contextLostErrors: number;
   readonly reducedMotion: boolean;
   readonly rafFramesRendered: number;
   readonly tourActive: boolean;
@@ -233,6 +243,7 @@ export interface TwoTowerSpatialDebugHandle extends TwoTowerTelemetrySnapshot {
   triggerOpStepper(on: boolean): void;
   getTourSnapshot(): TwoTowerTourSnapshot | null;
   getSnapshot(): TwoTowerTelemetrySnapshot;
+  projectSheetCell(part: string, row: number, col: number): { x: number; y: number; visible: boolean } | null;
 }
 
 export interface TwoTowerAppHandle {
@@ -690,28 +701,6 @@ function buildCapabilityTooltips(
   };
 }
 
-interface PreTourExplorationState {
-  readonly viewMode: TwoTowerSpatialViewMode;
-  readonly selectedBayId: number | null;
-  readonly selectedTower: TwoTowerTowerRole;
-  readonly towerFocus: TwoTowerPairedFocus;
-  readonly activeLinkerChannel: TwoTowerLinkerChannel;
-  readonly gqaBayId: number;
-  readonly mambaBayId: number;
-  readonly mambaLocalPos: number;
-  readonly timestepBayId: number;
-  readonly timestepLocalPos: number;
-  readonly moeBayId: number;
-  readonly moeTowerRole: 'context' | 'denoiser' | undefined;
-  readonly embedTowerRole: 'context' | 'denoiser' | undefined;
-  readonly outputTowerRole: 'context' | 'denoiser' | undefined;
-  readonly outputFocusToken: number | undefined;
-  readonly stepperStep: number | null;
-  readonly activeSidebarTab: TwoTowerSidebarTab;
-  readonly inspectorOpen: boolean;
-  readonly cameraPose: CameraPose;
-}
-
 // ============================================================================
 // CONTEXT-LENGTH MEMORY SCALING INLINE SVG CHART BUILDER
 // ============================================================================
@@ -1078,6 +1067,8 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   // Per-view inspection parameters
   let towerFocus: TwoTowerPairedFocus = 'paired';
   let gqaBayId = 6;
+  let pairedPart: string | null = null;
+  let selectedGqaHead = 0;
   let gqaGroup0Head = 0;
   let gqaGroup1Head = 16;
   let gqaSelectedCell: { readonly tower: 'context' | 'denoiser'; readonly cell: GqaCellRef } | null =
@@ -1136,7 +1127,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   let tourController: TwoTowerTourController | null = null;
   let tourActive = false;
   let tourSnapshot: TwoTowerTourSnapshot | null = null;
-  let preTourState: PreTourExplorationState | null = null;
+  let preTourState: ReturnType<typeof capturePreTourState> | null = null;
   let tourAutoplayTimerId: number | null = null;
 
   // Drawer state
@@ -1183,10 +1174,14 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   let rafActive = false;
   let layoutResizeCount = 0;
   let glErrorCount = 0;
+  let contextLosses = 0;
+  let contextRestores = 0;
+  let contextLostErrors = 0;
   let lastOverlayKey = '';
   let lastFooterRefreshMs = 0;
   let disposed = false;
   let cachedMemBreakdown: TwoTowerSessionMemoryBreakdown | null = null;
+  let cachedMemRevision = -1;
   let cachedMemSessionRef: TwoTowerSession | null = null;
 
   function getActiveDisplaySession(): TwoTowerSession {
@@ -1195,7 +1190,9 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
 
   function getCachedMemoryBreakdown(): TwoTowerSessionMemoryBreakdown {
     const active = getActiveDisplaySession();
-    if (cachedMemBreakdown === null || cachedMemSessionRef !== active) {
+    const revision = sessionTraceRevision(active);
+    if (cachedMemBreakdown === null || cachedMemSessionRef !== active || cachedMemRevision !== revision) {
+      cachedMemRevision = revision;
       cachedMemSessionRef = active;
       cachedMemBreakdown = measureTwoTowerSessionRetainedBytes(active);
     }
@@ -1418,6 +1415,9 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   canvasHud.append(canvasTitleBox, canvasHistBadge);
 
   // Guided Tour Floating Editorial HUD Card (non-occluding bottom-left overlay)
+  const sceneLegend = el('div', 'sr-only');
+  sceneLegend.id = 'tt-scene-legend';
+  canvas.setAttribute('aria-describedby', sceneLegend.id);
   const tourCard = el('section', 'sp-tour-card');
   tourCard.dataset.testid = 'tt-tour-card';
   tourCard.setAttribute('role', 'region');
@@ -1443,8 +1443,8 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     overlaySvg,
     overlayLabels,
     canvasHud,
-    tourCard,
     tourAriaLive,
+    sceneLegend,
     bottomDock,
     fallbackEl,
   );
@@ -1650,7 +1650,6 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   const stepsKRange = el('input', 'sp-range');
   stepsKRange.type = 'range';
   stepsKRange.min = '1';
-  stepsKRange.max = '12';
   stepsKRange.step = '1';
   stepsKRange.setAttribute('aria-label', 'Refinement budget K slider');
   stepsKRange.dataset.testid = 'sampler-steps-slider';
@@ -1658,7 +1657,6 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   stepsKNum.id = 'sp-sampler-k-num';
   stepsKNum.type = 'number';
   stepsKNum.min = '1';
-  stepsKNum.max = '12';
   stepsKNum.step = '1';
   stepsKNum.dataset.testid = 'sampler-steps-input';
   stepsKRow.append(stepsKRange, stepsKNum);
@@ -1731,7 +1729,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   );
   inspector.append(inspectorMobileBar, sidebarTablist, inspectorScroll);
 
-  stageSplit.append(viewportHost, inspector);
+  stageSplit.append(tourCard, viewportHost, inspector);
 
   // 4. Persistent Nested Generation Timeline Dock (Bottom Editorial Strip)
   const timelineDock = el('section', 'sp-timeline-dock');
@@ -1814,13 +1812,40 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   // INITIALIZE WEBGL2 DEVICE, PASSES, VENDOR TELEMETRY & OVERLAY
   // ==========================================================================
   let device: RenderDevice | null = null;
-  let glassPass: GlassSlabPass | null = null;
-  let floorPass: StudioFloorPass | null = null;
-  let solidsPass: SolidsPass | null = null;
-  let sheetsPass: SheetsPass | null = null;
-  let linesPass: LinesPass | null = null;
-  let ribbonsPass: RibbonsPass | null = null;
-  let flatFlowPass: FlatFlowRibbonsPass | null = null;
+  const canvasListeners = new AbortController();
+  let gpu: ReturnType<typeof createPasses> | null = null;
+
+  function createPasses(device: RenderDevice) {
+    return ownTwoTowerResources(own => {
+      const gl = device.gl;
+      const passes = {
+        device,
+        glassPass: own(new GlassSlabPass(gl)),
+        floorPass: own(new StudioFloorPass(gl)),
+        solidsPass: own(new SolidsPass(gl)),
+        sheetsPass: own(new SheetsPass(gl)),
+        linesPass: own(new LinesPass(gl)),
+        ribbonsPass: own(new RibbonsPass(gl)),
+        flatFlowPass: own(new FlatFlowRibbonsPass(gl)),
+      };
+      queryGlRendererInfo(gl);
+      if (!device.isReady) throw new Error('WebGL context lost during initialization');
+      return passes;
+    });
+  }
+
+  function readyGpu() {
+    return !disposed && gpu?.value.device.isReady ? gpu.value : null;
+  }
+
+  function releasePasses() {
+    gpu?.dispose();
+    gpu = null;
+    lastAtlasKey = null;
+    currentAtlasDims = null;
+    lastOverlayKey = '';
+    drawCallsLastFrame = 0;
+  }
 
   const queryGlRendererInfo = (gl: WebGL2RenderingContext) => {
     const dbgExt = gl.getExtension('WEBGL_debug_renderer_info');
@@ -1857,15 +1882,10 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
 
   try {
     device = new RenderDevice(canvas);
-    glassPass = new GlassSlabPass(device.gl);
-    floorPass = new StudioFloorPass(device.gl);
-    solidsPass = new SolidsPass(device.gl);
-    sheetsPass = new SheetsPass(device.gl);
-    linesPass = new LinesPass(device.gl);
-    ribbonsPass = new RibbonsPass(device.gl);
-    flatFlowPass = new FlatFlowRibbonsPass(device.gl);
-    queryGlRendererInfo(device.gl);
+    gpu = createPasses(device);
   } catch (err) {
+    device?.dispose();
+    device = null;
     const detail = err instanceof Error ? err.message : 'WebGL2 unavailable';
     showFallback('WebGL2 Viewport Unavailable', `Could not initialize WebGL2 context (${detail}).`);
   }
@@ -1948,7 +1968,11 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     }
   }
 
-  function flyToPose(target: CameraPose, instant = false): void {
+  // The current intent owns any subsequent observer notification, including
+  // notifications queued by a previous beat before a synchronous exit.
+  let cameraIntent: 'fit' | 'manual' | number = 'fit';
+  function flyToPose(target: CameraPose, instant = false, intent: typeof cameraIntent = 'fit'): void {
+    cameraIntent = intent;
     if (instant) camera.snap(target);
     else camera.preset(target);
     scheduleDraw();
@@ -1957,7 +1981,10 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   function focusOpStepCamera(stepIdx: number, instant = false): void {
     if (!currentScene) return;
     const opBounds = currentScene.opFocusBounds?.[stepIdx];
-    if (!opBounds) return;
+    if (!opBounds) {
+      flyToPose(computeFitPoseForScene(currentScene), instant);
+      return;
+    }
     const { topInsetPx, bottomInsetPx, isNarrow } = getCanvasInsets();
     const pose = fitOpBoundsCamera(opBounds, currentMetrics, {
       azimuthDeg: isNarrow ? 16 : 19,
@@ -1968,7 +1995,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       fillFraction: 0.80,
       isNarrow,
     });
-    flyToPose(pose, instant);
+    flyToPose(pose, instant, stepIdx);
   }
 
   // ==========================================================================
@@ -1992,8 +2019,10 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         return buildTwoTowerPairedGqaScene(activeSession, {
           bayId: gqaBayId,
           towerFocus,
+          localTokenIndex: tourActive ? tourSnapshot?.blockPos : undefined,
           group0Head: gqaGroup0Head,
           group1Head: gqaGroup1Head,
+          activeGroup: selectedGqaHead < 16 ? 0 : 1,
           selectedCell: gqaSelectedCell,
           hoveredCell: gqaHoveredCell,
           stepperStep,
@@ -2059,10 +2088,10 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   }
 
   function uploadSceneToGpu(scene: TwoTowerSpatialScene): void {
-    if (!device || device.isLost || !solidsPass || !sheetsPass || !linesPass || !ribbonsPass || !flatFlowPass) {
-      return;
-    }
-    if (scene.glass && glassPass) {
+    const passes = readyGpu();
+    if (!passes) return;
+    const { glassPass, solidsPass, sheetsPass, linesPass, ribbonsPass, flatFlowPass } = passes;
+    if (scene.glass) {
       glassPass.uploadSlabs(scene.glass.slabs, scene.glass.manifolds);
     } else if (scene.sheetData && scene.sheetCount) {
       sheetsPass.upload(scene.sheetData, scene.sheetCount, scene.sheetBasisData, scene.sheetRevealData);
@@ -2074,13 +2103,16 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     currentAtlasDims = atlas ? [atlas.width, atlas.height] : null;
     if (atlas) {
       const key = scene.atlasKey ?? `${scene.viewMode}:${atlas.width}x${atlas.height}:${atlas.data.byteLength}`;
-      if (key !== lastAtlasKey) {
-        if (scene.glass && glassPass) glassPass.uploadValueAtlas(atlas);
+      const residentKey = (scene.glass ? 'glass:' : 'sheets:') + key;
+      if (residentKey !== lastAtlasKey) {
+        if (scene.glass) glassPass.uploadValueAtlas(atlas);
         else sheetsPass.uploadValueAtlas(atlas.width, atlas.height, atlas.data);
-        lastAtlasKey = key;
+        if (!readyGpu()) return;
+        lastAtlasKey = residentKey;
         atlasUploads++;
       }
-    } else if (!scene.glass) {
+    } else if (lastAtlasKey !== null) {
+      glassPass.uploadValueAtlas({ width: 1, height: 1, data: new Float32Array(2) });
       sheetsPass.setValueTexture(null);
       lastAtlasKey = null;
     }
@@ -2101,6 +2133,8 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     geometryDirty = false;
     const scene = buildActiveScene();
     currentScene = scene;
+    const legend = scene.landmarks.map(lm => lm.label).join(' · ');
+    if (sceneLegend.textContent !== legend) sceneLegend.textContent = legend;
     camera.fitOrbit = scene.glass
       ? (azimuthDeg, elevationDeg) => computeFitPoseForScene(scene, { azimuthDeg, elevationDeg })
       : undefined;
@@ -2255,7 +2289,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   }
 
   function renderTimelineDock(activeSession: TwoTowerSession): void {
-    const timeline: TwoTowerTimelineModel = buildTwoTowerTimelineModel(activeSession);
+    const timeline: TwoTowerTimelineModel = buildTwoTowerTimelineModel(activeSession, getCachedMemoryBreakdown());
     const nav = timeline.navigation;
     const rh = timeline.retainedHistory;
     const lockedByTour = tourActive;
@@ -2286,7 +2320,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       const opt = el(
         'option',
         undefined,
-        `${br.branchId} (#${br.cursorIndex}/${br.recordCount - 1})`,
+        `${br.branchId} (#${br.currentRecordIndex})`,
       );
       opt.value = br.branchId;
       spBranchSelect.append(opt);
@@ -2309,7 +2343,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     spBtnRestart.disabled = lockedByTour;
     spBtnRestart.title = lockedByTour
       ? 'Exit Guided Tour to restart exploration session'
-      : 'Restart session on default 8-token prompt';
+      : `Restart with the retained ${activeSession.promptTokenIds.length}-token prompt`;
 
     const prunedTag =
       rh.prunedRecordCount > 0 || rh.hasPrunedContextTraces
@@ -2464,6 +2498,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         stepperPlaying = false;
         stepperLastTickMs = null;
         stepperAccumSec = 0;
+        pauseTourPlayback();
         stepperStep = i;
         stepperStepProgress = 0;
         stepperTermProgress = 1;
@@ -2482,6 +2517,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     offBtn.setAttribute('aria-pressed', stepperStep === null ? 'true' : 'false');
     offBtn.title = 'Exit operation stepper and show full view';
     offBtn.addEventListener('click', () => {
+      pauseTourPlayback();
       stepperPlaying = false;
       stepperLastTickMs = null;
       stepperAccumSec = 0;
@@ -2653,9 +2689,11 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         opt.value = String(h);
         headSelect.append(opt);
       }
-      headSelect.value = String(gqaSelectedCell?.cell.headIndex ?? gqaGroup0Head);
+      headSelect.value = String(selectedGqaHead);
       headSelect.addEventListener('change', () => {
         const h = Number(headSelect.value);
+        selectedGqaHead = h;
+        gqaHoveredCell = null;
         if (h < 16) gqaGroup0Head = h;
         else gqaGroup1Head = h;
         gqaSelectedCell = null;
@@ -2893,6 +2931,10 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         }
       }
       if (diag?.focusExpert !== null && diag?.focusExpert !== undefined) {
+        const rank = (diag.selectionMargin?.rankedExpertIds.indexOf(diag.focusExpert) ?? -1) + 1;
+        if (rank > 8) {
+          expertSelect.add(new Option(`#${rank} ${formatExpertId(diag.focusExpert)}`, String(diag.focusExpert)));
+        }
         expertSelect.value = String(diag.focusExpert);
       }
       expertSelect.addEventListener('change', () => {
@@ -2975,6 +3017,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         b.dataset.testid = `output-tower-${role}`;
         b.setAttribute('aria-pressed', isAct ? 'true' : 'false');
         b.addEventListener('click', () => {
+          outputSelectedCandidateId = null;
           outputTowerRole = role;
           outputFocusToken = undefined;
           outputActiveCell = null;
@@ -2996,6 +3039,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       }
       tokSelect.value = String(diag?.focusToken ?? Math.max(0, count - 1));
       tokSelect.addEventListener('change', () => {
+        outputSelectedCandidateId = null;
         outputFocusToken = Number(tokSelect.value);
         outputActiveCell = null;
         geometryDirty = true;
@@ -3015,7 +3059,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   function renderHistoricalDenoiserBanner(view: TwoTowerSessionViewState): void {
     const dl: TwoTowerDenoiserPassLookup = view.denoiserLookup;
     const showBanner =
-      dl.isHistoricalInspection || (dl.pass !== null && !dl.matchesCurrentContextBoundary);
+      dl.isHistoricalInspection || dl.sourceIntegrityValid === false;
 
     if (!showBanner) {
       historicalDenoiserBannerEl.hidden = true;
@@ -3025,10 +3069,11 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       return;
     }
 
-    const mismatch = !dl.matchesCurrentContextBoundary;
+    const invalid = dl.sourceIntegrityValid === false;
+    const mismatch = invalid || !dl.matchesCurrentContextBoundary;
     const srcDigest = dl.sourceContextCacheDigest ? dl.sourceContextCacheDigest.slice(0, 8) : 'n/a';
     const curDigest = view.contextSnapshot.ctxState.stateDigest.slice(0, 8);
-    const badgeLabel = mismatch
+    const badgeLabel = invalid ? 'DENOISER SOURCE INTEGRITY ERROR' : mismatch
       ? 'HISTORICAL DENOISER · BOUNDARY MISMATCH'
       : 'HISTORICAL PRIOR PASS';
 
@@ -3068,7 +3113,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     );
 
     const activeBlk = view.activeBlock;
-    const conciseSummary =
+    const conciseSummary = invalid ? 'Active pass does not match its recorded execution source.' :
       activeBlk !== null && dl.sourceBlockId !== activeBlk.blockId
         ? `Block b${activeBlk.blockId} has not been denoised yet; showing prior Denoiser pass from Rec #${dl.sourceRecordIndex ?? '-'} (P=${dl.sourceContextPrefixLen ?? 'n/a'} ≠ cur P=${view.committedPrefixLen}).`
         : mismatch
@@ -3176,13 +3221,13 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         'h2',
         'sp-card-title',
         view.isHistoricalCursor
-          ? `Historical Record #${view.cursorIndex}`
-          : `Live Record #${view.cursorIndex} (configAtStep)`,
+          ? `Historical Record #${view.identity.recordIndex}`
+          : `Live Record #${view.identity.recordIndex} (configAtStep)`,
       ),
       el(
         'span',
         view.isHistoricalCursor ? 'sp-badge sp-badge--time' : 'sp-badge sp-badge--muted',
-        view.isHistoricalCursor ? `Historical Record #${view.cursorIndex}` : view.record.kind,
+        view.isHistoricalCursor ? `Historical Record #${view.identity.recordIndex}` : view.record.kind,
       ),
     );
     const cfgPills = el('div', 'sp-pill-row');
@@ -3221,6 +3266,8 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         : el('span', 'sp-badge sp-badge--muted', 'overview'),
     );
     selectionIdentityCard.append(idHead);
+    const narrative = pairedPart && scene.partCatalog[pairedPart];
+    if (narrative) selectionIdentityCard.append(el('p', 'sp-note', narrative.summary));
 
     const idDl = el('dl', 'sp-kv-grid');
     if (sel) {
@@ -3247,7 +3294,10 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       addKvCell(
         idDl,
         '9. absTokenPos',
-        `${sel.absoluteTokenPosition ?? 'null'} [${sel.absoluteTokenRange[0]}..${sel.absoluteTokenRange[1]}]`,
+        sel.absoluteTokenRange
+          ? `${sel.absoluteTokenPosition ?? '—'} [${sel.absoluteTokenRange[0]}..${sel.absoluteTokenRange[1]}]` +
+            (sel.absoluteKeyPosition === undefined ? '' : ` · key t${sel.absoluteKeyPosition}`)
+          : 'No token axis',
       );
       addKvCell(idDl, '10. traceOrigin', sel.traceOrigin);
       if (sel.headIndex !== undefined || sel.expertId !== undefined || sel.tensorRole) {
@@ -3269,7 +3319,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       addKvCell(idDl, '4. bayId / layerIdx', 'Click any Context/Denoiser bay');
       addKvCell(idDl, '5. mixerKind', '23M · 23E · 6*');
       addKvCell(idDl, '6. executionId', view.identity.recordId, true);
-      addKvCell(idDl, '7. recordId', `${view.identity.recordId} (#${view.cursorIndex})`, true);
+      addKvCell(idDl, '7. recordId', `${view.identity.recordId} (#${view.identity.recordIndex})`, true);
       addKvCell(
         idDl,
         '8. block / ref',
@@ -3343,11 +3393,12 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       syncSamplerConfigControls(configScope);
     }
 
-    // 8. Refresh telemetry footer immediately on scene/state change
-    refreshTelemetryFooter(true);
   }
 
+  let samplerOwner: TwoTowerSession | null = null;
   function renderSamplerTab(activeSession: TwoTowerSession): void {
+    if (activeSession === samplerOwner) return;
+    samplerOwner = activeSession;
     const sm: TwoTowerAdvancedSamplerInspectorModel = buildAdvancedSamplerInspectorModel(activeSession);
     const configScope: TwoTowerConfigScopeModel = buildTwoTowerConfigScopeModel(activeSession);
 
@@ -3363,6 +3414,14 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     );
     caveat.append(caveatStrong, document.createTextNode(sm.calibrationDisclaimer));
     samplerReadoutMount.append(caveat);
+    if (getActiveRecord(activeSession).kind === 'diffusion_refinement' && getSessionCapabilities(activeSession).canCommitRefinementConfidence) {
+      const plan = planTwoTowerRefinementConfidence(activeSession);
+      const preview = el('p', 'sp-note',
+        `Next Commit Conf · ${plan.targetBranchId} · T=${plan.configAtStep.temperature} · γ=${plan.configAtStep.confidenceThreshold} · ` +
+        `IDs [${plan.unmaskStep.predicted.join(', ')}] · retain ${plan.unmaskStep.tokensCommittedCount} · default variates`);
+      preview.dataset.testid = 'next-commit-preview';
+      samplerReadoutMount.append(preview);
+    }
 
     // 2. Summary Metrics Card
     const summaryCard = el('section', 'sp-card');
@@ -3372,7 +3431,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       sm.source === 'current_record'
         ? el('span', 'sp-badge sp-badge--emerald', `Active Commit Rec #${sm.sourceRecordIndex}`)
         : sm.source === 'prior_commit_record'
-          ? el('span', 'sp-badge sp-badge--time', `Prior Commit Rec #${sm.sourceRecordIndex}`)
+          ? el('span', 'sp-badge sp-badge--time', sm.sourceRecordIndex === null ? 'Prior commit, evicted' : `Prior Commit Rec #${sm.sourceRecordIndex}`)
           : el('span', 'sp-badge sp-badge--muted', 'No Commit Yet');
     sHead.append(el('h2', 'sp-card-title', 'MDLM Confidence Unmasking Summary'), sourceBadge);
     summaryCard.append(sHead, el('p', 'sp-note', sm.sourceNote));
@@ -3384,8 +3443,8 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       const dl = el('dl', 'sp-kv-grid');
       addKvCell(
         dl,
-        'Executed t = nMasked/B',
-        `${et.nMaskedBefore}/${et.blockSize} = ${et.tModel.toFixed(3)}`,
+        et.tModel === et.nMaskedBefore / et.blockSize ? 'Executed t = nMasked/B' : 'Executed t override',
+        `${et.tModel.toFixed(3)} · mask fraction ${et.nMaskedBefore}/${et.blockSize}`,
       );
       addKvCell(
         dl,
@@ -3462,6 +3521,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     card.addEventListener('click', () => {
       mambaLocalPos = slot.blockPosition;
       timestepLocalPos = slot.blockPosition;
+      outputSelectedCandidateId = null;
       outputFocusToken = slot.blockPosition;
       geometryDirty = true;
       scheduleDraw();
@@ -3612,9 +3672,22 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     modeScopeChip.classList.toggle('is-diff', pMode.differsFromHistorical);
   }
 
+  function tableRegion(name: string) {
+    const region = el('div', 'sp-mini-table-wrap');
+    region.tabIndex = 0;
+    region.setAttribute('role', 'region');
+    region.setAttribute('aria-label', name);
+    region.append(el('span', 'sp-table-cue', 'Scroll horizontally with ← →'));
+    return region;
+  }
+
+  let architectureKey = '';
   function renderArchitectureTab(view: TwoTowerSessionViewState): void {
     const activeBlockSize =
       view.activeBlock?.blockConfig.blockSize ?? view.historicalConfig.blockSize;
+    const key = `${view.committedPrefixLen}/${activeBlockSize}/${view.modeAtRecord}`;
+    if (key === architectureKey) return;
+    architectureKey = key;
     const readout: TwoTowerArchitecturalReadout = buildTwoTowerArchitecturalReadout(
       view.committedPrefixLen,
       activeBlockSize,
@@ -3785,7 +3858,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       ),
       optBox,
       makeCompareBar(
-        `${transientKv.categoryLabel} (Ephemeral Denoiser Scratchpad)`,
+        transientKv.categoryLabel,
         transientKv.ephemeralDenoiserBlockKvDualDisplay,
         12,
         'sp-bar-fill--den',
@@ -3837,8 +3910,8 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     }
     scCard.append(legend);
 
-    // Compact scaling table for anchor lengths (strict nowrap so headers & regime labels NEVER split mid-word!)
-    const scTblWrap = el('div', 'sp-mini-table-wrap');
+    // Headers may wrap between words. Keep each data value on one line.
+    const scTblWrap = tableRegion('Cache scaling table');
     const scTbl = el('table', 'sp-mini-table sp-mini-table--scaling');
     scTbl.dataset.testid = 'arch-scaling-table';
     const scThead = el('thead');
@@ -3883,7 +3956,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     );
     precCard.append(precHead);
 
-    const pTblWrap = el('div', 'sp-mini-table-wrap');
+    const pTblWrap = tableRegion('Precision table');
     const pTbl = el('table', 'sp-mini-table sp-mini-table--prose');
     const pThead = el('thead');
     const pHr = el('tr');
@@ -3939,6 +4012,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     }
     lastFooterRefreshMs = now;
     const mem = getCachedMemoryBreakdown();
+    telemetryFooter.dataset.retainedBytes = String(mem.totalRetainedBytes);
     const q = computeQuantiles(frameTimesMs);
     const rafQ = computeQuantiles(rafIntervalsMs);
     const rafDeltaLabel =
@@ -4345,15 +4419,16 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       const d = scene.diagnostics as TwoTowerOutputDiagnostics | undefined;
       const head = el('div', 'sp-card-head');
       head.append(
-        el('h2', 'sp-card-title', 'Output LM Head & MDLM Sampler'),
+        el('h2', 'sp-card-title', d?.predictionSemantics === 'unshifted_block_diffusion'
+          ? 'Output LM Head & MDLM Sampler' : 'Output LM Head'),
         el(
           'span',
-          d?.predictionSemantics === 'unshifted_block_diffusion'
+          d?.towerRole === 'denoiser'
             ? 'sp-badge sp-badge--den'
             : 'sp-badge sp-badge--ctx',
           d?.predictionSemantics === 'unshifted_block_diffusion'
             ? 'Unshifted Block Logits'
-            : 'Shifted Causal AR',
+            : d?.towerRole === 'denoiser' ? 'Shifted Mock-AR' : 'Shifted Context AR',
         ),
       );
       container.append(head);
@@ -4366,6 +4441,10 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
 
       const pres = d?.samplerPresentation;
       if (pres) {
+        if (d.samplerPresentationSource === 'live_refinement_preview') {
+          container.append(el('p', 'sp-note',
+            `Next Commit Conf · T=${pres.temperature} · γ=${pres.confidenceThreshold} · default variates. Explicit overrides can change this forecast.`));
+        }
         const meta = el('div', 'sp-pill-row');
         meta.append(
           el(
@@ -4468,7 +4547,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     return tourController;
   }
 
-  function capturePreTourState(): PreTourExplorationState {
+  function capturePreTourState() {
     return {
       viewMode,
       selectedBayId,
@@ -4488,11 +4567,20 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       stepperStep,
       activeSidebarTab,
       inspectorOpen: !inspector.hidden,
+      gqaGroup0Head, gqaGroup1Head, selectedGqaHead, gqaSelectedCell, pairedPart,
+      mambaHead, mambaSelectedCell, timestepSelectedCell, timestepSelectedPart,
+      moeFocusToken, moeFocusExpert, moeSelectedCell, moeSelectedPart,
+      embedFocusToken, embedSelectedPart, embedActiveCell,
+      outputSelectedPart, outputSelectedCandidateId, outputActiveCell,
+      stepperPlaying, stepperStepProgress, stepperTermProgress, stepperAccumSec,
+      macroReplayActive, macroReplayElapsedMs, macroReplayStage, macroReplayPhase,
+      cameraIntent,
       cameraPose: cloneCameraPose(camera.pose),
     };
   }
 
   function applyTourSnapshot(snap: TwoTowerTourSnapshot, instantCamera = false): void {
+    clearHover();
     tourSnapshot = snap;
     tourActive = snap.isActive;
     cachedMemBreakdown = null;
@@ -4505,6 +4593,17 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     stepperLastTickMs = null;
     stepperTermProgress = 1;
     clearDirectCellSelectionForView();
+
+    stepperStepProgress = stepperAccumSec = 0;
+    selectedGqaHead = gqaGroup0Head = mambaHead = 0;
+    gqaGroup1Head = 16;
+    moeFocusExpert = undefined;
+    embedFocusToken = moeFocusToken = snap.blockPos;
+    timestepSelectedPart = moeSelectedPart = embedSelectedPart = outputSelectedPart = null;
+    if (snap.viewMode === 'timestep') timestepSelectedPart = snap.highlightPartId;
+    if (snap.viewMode === 'moe') moeSelectedPart = snap.highlightPartId;
+    if (snap.viewMode === 'embedding') embedSelectedPart = snap.highlightPartId;
+    if (snap.viewMode === 'output') outputSelectedPart = snap.highlightPartId;
 
     viewMode = snap.viewMode;
     towerFocus = snap.towerFocus;
@@ -4574,6 +4673,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     geometryDirty = true;
     rebuildSceneIfNeeded();
     renderTourCard(snap);
+    currentMetrics = measureHostMetrics(viewportHost) ?? currentMetrics;
 
     if (currentScene) {
       if (snap.opStep !== null && currentScene.opFocusBounds?.[snap.opStep]) {
@@ -4594,7 +4694,8 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       preTourState = capturePreTourState();
     }
     const ctrl = ensureTourController();
-    const snap = ctrl.start();
+    const started = ctrl.start();
+    const snap = reducedMotion ? ctrl.pause() : started;
     applyTourSnapshot(snap);
     return snap;
   }
@@ -4605,6 +4706,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       preTourState = capturePreTourState();
     }
     const ctrl = ensureTourController();
+    ctrl.pause();
     const snap = ctrl.goToBeat(idx);
     applyTourSnapshot(snap, true);
     return snap;
@@ -4616,6 +4718,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       preTourState = capturePreTourState();
     }
     const ctrl = ensureTourController();
+    ctrl.pause();
     const snap = ctrl.goToAct(actIdx);
     applyTourSnapshot(snap, true);
     return snap;
@@ -4629,6 +4732,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     }
     tourActive = false;
     tourCard.hidden = true;
+    clearHover();
     cachedMemBreakdown = null;
 
     // Restore user's EXACT pre-tour exploration state untouched!
@@ -4652,6 +4756,17 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       stepperStep = s.stepperStep;
       setInspectorOpen(s.inspectorOpen);
       activeSidebarTab = s.activeSidebarTab;
+      ({
+        gqaGroup0Head, gqaGroup1Head, selectedGqaHead, gqaSelectedCell, pairedPart,
+        mambaHead, mambaSelectedCell, timestepSelectedCell, timestepSelectedPart,
+        moeFocusToken, moeFocusExpert, moeSelectedCell, moeSelectedPart,
+        embedFocusToken, embedSelectedPart, embedActiveCell,
+        outputSelectedPart, outputSelectedCandidateId, outputActiveCell,
+        stepperPlaying, stepperStepProgress, stepperTermProgress, stepperAccumSec,
+        macroReplayActive, macroReplayElapsedMs, macroReplayStage, macroReplayPhase,
+        cameraIntent,
+      } = s);
+      macroReplayLastMs = stepperLastTickMs = null;
       camera.snap(s.cameraPose);
       preTourState = null;
 
@@ -4671,10 +4786,29 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     btnTourToggle.focus();
   }
 
+  function pauseTourPlayback(): void {
+    clearTourAutoplayTimer();
+    if (!tourActive || !tourController || !tourSnapshot?.isPlaying) return;
+    tourSnapshot = tourController.pause();
+    renderTourCard(tourSnapshot);
+  }
+
+  function toggleTourPlayback(): void {
+    if (!tourController) return;
+    const toggled = tourController.togglePlay();
+    if (toggled.beatIndex !== tourSnapshot?.beatIndex) return applyTourSnapshot(toggled);
+    tourSnapshot = toggled;
+    renderTourCard(toggled);
+    scheduleTourAutoplayIfPlaying();
+    publishTelemetry();
+  }
+
   function renderTourCard(snap: TwoTowerTourSnapshot): void {
     tourCard.hidden = !snap.isActive;
     if (!snap.isActive) return;
 
+    const focused = tourCard.contains(document.activeElement)
+      ? (document.activeElement as HTMLElement).dataset.testid : undefined;
     tourCard.textContent = '';
 
     // 4 Act chapter-jump buttons
@@ -4695,6 +4829,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       b.setAttribute('aria-pressed', snap.actIndex === i ? 'true' : 'false');
       b.addEventListener('click', () => {
         if (!tourController) return;
+        tourController.pause();
         applyTourSnapshot(tourController.goToAct(i));
       });
       actsBar.append(b);
@@ -4776,6 +4911,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     prevBtn.disabled = !snap.canPrev;
     prevBtn.addEventListener('click', () => {
       if (!tourController) return;
+      tourController.pause();
       applyTourSnapshot(tourController.prev());
     });
 
@@ -4786,14 +4922,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     );
     playBtn.type = 'button';
     playBtn.dataset.testid = 'tour-btn-play';
-    playBtn.addEventListener('click', () => {
-      if (!tourController) return;
-      const toggled = tourController.togglePlay();
-      tourSnapshot = toggled;
-      renderTourCard(toggled);
-      scheduleTourAutoplayIfPlaying();
-      publishTelemetry();
-    });
+    playBtn.addEventListener('click', toggleTourPlayback);
 
     const nextBtn = el('button', 'sp-btn sp-btn--primary', 'Next →');
     nextBtn.type = 'button';
@@ -4801,6 +4930,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     nextBtn.disabled = !snap.canNext;
     nextBtn.addEventListener('click', () => {
       if (!tourController) return;
+      tourController.pause();
       applyTourSnapshot(tourController.next());
     });
 
@@ -4819,7 +4949,15 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
 
     ctrlBar.append(prevBtn, playBtn, nextBtn, restartBtn, exitBtn);
 
-    tourCard.append(headerZone, body, ctrlBar);
+    const narrative = el('div', 'sp-tour-narrative');
+    narrative.tabIndex = 0;
+    narrative.setAttribute('aria-label', 'Tour narrative');
+    narrative.append(headerZone, body);
+    tourCard.append(narrative, ctrlBar);
+    if (focused) {
+      const replacement = tourCard.querySelector<HTMLButtonElement>(`[data-testid="${focused}"]`);
+      (replacement && !replacement.disabled ? replacement : playBtn).focus({ preventScroll: true });
+    }
   }
 
   // ==========================================================================
@@ -4867,9 +5005,9 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       lifecyclePhase: record.lifecyclePhase,
       committedPrefixLen: record.committedPrefixLen,
       kvCapacity: record.kvCapacity,
-      recordIndex: branch.cursorIndex,
+      recordIndex: record.identity.recordIndex,
       branchId: branch.branchId,
-      glErrorCount,
+      glErrorCount, contextLosses, contextRestores, contextLostErrors,
       reducedMotion,
       rafFramesRendered,
       tourActive,
@@ -4879,21 +5017,80 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     });
   }
 
+  let publishedTelemetry: TwoTowerTelemetrySnapshot | undefined;
   function publishTelemetry(): void {
-    window.__TWOTOWER_TELEMETRY__ = buildTelemetrySnapshot();
+    if (disposed) return;
+    publishedTelemetry = buildTelemetrySnapshot();
+    window.__TWOTOWER_TELEMETRY__ = publishedTelemetry;
   }
 
+  let dockKey = '';
+  let dockRecord: TwoTowerSessionRecord | undefined;
+  function syncDock(scene: TwoTowerSpatialScene, record: TwoTowerSessionRecord) {
+    const key = [viewMode, reducedMotion, towerFocus, activeLinkerChannel, gqaBayId,
+      mambaBayId, mambaHead, mambaLocalPos, timestepBayId, timestepLocalPos,
+      moeBayId, moeTowerRole, moeFocusToken, moeFocusExpert, embedTowerRole, embedFocusToken,
+      outputTowerRole, outputFocusToken, tourActive].join('|');
+    if (key !== dockKey || record !== dockRecord) {
+      renderBottomDock(scene);
+      dockKey = key;
+      dockRecord = record;
+    }
+    const selector = bottomDock.querySelector<HTMLSelectElement>('[data-testid="gqa-head-select"]');
+    if (selector && selector.value !== String(selectedGqaHead)) selector.value = String(selectedGqaHead);
+    for (const button of bottomDock.querySelectorAll<HTMLButtonElement>('button[data-testid]')) {
+      const id = button.dataset.testid!;
+      let active: boolean;
+      if (id === 'stepper-play') {
+        active = stepperPlaying;
+        const label = active ? 'Pause' : 'Play';
+        if (button.textContent !== label) button.textContent = label;
+      } else if (id === 'btn-replay-wave') {
+        active = macroReplayActive;
+        const label = active ? 'Stop Wave' : 'Replay Wave';
+        if (button.textContent !== label) button.textContent = label;
+      } else if (id.startsWith('stepper-')) {
+        active = id === (stepperStep === null ? 'stepper-off' : `stepper-step-${stepperStep}`);
+      } else continue;
+      if (button.getAttribute('aria-pressed') !== String(active)) {
+        button.classList.toggle('is-active', active);
+        button.setAttribute('aria-pressed', String(active));
+      }
+    }
+  }
+
+  let timelineOwner: TwoTowerSession['branches'] | undefined;
+  let timelineVersion = -1;
+  let timelineBeat = -1;
   function syncAllUi(): void {
     const activeSession = getActiveDisplaySession();
     const view = resolveTwoTowerSessionViewState(activeSession);
     syncHeaderAndSessionStrip(view);
-    renderTimelineDock(activeSession);
     if (currentScene) {
       canvasTitleEl.textContent = currentScene.title;
       canvasSubEl.textContent = currentScene.subtitle;
       canvasTitleBox.title = currentScene.subtitle;
-      renderBottomDock(currentScene);
+      syncDock(currentScene, view.record);
+      const bay = inspectedBay();
+      if (workbenchOpen && bay !== lastSpatialBay) workbenchCtrl?.setInspectedBay(bay);
+      lastSpatialBay = bay;
       renderInspector(currentScene, view);
+    }
+    const revision = sessionTraceRevision(activeSession);
+    tlRetentionBadge.dataset.retainedBytes = String(getCachedMemoryBreakdown().totalRetainedBytes);
+    const beat = tourActive ? tourSnapshot?.beatIndex ?? -1 : -1;
+    if (timelineOwner !== activeSession.branches || beat !== timelineBeat) {
+      renderTimelineDock(activeSession);
+      timelineOwner = activeSession.branches;
+      timelineBeat = beat;
+    } else if (timelineVersion !== revision) {
+      const {retainedHistory: rh} = buildTwoTowerTimelineModel(activeSession, getCachedMemoryBreakdown());
+      const pruned = rh.prunedRecordCount || rh.hasPrunedContextTraces ? ` · ${rh.prunedRecordCount} pruned` : '';
+      tlRetentionBadge.textContent = `Rec ${rh.retainedRecordCount}/${rh.maxRecords} · ${rh.retainedBytesDisplay}${pruned}`;
+    }
+    timelineVersion = revision;
+    if (currentScene) {
+      refreshTelemetryFooter(true);
     }
     publishTelemetry();
   }
@@ -4917,6 +5114,8 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     moeSelectedCell = null;
     embedActiveCell = null;
     outputActiveCell = null;
+    outputSelectedCandidateId = null;
+    pairedPart = null;
   }
 
   function switchViewMode(nextMode: TwoTowerSpatialViewMode, instantFit = true): void {
@@ -4984,7 +5183,21 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   }
 
   function applySessionUpdate(next: TwoTowerSession, fromWorkbench = false, note?: string): void {
+    if (next === session) return;
+    const pendingOnly = session.branches === next.branches && session.activeBranchId === next.activeBranchId;
     session = next;
+    if (pendingOnly && currentScene) {
+      if (!fromWorkbench && workbenchOpen) workbenchCtrl?.syncSession(session, note);
+      const diag = currentScene.diagnostics;
+      if (viewMode === 'output' && diag?.samplerPresentationSource === 'live_refinement_preview') {
+        const plan = planTwoTowerRefinementConfidence(session);
+        currentScene = { ...currentScene, diagnostics: {
+          ...diag, samplerPresentation: plan.samplerPresentation, variateDigest: plan.variateProvenance.variateDigest,
+        }};
+      }
+      syncAllUi();
+      return;
+    }
     cachedMemBreakdown = null;
     mambaLocalPos = 0;
     timestepLocalPos = 0;
@@ -4993,7 +5206,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     embedFocusToken = undefined;
     outputFocusToken = undefined;
     clearDirectCellSelectionForView();
-    if (!fromWorkbench && workbenchCtrl) {
+    if (!fromWorkbench && workbenchOpen && workbenchCtrl) {
       workbenchCtrl.syncSession(session, note);
     }
     geometryDirty = true;
@@ -5017,7 +5230,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     if (tourActive) return;
     runSessionAction(
       () => navigateTwoTowerSession(session, cursorIndex),
-      `Navigated to record #${cursorIndex}.`,
+      `Navigated to record #${getActiveBranch(session).records[cursorIndex].identity.recordIndex}.`,
     );
   }
 
@@ -5098,9 +5311,6 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   gammaRange.addEventListener('input', () => {
     gammaNum.value = Number(gammaRange.value).toFixed(2);
   });
-  gammaRange.addEventListener('change', () => applyThreshold(Number(gammaRange.value), 'Custom'));
-  gammaNum.addEventListener('change', () => applyThreshold(Number(gammaNum.value), 'Custom'));
-
   const applyBlockWidth = (b: 4 | 8) => {
     runSessionAction(
       () => updateTwoTowerSessionConfig(session, { blockSize: b }),
@@ -5110,39 +5320,15 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   btnB4.addEventListener('click', () => applyBlockWidth(4));
   btnB8.addEventListener('click', () => applyBlockWidth(8));
 
-  const applyStepsK = (raw: number) => {
-    if (!Number.isFinite(raw)) return;
-    const clamped = Math.max(1, Math.min(12, Math.round(raw)));
-    runSessionAction(
-      () => updateTwoTowerSessionConfig(session, { stepsPerBlock: clamped }),
-      `Next-block refinement budget K set to ${clamped}.`,
-    );
-  };
-  stepsKRange.addEventListener('input', () => {
-    stepsKNum.value = stepsKRange.value;
-  });
-  stepsKRange.addEventListener('change', () => applyStepsK(Number(stepsKRange.value)));
-  stepsKNum.addEventListener('change', () => applyStepsK(Number(stepsKNum.value)));
-
-  tempNum.addEventListener('change', () => {
-    const val = Number(tempNum.value);
-    if (!Number.isFinite(val)) return;
-    const clamped = Math.max(0, Math.min(2, val));
-    runSessionAction(
-      () => updateTwoTowerSessionConfig(session, { temperature: clamped }),
-      `Sampling temperature set to ${clamped}.`,
-    );
-  });
-
-  seedNum.addEventListener('change', () => {
-    const val = Number(seedNum.value);
-    if (!Number.isFinite(val)) return;
-    const seed = Math.trunc(val);
-    runSessionAction(
-      () => updateTwoTowerSessionConfig(session, { samplingSeed: seed }),
-      `Sampling seed set to ${seed}.`,
-    );
-  });
+  stepsKRange.addEventListener('input', () => { stepsKNum.value = stepsKRange.value; });
+  for (const [field, input] of [
+    ['stepsPerBlock', stepsKNum], ['stepsPerBlock', stepsKRange],
+    ['confidenceThreshold', gammaNum], ['confidenceThreshold', gammaRange],
+    ['temperature', tempNum], ['samplingSeed', seedNum],
+  ] as const) {
+    bindSamplerField(input, field, () => session.pendingConfig, value =>
+      runSessionAction(() => updateTwoTowerSessionConfig(session, { [field]: value })));
+  }
 
   // Wire Topbar Tour, Reset & Workbench buttons
   btnTourToggle.addEventListener('click', () => {
@@ -5156,6 +5342,15 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     }
   });
 
+  let lastSpatialBay = 6;
+  function inspectedBay(): number {
+    if (viewMode === 'paired_gqa') return gqaBayId;
+    if (viewMode === 'paired_mamba') return mambaBayId;
+    if (viewMode === 'moe') return moeBayId;
+    if (viewMode === 'timestep') return timestepBayId;
+    return selectedBayId && selectedBayId > 0 && selectedBayId <= 52 ? selectedBayId : 6;
+  }
+
   function setWorkbenchOpen(open: boolean, restoreFocus = true): void {
     if (open && tourActive) return;
     workbenchOpen = open;
@@ -5167,6 +5362,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     if (open) {
       if (!workbenchCtrl) {
         workbenchCtrl = mountTwoTowerDiagnosticWorkbench(drawerBody, {
+          initialBay: inspectedBay(),
           initialSession: session,
           onSessionChange: (nextSession) => {
             if (tourActive) return;
@@ -5175,6 +5371,8 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
           onInspectedBayChange: (bayId) => {
             if (tourActive) return;
             selectedBayId = bayId;
+            lastSpatialBay = inspectedBay();
+            syncAllUi();
             if (viewMode === 'macro') {
               geometryDirty = true;
               scheduleDraw();
@@ -5182,8 +5380,9 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
           },
         });
       } else {
-        workbenchCtrl.syncSession(session);
+        workbenchCtrl.syncSession(session, undefined, inspectedBay());
       }
+      syncAllUi();
       drawerCloseBtn.focus();
     } else if (restoreFocus) {
       btnToggleWorkbench.focus();
@@ -5197,7 +5396,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   // RENDER LOOP (ON-DEMAND IDLE RAF SLEEP, DISCRETE REPLAY TICKS, ZERO Z-FIGHT)
   // ==========================================================================
   const scheduleDraw = () => {
-    if (disposed || pendingRafId !== null) return;
+    if (!readyGpu() || pendingRafId !== null) return;
     if (!rafActive) {
       rafActive = true;
       publishTelemetry();
@@ -5216,7 +5415,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
 
   function drawFrame(nowMs: number, fromRaf = true): void {
     pendingRafId = null;
-    if (disposed) {
+    if (!readyGpu()) {
       rafActive = false;
       prevContinuousRafMs = null;
       return;
@@ -5242,7 +5441,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     }
     currentMetrics = measured;
 
-    const canAnimate = device !== null && !device.isLost;
+    const canAnimate = readyGpu() !== null;
     let continueAnimating = false;
 
     if (canAnimate) {
@@ -5328,12 +5527,16 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
 
     // The glass and matte paths are exclusive. The cutaways retain their operator overlays.
     drawCallsLastFrame = 0;
-    if (canAnimate && solidsPass && sheetsPass && linesPass && ribbonsPass && flatFlowPass) {
-      const fb = device!.ensureSize(currentMetrics);
-      device!.beginFrame(fb);
+    const passes = readyGpu();
+    if (!passes) return;
+    {
+      const { device, glassPass, floorPass, solidsPass, sheetsPass, linesPass, ribbonsPass, flatFlowPass } = passes;
+      const fb = device.ensureSize(currentMetrics);
+      if (!readyGpu()) return;
+      device.beginFrame(fb);
 
       const macro = currentScene.viewMode === 'macro';
-      if (currentScene.glass && glassPass && floorPass) {
+      if (currentScene.glass) {
         floorPass.draw(currentSnapshot, currentScene.glass.floor);
         const pulse = macro && macroReplayActive && !reducedMotion ? (macroReplayElapsedMs / 800) % 1 : -1;
         glassPass.draw(currentSnapshot, pulse);
@@ -5368,12 +5571,15 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         drawCallsLastFrame += 1;
       }
 
-      device!.endFrame(fb);
-
-      const glErr = device!.gl.getError();
-      if (glErr !== device!.gl.NO_ERROR) {
-        glErrorCount += 1;
+      if (!readyGpu()) return;
+      device.endFrame(fb);
+      if (!readyGpu()) return;
+      const glErr = device.gl.getError();
+      if (glErr === device.gl.CONTEXT_LOST_WEBGL) {
+        contextLostErrors++;
+        return;
       }
+      if (glErr !== device.gl.NO_ERROR) glErrorCount++;
     }
 
     // Synchronous projected editorial overlay (deduplicated by camera + scene version)
@@ -5383,15 +5589,11 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       `${Math.max(48, (canvasHud.offsetHeight || 28) + 14)}px`,
     );
     const tourHighlightPart = tourActive ? tourSnapshot?.highlightPartId ?? null : null;
-    const tourCardVisible = tourActive && !tourCard.hidden;
-    const tourRectKey = tourCardVisible
-      ? `${tourCard.offsetLeft},${tourCard.offsetTop},${tourCard.offsetWidth},${tourCard.offsetHeight}`
-      : '';
     const overlayKey =
       `${viewMode}|v${sceneVersion}|${currentMetrics.hostWidth.toFixed(1)}x${currentMetrics.hostHeight.toFixed(1)}|` +
       `${cameraPose.target[0].toFixed(3)},${cameraPose.target[1].toFixed(3)},${cameraPose.target[2].toFixed(3)},` +
       `${cameraPose.distance.toFixed(3)},${cameraPose.azimuthDeg.toFixed(2)},${cameraPose.elevationDeg.toFixed(2)}|` +
-      `${topInsetPx}:${bottomInsetPx}|${tourHighlightPart ?? ''}|${tourRectKey}`;
+      `${topInsetPx}:${bottomInsetPx}|${tourHighlightPart ?? ''}`;
     if (overlayKey !== lastOverlayKey) {
       lastOverlayKey = overlayKey;
       const activePart =
@@ -5404,17 +5606,6 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
               : viewMode === 'output'
                 ? outputHoveredPart ?? outputSelectedPart
                 : null;
-      const popoverAvoidRects =
-        tourCardVisible && tourCard.offsetWidth > 0 && tourCard.offsetHeight > 0
-          ? [
-              {
-                x0: Math.max(0, tourCard.offsetLeft - 8),
-                y0: Math.max(0, tourCard.offsetTop - 8),
-                x1: tourCard.offsetLeft + tourCard.offsetWidth + 8,
-                y1: tourCard.offsetTop + tourCard.offsetHeight + 8,
-              },
-            ]
-          : undefined;
       overlay.update({
         scene: currentScene,
         snapshot: currentSnapshot,
@@ -5423,7 +5614,6 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         activeTokens: getActiveRecord(getActiveDisplaySession()).committedPrefixLen,
         topInsetPx,
         bottomInsetPx,
-        popoverAvoidRects,
       });
     }
 
@@ -5497,7 +5687,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       if (isClick) {
         selectedBayId = hit ? hit.bayId : null;
         selectedTower = hit?.towerRole ?? 'shared';
-        if (selectedBayId !== null && selectedBayId >= 1 && selectedBayId <= 52 && workbenchCtrl) {
+        if (selectedBayId !== null && selectedBayId >= 1 && selectedBayId <= 52 && workbenchOpen && workbenchCtrl) {
           workbenchCtrl.setInspectedBay(selectedBayId);
         }
       } else {
@@ -5512,6 +5702,15 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       return;
     }
 
+    if (isClick && (viewMode === 'paired_gqa' || viewMode === 'paired_mamba')) {
+      pairedPart = hit?.partId ?? null;
+      if (hit && !hit.tensorKey) {
+        // Narrative plates and capacity rails preserve the last inspected mathematical cell.
+        geometryDirty = true;
+        scheduleDraw();
+        return;
+      }
+    }
     if (viewMode === 'paired_gqa') {
       const cell = hit ? pickHitToGqaCell(hit, gqaGroup0Head, gqaGroup1Head) : null;
       const wrapped = cell
@@ -5523,6 +5722,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       if (isClick) {
         const h = inferGqaCellHead(cell);
         if (h !== null) {
+          selectedGqaHead = h;
           if (h < 16) gqaGroup0Head = h;
           else gqaGroup1Head = h;
         }
@@ -5543,7 +5743,8 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
 
     if (viewMode === 'paired_mamba') {
       const diag = currentScene.diagnostics as PairedMambaDiagnostics | undefined;
-      const cell = hit ? pickHitToMambaCell(hit, mambaHead, diag?.blockLength ?? 4) : null;
+      const tokens = hit?.towerRole === 'context' ? diag?.contextTokens : diag?.blockLength;
+      const cell = hit ? pickHitToMambaCell(hit, mambaHead, tokens ?? 1) : null;
       const wrapped = cell
         ? {
             tower: (hit?.towerRole === 'context' ? 'context' : 'denoiser') as 'context' | 'denoiser',
@@ -5681,7 +5882,10 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
 
   const bindCamera = () => camera.bind(canvas, {
     metrics: () => currentMetrics,
-    invalidate: scheduleDraw,
+    invalidate: () => {
+      cameraIntent = 'manual';
+      scheduleDraw();
+    },
     pick: ({ clientX, clientY }) => applyPickSelection(pickAtClient(clientX, clientY), true),
     hover: point => {
       if (!point) return clearHover();
@@ -5704,7 +5908,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     if (hit) {
       openCutawayForBay(hit.bayId, hit.towerRole ?? 'shared');
     }
-  });
+  }, { signal: canvasListeners.signal });
 
   // ==========================================================================
   // KEYBOARD SHORTCUTS, REDUCED MOTION, RESIZE, DPR, FONTS & WEBGL RECOVERY
@@ -5783,21 +5987,19 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         ev.target instanceof HTMLElement && ev.target.closest('[role="tablist"]') !== null;
       if (!inTablist && ev.key === 'ArrowRight') {
         ev.preventDefault();
+        tourController.pause();
         applyTourSnapshot(tourController.next());
         return;
       }
       if (!inTablist && ev.key === 'ArrowLeft') {
         ev.preventDefault();
+        tourController.pause();
         applyTourSnapshot(tourController.prev());
         return;
       }
       if (ev.key === ' ') {
         ev.preventDefault();
-        const toggled = tourController.togglePlay();
-        tourSnapshot = toggled;
-        renderTourCard(toggled);
-        scheduleTourAutoplayIfPlaying();
-        publishTelemetry();
+        toggleTourPlayback();
         return;
       }
     }
@@ -5817,6 +6019,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     reducedMotion = matches;
     camera.setReducedMotion(matches);
     if (matches) {
+      pauseTourPlayback();
       stepperPlaying = false;
       stepperLastTickMs = null;
       stepperAccumSec = 0;
@@ -5841,6 +6044,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     }
   }
 
+  let lastInsets = '';
   let lastResizeW = 0;
   let lastResizeH = 0;
   let lastResizeDpr = window.devicePixelRatio || 1;
@@ -5851,27 +6055,32 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     if (workbenchOpen) {
       shell.style.setProperty('--sp-topbar-h', `${topbar.offsetHeight || 48}px`);
     }
+    const { topInsetPx, bottomInsetPx } = getCanvasInsets();
+    const insets = `${topInsetPx}:${bottomInsetPx}`;
     if (
+      insets === lastInsets &&
       Math.abs(next.hostWidth - lastResizeW) < 0.5 &&
       Math.abs(next.hostHeight - lastResizeH) < 0.5 &&
       Math.abs(next.dpr - lastResizeDpr) < 1e-3
     ) {
       return;
     }
+    lastInsets = insets;
     lastResizeW = next.hostWidth;
     lastResizeH = next.hostHeight;
     lastResizeDpr = next.dpr;
     layoutResizeCount += 1;
     currentMetrics = next;
     lastOverlayKey = '';
-    if (currentScene) {
-      camera.snap(computeFitPoseForScene(currentScene));
-    }
+    if (currentScene && cameraIntent === 'fit') camera.snap(computeFitPoseForScene(currentScene));
+    if (typeof cameraIntent === 'number') focusOpStepCamera(cameraIntent, true);
     scheduleDraw();
   };
 
   const resizeObserver = new ResizeObserver(() => handleResizeOrDpr());
   resizeObserver.observe(viewportHost);
+  resizeObserver.observe(bottomDock);
+  resizeObserver.observe(canvasHud);
 
   let dprMediaQuery: MediaQueryList | null = null;
   const onDprChange = () => {
@@ -5906,15 +6115,18 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     });
   }
 
-  canvas.addEventListener('webglcontextlost', (ev) => {
-    ev.preventDefault();
+  function stopPlayback() {
     camera.snap(camera.pose);
     stepperPlaying = false;
     stepperLastTickMs = null;
     stepperAccumSec = 0;
     macroReplayActive = false;
     macroReplayLastMs = null;
-    clearTourAutoplayTimer();
+    pauseTourPlayback();
+    if (preTourState) {
+      preTourState.stepperPlaying = false;
+      preTourState.macroReplayActive = false;
+    }
     cancelPendingHover();
     if (pendingRafId !== null) {
       window.cancelAnimationFrame(pendingRafId);
@@ -5922,45 +6134,36 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     }
     rafActive = false;
     prevContinuousRafMs = null;
-    lastAtlasKey = null;
-    lastOverlayKey = '';
-    if (device) device.markLost(true);
+  }
+
+  canvas.addEventListener('webglcontextlost', ev => {
+    if (disposed || !device) return;
+    ev.preventDefault();
+    contextLosses++;
+    device.markLost(true);
+    stopPlayback();
+    releasePasses();
     syncAllUi();
+    publishTelemetry();
     showFallback('WebGL2 Context Lost', 'Waiting for the browser to restore the graphics context.');
-  });
+  }, { signal: canvasListeners.signal });
 
   canvas.addEventListener('webglcontextrestored', () => {
-    if (!device || disposed) return;
+    if (disposed || !device || gpu || device.gl.isContextLost()) return;
     try {
-      const nextGlassPass = new GlassSlabPass(device.gl);
-      const nextFloorPass = new StudioFloorPass(device.gl);
-      const nextSolidsPass = new SolidsPass(device.gl);
-      const nextSheetsPass = new SheetsPass(device.gl);
-      const nextLinesPass = new LinesPass(device.gl);
-      const nextRibbonsPass = new RibbonsPass(device.gl);
-      const nextFlatFlowPass = new FlatFlowRibbonsPass(device.gl);
-      glassPass = nextGlassPass;
-      floorPass = nextFloorPass;
-      solidsPass = nextSolidsPass;
-      sheetsPass = nextSheetsPass;
-      linesPass = nextLinesPass;
-      ribbonsPass = nextRibbonsPass;
-      flatFlowPass = nextFlatFlowPass;
-      queryGlRendererInfo(device.gl);
-      lastAtlasKey = null;
-      lastOverlayKey = '';
-      prevContinuousRafMs = null;
       device.markLost(false);
-      fallbackEl.hidden = true;
-      geometryDirty = true;
-      drawNow();
+      gpu = createPasses(device);
     } catch {
       device.markLost(true);
-      lastAtlasKey = null;
       syncAllUi();
       showFallback('WebGL2 Context Recovery Failed', 'Could not reinitialize WebGL2 shaders.');
+      return;
     }
-  });
+    contextRestores++;
+    fallbackEl.hidden = true;
+    geometryDirty = true;
+    drawNow();
+  }, { signal: canvasListeners.signal });
 
   // ==========================================================================
   // INITIAL BOOT & EXPOSED HANDLES (`__TWOTOWER_APP__`, `__TWOTOWER_SPATIAL_DEBUG__`)
@@ -6005,6 +6208,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       switchViewMode(mode, true);
     },
     setStepperStep(step: number | null) {
+      pauseTourPlayback();
       stepperPlaying = false;
       stepperLastTickMs = null;
       stepperAccumSec = 0;
@@ -6041,14 +6245,8 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     dispose() {
       if (disposed) return;
       disposed = true;
-      clearTourAutoplayTimer();
-      cancelPendingHover();
-      if (pendingRafId !== null) {
-        window.cancelAnimationFrame(pendingRafId);
-        pendingRafId = null;
-      }
-      rafActive = false;
-      prevContinuousRafMs = null;
+      canvasListeners.abort();
+      stopPlayback();
       resizeObserver.disconnect();
       modelSwitcher.destroy();
       window.removeEventListener('keydown', onWindowKeyDown);
@@ -6069,22 +6267,10 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         dprMediaQuery = null;
       }
       unbindCamera();
-      glassPass?.dispose();
-      floorPass?.dispose();
-      solidsPass?.dispose();
-      sheetsPass?.dispose();
-      linesPass?.dispose();
-      ribbonsPass?.dispose();
-      flatFlowPass?.dispose();
+      releasePasses();
       device?.dispose();
-      glassPass = null;
-      floorPass = null;
-      solidsPass = null;
-      sheetsPass = null;
-      linesPass = null;
-      ribbonsPass = null;
-      flatFlowPass = null;
       device = null;
+      if (window.__TWOTOWER_TELEMETRY__ === publishedTelemetry) delete window.__TWOTOWER_TELEMETRY__;
       if (window.__TWOTOWER_APP__ === handle) delete window.__TWOTOWER_APP__;
       if (window.__TWOTOWER_SPATIAL_DEBUG__ === debugHandle) {
         delete window.__TWOTOWER_SPATIAL_DEBUG__;
@@ -6128,6 +6314,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       jumpToRecordIndex(idx);
     },
     orbitDelta(dx: number, dy: number): void {
+      cameraIntent = 'manual';
       camera.orbit(dx, dy);
       drawNow();
     },
@@ -6142,6 +6329,16 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     },
     getTourSnapshot(): TwoTowerTourSnapshot | null {
       return tourActive ? tourSnapshot : null;
+    },
+    projectSheetCell(part: string, row: number, col: number) {
+      const box = currentScene?.solidPickBoxes.find(b => b.partId === part);
+      if (!currentSnapshot || !box?.frame || !box.gridRows || !box.gridCols ||
+          row < 0 || row >= box.gridRows || col < 0 || col >= box.gridCols) return null;
+      // Project the camera-facing surface independently of ray intersection.
+      const side = dot3(sub3(currentSnapshot.eye, box.frame.center), box.frame.axisN) < 0 ? -0.5 : 0.5;
+      const world = localToWorldOnFrame(box.frame,
+        (col + 0.5) / box.gridCols - 0.5, side, (row + 0.5) / box.gridRows - 0.5);
+      return projectWorldToClientCss(world, currentSnapshot);
     },
     getSnapshot(): TwoTowerTelemetrySnapshot {
       return buildTelemetrySnapshot();
@@ -6184,7 +6381,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     'kvCapacity',
     'recordIndex',
     'branchId',
-    'glErrorCount',
+    'glErrorCount', 'contextLosses', 'contextRestores', 'contextLostErrors',
     'reducedMotion',
     'rafFramesRendered',
     'tourActive',

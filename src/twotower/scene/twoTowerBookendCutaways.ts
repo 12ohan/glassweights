@@ -50,6 +50,7 @@ import {
 } from '../../scene/embeddingCutaway';
 import {
   buildOutputCutaway,
+  type OutputMetadata,
   fitSpatialOutputCamera,
   OUTPUT_SPATIAL_FIT_BOUNDS,
   OUTPUT_STEPPER_STEPS,
@@ -57,16 +58,14 @@ import {
   pickHitToOutputCell,
   type OutputCellRef,
 } from '../../scene/outputCutaway';
+import { outputStepperSteps } from '../../scene/outputCutaway?twoTowerSteps';
 import type { LandmarkAnchor } from '../../scene/spine';
 import type { TwoTowerTraceOrigin } from '../contracts';
 import {
   assertPresentationSafeNoInfinity,
-  buildSamplerStepPresentation,
-  deriveRefinementUniformVariates,
-  runConfidenceUnmaskStep,
   type SamplerStepPresentation,
 } from '../sampler';
-import type { TwoTowerSession } from '../session';
+import { planTwoTowerRefinementConfidence, type TwoTowerSession } from '../session';
 import {
   buildTwoTowerSelectionIdentity,
   resolveTwoTowerSessionViewState,
@@ -179,6 +178,7 @@ export interface TwoTowerOutputDiagnostics {
   readonly denoiserSourceContextPrefixLen: number | null;
   readonly denoiserSourceContextCacheDigest: string | null;
   readonly historicalProvenanceWarning: string | null;
+  readonly variateDigest: string | null;
   readonly samplerPresentationSource: 'recorded_commit' | 'live_refinement_preview' | 'none';
   readonly samplerPresentation: SamplerStepPresentation | null;
   readonly top5AtFocus: readonly HybridPrediction[];
@@ -806,9 +806,11 @@ export function buildTwoTowerEmbeddingScene(
 // ============================================================================
 
 function resolveDenoiserSamplerPresentation(
+  session: TwoTowerSession,
   view: TwoTowerSessionViewState,
 ): {
   readonly presentation: SamplerStepPresentation | null;
+  readonly variateDigest?: string | null;
   readonly source: 'recorded_commit' | 'live_refinement_preview' | 'none';
 } {
   const rec = view.record;
@@ -816,52 +818,20 @@ function resolveDenoiserSamplerPresentation(
   // 1. Exact recorded presentation on a confidence-commit transition
   if (rec.kind === 'diffusion_confidence_commit') {
     assertPresentationSafeNoInfinity(rec.samplerPresentation, 'recordedSamplerPresentation');
-    return { presentation: rec.samplerPresentation, source: 'recorded_commit' };
+    return { presentation: rec.samplerPresentation, source: 'recorded_commit', variateDigest: rec.variateProvenance.variateDigest };
   }
 
-  // 2. Active diffusion_refinement transition: derive deterministic read-only preview from the
-  //    actual Denoiser pass logits/probs (NEVER mutates session, NEVER uses Math.random()!)
+  // Future caller-supplied variates cannot be predicted. Preview the default UI action only.
   if (rec.kind === 'diffusion_refinement') {
-    const pass = rec.denoiserPass;
-    const cfg = view.historicalConfig;
-    const B = pass.blockSize;
-    const V = view.model.denoiserModel.config.vocabSize;
-    let uniformVariates: Float32Array | undefined;
-    if (cfg.temperature > 0) {
-      uniformVariates = deriveRefinementUniformVariates({
-        samplingSeed: cfg.samplingSeed,
-        sessionId: view.sessionId,
-        branchId: view.branchId,
-        blockId: rec.blockConfig.blockId,
-        refinementIndex: rec.refinementIndex,
-        blockSize: B,
-        vocabSize: V,
-      }).variates;
+    if (view.isHistoricalCursor && session.bounds.maxBranches < 2) {
+      return { presentation: null, source: 'none' };
     }
-    const unmaskStep = runConfidenceUnmaskStep({
-      xt: rec.xtInput,
-      logits: pass.logits,
-      vocabSize: V,
-      maskTokenId: view.model.maskTokenId,
-      stepIndex: rec.refinementIndex,
-      stepsPerBlock: rec.blockConfig.stepsPerBlock,
-      confidenceThreshold: cfg.confidenceThreshold,
-      temperature: cfg.temperature,
-      uniformVariates,
-    });
-    const presentation = buildSamplerStepPresentation({
-      rawLogits: pass.logits,
-      rawProbs: pass.probs,
-      unmaskStep,
-      vocab: view.model.vocab,
-      maskTokenId: view.model.maskTokenId,
-      confidenceThreshold: cfg.confidenceThreshold,
-      temperature: cfg.temperature,
-      absoluteTokenStart: pass.absoluteTokenStart,
-      topK: 5,
-    });
-    assertPresentationSafeNoInfinity(presentation, 'liveRefinementSamplerPresentation');
-    return { presentation, source: 'live_refinement_preview' };
+    const plan = planTwoTowerRefinementConfidence(session);
+    return {
+      presentation: plan.samplerPresentation,
+      variateDigest: plan.variateProvenance.variateDigest,
+      source: 'live_refinement_preview',
+    };
   }
 
   // 3. Fallback to latest recorded sampler presentation on active block (if mask_diffusion pass)
@@ -941,6 +911,7 @@ function buildUnavailableOutputScene(params: {
     denoiserSourceContextPrefixLen: null,
     denoiserSourceContextCacheDigest: null,
     historicalProvenanceWarning: null,
+    variateDigest: null,
     samplerPresentationSource: 'none' as const,
     samplerPresentation: null,
     top5AtFocus,
@@ -1035,6 +1006,7 @@ export function buildTwoTowerOutputScene(
   let executionId: string;
   let traceOrigin: TwoTowerTraceOrigin;
   let contextTraceStatus: 'available' | 'pruned_unavailable' | 'not_applicable' = 'not_applicable';
+  let variateDigest: string | null = null;
   let samplerPresentation: SamplerStepPresentation | null = null;
   let samplerPresentationSource: 'recorded_commit' | 'live_refinement_preview' | 'none' = 'none';
 
@@ -1072,7 +1044,8 @@ export function buildTwoTowerOutputScene(
     traceOrigin = 'denoiser_scratch';
 
     if (denPass.mode === 'mask_diffusion') {
-      const resolvedSampler = resolveDenoiserSamplerPresentation(view);
+      const resolvedSampler = resolveDenoiserSamplerPresentation(session, view);
+      variateDigest = resolvedSampler.variateDigest ?? null;
       samplerPresentation = resolvedSampler.presentation;
       samplerPresentationSource = resolvedSampler.source;
     }
@@ -1116,11 +1089,23 @@ export function buildTwoTowerOutputScene(
   }
 
   const T = tokenLabels.length;
-  const focusToken = Math.max(0, Math.min(T - 1, Math.trunc(options?.focusToken ?? T - 1)));
+  const cell = options?.activeCell;
+  const inspected = cell?.tensor === 'probs' || cell?.tensor === 'logits' ? cell.tokenIndex : undefined;
+  const requested = inspected ?? options?.focusToken ?? T - 1;
+  if (!Number.isFinite(requested)) throw new RangeError('Invalid output focusToken');
+  const focusToken = Math.max(0, Math.min(T - 1, Math.trunc(requested)));
+  const producer = towerRole === 'context' ? 'Context AR'
+    : predictionSemantics === 'causal_next_token_shifted' ? 'Denoiser Mock-AR' : 'Denoiser diffusion';
+  const metadata: OutputMetadata = {
+    V: vocabSize, d: towerModel.config.d, role: producer, modelCount: '63.19B TwoTower',
+    predictionAlignment: predictionSemantics === 'unshifted_block_diffusion' ? 'unshifted' : 'shifted',
+    candidateMode: 'inspect',
+  };
   const absoluteFocusPosition = startTokenOffset + focusToken;
 
   // Directly reuse Nano's verified 3D Output & Untied LM Head builder!
   const nanoScene = buildOutputCutaway({
+    metadata,
     model: towerModel,
     residualIn,
     finalNorm,
@@ -1192,7 +1177,7 @@ export function buildTwoTowerOutputScene(
   const predictionSemanticsLabel =
     predictionSemantics === 'unshifted_block_diffusion'
       ? `Denoiser Unshifted Block Logits (pos t${absoluteFocusPosition} → directly predicts clean x₀[t${absoluteFocusPosition}])`
-      : `Context AR Next-Token Prediction (shifted causal t${absoluteFocusPosition} → predicts t${absoluteFocusPosition + 1})`;
+      : `${producer} Next-Token Prediction (shifted causal t${absoluteFocusPosition} → predicts t${absoluteFocusPosition + 1})`;
 
   const finalNormNote =
     'Final RMSNorm (norm_f, ε = 1e-5) is strictly UNMODULATED in BOTH Context and Denoiser towers (zero AdaLN shift, scale, or gate).';
@@ -1238,7 +1223,7 @@ export function buildTwoTowerOutputScene(
       title:
         predictionSemantics === 'unshifted_block_diffusion'
           ? `Raw Unconstrained LM-Head Probs [${vocabSize} × 1] (Before MDLM [MASK]=0)`
-          : `Context AR Next-Token Probabilities [${vocabSize} × 1]`,
+          : `${producer} Next-Token Probabilities [${vocabSize} × 1]`,
       specs: [
         ...nanoScene.partCatalog.probs.specs,
         predictionSemantics === 'unshifted_block_diffusion'
@@ -1270,7 +1255,7 @@ export function buildTwoTowerOutputScene(
         label:
           predictionSemantics === 'unshifted_block_diffusion'
             ? `Unshifted Block x₀[t${absoluteFocusPosition}] Raw Top-5`
-            : `Context AR Next-Token (t${absoluteFocusPosition} → t${absoluteFocusPosition + 1}) Top-5`,
+            : `${producer} Next-Token (t${absoluteFocusPosition} → t${absoluteFocusPosition + 1}) Top-5`,
         sublabel:
           predictionSemantics === 'unshifted_block_diffusion'
             ? `Zero shift-by-1 · MDLM sets [MASK] #${maskTokenId} = 0.0000`
@@ -1288,7 +1273,7 @@ export function buildTwoTowerOutputScene(
       label:
         predictionSemantics === 'unshifted_block_diffusion'
           ? 'Unshifted Block Logits (P+j → x₀[P+j])'
-          : 'Shifted Causal AR (t → next)',
+          : `${producer} · Shifted Causal AR (t → next)`,
       tone: predictionSemantics === 'unshifted_block_diffusion' ? 'gold' : 'context',
     },
     ...(samplerPresentation !== null
@@ -1349,6 +1334,7 @@ export function buildTwoTowerOutputScene(
     denoiserSourceContextPrefixLen: towerRole === 'denoiser' ? dlOut.sourceContextPrefixLen : null,
     denoiserSourceContextCacheDigest: towerRole === 'denoiser' ? dlOut.sourceContextCacheDigest : null,
     historicalProvenanceWarning: isHistoricalDenoiserOut ? dlOut.historicalProvenanceWarning : null,
+    variateDigest,
     samplerPresentationSource,
     samplerPresentation,
     top5AtFocus,
@@ -1404,7 +1390,7 @@ export function buildTwoTowerOutputScene(
     activeFormula: nanoScene.activeFormula,
     focusedAccumulation: null,
     activeSelection,
-    stepperSteps: OUTPUT_STEPPER_STEPS,
+    stepperSteps: outputStepperSteps(metadata),
     provenanceBadges,
     epistemicNote: TWOTOWER_SYNTHETIC_MINIATURE_DISCLOSURE,
     warningBanner,

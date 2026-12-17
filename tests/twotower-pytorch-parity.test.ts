@@ -1644,3 +1644,20 @@ describe('Independent PyTorch 2.15.0 Reference Parity — Nemotron-Labs-TwoTower
     }
   });
 });
+
+it('uses full precision for decisions when float32 displays a tie', () => {
+  const result = runConfidenceUnmaskStep({
+    xt: [2, 2],
+    logits: Float32Array.of(0, 1e-8, 0, 0, 0, 0),
+    vocabSize: 3,
+    maskTokenId: 2,
+    stepIndex: 0,
+    stepsPerBlock: 2,
+    temperature: 0,
+    confidenceThreshold: 0.5,
+  });
+  expect([...result.confidence]).toEqual([0.5, 0.5]);
+  expect(result.predicted).toEqual([1, 0]);
+  expect(result.thresholdCommittedIndices).toEqual([0]);
+  expect(result.xtNext).toEqual([1, 2]);
+});

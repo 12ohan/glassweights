@@ -261,7 +261,7 @@ export interface TwoTowerMemoryReadout {
    */
   readonly ephemeralDenoiserBlockKvBytes: number;
   /**
-   * Extra `mamba_s2` snapshot (`49,364,992 B` = `47.08 MiB` in `'mock_ar'`, `0` otherwise).
+   * Extra required by the decoding algorithm for the `mamba_s2` snapshot (the miniature retains it in all modes) (`49,364,992 B` = `47.08 MiB` in `'mock_ar'`, `0` otherwise).
    * Holds Context's Mamba-2 state prior to the last token so Denoiser can re-run `last_token`.
    */
   readonly mockArMambaS2SnapshotBytes: number;

@@ -6,6 +6,7 @@
  * zero 3D WebGL).
  */
 
+import { bindSamplerField } from './samplerFields';
 import {
   DEFAULT_TWOTOWER_PROMPT_TOKENS,
   TWOTOWER_CONFIDENCE_PRESETS,
@@ -36,14 +37,13 @@ import {
   switchTwoTowerSessionBranch,
   updateTwoTowerSessionConfig,
   type SamplerSlotDecision,
-  type SamplerStepPresentation,
+  buildAdvancedSamplerInspectorModel,
   type TwoTowerContextLayerTrace,
   type TwoTowerDenoiserLayerTrace,
   type TwoTowerExecutionMode,
   type TwoTowerSession,
   type TwoTowerSessionCapabilities,
   type TwoTowerSessionRecord,
-  type TwoTowerVariateProvenance,
 } from '../index';
 
 interface PromptPreset {
@@ -189,40 +189,6 @@ function formatBayTelemetrySummary(trace: TwoTowerContextLayerTrace | TwoTowerDe
   return `kind=M (Mamba-2) | outRMS=${rms.toFixed(4)} | processed=${sim.startTokenOffset}→${sim.startTokenOffset + sim.tokens} (Δ=${sim.tokens}) | seeded=${sim.hasInitialState ? 'yes' : 'no'} | ‖H‖₂=${hNorm.toFixed(4)}`;
 }
 
-function findLatestConfidenceCommitForBlock(
-  session: TwoTowerSession,
-  blockId: number,
-): {
-  readonly presentation: SamplerStepPresentation;
-  readonly variateProvenance: TwoTowerVariateProvenance;
-  readonly refinementIndex: number;
-  readonly isFromActiveRecord: boolean;
-} | null {
-  const branch = getActiveBranch(session);
-  const active = branch.records[branch.cursorIndex];
-  if (active.kind === 'diffusion_confidence_commit') {
-    return {
-      presentation: active.samplerPresentation,
-      variateProvenance: active.variateProvenance,
-      refinementIndex: active.refinementIndex,
-      isFromActiveRecord: true,
-    };
-  }
-  for (let i = branch.cursorIndex - 1; i >= 0; i--) {
-    const rec = branch.records[i];
-    if (rec.kind === 'diffusion_confidence_commit' && rec.blockConfig.blockId === blockId) {
-      return {
-        presentation: rec.samplerPresentation,
-        variateProvenance: rec.variateProvenance,
-        refinementIndex: rec.refinementIndex,
-        isFromActiveRecord: false,
-      };
-    }
-    if (rec.activeBlock === null) break;
-  }
-  return null;
-}
-
 function describeActionTooltips(
   session: TwoTowerSession,
   record: TwoTowerSessionRecord,
@@ -311,13 +277,14 @@ function describeActionTooltips(
 }
 
 export interface DiagnosticWorkbenchController {
-  syncSession(nextSession: TwoTowerSession, statusText?: string): void;
+  syncSession(nextSession: TwoTowerSession, statusText?: string, bay?: number): void;
   setInspectedBay(bayId: number): void;
   getSession(): TwoTowerSession;
 }
 
 export interface DiagnosticWorkbenchOptions {
   readonly initialSession?: TwoTowerSession;
+  readonly initialBay?: number;
   readonly onSessionChange?: (nextSession: TwoTowerSession, statusText?: string) => void;
   readonly onInspectedBayChange?: (bayId: number) => void;
 }
@@ -328,8 +295,10 @@ export function mountTwoTowerDiagnosticWorkbench(
 ): DiagnosticWorkbenchController {
   let session: TwoTowerSession =
     options?.initialSession ?? createTwoTowerSession(createDefaultTwoTowerModel());
-  let selectedPromptPresetId: PromptPreset['id'] = 'default_8';
-  let inspectedBayId = 6; // Default to Bay 6 (GQA *, eagerly retained on initial prefill)
+  let selectedPromptPresetId: PromptPreset['id'] = PROMPT_PRESETS.find(p =>
+    p.tokenIds.length === session.promptTokenIds.length &&
+      p.tokenIds.every((id,i) => session.promptTokenIds[i] === id))?.id ?? 'default_8';
+  let inspectedBayId = options?.initialBay ?? 6; // Default to Bay 6 (GQA *, eagerly retained on initial prefill)
   let statusBanner: StatusBannerState = {
     severity: 'info',
     text: 'Session initialized via split-segment Context prefill (P=8 / 24, B=4, K=4, γ=0.22 mini default).',
@@ -815,57 +784,17 @@ export function mountTwoTowerDiagnosticWorkbench(
     });
   });
 
-  const applyStepsValue = (strictEmptyError: boolean): void => {
-    const raw = stepsInput.value.trim();
-    if (raw === '') {
-      if (strictEmptyError) {
-        setStatus('error', 'Invalid Steps K: enter an integer in [1..16].');
-        render();
-      }
-      return;
-    }
-    const parsed = Number(raw);
-    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 16) {
-      setStatus('error', `Invalid Steps K (${raw}): must be an integer in [1..16].`);
-      render();
-      return;
-    }
-    runSafe('Steps K update failed', () => {
-      session = updateTwoTowerSessionConfig(session, { stepsPerBlock: parsed });
-      setStatus(
-        'info',
-        `Future refinement budget set to K=${parsed} (independent of B=${session.pendingConfig.blockSize}).`,
-      );
+  for (const [field, input] of [
+    ['stepsPerBlock', stepsInput], ['confidenceThreshold', thresholdInput],
+    ['temperature', tempInput], ['samplingSeed', seedInput],
+  ] as const) {
+    bindSamplerField(input, field, () => session.pendingConfig, value => {
+      runSafe('Sampler update failed', () => {
+        session = updateTwoTowerSessionConfig(session, { [field]: value });
+        setStatus('info', `Pending ${field} = ${value}`);
+      });
     });
-  };
-  stepsInput.addEventListener('input', () => applyStepsValue(false));
-  stepsInput.addEventListener('change', () => applyStepsValue(true));
-
-  const applyThresholdValue = (strictEmptyError: boolean): void => {
-    const raw = thresholdInput.value.trim();
-    if (raw === '') {
-      if (strictEmptyError) {
-        setStatus('error', 'Invalid confidence threshold γ: enter a finite number in [0, 1].');
-        render();
-      }
-      return;
-    }
-    const parsed = Number(raw);
-    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
-      setStatus('error', `Invalid confidence threshold γ (${raw}): must be finite in [0, 1].`);
-      render();
-      return;
-    }
-    runSafe('Threshold γ update failed', () => {
-      session = updateTwoTowerSessionConfig(session, { confidenceThreshold: parsed });
-      setStatus(
-        'info',
-        `Future confidence threshold set to γ=${parsed.toFixed(2)} (${formatConfidencePresetLabel(parsed)}).`,
-      );
-    });
-  };
-  thresholdInput.addEventListener('input', () => applyThresholdValue(false));
-  thresholdInput.addEventListener('change', () => applyThresholdValue(true));
+  }
 
   const applyThresholdPreset = (value: number, label: string): void => {
     runSafe('Preset update failed', () => {
@@ -881,57 +810,6 @@ export function mountTwoTowerDiagnosticWorkbench(
   presetCodeBtn.addEventListener('click', () =>
     applyThresholdPreset(0.9, 'Reference Code Default'),
   );
-
-  const applyTemperatureValue = (strictEmptyError: boolean): void => {
-    const raw = tempInput.value.trim();
-    if (raw === '') {
-      if (strictEmptyError) {
-        setStatus('error', 'Invalid temperature T: enter a finite number >= 0.');
-        render();
-      }
-      return;
-    }
-    const parsed = Number(raw);
-    if (!Number.isFinite(parsed) || parsed < 0) {
-      setStatus('error', `Invalid temperature T (${raw}): must be finite >= 0.`);
-      render();
-      return;
-    }
-    runSafe('Temperature update failed', () => {
-      session = updateTwoTowerSessionConfig(session, { temperature: parsed });
-      setStatus(
-        'info',
-        parsed <= 0
-          ? 'Future sampling set to T=0.0 (deterministic greedy argmax).'
-          : `Future sampling set to T=${parsed} (deterministic keyed Gumbel-max, seed=${session.pendingConfig.samplingSeed}).`,
-      );
-    });
-  };
-  tempInput.addEventListener('input', () => applyTemperatureValue(false));
-  tempInput.addEventListener('change', () => applyTemperatureValue(true));
-
-  const applySeedValue = (strictEmptyError: boolean): void => {
-    const raw = seedInput.value.trim();
-    if (raw === '') {
-      if (strictEmptyError) {
-        setStatus('error', 'Invalid sampling seed: enter a finite integer.');
-        render();
-      }
-      return;
-    }
-    const parsed = Number(raw);
-    if (!Number.isInteger(parsed)) {
-      setStatus('error', `Invalid sampling seed (${raw}): must be an integer.`);
-      render();
-      return;
-    }
-    runSafe('Sampling seed update failed', () => {
-      session = updateTwoTowerSessionConfig(session, { samplingSeed: parsed });
-      setStatus('info', `Future deterministic sampling seed set to ${parsed}.`);
-    });
-  };
-  seedInput.addEventListener('input', () => applySeedValue(false));
-  seedInput.addEventListener('change', () => applySeedValue(true));
 
   // Transition Buttons
   btnStepAr.addEventListener('click', () => {
@@ -1032,7 +910,7 @@ export function mountTwoTowerDiagnosticWorkbench(
       const rec = getActiveRecord(session);
       setStatus(
         'info',
-        `Rewound to #${branch.cursorIndex} (${rec.kind}) on ${branch.branchId}. Stepping here will non-destructively auto-fork.`,
+        `Rewound to #${rec.identity.recordIndex} (${rec.kind}) on ${branch.branchId}. Stepping here will non-destructively auto-fork.`,
       );
     });
   });
@@ -1042,7 +920,7 @@ export function mountTwoTowerDiagnosticWorkbench(
       session = navigateTwoTowerSessionForward(session);
       const branch = getActiveBranch(session);
       const rec = getActiveRecord(session);
-      setStatus('info', `Advanced cursor to #${branch.cursorIndex} (${rec.kind}) on ${branch.branchId}.`);
+      setStatus('info', `Advanced cursor to #${rec.identity.recordIndex} (${rec.kind}) on ${branch.branchId}.`);
     });
   });
 
@@ -1053,7 +931,7 @@ export function mountTwoTowerDiagnosticWorkbench(
       const nextBranch = getActiveBranch(session);
       setStatus(
         'info',
-        `Forked "${nextBranch.label}" (${nextBranch.branchId}) from ${parentBranch.branchId}@#${parentBranch.cursorIndex}.`,
+        `Forked "${nextBranch.label}" (${nextBranch.branchId}) from ${parentBranch.branchId}@#${nextBranch.forkPointRecordIndex}.`,
       );
     });
   });
@@ -1065,7 +943,7 @@ export function mountTwoTowerDiagnosticWorkbench(
       const branch = getActiveBranch(session);
       setStatus(
         'info',
-        `Switched active branch to "${branch.label}" (${branch.branchId}, cursor #${branch.cursorIndex}/${branch.records.length - 1}).`,
+        `Switched active branch to "${branch.label}" (${branch.branchId}, record #${branch.records[branch.cursorIndex].identity.recordIndex}).`,
       );
     });
   });
@@ -1210,13 +1088,9 @@ export function mountTwoTowerDiagnosticWorkbench(
   function renderSamplerPanel(record: TwoTowerSessionRecord): void {
     samplerBody.textContent = '';
 
-    const activeBlock = record.activeBlock;
-    const found =
-      activeBlock !== null
-        ? findLatestConfidenceCommitForBlock(session, activeBlock.blockId)
-        : null;
-
-    if (!found) {
+    const sm = buildAdvancedSamplerInspectorModel(session);
+    const pres = sm.samplerPresentation;
+    if (!pres) {
       samplerTitleRight.textContent =
         record.kind === 'diffusion_refinement'
           ? `Block b${record.blockConfig.blockId} r${record.refinementIndex} denoised (awaiting Commit Confidence)`
@@ -1240,11 +1114,8 @@ export function mountTwoTowerDiagnosticWorkbench(
       return;
     }
 
-    const { presentation: pres, variateProvenance, refinementIndex, isFromActiveRecord } = found;
     const presetLabel = formatConfidencePresetLabel(pres.confidenceThreshold);
-    samplerTitleRight.textContent = isFromActiveRecord
-      ? `Live step r=${refinementIndex} (${pres.stepIndex + 1}/${pres.stepsPerBlock})`
-      : `Latest commit on active block (r=${refinementIndex})`;
+    samplerTitleRight.textContent = sm.sourceNote;
 
     const meta = el('div', 'tt-sampler-meta');
     meta.append(
@@ -1273,10 +1144,10 @@ export function mountTwoTowerDiagnosticWorkbench(
       const varBox = el('div', 'tt-variate-box');
       varBox.style.marginTop = '6px';
       varBox.textContent =
-        `Gumbel-max T=${pres.temperature} | variateMode=${variateProvenance.mode} | ` +
-        `seed=${variateProvenance.samplingSeed ?? 'explicit'} | ` +
-        `variateDigest=${variateProvenance.variateDigest ?? 'none'} | ` +
-        `derivationKey=${variateProvenance.derivationKey ?? 'none'}`;
+        `Gumbel-max T=${pres.temperature} | variateMode=${sm.variateMode ?? 'evicted'} | ` +
+        `seed=${sm.samplingSeed ?? 'explicit'} | ` +
+        `variateDigest=${sm.variateDigest ?? 'none'} | ` +
+        `derivationKey=${sm.derivationKey ?? 'none'}`;
       samplerBody.append(varBox);
     }
 
@@ -1395,9 +1266,9 @@ export function mountTwoTowerDiagnosticWorkbench(
   function renderHistoryList(): void {
     const branch = getActiveBranch(session);
     historyBranchInfo.textContent =
-      `${branch.label} (${branch.branchId}) · cursor #${branch.cursorIndex} / ${branch.records.length - 1}` +
+      `${branch.label} (${branch.branchId}) · record #${branch.records[branch.cursorIndex].identity.recordIndex}` +
       (branch.parentBranchId
-        ? ` · forked from ${branch.parentBranchId}@#${branch.forkPointIndex}`
+        ? ` · forked from ${branch.parentBranchId}@#${branch.forkPointRecordIndex}${branch.forkPointIndex === null ? ' (evicted)' : ''}`
         : ' · root branch');
 
     historyListContainer.textContent = '';
@@ -1415,7 +1286,7 @@ export function mountTwoTowerDiagnosticWorkbench(
       const rangeCell = `pos[${rec.identity.absoluteTokenRange[0]}..${rec.identity.absoluteTokenRange[1]}]`;
 
       row.append(
-        el('span', undefined, `#${idx}`),
+        el('span', undefined, `#${rec.identity.recordIndex}`),
         el('span', undefined, rec.kind),
         el('span', undefined, brCell),
         el('span', undefined, rangeCell),
@@ -1425,7 +1296,7 @@ export function mountTwoTowerDiagnosticWorkbench(
       row.addEventListener('click', () => {
         runSafe('History navigation failed', () => {
           session = navigateTwoTowerSession(session, idx);
-          setStatus('info', `Jumped to record #${idx} (${rec.kind}) on ${branch.branchId}.`);
+          setStatus('info', `Jumped to record #${rec.identity.recordIndex} (${rec.kind}) on ${branch.branchId}.`);
         });
       });
 
@@ -1476,7 +1347,7 @@ export function mountTwoTowerDiagnosticWorkbench(
         'span',
         'tt-badge tt-badge--cyan',
         latestCtx
-          ? `from #${latestCtx.branchCursorIndex} ${latestCtx.record.kind} (${latestCtx.execution.segments.length} seg)`
+          ? `from #${latestCtx.record.identity.recordIndex} ${latestCtx.record.kind} (${latestCtx.execution.segments.length} seg)`
           : 'none',
       ),
     );
@@ -1520,6 +1391,10 @@ export function mountTwoTowerDiagnosticWorkbench(
     for (const m of ctxState.mambaStates.values()) {
       mambaFixedBytes += m.convState.byteLength + m.ssmState.byteLength;
     }
+    let priorBoundaryBytes = 0;
+    for (const m of snap.mambaS2.values()) {
+      priorBoundaryBytes += m.convState.byteLength + m.ssmState.byteLength;
+    }
     let gqaAllocatedBytes = 0;
     let gqaPopulatedBytes = 0;
     for (const g of ctxState.gqaCaches.values()) {
@@ -1537,7 +1412,7 @@ export function mountTwoTowerDiagnosticWorkbench(
     for (const [label, value, full] of [
       [
         `${ctxState.mambaStates.size} Mamba-2 Fixed Bays`,
-        `${formatBytes(mambaFixedBytes)} (fixed; +mambaS2 for Mock-AR)`,
+        `${formatBytes(mambaFixedBytes)} fixed + ${formatBytes(priorBoundaryBytes)} prior boundary (read by Mock-AR)`,
         false,
       ],
       [
@@ -1765,7 +1640,7 @@ export function mountTwoTowerDiagnosticWorkbench(
       const opt = el(
         'option',
         undefined,
-        `${br.label} (${br.branchId} · ${br.records.length} rec @#${br.cursorIndex})`,
+        `${br.label} (${br.branchId} · ${br.records.length} rec @#${br.records[br.cursorIndex].identity.recordIndex})`,
       );
       opt.value = br.branchId;
       branchSelect.append(opt);
@@ -1811,8 +1686,12 @@ export function mountTwoTowerDiagnosticWorkbench(
   render();
 
   return {
-    syncSession(nextSession: TwoTowerSession, statusText?: string): void {
+    syncSession(nextSession: TwoTowerSession, statusText?: string, bay?: number): void {
       session = nextSession;
+      if (bay !== undefined) {
+        inspectedBayId = bay;
+        traceBaySelect.value = String(bay);
+      }
       if (statusText) {
         statusBanner = { severity: 'info', text: statusText };
       }

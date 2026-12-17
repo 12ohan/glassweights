@@ -433,6 +433,7 @@ export function computeSinusoidalTimestepEmbedding(
 
   const half = freqDim / 2;
   const tScaledF32 = Math.fround(Math.fround(t) * Math.fround(maxPeriodScale));
+  if (!Number.isFinite(tScaledF32)) throw new RangeError('Scaled timestep must be finite in Float32');
   const negLogMaxPeriodF32 = Math.fround(-Math.log(maxPeriod));
   const out = new Float32Array(freqDim);
 

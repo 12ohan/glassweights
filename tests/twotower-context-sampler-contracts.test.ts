@@ -124,6 +124,13 @@ describe('Stage TT2 Wave 1A: Context Trace Availability, Ownership Hardening, Co
       expect(measureConditioningTypedArrayBytes(base.baseConditioning)).toBe(79_872);
 
       // Derive 4 refinement views from the single base WITHOUT re-cloning 78 KiB typed arrays!
+      const keys = base.baseConditioning.gqaPrefixCaches.get(6)!.K;
+      const original = keys[0];
+      keys[0] += 1;
+      for (const index of [0, 1]) {
+        expect(() => deriveRefinementConditioningView(base, index)).toThrow(/digest/i);
+      }
+      keys[0] = original;
       const v0 = deriveRefinementConditioningView(base, 0);
       const v1 = deriveRefinementConditioningView(base, 1);
       const v2 = deriveRefinementConditioningView(base, 2);
