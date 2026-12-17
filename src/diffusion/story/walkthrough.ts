@@ -1099,44 +1099,63 @@ function buildTourBeats(
  * Create a pure headless, strictly isolated 4-Act (26-beat) guided tour controller
  * backed by its own deterministic `DiffusionSession`.
  */
+const DIFFUSION_TOUR_BEAT_COUNT = 26;
+
 export function createDiffusionGuidedTour(
   model?: DiffusionModelParameters,
 ): DiffusionGuidedTourController {
-  const resolvedModel = model ?? createDefaultDiffusionModel();
-  const { session: tourSession, anchors } = buildIsolatedTourSession(resolvedModel);
-  const beats = buildTourBeats(tourSession, anchors);
+  interface TourRuntime {
+    readonly session: DiffusionSession;
+    readonly beats: readonly DiffusionTourBeatSnapshot[];
+    readonly actMeta: readonly {
+      readonly def: DiffusionTourActDef;
+      readonly startBeatIndex: number;
+      readonly beatCount: number;
+    }[];
+  }
 
-  // Precompute act start indices & counts
-  const actMeta: {
-    readonly def: DiffusionTourActDef;
-    readonly startBeatIndex: number;
-    readonly beatCount: number;
-  }[] = DIFFUSION_TOUR_ACT_DEFS.map((def) => {
-    const startBeatIndex = beats.findIndex((b) => b.actId === def.id);
-    const beatCount = beats.filter((b) => b.actId === def.id).length;
-    return {
-      def,
-      startBeatIndex: startBeatIndex >= 0 ? startBeatIndex : 0,
-      beatCount,
-    };
-  });
-
+  let runtime: TourRuntime | null = null;
   let status: DiffusionTourStatus = 'idle';
   let currentBeatIndex = 0;
   let savedRestoreState: DiffusionFreeExploreRestoreState | null = null;
   let cachedTourCtx: DiffusionResolvedSessionContext | null = null;
 
+  function ensureInitialized(): TourRuntime {
+    if (runtime !== null) return runtime;
+    const resolvedModel = model ?? createDefaultDiffusionModel();
+    const { session: tourSession, anchors } = buildIsolatedTourSession(resolvedModel);
+    const beats = buildTourBeats(tourSession, anchors);
+    if (beats.length !== DIFFUSION_TOUR_BEAT_COUNT) {
+      throw new Error(
+        `Guided tour beat count drifted: expected ${DIFFUSION_TOUR_BEAT_COUNT}, got ${beats.length}`,
+      );
+    }
+    const actMeta = DIFFUSION_TOUR_ACT_DEFS.map((def) => {
+      const startBeatIndex = beats.findIndex((b) => b.actId === def.id);
+      const beatCount = beats.filter((b) => b.actId === def.id).length;
+      return {
+        def,
+        startBeatIndex: startBeatIndex >= 0 ? startBeatIndex : 0,
+        beatCount,
+      };
+    });
+    runtime = { session: tourSession, beats, actMeta };
+    return runtime;
+  }
+
   function seekToBeat(index: number): DiffusionTourBeatSnapshot {
-    const clamped = Math.max(0, Math.min(beats.length - 1, Math.trunc(index)));
+    const rt = ensureInitialized();
+    const clamped = Math.max(0, Math.min(rt.beats.length - 1, Math.trunc(index)));
     currentBeatIndex = clamped;
-    const beat = beats[clamped]!;
-    tourSession.seekRecord(beat.recordId, beat.branchId);
-    cachedTourCtx = resolveDiffusionSessionContext(tourSession, beat.recordId, true);
+    const beat = rt.beats[clamped]!;
+    rt.session.seekRecord(beat.recordId, beat.branchId);
+    cachedTourCtx = resolveDiffusionSessionContext(rt.session, beat.recordId, true);
     return beat;
   }
 
   return {
     enter(freeExploreSnapshot: DiffusionFreeExploreRestoreState): DiffusionTourBeatSnapshot {
+      ensureInitialized();
       savedRestoreState = cloneRestoreState(freeExploreSnapshot);
       status = 'active';
       return seekToBeat(0);
@@ -1152,7 +1171,8 @@ export function createDiffusionGuidedTour(
 
     next(): DiffusionTourBeatSnapshot | null {
       if (status !== 'active') return null;
-      if (currentBeatIndex >= beats.length - 1) return null;
+      const rt = ensureInitialized();
+      if (currentBeatIndex >= rt.beats.length - 1) return null;
       return seekToBeat(currentBeatIndex + 1);
     },
 
@@ -1164,13 +1184,15 @@ export function createDiffusionGuidedTour(
 
     goToBeat(index: number): DiffusionTourBeatSnapshot | null {
       if (status !== 'active') return null;
-      if (!Number.isInteger(index) || index < 0 || index >= beats.length) return null;
+      const rt = ensureInitialized();
+      if (!Number.isInteger(index) || index < 0 || index >= rt.beats.length) return null;
       return seekToBeat(index);
     },
 
     goToAct(actId: DiffusionTourActId): DiffusionTourBeatSnapshot | null {
       if (status !== 'active') return null;
-      const meta = actMeta.find((m) => m.def.id === actId);
+      const rt = ensureInitialized();
+      const meta = rt.actMeta.find((m) => m.def.id === actId);
       if (!meta || meta.beatCount === 0) return null;
       return seekToBeat(meta.startBeatIndex);
     },
@@ -1183,8 +1205,12 @@ export function createDiffusionGuidedTour(
       return status === 'active';
     },
 
+    isInitialized(): boolean {
+      return runtime !== null;
+    },
+
     getBeatCount(): number {
-      return beats.length;
+      return runtime ? runtime.beats.length : DIFFUSION_TOUR_BEAT_COUNT;
     },
 
     getCurrentBeatIndex(): number {
@@ -1192,17 +1218,20 @@ export function createDiffusionGuidedTour(
     },
 
     getCurrentBeat(): DiffusionTourBeatSnapshot | null {
-      return status === 'active' ? beats[currentBeatIndex] ?? null : null;
+      if (status !== 'active') return null;
+      const rt = ensureInitialized();
+      return rt.beats[currentBeatIndex] ?? null;
     },
 
     getAllBeats(): readonly DiffusionTourBeatSnapshot[] {
-      return beats;
+      return ensureInitialized().beats;
     },
 
     getActs(): readonly DiffusionTourActSummary[] {
-      const currentActId = status === 'active' ? beats[currentBeatIndex]?.actId ?? null : null;
+      const rt = ensureInitialized();
+      const currentActId = status === 'active' ? rt.beats[currentBeatIndex]?.actId ?? null : null;
       return Object.freeze(
-        actMeta.map((m) =>
+        rt.actMeta.map((m) =>
           Object.freeze({
             actIndex: m.def.actIndex,
             id: m.def.id,
@@ -1217,14 +1246,15 @@ export function createDiffusionGuidedTour(
     },
 
     getTourSession(): DiffusionSession {
-      return tourSession;
+      return ensureInitialized().session;
     },
 
     getTourContext(): DiffusionResolvedSessionContext {
+      const rt = ensureInitialized();
       if (cachedTourCtx === null) {
-        const beat = beats[currentBeatIndex] ?? beats[0]!;
-        tourSession.seekRecord(beat.recordId, beat.branchId);
-        cachedTourCtx = resolveDiffusionSessionContext(tourSession, beat.recordId, true);
+        const beat = rt.beats[currentBeatIndex] ?? rt.beats[0]!;
+        rt.session.seekRecord(beat.recordId, beat.branchId);
+        cachedTourCtx = resolveDiffusionSessionContext(rt.session, beat.recordId, true);
       }
       return cachedTourCtx;
     },

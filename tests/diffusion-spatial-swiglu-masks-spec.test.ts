@@ -763,4 +763,45 @@ describe('pass-accurate inspection', () => {
       expect(clicked.activeFormula!.value).toBeCloseTo(source[(len-1)*width+1],6);
     }
   });
+
+  it('updates scene highlights, formula, and subtitle across operation steps in embedding, output, and spec_verify (#47)', () => {
+    const s = createDiffusionSession(m, { config: { mode: 'linear_spec_lora', blockLength: 4, maxNewTokens: 8, temperature: 0 } });
+    s.step();
+    s.step();
+    const ctx = resolveDiffusionSessionContext(s);
+
+    for (const viewMode of ['embedding', 'output', 'spec_verify'] as const) {
+      const first = buildDiffusionSpatialScene(ctx, {
+        ...DEFAULT_DIFFUSION_FOCUS_STATE,
+        viewMode,
+        activeStepperStep: 0,
+      });
+      const stepCount = first.stepperSteps?.length ?? 0;
+      expect(stepCount, `${viewMode} stepperSteps`).toBeGreaterThanOrEqual(3);
+
+      const last = buildDiffusionSpatialScene(ctx, {
+        ...DEFAULT_DIFFUSION_FOCUS_STATE,
+        viewMode,
+        activeStepperStep: stepCount - 1,
+      });
+
+      // Scene geometry/emphasis must visibly differ between first and last step
+      if (first.glass && last.glass) {
+        const opacitiesDiff = first.glass.slabs.some((sl, idx) => sl.opacity !== last.glass!.slabs[idx]?.opacity);
+        expect(opacitiesDiff, `${viewMode} glass slab opacities must change with stepper`).toBe(true);
+      } else {
+        const sheetsDiff = first.sheetData!.some((v, idx) => v !== last.sheetData![idx]);
+        expect(sheetsDiff, `${viewMode} sheet highlights must change with stepper`).toBe(true);
+      }
+      expect(last.subtitle, `${viewMode} subtitle must reflect active step`).not.toBe(first.subtitle);
+      expect(last.activeFormula?.tensorLabel, `${viewMode} activeFormula tensorLabel must reflect active step`).not.toBe(
+        first.activeFormula?.tensorLabel,
+      );
+      expect(last.activeFormula?.equation, `${viewMode} activeFormula equation must reflect active step`).not.toBe(
+        first.activeFormula?.equation,
+      );
+      expect(validateSceneGeometryFinite(first).valid).toBe(true);
+      expect(validateSceneGeometryFinite(last).valid).toBe(true);
+    }
+  });
 });

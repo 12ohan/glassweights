@@ -300,6 +300,7 @@ export interface DiffusionGuidedTourController {
   goToAct(actId: DiffusionTourActId): DiffusionTourBeatSnapshot | null;
   getStatus(): DiffusionTourStatus;
   isActive(): boolean;
+  isInitialized(): boolean;
   getBeatCount(): number;
   getCurrentBeatIndex(): number;
   getCurrentBeat(): DiffusionTourBeatSnapshot | null;

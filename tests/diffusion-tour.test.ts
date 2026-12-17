@@ -421,4 +421,49 @@ describe('DF4 Guided Tour — Structure, Coverage, Isolation & Live Scene Verifi
 
     tour.exit();
   });
+
+  it('defers shadow tour session and beat construction until first intentional entry (#63)', () => {
+    const tour = createDiffusionGuidedTour(model);
+
+    // Idle queries must NOT eagerly build the isolated tour session or shadow branches
+    expect(tour.isInitialized()).toBe(false);
+    expect(tour.getStatus()).toBe('idle');
+    expect(tour.isActive()).toBe(false);
+    expect(tour.getBeatCount()).toBe(26);
+    expect(tour.getCurrentBeatIndex()).toBe(-1);
+    expect(tour.getCurrentBeat()).toBeNull();
+    expect(tour.getRestoreState()).toBeNull();
+    expect(tour.next()).toBeNull();
+    expect(tour.prev()).toBeNull();
+    expect(tour.goToBeat(0)).toBeNull();
+    expect(tour.goToAct('act-1')).toBeNull();
+    expect(tour.exit()).toBeNull();
+    expect(tour.isInitialized()).toBe(false);
+
+    // First entry builds and caches the isolated session and all 26 beats
+    const snapshot: DiffusionFreeExploreRestoreState = {
+      activeRecordId: 'rec-0001',
+      activeBranchId: 'branch-1',
+      focus: { ...DEFAULT_DIFFUSION_FOCUS_STATE },
+      cameraPose: { target: [0, 0, 0], azimuthDeg: 0, elevationDeg: 35, distance: 24, fovDeg: 38 },
+      inspectorTab: 'inspect',
+      inspectorOpen: false,
+      ropeScrubPosition: null,
+    };
+    const first = tour.enter(snapshot);
+    expect(tour.isInitialized()).toBe(true);
+    expect(first.beatIndex).toBe(0);
+    expect(first.totalBeats).toBe(26);
+    const cachedSession = tour.getTourSession();
+    expect(tour.getAllBeats()).toHaveLength(26);
+
+    // Exiting and re-entering reuses the cached shadow session without rebuilding
+    const restored = tour.exit();
+    expect(restored).toEqual(snapshot);
+    expect(tour.isInitialized()).toBe(true);
+    const reentered = tour.enter(snapshot);
+    expect(reentered.beatIndex).toBe(0);
+    expect(tour.getTourSession()).toBe(cachedSession);
+    tour.exit();
+  });
 });
