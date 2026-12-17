@@ -51,7 +51,7 @@ import {
 } from '../render/sheets';
 import type { CellPopoverSpec } from '../ui/overlay';
 import type { CutawayPartInfo, CutawaySceneGeometry } from './cutaways';
-import { buildGqaValueAtlas, type GqaAtlasSlice } from './gqaAtlas';
+import { buildGqaValueAtlas, type GqaAtlasSlice, type GqaValueAtlas } from './gqaAtlas';
 import {
   buildGqaActiveCellGrids,
   buildGqaCellPopover,
@@ -386,6 +386,8 @@ function resolveSpanWorldRect(
  * head-synchronized cell-level picking, upstream operand highlights, dependency threads,
  * and causal attention stepping.
  */
+let lastGqaAtlas: { sim: GqaSimResult; g0: number; g1: number; atlas: GqaValueAtlas } | null = null;
+
 export function buildGqaCutaway(opts: GqaCutawayOptions): CutawaySceneGeometry {
   const { bayId, precision, selectedPart, hoveredPart } = opts;
   const clampedT = opts.simOverride
@@ -416,7 +418,12 @@ export function buildGqaCutaway(opts: GqaCutawayOptions): CutawaySceneGeometry {
 
   // Use authoritative unified execution trace when supplied, or standalone miniature simulator
   const sim = opts.simOverride ?? runGqaSim(clampedT);
-  const atlas = buildGqaValueAtlas(sim, group0Head, group1Head);
+  const g0 = Math.round(group0Head);
+  const g1 = Math.round(group1Head);
+  const atlas =
+    lastGqaAtlas && lastGqaAtlas.sim === sim && lastGqaAtlas.g0 === g0 && lastGqaAtlas.g1 === g1
+      ? lastGqaAtlas.atlas
+      : (lastGqaAtlas = { sim, g0, g1, atlas: buildGqaValueAtlas(sim, g0, g1) }).atlas;
   const activeFormula: GqaCellFormula | null = opts.activeCell
     ? describeCellFormula(sim, opts.activeCell)
     : null;
