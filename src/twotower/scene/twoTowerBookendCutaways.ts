@@ -50,6 +50,8 @@ import {
 } from '../../scene/embeddingCutaway';
 import {
   buildOutputCutaway,
+  outputStepperSteps,
+  type OutputMetadata,
   fitSpatialOutputCamera,
   OUTPUT_SPATIAL_FIT_BOUNDS,
   OUTPUT_STEPPER_STEPS,
@@ -1087,11 +1089,23 @@ export function buildTwoTowerOutputScene(
   }
 
   const T = tokenLabels.length;
-  const focusToken = Math.max(0, Math.min(T - 1, Math.trunc(options?.focusToken ?? T - 1)));
+  const cell = options?.activeCell;
+  const inspected = cell?.tensor === 'probs' || cell?.tensor === 'logits' ? cell.tokenIndex : undefined;
+  const requested = inspected ?? options?.focusToken ?? T - 1;
+  if (!Number.isFinite(requested)) throw new RangeError('Invalid output focusToken');
+  const focusToken = Math.max(0, Math.min(T - 1, Math.trunc(requested)));
+  const producer = towerRole === 'context' ? 'Context AR'
+    : predictionSemantics === 'causal_next_token_shifted' ? 'Denoiser Mock-AR' : 'Denoiser diffusion';
+  const metadata: OutputMetadata = {
+    V: vocabSize, d: towerModel.config.d, role: producer, modelCount: '63.19B TwoTower',
+    predictionAlignment: predictionSemantics === 'unshifted_block_diffusion' ? 'unshifted' : 'shifted',
+    candidateMode: 'inspect',
+  };
   const absoluteFocusPosition = startTokenOffset + focusToken;
 
   // Directly reuse Nano's verified 3D Output & Untied LM Head builder!
   const nanoScene = buildOutputCutaway({
+    metadata,
     model: towerModel,
     residualIn,
     finalNorm,
@@ -1163,7 +1177,7 @@ export function buildTwoTowerOutputScene(
   const predictionSemanticsLabel =
     predictionSemantics === 'unshifted_block_diffusion'
       ? `Denoiser Unshifted Block Logits (pos t${absoluteFocusPosition} → directly predicts clean x₀[t${absoluteFocusPosition}])`
-      : `Context AR Next-Token Prediction (shifted causal t${absoluteFocusPosition} → predicts t${absoluteFocusPosition + 1})`;
+      : `${producer} Next-Token Prediction (shifted causal t${absoluteFocusPosition} → predicts t${absoluteFocusPosition + 1})`;
 
   const finalNormNote =
     'Final RMSNorm (norm_f, ε = 1e-5) is strictly UNMODULATED in BOTH Context and Denoiser towers (zero AdaLN shift, scale, or gate).';
@@ -1209,7 +1223,7 @@ export function buildTwoTowerOutputScene(
       title:
         predictionSemantics === 'unshifted_block_diffusion'
           ? `Raw Unconstrained LM-Head Probs [${vocabSize} × 1] (Before MDLM [MASK]=0)`
-          : `Context AR Next-Token Probabilities [${vocabSize} × 1]`,
+          : `${producer} Next-Token Probabilities [${vocabSize} × 1]`,
       specs: [
         ...nanoScene.partCatalog.probs.specs,
         predictionSemantics === 'unshifted_block_diffusion'
@@ -1241,7 +1255,7 @@ export function buildTwoTowerOutputScene(
         label:
           predictionSemantics === 'unshifted_block_diffusion'
             ? `Unshifted Block x₀[t${absoluteFocusPosition}] Raw Top-5`
-            : `Context AR Next-Token (t${absoluteFocusPosition} → t${absoluteFocusPosition + 1}) Top-5`,
+            : `${producer} Next-Token (t${absoluteFocusPosition} → t${absoluteFocusPosition + 1}) Top-5`,
         sublabel:
           predictionSemantics === 'unshifted_block_diffusion'
             ? `Zero shift-by-1 · MDLM sets [MASK] #${maskTokenId} = 0.0000`
@@ -1259,7 +1273,7 @@ export function buildTwoTowerOutputScene(
       label:
         predictionSemantics === 'unshifted_block_diffusion'
           ? 'Unshifted Block Logits (P+j → x₀[P+j])'
-          : 'Shifted Causal AR (t → next)',
+          : `${producer} · Shifted Causal AR (t → next)`,
       tone: predictionSemantics === 'unshifted_block_diffusion' ? 'gold' : 'context',
     },
     ...(samplerPresentation !== null
@@ -1376,7 +1390,7 @@ export function buildTwoTowerOutputScene(
     activeFormula: nanoScene.activeFormula,
     focusedAccumulation: null,
     activeSelection,
-    stepperSteps: OUTPUT_STEPPER_STEPS,
+    stepperSteps: outputStepperSteps(metadata),
     provenanceBadges,
     epistemicNote: TWOTOWER_SYNTHETIC_MINIATURE_DISCLOSURE,
     warningBanner,

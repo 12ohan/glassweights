@@ -135,6 +135,7 @@ import {
 import {
   TWOTOWER_MINI_MODEL_INVENTORY,
   buildTwoTowerSelectionIdentity,
+  catalogPairedParts,
   resolveNearestBayOfKind,
   resolveTwoTowerSessionViewState,
   type TwoTowerPairedFocus,
@@ -232,6 +233,54 @@ export interface TwoTowerMambaAtlasVerification {
   readonly errors: readonly string[];
 }
 
+function packBoundary(
+  writer: ReturnType<typeof createRg32fAtlas>,
+  contextBoundaryState: MambaLayerBoundaryState | null,
+  head: number,
+) {
+  const { makeRect, setTexel } = writer;
+  const { dHead, nHeads, dState, convKernel, convDim } = contextBoundaryState ?? {
+    dHead: 4, nHeads: 16, dState: 4, convKernel: 4, convDim: 128,
+  };
+  const convScale = contextBoundaryState ? 1 / computeMaxAbs(contextBoundaryState.convState, 0.35) : 1;
+  // Context persistent SSM boundary state at x = 208..227, y = 4..7
+  let ctxSsmBoundaryHead: AtlasSlice | null = null;
+  let ctxSsmBoundaryBank: AtlasSlice | null = null;
+  if (contextBoundaryState) {
+    const bScale = 1 / computeMaxAbs(contextBoundaryState.ssmState, 0.35);
+    for (let p = 0; p < dHead; p++) {
+      for (let n = 0; n < dState; n++) {
+        const localIdx = (head * dHead + p) * dState + n;
+        setTexel(208 + n, 4 + p, contextBoundaryState.ssmState[localIdx]);
+      }
+    }
+    for (let h = 0; h < nHeads; h++) {
+      for (let p = 0; p < dHead; p++) {
+        let meanVal = 0;
+        for (let n = 0; n < dState; n++) {
+          meanVal += contextBoundaryState.ssmState[(h * dHead + p) * dState + n];
+        }
+        setTexel(212 + h, 4 + p, meanVal / dState);
+      }
+    }
+    ctxSsmBoundaryHead = { rect: makeRect(208, 4, dState, dHead), scale: bScale, mode: 0 };
+    ctxSsmBoundaryBank = { rect: makeRect(212, 4, nHeads, dHead), scale: bScale, mode: 0 };
+  }
+
+  let ctxConvCacheTaps: AtlasSlice[] | null = null;
+  if (contextBoundaryState) {
+    ctxConvCacheTaps = [];
+    for (let s = 0; s < convKernel; s++) {
+      for (let c = 0; c < convDim; c++) {
+        setTexel(64 + c, 12 + s, contextBoundaryState.convState[c * convKernel + s]);
+      }
+      ctxConvCacheTaps.push({ rect: makeRect(64, 12 + s, convDim, 1), scale: convScale, mode: 0 });
+    }
+  }
+
+  return {ctxConvCacheTaps, ctxSsmBoundaryHead, ctxSsmBoundaryBank};
+}
+
 /**
  * Pack all live Denoiser Mamba-2 tensors, native `[4×4]` analytical decomposition plates,
  * 4-tap Conv1D window, 8-group `rms_gate`, 16-head decay bank, Context persistent Conv1D & SSM
@@ -302,29 +351,7 @@ export function buildTwoTowerMambaValueAtlas(
     }
   }
 
-  // Context persistent SSM boundary state at x = 208..227, y = 4..7
-  let ctxSsmBoundaryHead: AtlasSlice | null = null;
-  let ctxSsmBoundaryBank: AtlasSlice | null = null;
-  if (contextBoundaryState) {
-    const bScale = 1 / computeMaxAbs(contextBoundaryState.ssmState, 0.35);
-    for (let p = 0; p < dHead; p++) {
-      for (let n = 0; n < dState; n++) {
-        const localIdx = (head * dHead + p) * dState + n;
-        setTexel(208 + n, 4 + p, contextBoundaryState.ssmState[localIdx]);
-      }
-    }
-    for (let h = 0; h < nHeads; h++) {
-      for (let p = 0; p < dHead; p++) {
-        let meanVal = 0;
-        for (let n = 0; n < dState; n++) {
-          meanVal += contextBoundaryState.ssmState[(h * dHead + p) * dState + n];
-        }
-        setTexel(212 + h, 4 + p, meanVal / dState);
-      }
-    }
-    ctxSsmBoundaryHead = { rect: makeRect(208, 4, dState, dHead), scale: bScale, mode: 0 };
-    ctxSsmBoundaryBank = { rect: makeRect(212, 4, nHeads, dHead), scale: bScale, mode: 0 };
-  }
+  const {ctxConvCacheTaps, ctxSsmBoundaryHead, ctxSsmBoundaryBank} = packBoundary(writer, contextBoundaryState, head);
 
   // y = 8..15: W_out [64 × 8] at x = 0..63, Conv1D window [128 × 4] at (64, 8), Context convState [128 × 4] at (64, 12)
   for (let i = 0; i < d; i++) {
@@ -347,17 +374,6 @@ export function buildTwoTowerMambaValueAtlas(
       setTexel(64 + c, 8 + s, readMambaConvTapValue(sim, c, tokIdx, s).value);
     }
     convWindowTaps.push({ rect: makeRect(64, 8 + s, convDim, 1), scale: convScale, mode: 0 });
-  }
-
-  let ctxConvCacheTaps: AtlasSlice[] | null = null;
-  if (contextBoundaryState) {
-    ctxConvCacheTaps = [];
-    for (let s = 0; s < convKernel; s++) {
-      for (let c = 0; c < convDim; c++) {
-        setTexel(64 + c, 12 + s, contextBoundaryState.convState[c * convKernel + s]);
-      }
-      ctxConvCacheTaps.push({ rect: makeRect(64, 12 + s, convDim, 1), scale: convScale, mode: 0 });
-    }
   }
 
   // y = 16..31: Sequence band 1 (xBC_pre, z, dt, X, X_mod, U, Y, rms_gate)
@@ -608,6 +624,7 @@ export interface PairedMambaDiagnostics {
   readonly activeGroup: number;
   readonly localTokenIndex: number;
   readonly blockLength: number;
+  readonly contextTokens: number;
   readonly absoluteTokenPosition: number;
   readonly refinementIndex: number | null;
   readonly sourceBoundaryDigest: string;
@@ -974,7 +991,7 @@ export function buildTwoTowerPairedMambaScene(
   const contextSim: MambaSimResult | null =
     ctxLookup.status === 'available' && ctxLookup.trace?.kind === 'M' ? ctxLookup.trace.sim : null;
 
-  const denoiserTrace = view.resolveDenoiserBayTrace(bayId);
+  const denoiserTrace = towerFocus === 'context_solo' ? null : view.resolveDenoiserBayTrace(bayId);
   const denoiserSim: MambaSimResult | null =
     denoiserTrace?.kind === 'M' ? denoiserTrace.sim : null;
 
@@ -982,9 +999,9 @@ export function buildTwoTowerPairedMambaScene(
   // the inspected Denoiser pass (`denoiserSeedBoundaryState`, e.g. H_7 at P_cond=8) from the
   // current record's persistent Context boundary (`currentContextBoundaryState`, e.g. H_11 at P=12).
   const dl = view.denoiserLookup;
-  const isHistoricalDenoiser = dl.isHistoricalInspection;
+  const isHistoricalDenoiser = towerFocus !== 'context_solo' && dl.isHistoricalInspection;
   const matchesCurrentBoundary = dl.matchesCurrentContextBoundary;
-  const conditioning = dl.conditioning;
+  const conditioning = towerFocus === 'context_solo' ? null : dl.conditioning;
   const currentContextBoundaryState: MambaLayerBoundaryState | null =
     view.contextSnapshot.ctxState.mambaStates.get(bayId) ?? null;
   const denoiserSeedBoundaryState: MambaLayerBoundaryState | null =
@@ -997,12 +1014,13 @@ export function buildTwoTowerPairedMambaScene(
   const denoiserConditioningPrefixLen = dl.sourceContextPrefixLen;
   const seedPrefixLen =
     denoiserSeedBoundaryState?.processedTokens ??
-    denoiserConditioningPrefixLen ??
     currentContextPrefixLen;
-  const seedLastPos = Math.max(0, seedPrefixLen - 1);
+  const seedLastPos = seedPrefixLen - 1;
+  const seedLabel = seedPrefixLen === 0 ? 'initial zero state' : `H_${seedLastPos}`;
+  const boundaryExecution = `seed:${conditioning ? dl.sourceRecordId : view.identity.recordId}:${conditioning?.sourceStateDigest ?? currentContextStateDigest}:P${seedPrefixLen}`;
   const historicalBoundaryMismatch = isHistoricalDenoiser && !matchesCurrentBoundary;
   const sourceBoundaryDigest =
-    dl.sourceContextCacheDigest ?? currentContextStateDigest;
+    conditioning?.sourceStateDigest ?? currentContextStateDigest;
   const historicalTag =
     isHistoricalDenoiser && dl.pass !== null
       ? `Historical Rec #${dl.sourceRecordIndex} (b${dl.sourceBlockId ?? '-'} r${dl.sourceRefinementIndex ?? '-'}, ${dl.pass.passExecutionId}, P_cond=${seedPrefixLen})`
@@ -1019,7 +1037,7 @@ export function buildTwoTowerPairedMambaScene(
   if (activeTower === 'denoiser' && denoiserSim === null && contextSim !== null) {
     activeTower = 'context';
   }
-  if (activeTower === 'context' && contextSim === null && denoiserSim !== null) {
+  if (!requestedCell && activeTower === 'context' && contextSim === null && denoiserSim !== null) {
     activeTower = 'denoiser';
   }
 
@@ -1050,6 +1068,7 @@ export function buildTwoTowerPairedMambaScene(
 
   // Build dedicated 256×128 live RG32F Mamba atlas
   let mambaAtlas: TwoTowerMambaValueAtlas | null = null;
+  let fallbackSlices: ReturnType<typeof packBoundary> | undefined;
   let fallbackBoundaryAtlas: Rg32fValueAtlas | null = null;
   if (primarySim !== null && decomposition !== null) {
     mambaAtlas = buildTwoTowerMambaValueAtlas({
@@ -1061,22 +1080,26 @@ export function buildTwoTowerPairedMambaScene(
   } else if (contextBoundaryState) {
     // Pruned Context-only fail-safe: pack ONLY persistent convState & ssmState
     const writer = createRg32fAtlas(TWOTOWER_MAMBA_ATLAS_WIDTH, TWOTOWER_MAMBA_ATLAS_HEIGHT);
-    for (let s = 0; s < 4; s++) {
-      for (let c = 0; c < contextBoundaryState.convDim; c++) {
-        writer.setTexel(64 + c, 12 + s, contextBoundaryState.convState[c * 4 + s]);
-      }
-    }
-    for (let p = 0; p < 4; p++) {
-      for (let n = 0; n < 4; n++) {
-        writer.setTexel(208 + n, 4 + p, contextBoundaryState.ssmState[(activeHead * 4 + p) * 4 + n]);
-      }
-    }
+    fallbackSlices = packBoundary(writer, contextBoundaryState, activeHead);
     fallbackBoundaryAtlas = {
       width: TWOTOWER_MAMBA_ATLAS_WIDTH,
       height: TWOTOWER_MAMBA_ATLAS_HEIGHT,
       data: writer.data,
     };
   }
+
+  const boundarySlices = mambaAtlas ?? fallbackSlices;
+  // Context state sheets represent the displayed seed, independently of the last segment.
+  const boundaryCell = requestedCell?.tower === 'context' && contextBoundaryState &&
+    (requestedCell.cell.tensor === 'h_prev' || requestedCell.cell.tensor === 'conv_buf')
+    ? requestedCell.cell : null;
+  const boundaryTap = boundaryCell?.tapIndex ?? boundaryCell?.row ?? 0;
+  const boundaryPosition = seedPrefixLen - (boundaryCell?.tensor === 'conv_buf' ? 4 - boundaryTap : 1);
+  const selectedPosition = activeSim && requestedCell && !boundaryCell
+    ? inferMambaCellToken(requestedCell.cell, activeSim.tokens) : null;
+  const activeLocal = Math.max(0, Math.min((activeSim?.tokens ?? 1) - 1, selectedPosition ?? localPos));
+  const inspectedDecomposition = activeSim === primarySim && activeLocal === localPos
+    ? decomposition : activeSim ? extractMambaFullBlockPositionState(activeSim, activeHead, activeLocal, {bayId}) : null;
 
   // Stepper & formula resolution
   const stepperStep =
@@ -1089,7 +1112,9 @@ export function buildTwoTowerPairedMambaScene(
   const revealEnabled = stepperStep !== null && !reducedMotion;
 
   let activeCell: MambaCellRef | null = null;
-  if (requestedCell && requestedCell.tower === activeTower && activeSim !== null) {
+  if (boundaryCell) {
+    activeCell = boundaryCell;
+  } else if (requestedCell && requestedCell.tower === activeTower && activeSim !== null) {
     activeCell = requestedCell.cell;
   } else if (stepperStep !== null && activeSim !== null) {
     const baseCell = mambaStepperCellForState(activeSim, activeHead, stepperStep, stepProgress);
@@ -1099,8 +1124,25 @@ export function buildTwoTowerPairedMambaScene(
         : baseCell;
   }
 
-  const rawFormula: MambaCellFormula | null =
-    activeSim !== null && activeCell !== null ? describeMambaCellFormula(activeSim, activeCell) : null;
+  let rawFormula: MambaCellFormula | null =
+    !boundaryCell && activeSim !== null && activeCell !== null ? describeMambaCellFormula(activeSim, activeCell) : null;
+
+  if (boundaryCell && contextBoundaryState) {
+    const {tensor,row,col} = boundaryCell;
+    const conv = tensor === 'conv_buf';
+    const value = conv ? contextBoundaryState.convState[col * 4 + boundaryTap]
+      : contextBoundaryState.ssmState[(activeHead * 4 + row) * 4 + col];
+    const coordLabel = conv ? `tap ${boundaryTap}, c${col}` : `${formatMambaHeadId(activeHead)}, p${row}, n${col}`;
+    rawFormula = {
+      cell: boundaryCell, tensorLabel: conv ? 'Conv1D boundary' : 'SSM boundary',
+      coordLabel, headBadge: boundaryPosition < 0 ? 'Initial zero' : `t${boundaryPosition}`,
+      value, valueText: value.toFixed(6), isMasked: false,
+      equation: `${conv ? 'Conv' : seedLabel}[${coordLabel}] = ${value.toFixed(6)}`,
+      subEquation: boundaryExecution,
+      targetSpan: {tensor,rowStart:row,rowEnd:row,colStart:col,colEnd:col,role:'target',
+        tapStart:boundaryTap,tapEnd:boundaryTap,headIndex:activeHead}, upstreamSpans: [],
+    };
+  }
 
   const activeFormula: MambaCellFormula | null =
     rawFormula !== null
@@ -1116,7 +1158,7 @@ export function buildTwoTowerPairedMambaScene(
       : null;
 
   const focusedAccumulation: FocusedAccumulationResult | null =
-    activeSim !== null &&
+    !boundaryCell && activeSim !== null &&
     activeCell !== null &&
     stepperStep !== null &&
     !reducedMotion &&
@@ -1186,7 +1228,7 @@ export function buildTwoTowerPairedMambaScene(
         : 'Context Tower Provenance (2 Persistent Channels)',
       sublabel:
         historicalBoundaryMismatch
-          ? `Right wing shows ${historicalTag}; boundary H_${seedLastPos} below is that prior seed (NOT current Context H_${Math.max(0, currentContextPrefixLen - 1)})`
+          ? `Right wing shows ${historicalTag}; boundary ${seedLabel} below is that prior seed (NOT current Context H_${Math.max(0, currentContextPrefixLen - 1)})`
           : ctxLookup.status === 'available'
             ? `origin=${ctxLookup.traceOrigin} · Channel 1: 4-col Conv1D + Channel 2: 16 heads × [4×4] FP32 SSM (8 groups)`
             : 'Historical trace pruned · Persistent Conv1D & FP32 SSM boundary snapshots remain authoritative',
@@ -1219,13 +1261,13 @@ export function buildTwoTowerPairedMambaScene(
           seed: 101 + s,
           partId: 'ctx-conv-state',
           towerRole: 'context',
-          executionId: ctxExecId,
+          executionId: boundaryExecution,
           traceOrigin: 'persistent_cache',
           semanticTag: 'mamba_conv_channel',
           absoluteTokenOffset: Math.max(0, (contextBoundaryState?.processedTokens ?? 0) - (4 - s)),
           tapIndex: s,
           tensorKey: 'conv_buf',
-          atlasSlice: mambaAtlas?.ctxConvCacheTaps?.[s],
+          atlasSlice: boundarySlices?.ctxConvCacheTaps?.[s],
           registryKey: `ctx:conv_buf:${s}`,
           cellFamily: CELL_MOE_AMBER,
         },
@@ -1246,11 +1288,11 @@ export function buildTwoTowerPairedMambaScene(
         role: SHEET_ROLE_SCORES, fp8Flag: 0,
         highlight: SHEET_HL_BF16_GOLD,
         seed: 108, partId: 'ctx-ssm-state',
-        towerRole: 'context', executionId: ctxExecId, traceOrigin: 'persistent_cache',
+        towerRole: 'context', executionId: boundaryExecution, traceOrigin: 'persistent_cache',
         semanticTag: 'mamba_ssm_channel',
         headIndex: activeHead, groupIndex: activeGroup,
         tensorKey: 'h_prev',
-        atlasSlice: mambaAtlas?.ctxSsmBoundaryHead ?? undefined,
+        atlasSlice: boundarySlices?.ctxSsmBoundaryHead ?? undefined,
         registryKey: 'ctx:h_prev',
         cellFamily: CELL_SSM_CYAN,
       },
@@ -1265,9 +1307,9 @@ export function buildTwoTowerPairedMambaScene(
         role: SHEET_ROLE_ACTIVATION, fp8Flag: 0,
         highlight: SHEET_HL_NORMAL,
         seed: 109, partId: 'ctx-ssm-bank',
-        towerRole: 'context', executionId: ctxExecId, traceOrigin: 'persistent_cache',
+        towerRole: 'context', executionId: boundaryExecution, traceOrigin: 'persistent_cache',
         semanticTag: 'mamba_ssm_channel',
-        atlasSlice: mambaAtlas?.ctxSsmBoundaryBank ?? undefined,
+        atlasSlice: boundarySlices?.ctxSsmBoundaryBank ?? undefined,
         cellFamily: CELL_SSM_CYAN,
       },
       null,
@@ -1293,8 +1335,8 @@ export function buildTwoTowerPairedMambaScene(
       {
         id: 'ctx-ssm-channel-landmark',
         label: historicalBoundaryMismatch
-          ? `Channel 2 · Historical FP32 SSM H_${seedLastPos} (P_cond=${seedPrefixLen} ≠ P=${currentContextPrefixLen}, ${formatMambaHeadId(activeHead)} of 16h)`
-          : `Channel 2 · FP32 SSM H_${seedLastPos} (${formatMambaHeadId(activeHead)} slice of 16h / 8g Bank)`,
+          ? `Channel 2 · Historical FP32 SSM ${seedLabel} (P_cond=${seedPrefixLen} ≠ P=${currentContextPrefixLen}, ${formatMambaHeadId(activeHead)} of 16h)`
+          : `Channel 2 · FP32 SSM ${seedLabel} (${formatMambaHeadId(activeHead)} slice of 16h / 8g Bank)`,
         sublabel: historicalBoundaryMismatch
           ? `${historicalTag} · Model: 16 heads / 8 groups / 4×4 SSM (1 selected head slice; NOT current H_${Math.max(0, currentContextPrefixLen - 1)})`
           : 'persistent_cache · FP32 (prod) · Model: 16 Mamba heads / 8 groups / 4×4 SSM (64 × [64×128] prod)',
@@ -2122,8 +2164,8 @@ export function buildTwoTowerPairedMambaScene(
     b.landmarks.push({
       id: 'mamba-dual-bridge-landmark',
       label: historicalBoundaryMismatch
-        ? `Historical Boundary Bridge (H_${seedLastPos} @ P_cond=${seedPrefixLen} ≠ P=${currentContextPrefixLen})`
-        : `Dual-Channel Boundary Bridge (Conv1D + FP32 SSM H_${seedLastPos})`,
+        ? `Historical Boundary Bridge (${seedLabel} @ P_cond=${seedPrefixLen} ≠ P=${currentContextPrefixLen})`
+        : `Dual-Channel Boundary Bridge (Conv1D + FP32 SSM ${seedLabel})`,
       sublabel: historicalBoundaryMismatch
         ? `${historicalTag} · Prior seed does NOT belong to current Context boundary P=${currentContextPrefixLen}`
         : refinementSeedInvariantNote,
@@ -2142,7 +2184,7 @@ export function buildTwoTowerPairedMambaScene(
   let cellPopover: CellPopoverSpec | null = null;
   const activeWingPrefix: 'ctx' | 'den' = activeTower === 'denoiser' ? 'den' : 'ctx';
 
-  if (activeFormula && activeSim) {
+  if (activeFormula && (activeSim || boundaryCell)) {
     const tgtSpans = resolvePairedMambaSpans(
       b.sheetRegistry,
       activeWingPrefix,
@@ -2163,7 +2205,7 @@ export function buildTwoTowerPairedMambaScene(
           sourceWorlds.push({ world: u.frontPoint, role: isOpA ? 'indigo' : 'teal' });
         }
       }
-      cellPopover = buildMambaCellPopover(
+      cellPopover = boundaryCell ? { ...activeFormula, world: primaryTgt.frontPoint } : buildMambaCellPopover(
         activeFormula,
         primaryTgt.frontPoint,
         sourceWorlds,
@@ -2209,11 +2251,11 @@ export function buildTwoTowerPairedMambaScene(
       localPos === 0
         ? historicalBoundaryMismatch
           ? `H_init ${hTag} (Historical P_cond=${seedPrefixLen})`
-          : `H_init ${hTag} (Context H_${seedLastPos})`
+          : `H_init ${hTag} (Context ${seedLabel})`
         : `H_prev ${hTag}`,
       localPos === 0
         ? historicalBoundaryMismatch
-          ? `prior H_${seedLastPos} ≠ P=${currentContextPrefixLen}`
+          ? `prior ${seedLabel} ≠ P=${currentContextPrefixLen}`
           : `boundary t${seedLastPos}`
         : `pos ${localPos - 1}`,
     );
@@ -2254,8 +2296,8 @@ export function buildTwoTowerPairedMambaScene(
   const ssmChannelDiag: PairedMambaSeedChannelDiagnostics = Object.freeze({
     channelId: 'mamba_ssm_channel',
     label: historicalBoundaryMismatch
-      ? `Historical FP32 SSM Seed H_${seedLastPos} (P_cond=${seedPrefixLen} ≠ P=${currentContextPrefixLen})`
-      : `FP32 SSM Boundary Seed H_${seedLastPos}`,
+      ? `Historical FP32 SSM Seed ${seedLabel} (P_cond=${seedPrefixLen} ≠ P=${currentContextPrefixLen})`
+      : `FP32 SSM Boundary Seed ${seedLabel}`,
     ownerRole: 'context_tower',
     consumerRole: 'denoiser_tower',
     traceOrigin: 'persistent_cache',
@@ -2286,13 +2328,13 @@ export function buildTwoTowerPairedMambaScene(
     'ctx-ssm-state': {
       id: 'ctx-ssm-state',
       title: historicalBoundaryMismatch
-        ? `Historical Context FP32 SSM Seed H_${seedLastPos} (P_cond=${seedPrefixLen}, Channel 2)`
-        : `Context Persistent FP32 SSM State H_${seedLastPos} (Channel 2)`,
+        ? `Historical Context FP32 SSM Seed ${seedLabel} (P_cond=${seedPrefixLen}, Channel 2)`
+        : `Context Persistent FP32 SSM State ${seedLabel} (Channel 2)`,
       badge: historicalBoundaryMismatch
         ? `Historical Seed · P_cond=${seedPrefixLen} ≠ P=${currentContextPrefixLen}`
         : 'persistent_cache · FP32 (prod)',
       summary: historicalBoundaryMismatch
-        ? `Historical 16×[4×4] FP32 SSM boundary seed H_${seedLastPos} read by ${historicalTag}; does NOT belong to current Context boundary P=${currentContextPrefixLen} (H_${Math.max(0, currentContextPrefixLen - 1)}).`
+        ? `Historical 16×[4×4] FP32 SSM boundary seed ${seedLabel} read by ${historicalTag}; does NOT belong to current Context boundary P=${currentContextPrefixLen} (H_${Math.max(0, currentContextPrefixLen - 1)}).`
         : 'Dedicated 16-head / 8-group [4×4] FP32 SSM boundary seed owned by Context Tower; independent from Conv1D history.',
       specs: [
         `Complete miniature inventory: 16 Mamba heads, 8 groups, 4×4 per-head SSM state (atlas slice displays 1 selected head: ${formatMambaHeadId(activeHead)} / Group G${activeGroup})`,
@@ -2314,7 +2356,7 @@ export function buildTwoTowerPairedMambaScene(
       id: 'bridge-mamba-ssm',
       title: 'Cross-Tower FP32 SSM Boundary Bridge',
       badge: historicalBoundaryMismatch ? 'Historical Seed · Mismatch' : 'Channel 2 · Read-Only',
-      summary: `${refinementSeedInvariantNote} Seeds Denoiser H_prev at localPos=0 strictly from committed Context H_${seedLastPos}.`,
+      summary: `${refinementSeedInvariantNote} Seeds Denoiser H_prev at localPos=0 strictly from committed Context ${seedLabel}.`,
       specs: [
         `sourceBoundaryDigest: ${sourceBoundaryDigest} (P_cond=${seedPrefixLen}, current P=${currentContextPrefixLen})`,
         `Source record/refinement: Rec #${dl.sourceRecordIndex ?? 'n/a'} b${dl.sourceBlockId ?? '-'} r${dl.sourceRefinementIndex ?? '-'}`,
@@ -2349,20 +2391,26 @@ export function buildTwoTowerPairedMambaScene(
     towerRole: activeTower,
     bayId,
     mixerKind: 'M',
-    tensorRole: activeCell?.tensor ?? 'h_curr',
-    traceOrigin:
+    tensorRole: boundaryCell ? (boundaryCell.tensor === 'conv_buf' ? 'conv_boundary' : 'ssm_boundary') : activeCell?.tensor ?? 'h_curr',
+    traceOrigin: boundaryCell ? 'persistent_cache' :
       activeTower === 'denoiser'
         ? activeCell?.tensor === 'h_prev' && localPos === 0
           ? 'persistent_cache'
           : 'denoiser_scratch'
         : ctxLookup.traceOrigin,
-    executionId: activeTower === 'denoiser' ? denExecId : ctxExecId,
-    absoluteTokenPosition: decomposition?.absoluteTokenPosition ?? null,
+    executionId: boundaryCell ? boundaryExecution : activeTower === 'denoiser' ? denExecId : ctxExecId,
+    absoluteTokenPosition: boundaryCell ? (boundaryPosition < 0 ? null : boundaryPosition) :
+      activeCell?.tensor === 'h_prev' && inspectedDecomposition
+        ? inspectedDecomposition.absoluteTokenPosition === 0 ? null : inspectedDecomposition.absoluteTokenPosition - 1
+        : inspectedDecomposition?.absoluteTokenPosition ?? null,
+    absoluteTokenRange: boundaryCell ? (seedPrefixLen ? [0, seedLastPos] : null) :
+      activeCell?.tensor === 'h_prev' && activeSim ? [0, activeSim.startTokenOffset + activeSim.tokens - 1] :
+      activeSim ? [activeSim.startTokenOffset, activeSim.startTokenOffset + activeSim.tokens - 1] : null,
     headIndex: activeHead,
     groupIndex: activeGroup,
     provenanceNote:
       `Paired Mamba Bay ${String(bayId).padStart(2, '0')} (layer ${layerIndex}) · ${formatMambaHeadId(activeHead)} (1 of 16 heads, 8 groups) · ` +
-      `localPos=${localPos} · boundary=${sourceBoundaryDigest} (P_cond=${seedPrefixLen}, current P=${currentContextPrefixLen})` +
+      `localPos=${activeLocal} · boundary=${sourceBoundaryDigest} (P_cond=${seedPrefixLen}, current P=${currentContextPrefixLen})` +
       (historicalTag ? ` · ${historicalTag}` : ''),
   });
 
@@ -2373,7 +2421,7 @@ export function buildTwoTowerPairedMambaScene(
   if (ctxLookup.status === 'pruned_unavailable') {
     warnings.push(ctxLookup.reason);
   }
-  if (dl.historicalProvenanceWarning !== null) {
+  if (isHistoricalDenoiser && dl.historicalProvenanceWarning !== null) {
     warnings.push(dl.historicalProvenanceWarning);
   }
   const warningBanner = warnings.length > 0 ? warnings.join(' | ') : null;
@@ -2395,7 +2443,7 @@ export function buildTwoTowerPairedMambaScene(
       tone: isAfterFirstBidirectionalGqa ? 'gold' : 'denoiser',
     },
     {
-      label: `Seed H_${seedLastPos} (${sourceBoundaryDigest.slice(0, 8)}, P_cond=${seedPrefixLen}) · r=${dl.sourceRefinementIndex ?? 'ctx'}`,
+      label: `Seed ${seedLabel} (${sourceBoundaryDigest.slice(0, 8)}, P_cond=${seedPrefixLen}) · r=${dl.sourceRefinementIndex ?? 'ctx'}`,
       tone: historicalBoundaryMismatch ? 'warn' : 'muted',
       origin: 'persistent_cache',
     },
@@ -2433,9 +2481,10 @@ export function buildTwoTowerPairedMambaScene(
     modeAtRecord: view.modeAtRecord,
     activeHead,
     activeGroup,
-    localTokenIndex: localPos,
+    localTokenIndex: activeLocal,
     blockLength: primaryTokens,
-    absoluteTokenPosition: decomposition?.absoluteTokenPosition ?? view.committedPrefixLen,
+    contextTokens: contextSim?.tokens ?? 0,
+    absoluteTokenPosition: activeSelection.absoluteTokenPosition ?? -1,
     refinementIndex: dl.sourceRefinementIndex,
     sourceBoundaryDigest,
     contextSnapshotDigest: view.contextSnapshot.snapshotDigest,
@@ -2460,7 +2509,7 @@ export function buildTwoTowerPairedMambaScene(
     isAfterFirstBidirectionalGqa,
     causalAfterGqaNote,
     decaySemanticsDisclaimer,
-    decomposition,
+    decomposition: inspectedDecomposition,
     modelMambaInventory: Object.freeze({
       heads: miniMamba.heads,
       groups: miniMamba.groups,
@@ -2510,7 +2559,7 @@ export function buildTwoTowerPairedMambaScene(
     title: `Paired Mamba-2 Cutaway · Bay ${String(bayId).padStart(2, '0')} (Layer ${layerIndex})`,
     subtitle:
       (historicalBoundaryMismatch ? `HISTORICAL Denoiser (${historicalTag} ≠ P=${currentContextPrefixLen}) · ` : '') +
-      `35/65 Context Dual-Channel Boundary (Conv1D + FP32 SSM H_${seedLastPos}) → Denoiser Analytical Decomposition ` +
+      `35/65 Context Dual-Channel Boundary (Conv1D + FP32 SSM ${seedLabel}) → Denoiser Analytical Decomposition ` +
       `(${formatMambaHeadId(activeHead)} of 16 heads / 8 groups, localPos=${localPos}/${Math.max(0, primaryTokens - 1)})`,
     bayId,
     layerIndex,
@@ -2523,7 +2572,7 @@ export function buildTwoTowerPairedMambaScene(
     calipers: b.calipers,
     solidPickBoxes: b.pickBoxes,
     fasciaPickBoxes: [],
-    partCatalog,
+    partCatalog: catalogPairedParts(partCatalog, b.pickBoxes),
     ...(b.activeOpPartIds.size > 0 ? { activeOpPartIds: b.activeOpPartIds } : {}),
     activeCellGrids,
     cellPopover,

@@ -132,7 +132,8 @@ export interface TwoTowerSelectionIdentity {
   readonly expertId?: number;
   readonly tensorRole: string;
   readonly absoluteTokenPosition: number | null;
-  readonly absoluteTokenRange: readonly [number, number];
+  readonly absoluteTokenRange: readonly [number, number] | null;
+  readonly absoluteKeyPosition?: number;
   readonly traceOrigin: TwoTowerTraceOrigin;
   readonly historicalConfigAtStep: TwoTowerSessionConfig;
   readonly provenanceNote: string;
@@ -895,7 +896,8 @@ export function buildTwoTowerSelectionIdentity(
     readonly traceOrigin: TwoTowerTraceOrigin;
     readonly executionId: string;
     readonly absoluteTokenPosition: number | null;
-    readonly absoluteTokenRange?: readonly [number, number];
+    readonly absoluteTokenRange?: readonly [number, number] | null;
+    readonly absoluteKeyPosition?: number;
     readonly headIndex?: number;
     readonly kvHeadIndex?: 0 | 1;
     readonly groupIndex?: number;
@@ -938,7 +940,8 @@ export function buildTwoTowerSelectionIdentity(
     ...(params.expertId !== undefined ? { expertId: params.expertId } : {}),
     tensorRole: params.tensorRole,
     absoluteTokenPosition: params.absoluteTokenPosition,
-    absoluteTokenRange: params.absoluteTokenRange ?? identity.absoluteTokenRange,
+    absoluteTokenRange: params.absoluteTokenRange === undefined ? identity.absoluteTokenRange : params.absoluteTokenRange,
+    ...(params.absoluteKeyPosition !== undefined ? {absoluteKeyPosition: params.absoluteKeyPosition} : {}),
     traceOrigin: params.traceOrigin,
     historicalConfigAtStep: historicalConfig,
     provenanceNote: params.provenanceNote,
@@ -1000,4 +1003,34 @@ export function resolvePickHitTowerIdentity(
     groupIndex: hit.groupIndex,
     provenanceNote: `${towerRole.toUpperCase()} · ${bayId >= 1 && bayId <= 52 ? `Bay ${String(bayId).padStart(2, '0')} (layer ${bayId - 1})` : hit.partId ?? 'structure'} · origin=${traceOrigin}`,
   });
+}
+
+const plateDescriptions: Record<string, string> = {
+  'ctx-ssm-bank': 'Each cell averages the four state lanes for one head and channel of the displayed Context seed.',
+  'den-decayed-prev': 'Multiply the previous state by this step’s decay factor dA.',
+  'den-input-write': 'The current input contributes Δt × x × B to the state.',
+  'den-block-write': 'Each earlier write is multiplied by all subsequent decay factors through this position.',
+  'den-decay-bank-da': 'One current decay factor per Mamba head.',
+  'den-decay-bank-cum': 'Product of the decay factors from the block start through this position, per head.',
+  'den-skip-dx': 'The D skip term multiplies the current input and is added to the state readout.',
+  'den-rms-gate': 'Group RMS denominators after the internal SiLU gate, before the output projection.',
+  'den-y-ssm': 'Contract the current recurrent state against C before adding the D skip term.',
+  'den-gated': 'The internal SiLU gate acts on the Mamba readout before grouped RMS normalization.',
+};
+
+/** A plate may explain an operation without claiming a tensor cell or a computed value. */
+export function catalogPairedParts(catalog: Record<string, CutawayPartInfo>, boxes: readonly PickBox[]) {
+  for (const box of boxes) {
+    const id = box.partId;
+    if (!id || catalog[id]) continue;
+    const title = (box.semanticTag ?? id).replace(/[_-]/g, ' ');
+    const summary = plateDescriptions[id] ?? (
+      title.includes('capacity') ? 'Reserved KV capacity. Only occupied slots contain values.' :
+      title.includes('adaln') ? 'Apply shift and scale to X before RMSNorm. The residual path retains X.' :
+      box.tensorKey ? `Inspect ${box.tensorKey} on the ${box.towerRole} tower at Bay ${box.bayId}.` :
+      title.includes('awaiting') ? 'No pass has executed for this block.' : title);
+    catalog[id] = { id, title, summary, badge: box.towerRole ?? 'shared',
+      specs: [box.headIndex === undefined ? `Bay ${box.bayId}` : `Head ${box.headIndex}`] };
+  }
+  return catalog;
 }

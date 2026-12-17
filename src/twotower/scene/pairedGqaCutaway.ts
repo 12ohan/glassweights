@@ -127,6 +127,7 @@ import type { TwoTowerSession } from '../session';
 import {
   TWOTOWER_MINI_MODEL_INVENTORY,
   buildTwoTowerSelectionIdentity,
+  catalogPairedParts,
   resolveNearestBayOfKind,
   resolveTwoTowerSessionViewState,
   type TwoTowerPairedFocus,
@@ -137,6 +138,7 @@ import {
 } from './provenance';
 import {
   buildTwoTowerGqaValueAtlas,
+  packContextKv,
   TWOTOWER_GQA_ATLAS_HEIGHT,
   TWOTOWER_GQA_ATLAS_WIDTH,
   type TwoTowerGqaPrimaryAtlasSlices,
@@ -1029,6 +1031,40 @@ function buildPairedGqaActiveCellGrids(
 // MAIN PAIRED 35/65 GQA SCENE BUILDER
 // ============================================================================
 
+/** Query rows live in the executed segment. KV token indices and score columns are absolute. */
+function gqaAxes(cell: GqaCellRef | null, sim: GqaSimResult | null, cacheLength: number) {
+  const tensor = cell?.tensor;
+  if (tensor === 'w_o' || tensor === 'w_q' || tensor === 'w_k' || tensor === 'w_v') {
+    return { absoluteTokenPosition: null, absoluteTokenRange: null };
+  }
+  if (tensor === 'kv_k' || tensor === 'kv_v') {
+    return { absoluteTokenPosition: cell?.tokenIndex ?? 0,
+      absoluteTokenRange: [0, (sim?.keyTokens ?? cacheLength) - 1] as const };
+  }
+  if (!sim) return { absoluteTokenPosition: null, absoluteTokenRange: null };
+  return {
+    absoluteTokenPosition: cell ? sim.startTokenOffset + cell.row : null,
+    absoluteTokenRange: [sim.startTokenOffset, sim.startTokenOffset + sim.tokens - 1] as const,
+    absoluteKeyPosition: tensor === 'scores' || tensor === 'softmax' ? cell?.col : undefined,
+  };
+}
+
+function cachedKvFormula(cache: GqaLayerKvCache, cell: GqaCellRef): GqaCellFormula | null {
+  const { tensor, kvHeadIndex = 0, tokenIndex = 0, col } = cell;
+  if ((tensor !== 'kv_k' && tensor !== 'kv_v') || tokenIndex >= cache.seqLen || tokenIndex < 0 ||
+      col < 0 || col >= cache.dHead) return null;
+  const key = tensor === 'kv_k' ? 'K' : 'V';
+  const value = cache[key][(kvHeadIndex * cache.dHead + col) * cache.maxTokens + tokenIndex];
+  const coordLabel = `g${kvHeadIndex}, t${tokenIndex}, d${col}`;
+  return {
+    cell, tensorLabel: `Context ${key}`, coordLabel, headBadge: 'Persistent cache', value,
+    valueText: value.toFixed(5), isMasked: false, equation: `${key}[${coordLabel}] = ${value.toFixed(5)}`,
+    subEquation: 'Committed Context cache. Original projection trace evicted.',
+    targetSpan: { tensor, kvHeadIndex, tokenStart: tokenIndex, tokenEnd: tokenIndex,
+      rowStart: 0, rowEnd: 0, colStart: col, colEnd: col, role: 'target' }, upstreamSpans: [],
+  };
+}
+
 export function buildTwoTowerPairedGqaScene(
   session: TwoTowerSession,
   options?: BuildPairedGqaOptions,
@@ -1047,12 +1083,13 @@ export function buildTwoTowerPairedGqaScene(
   const ctxKvCache: GqaLayerKvCache | null =
     view.contextSnapshot.ctxState.gqaCaches.get(bayId) ?? null;
 
-  const denoiserTrace = view.resolveDenoiserBayTrace(bayId);
+  const denoiserTrace = towerFocus === 'context_solo' ? null : view.resolveDenoiserBayTrace(bayId);
   const denoiserSim: GqaSimResult | null =
     denoiserTrace?.kind === '*' ? denoiserTrace.sim : null;
 
   // Build dedicated 128×128 TwoTower GQA value atlas without ever inventing Nano fixtures
   let gqaAtlas: TwoTowerGqaValueAtlas | null = null;
+  let fallbackSlices: TwoTowerGqaSecondaryAtlasSlices | null = null;
   let fallbackCacheAtlas: Rg32fValueAtlas | null = null;
   let primaryRole: 'denoiser' | 'context' | 'cache_only' = 'cache_only';
 
@@ -1076,18 +1113,7 @@ export function buildTwoTowerPairedGqaScene(
   } else if (ctxKvCache !== null) {
     // Pruned Context-only state: pack only the persistent KV cache without running any fake sim
     const writer = createRg32fAtlas(TWOTOWER_GQA_ATLAS_WIDTH, TWOTOWER_GQA_ATLAS_HEIGHT);
-    const P = Math.min(24, ctxKvCache.seqLen);
-    for (let g = 0; g < 2; g++) {
-      const kBaseX = g === 0 ? 96 : 104;
-      const vBaseX = g === 0 ? 100 : 108;
-      for (let k = 0; k < P; k++) {
-        for (let r = 0; r < 4; r++) {
-          const row = g * 4 + r;
-          writer.setTexel(kBaseX + r, 88 + k, ctxKvCache.K[row * ctxKvCache.maxTokens + k]);
-          writer.setTexel(vBaseX + r, 88 + k, ctxKvCache.V[row * ctxKvCache.maxTokens + k]);
-        }
-      }
-    }
+    fallbackSlices = packContextKv(writer, ctxKvCache);
     fallbackCacheAtlas = {
       width: TWOTOWER_GQA_ATLAS_WIDTH,
       height: TWOTOWER_GQA_ATLAS_HEIGHT,
@@ -1096,7 +1122,7 @@ export function buildTwoTowerPairedGqaScene(
   }
 
   const dl = view.denoiserLookup;
-  const isHistoricalDenoiser = dl.isHistoricalInspection;
+  const isHistoricalDenoiser = towerFocus !== 'context_solo' && dl.isHistoricalInspection;
   const matchesCurrentBoundary = dl.matchesCurrentContextBoundary;
   const historicalBoundaryMismatch = isHistoricalDenoiser && !matchesCurrentBoundary;
   const currentContextPrefixLen = view.committedPrefixLen;
@@ -1148,7 +1174,7 @@ export function buildTwoTowerPairedGqaScene(
   if (activeTower === 'denoiser' && denoiserSim === null && contextSim !== null) {
     activeTower = 'context';
   }
-  if (activeTower === 'context' && contextSim === null && denoiserSim !== null) {
+  if (!requestedCell && towerFocus !== 'context_solo' && activeTower === 'context' && contextSim === null && denoiserSim !== null) {
     activeTower = 'denoiser';
   }
 
@@ -1158,6 +1184,9 @@ export function buildTwoTowerPairedGqaScene(
   let activeCell: GqaCellRef | null = null;
   if (requestedCell && requestedCell.tower === activeTower && activeSim !== null) {
     activeCell = clampCellToSim(activeSim, requestedCell.cell);
+  } else if (requestedCell?.tower === 'context' && ctxKvCache && !contextSim &&
+    (requestedCell.cell.tensor === 'kv_k' || requestedCell.cell.tensor === 'kv_v')) {
+    activeCell = requestedCell.cell;
   } else if (stepperStep !== null && activeSim !== null) {
     activeCell = twoTowerGqaStepperCell(activeSim, group0Head, stepperStep, stepProgress);
   }
@@ -1191,7 +1220,7 @@ export function buildTwoTowerPairedGqaScene(
 
   const rawFormula =
     activeSim !== null && activeCell !== null ? describeCellFormula(activeSim, activeCell) : null;
-  const activeFormula =
+  const activeFormula = activeCell && !activeSim && ctxKvCache ? cachedKvFormula(ctxKvCache, activeCell) :
     rawFormula !== null && activeSim !== null
       ? augmentGqaFormulaWithProvenance(
           activeSim,
@@ -1257,7 +1286,7 @@ export function buildTwoTowerPairedGqaScene(
   const showContextWing = towerFocus !== 'denoiser_solo';
   const showDenoiserWing = towerFocus !== 'context_solo';
   const previewAtlas = showDenoiserWing && !denoiserSim && view.modeAtRecord === 'mask_diffusion'
-    ? gqaAtlas?.primary
+    ? gqaAtlas?.primary ?? fallbackSlices
     : undefined;
 
   // Coordinate mapping helper: maps normalized [0..1] wing coordinate into [xMin, xMax]
@@ -1291,7 +1320,7 @@ export function buildTwoTowerPairedGqaScene(
     const ctxSlicesPrimary: TwoTowerGqaPrimaryAtlasSlices | null =
       primaryRole === 'context' && gqaAtlas ? gqaAtlas.primary : null;
     const ctxSlicesSec: TwoTowerGqaSecondaryAtlasSlices | null =
-      primaryRole === 'denoiser' && gqaAtlas ? gqaAtlas.secondary : null;
+      primaryRole === 'denoiser' && gqaAtlas ? gqaAtlas.secondary : fallbackSlices;
     const ctxFocus = activeTower === 'context' ? focusSet : EMPTY_SHEET_FOCUS_SET;
     const ctxAbsOffset = ctxLookup.segment?.tokenRange[0] ?? 0;
 
@@ -2197,10 +2226,10 @@ export function buildTwoTowerPairedGqaScene(
           partIds: ['den-kv-capacity-k-g1'],
         },
       );
-    } else if (previewAtlas && contextSim) {
+    } else if (previewAtlas) {
       // Before the first pass, show the two real, read-only Context KV groups.
       // The block slots are outlines only. No Denoiser tensor or trace exists yet.
-      const prefix = Math.min(contextPrefixKvLen, contextSim.keyTokens);
+      const prefix = Math.min(contextPrefixKvLen, contextSim?.keyTokens ?? currentContextPrefixLen);
       const slots = view.activeBlock?.blockConfig.blockSize ?? view.historicalConfig.blockSize;
       const pitch = groupSpanZ / Math.max(1, prefix);
       for (const g of [0, 1] as const) {
@@ -2213,13 +2242,14 @@ export function buildTwoTowerPairedGqaScene(
               cx: denX(isKey ? 0.16 : 0.37), cy: BASE_Y + 0.05,
               cz: zGrp[g] - groupSpanZ / 2 + (k + 0.5) * pitch,
               ex: denSpan * 0.16, ey: SHEET_THICK, ez: pitch * 0.9,
-              axes: FRAME_XZ_AXES, gridCols: contextSim.dHead, gridRows: 1,
+              axes: FRAME_XZ_AXES, gridCols: 4, gridRows: 1,
               sheetKind: SHEET_KIND_STANDARD, role: isKey ? SHEET_ROLE_KV_K : SHEET_ROLE_KV_V,
               fp8Flag: 0, highlight: SHEET_HL_NORMAL, seed: 90 + g,
               partId: 'ctx-kv-cache', towerRole: 'context',
               executionId: ctxExecId, traceOrigin: 'persistent_cache',
               semanticTag: 'context_prefix_preview', kvHeadIndex: g, tokenIndex: k,
               tensorKey: isKey ? 'kv_k' : 'kv_v', absoluteTokenOffset: 0,
+              registryKey: showContextWing ? undefined : `ctx:${isKey ? 'kv_k' : 'kv_v'}:${g}:${k}`,
               atlasSlice: previewAtlas[kind][g][k], cellFamily: CELL_SSM_CYAN,
             }, null);
           }
@@ -2228,7 +2258,7 @@ export function buildTwoTowerPairedGqaScene(
           b.addSheet({
             cx: denX(0.55 + (slot + 0.5) * 0.39 / slots), cy: BASE_Y + 0.05, cz: zGrp[g],
             ex: denSpan * 0.34 / slots, ey: SHEET_THICK, ez: groupSpanZ,
-            axes: FRAME_XZ_AXES, gridCols: 1, gridRows: contextSim.dHead,
+            axes: FRAME_XZ_AXES, gridCols: 1, gridRows: 4,
             sheetKind: SHEET_KIND_GHOST_RAIL, role: SHEET_ROLE_NEUTRAL, fp8Flag: 0,
             highlight: SHEET_HL_DIMMED, seed: 91 + slot, partId: 'den-standby',
             towerRole: 'denoiser', executionId: denExecId, traceOrigin: 'denoiser_scratch',
@@ -2369,7 +2399,7 @@ export function buildTwoTowerPairedGqaScene(
   let cellPopover: CellPopoverSpec | null = null;
   const activeWingPrefix: 'ctx' | 'den' = activeTower === 'denoiser' ? 'den' : 'ctx';
 
-  if (activeFormula && activeSim) {
+  if (activeFormula) {
     const targetSpan3D = resolvePairedGqaSpan(
       b.sheetRegistry,
       activeWingPrefix,
@@ -2388,7 +2418,7 @@ export function buildTwoTowerPairedGqaScene(
         sourceWorlds.push({ world: upSpan3D.frontPoint, role: isOpA ? 'indigo' : 'teal' });
       }
 
-      cellPopover = buildPairedGqaCellPopover(
+      cellPopover = !activeSim ? { ...activeFormula, world: targetSpan3D.frontPoint } : buildPairedGqaCellPopover(
         activeSim,
         activeFormula,
         activeTower,
@@ -2501,18 +2531,13 @@ export function buildTwoTowerPairedGqaScene(
           : 'denoiser_scratch'
         : ctxLookup.traceOrigin,
     executionId: activeTower === 'denoiser' ? denExecId : ctxExecId,
-    absoluteTokenPosition:
-      activeCell && activeSim
-        ? activeCell.tensor === 'kv_k' || activeCell.tensor === 'kv_v'
-          ? (activeCell.tokenIndex ?? 0)
-          : activeSim.startTokenOffset + activeCell.row
-        : null,
+    ...gqaAxes(activeCell, activeSim, currentContextPrefixLen),
     headIndex: activeFocusHead,
     kvHeadIndex: activeFocusGrp,
     provenanceNote:
       `Paired GQA Bay ${String(bayId).padStart(2, '0')} (layer ${layerIndex}) · ${activeTower.toUpperCase()} · ` +
       `Model 32Q/2KV (dHead=4; score slices ${fmtHead(effG0)}, ${fmtHead(effG1)}) · ` +
-      `Q=${queryLen}, Prefix=${contextPrefixKvLen}, Block=${blockKvLen}, Cap=${allocatedKvCapacity}` +
+      `Q=${activeSim?.tokens ?? 0}, Prefix=${contextPrefixKvLen}, Block=${blockKvLen}, Cap=${allocatedKvCapacity}` +
       (historicalTag ? ` · ${historicalTag}` : ''),
   });
 
@@ -2523,7 +2548,7 @@ export function buildTwoTowerPairedGqaScene(
   if (ctxLookup.status === 'pruned_unavailable') {
     warnings.push(ctxLookup.reason);
   }
-  if (dl.historicalProvenanceWarning !== null) {
+  if (isHistoricalDenoiser && dl.historicalProvenanceWarning !== null) {
     warnings.push(dl.historicalProvenanceWarning);
   }
   const warningBanner = warnings.length > 0 ? warnings.join(' | ') : null;
@@ -2577,8 +2602,8 @@ export function buildTwoTowerPairedGqaScene(
     layerIndex,
     towerFocus,
     modeAtRecord: view.modeAtRecord,
-    attentionMaskMode: denoiserSim?.attentionMaskMode ?? contextSim?.attentionMaskMode ?? 'causal',
-    queryLen,
+    attentionMaskMode: activeSim?.attentionMaskMode ?? 'causal',
+    queryLen: activeSim?.tokens ?? 0,
     contextPrefixKvLen,
     blockKvLen,
     allocatedKvCapacity,
@@ -2663,7 +2688,7 @@ export function buildTwoTowerPairedGqaScene(
       ? `Read-only Context prefix (P=${contextPrefixKvLen}/${allocatedKvCapacity}) → Denoiser preview · 32Q/2KV · No pass yet`
       : (historicalBoundaryMismatch ? `HISTORICAL Denoiser (${historicalTag} ≠ P=${currentContextPrefixLen}) · ` : '') +
         `35/65 Context Provenance → Logical Read-Only Prefix Bridge → Denoiser ` +
-        `(Q=${queryLen}, Prefix=${contextPrefixKvLen}, Block=${blockKvLen}, Cap=${allocatedKvCapacity} · 32Q/2KV, slices ${fmtHead(effG0)}/${fmtHead(effG1)})`,
+        `(Q=${activeSim?.tokens ?? 0}, Prefix=${contextPrefixKvLen}, Block=${blockKvLen}, Cap=${allocatedKvCapacity} · 32Q/2KV, slices ${fmtHead(effG0)}/${fmtHead(effG1)})`,
     bayId,
     layerIndex,
     activeTowerFocus: towerFocus,
@@ -2676,7 +2701,7 @@ export function buildTwoTowerPairedGqaScene(
     calipers: b.calipers,
     solidPickBoxes: b.pickBoxes,
     fasciaPickBoxes: [],
-    partCatalog,
+    partCatalog: catalogPairedParts(partCatalog, b.pickBoxes),
     ...(b.activeOpPartIds.size > 0 ? { activeOpPartIds: b.activeOpPartIds } : {}),
     activeCellGrids,
     cellPopover,

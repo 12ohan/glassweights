@@ -677,3 +677,15 @@ it('converts local slots to absolute positions exactly once across all eight fam
     expect(families.size).toBeGreaterThanOrEqual(8);
   }
 });
+
+it('bypasses old diffusion tensors on the next Context AR step', () => {
+  const s = stepTwoTowerSessionAr(commitTwoTowerActiveBlockToContext(
+    completeBlockToUncommitted(createTwoTowerSession(createDefaultTwoTowerModel(),{eosTokenIds:[]}))));
+  for (const bayId of [1,2,6]) {
+    const scene = buildTwoTowerTimestepScene(s,{bayId,selectedCell:{tensor:'residual_y',row:0,col:0}});
+    const ctx = getLatestContextExecution(s)!.execution.segments.at(-1)!;
+    expect(scene.activeSelection).toMatchObject({towerRole:'context',absoluteTokenPosition:12,executionId:ctx.stepExecutionId});
+    expect(scene.activeFormula?.value).toBe(ctx.getLayerTrace(bayId).sim.Y[0]);
+    expect(scene.diagnostics!.hasLiveDenoiserTrace).toBe(false);
+  }
+});

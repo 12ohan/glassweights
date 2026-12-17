@@ -1078,6 +1078,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   // Per-view inspection parameters
   let towerFocus: TwoTowerPairedFocus = 'paired';
   let gqaBayId = 6;
+  let pairedPart: string | null = null;
   let gqaGroup0Head = 0;
   let gqaGroup1Head = 16;
   let gqaSelectedCell: { readonly tower: 'context' | 'denoiser'; readonly cell: GqaCellRef } | null =
@@ -3222,6 +3223,8 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         : el('span', 'sp-badge sp-badge--muted', 'overview'),
     );
     selectionIdentityCard.append(idHead);
+    const narrative = pairedPart && scene.partCatalog[pairedPart];
+    if (narrative) selectionIdentityCard.append(el('p', 'sp-note', narrative.summary));
 
     const idDl = el('dl', 'sp-kv-grid');
     if (sel) {
@@ -3248,7 +3251,10 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       addKvCell(
         idDl,
         '9. absTokenPos',
-        `${sel.absoluteTokenPosition ?? 'null'} [${sel.absoluteTokenRange[0]}..${sel.absoluteTokenRange[1]}]`,
+        sel.absoluteTokenRange
+          ? `${sel.absoluteTokenPosition ?? '—'} [${sel.absoluteTokenRange[0]}..${sel.absoluteTokenRange[1]}]` +
+            (sel.absoluteKeyPosition === undefined ? '' : ` · key t${sel.absoluteKeyPosition}`)
+          : 'No token axis',
       );
       addKvCell(idDl, '10. traceOrigin', sel.traceOrigin);
       if (sel.headIndex !== undefined || sel.expertId !== undefined || sel.tensorRole) {
@@ -5513,6 +5519,15 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       return;
     }
 
+    if (isClick && (viewMode === 'paired_gqa' || viewMode === 'paired_mamba')) {
+      pairedPart = hit?.partId ?? null;
+      if (hit && !hit.tensorKey) {
+        // Narrative plates and capacity rails preserve the last inspected mathematical cell.
+        geometryDirty = true;
+        scheduleDraw();
+        return;
+      }
+    }
     if (viewMode === 'paired_gqa') {
       const cell = hit ? pickHitToGqaCell(hit, gqaGroup0Head, gqaGroup1Head) : null;
       const wrapped = cell
@@ -5544,7 +5559,8 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
 
     if (viewMode === 'paired_mamba') {
       const diag = currentScene.diagnostics as PairedMambaDiagnostics | undefined;
-      const cell = hit ? pickHitToMambaCell(hit, mambaHead, diag?.blockLength ?? 4) : null;
+      const tokens = hit?.towerRole === 'context' ? diag?.contextTokens : diag?.blockLength;
+      const cell = hit ? pickHitToMambaCell(hit, mambaHead, tokens ?? 1) : null;
       const wrapped = cell
         ? {
             tower: (hit?.towerRole === 'context' ? 'context' : 'denoiser') as 'context' | 'denoiser',

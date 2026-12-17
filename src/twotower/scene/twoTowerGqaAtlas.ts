@@ -503,52 +503,7 @@ export function buildTwoTowerGqaValueAtlas(
       ],
     };
   } else if (secondaryKvCacheFallback !== null && secondaryKvCacheFallback.seqLen > 0) {
-    const K2 = secondaryKvCacheFallback.seqLen;
-    const stride = secondaryKvCacheFallback.maxTokens;
-    for (let g = 0; g < 2; g++) {
-      const kBaseX = g === 0 ? 96 : 104;
-      const vBaseX = g === 0 ? 100 : 108;
-      for (let k = 0; k < K2; k++) {
-        for (let r = 0; r < dHead; r++) {
-          const row = g * dHead + r;
-          setTexel(kBaseX + r, 88 + k, secondaryKvCacheFallback.K[row * stride + k]);
-          setTexel(vBaseX + r, 88 + k, secondaryKvCacheFallback.V[row * stride + k]);
-        }
-      }
-    }
-    const sScaleK = 1 / computeMaxAbs(secondaryKvCacheFallback.K, 1.2);
-    const sScaleV = 1 / computeMaxAbs(secondaryKvCacheFallback.V, 1.2);
-    const secKvK0: AtlasSlice[] = [];
-    const secKvV0: AtlasSlice[] = [];
-    const secKvK1: AtlasSlice[] = [];
-    const secKvV1: AtlasSlice[] = [];
-    for (let k = 0; k < K2; k++) {
-      secKvK0.push({ rect: makeRect(96, 88 + k, dHead, 1), scale: sScaleK, mode: 0 });
-      secKvV0.push({ rect: makeRect(100, 88 + k, dHead, 1), scale: sScaleV, mode: 0 });
-      secKvK1.push({ rect: makeRect(104, 88 + k, dHead, 1), scale: sScaleK, mode: 0 });
-      secKvV1.push({ rect: makeRect(108, 88 + k, dHead, 1), scale: sScaleV, mode: 0 });
-    }
-    secondary = {
-      kind: 'persistent_cache_only',
-      tokens: 0,
-      prefixTokens: K2,
-      keyTokens: K2,
-      attentionMaskMode: null,
-      maskedScoreCellCount: 0,
-      maskedSoftmaxCellCount: 0,
-      input: null,
-      rmsnorm: null,
-      residual: null,
-      wK: null,
-      wV: null,
-      activeQ: null,
-      activeVOut: null,
-      qHeads: null,
-      kvK: [secKvK0, secKvK1],
-      kvV: [secKvV0, secKvV1],
-      scores: null,
-      softmax: null,
-    };
+    secondary = packContextKv(writer, secondaryKvCacheFallback);
   }
 
   return {
@@ -710,4 +665,60 @@ export function verifyTwoTowerGqaAtlasLayout(
     checkedAliasSliceCount: aliases.length,
     errors: Object.freeze(errors),
   });
+}
+
+
+/** One packing path for cache-only and paired prefix sheets. */
+export function packContextKv(
+  writer: ReturnType<typeof createRg32fAtlas>,
+  secondaryKvCacheFallback: GqaLayerKvCache,
+): TwoTowerGqaSecondaryAtlasSlices {
+    const { makeRect, setTexel } = writer;
+    const dHead = secondaryKvCacheFallback.dHead;
+    const K2 = secondaryKvCacheFallback.seqLen;
+    const stride = secondaryKvCacheFallback.maxTokens;
+    for (let g = 0; g < 2; g++) {
+      const kBaseX = g === 0 ? 96 : 104;
+      const vBaseX = g === 0 ? 100 : 108;
+      for (let k = 0; k < K2; k++) {
+        for (let r = 0; r < dHead; r++) {
+          const row = g * dHead + r;
+          setTexel(kBaseX + r, 88 + k, secondaryKvCacheFallback.K[row * stride + k]);
+          setTexel(vBaseX + r, 88 + k, secondaryKvCacheFallback.V[row * stride + k]);
+        }
+      }
+    }
+    const sScaleK = 1 / computeMaxAbs(secondaryKvCacheFallback.K, 1.2);
+    const sScaleV = 1 / computeMaxAbs(secondaryKvCacheFallback.V, 1.2);
+    const secKvK0: AtlasSlice[] = [];
+    const secKvV0: AtlasSlice[] = [];
+    const secKvK1: AtlasSlice[] = [];
+    const secKvV1: AtlasSlice[] = [];
+    for (let k = 0; k < K2; k++) {
+      secKvK0.push({ rect: makeRect(96, 88 + k, dHead, 1), scale: sScaleK, mode: 0 });
+      secKvV0.push({ rect: makeRect(100, 88 + k, dHead, 1), scale: sScaleV, mode: 0 });
+      secKvK1.push({ rect: makeRect(104, 88 + k, dHead, 1), scale: sScaleK, mode: 0 });
+      secKvV1.push({ rect: makeRect(108, 88 + k, dHead, 1), scale: sScaleV, mode: 0 });
+    }
+    return {
+      kind: 'persistent_cache_only',
+      tokens: 0,
+      prefixTokens: K2,
+      keyTokens: K2,
+      attentionMaskMode: null,
+      maskedScoreCellCount: 0,
+      maskedSoftmaxCellCount: 0,
+      input: null,
+      rmsnorm: null,
+      residual: null,
+      wK: null,
+      wV: null,
+      activeQ: null,
+      activeVOut: null,
+      qHeads: null,
+      kvK: [secKvK0, secKvK1],
+      kvV: [secKvV0, secKvV1],
+      scores: null,
+      softmax: null,
+    };
 }

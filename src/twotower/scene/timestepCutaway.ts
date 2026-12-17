@@ -1276,14 +1276,14 @@ class TimestepSceneBuilder {
   readonly sheetRegistry = new Map<string, SheetGeomRecord>();
 
   private readonly bayId: number;
-  private readonly towerRole: 'denoiser' | 'shared';
+  private readonly towerRole: 'denoiser' | 'context' | 'shared';
   private readonly executionId: string;
   private readonly traceOrigin: TwoTowerTraceOrigin;
   private readonly absTokenOffset: number;
 
   constructor(params: {
     readonly bayId: number;
-    readonly towerRole: 'denoiser' | 'shared';
+    readonly towerRole: 'denoiser' | 'context' | 'shared';
     readonly executionId: string;
     readonly traceOrigin: TwoTowerTraceOrigin;
     readonly absTokenOffset: number;
@@ -1488,8 +1488,13 @@ export function buildTwoTowerTimestepScene(
 
   const ts = view.timestepStatus;
   const dl = view.denoiserLookup;
-  const denoiserPass = dl.pass;
   const conditioningMode = ts.conditioningMode;
+  const contextSource = view.record.kind === 'context_prefill' || conditioningMode === 'bypassed_ar' || conditioningMode === 'inactive_no_pass_yet';
+  const denoiserPass = contextSource ? null
+    : conditioningMode === 'bypassed_mock_ar'
+      ? dl.status === 'active_on_record' && dl.pass?.mode === 'mock_ar' && dl.sourceIntegrityValid
+        ? dl.pass : null
+      : dl.pass?.mode === 'mask_diffusion' ? dl.pass : null;
   const bypassed =
     conditioningMode === 'bypassed_ar' || conditioningMode === 'bypassed_mock_ar';
   const inactiveNoPassYet = conditioningMode === 'inactive_no_pass_yet';
@@ -1577,7 +1582,7 @@ export function buildTwoTowerTimestepScene(
   let executionId = denoiserPass ? denoiserPass.passExecutionId : view.identity.recordId;
   let traceOrigin: TwoTowerTraceOrigin = denoiserPass ? 'denoiser_scratch' : 'persistent_cache';
 
-  if (!denoiserTrace) {
+  if (contextSource) {
     const ctxLookup = view.resolveContextBayTrace(bayId);
     if (ctxLookup.status === 'available' && ctxLookup.trace && ctxLookup.segment) {
       const tr = ctxLookup.trace;
@@ -1643,7 +1648,7 @@ export function buildTwoTowerTimestepScene(
   const activeCell: TimestepCellRef | null =
     options?.selectedCell ?? (stepperStep !== null ? defaultCellForTimestepStepper(stepperStep) : null);
 
-  const activeFormula: TimestepCellFormula | null = activeCell
+  const activeFormula: TimestepCellFormula | null = activeCell && (denoiserTrace || fallbackTraceSim || activeCell.tensor === 't_scalar')
     ? describeTimestepCellFormula({
         cell: activeCell,
         weights,
@@ -1696,7 +1701,7 @@ export function buildTwoTowerTimestepScene(
 
   const b = new TimestepSceneBuilder({
     bayId,
-    towerRole: denoiserPass ? 'denoiser' : 'shared',
+    towerRole: denoiserPass ? 'denoiser' : fallbackTraceSim ? 'context' : 'shared',
     executionId,
     traceOrigin,
     absTokenOffset,
@@ -2694,7 +2699,7 @@ export function buildTwoTowerTimestepScene(
       tone: 'shared',
     },
   ];
-  if (dl.isHistoricalInspection) {
+  if (denoiserPass && dl.isHistoricalInspection) {
     provenanceBadges.push({
       label: `Historical Pass · Rec #${dl.sourceRecordIndex} (b${dl.sourceBlockId ?? '-'} r${dl.sourceRefinementIndex ?? '-'}, P_cond=${dl.sourceContextPrefixLen ?? 'n/a'} vs P=${view.committedPrefixLen})`,
       tone: 'warn',
@@ -2703,13 +2708,14 @@ export function buildTwoTowerTimestepScene(
   }
 
   const activeSelection = buildTwoTowerSelectionIdentity(view, {
-    towerRole: denoiserPass ? 'denoiser' : 'shared',
+    towerRole: denoiserPass ? 'denoiser' : fallbackTraceSim ? 'context' : 'shared',
     bayId,
     mixerKind: 'time_cond',
     tensorRole: activeCell?.tensor ?? 'layer_mod',
     traceOrigin,
     executionId,
     absoluteTokenPosition,
+    absoluteTokenRange: absoluteTokenPosition === null ? null : [absTokenOffset, absTokenOffset + seqTokens - 1],
     provenanceNote: `${statusLabel} · ${bayStr} · ${modulationOrder}`,
   });
 
@@ -2726,14 +2732,14 @@ export function buildTwoTowerTimestepScene(
     empiricalMaskFraction,
     isDiagnosticOverride,
     overrideValue,
-    isHistoricalDenoiserInspection: dl.isHistoricalInspection,
+    isHistoricalDenoiserInspection: !!denoiserPass && dl.isHistoricalInspection,
     matchesCurrentContextBoundary: dl.matchesCurrentContextBoundary,
-    sourceRecordIndex: dl.sourceRecordIndex,
-    sourceBlockId: dl.sourceBlockId,
-    sourceRefinementIndex: dl.sourceRefinementIndex,
-    sourceContextPrefixLen: dl.sourceContextPrefixLen,
-    sourceContextCacheDigest: dl.sourceContextCacheDigest,
-    historicalProvenanceWarning: dl.historicalProvenanceWarning,
+    sourceRecordIndex: denoiserPass ? dl.sourceRecordIndex : null,
+    sourceBlockId: denoiserPass ? dl.sourceBlockId : null,
+    sourceRefinementIndex: denoiserPass ? dl.sourceRefinementIndex : null,
+    sourceContextPrefixLen: denoiserPass ? dl.sourceContextPrefixLen : null,
+    sourceContextCacheDigest: denoiserPass ? dl.sourceContextCacheDigest : null,
+    historicalProvenanceWarning: denoiserPass ? dl.historicalProvenanceWarning : null,
     bayId,
     layerIndex,
     mixerKind,
@@ -2767,7 +2773,8 @@ export function buildTwoTowerTimestepScene(
   if (!view.snapshotIntegrity.valid) {
     warningParts.push(`Context snapshot integrity error: ${view.snapshotIntegrity.error}`);
   }
-  if (dl.historicalProvenanceWarning !== null) {
+  if (!denoiserTrace && !fallbackTraceSim) warningParts.push('Layer trace unavailable for this execution.');
+  if (denoiserPass && dl.historicalProvenanceWarning !== null) {
     warningParts.push(dl.historicalProvenanceWarning);
   }
   if (bypassReason !== null) {
@@ -2798,7 +2805,7 @@ export function buildTwoTowerTimestepScene(
     });
   }
   const atlasKey =
-    `tt-time|${view.model.twoTowerFingerprint}|${executionId}|${conditioningMode}|src${dl.sourceRecordIndex ?? 'none'}|b${bayId}|tok${localTokenIndex}|` +
+    `tt-time|${view.model.twoTowerFingerprint}|${executionId}|${conditioningMode}|src${contextSource ? view.latestContextTrace.recordIndex : dl.sourceRecordIndex ?? 'none'}|b${bayId}|tok${localTokenIndex}|` +
     `${sheetsDimmed ? conditioningMode : tModel!.toFixed(6)}`;
 
   return {

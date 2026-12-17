@@ -19,7 +19,8 @@
 import {
   formatExpertId,
   MOE_SIM_CONFIG,
-  MOE_STEPPER_STEPS,
+  describeRouterPrecision,
+  moeStepperSteps,
   moeStepperCellForState,
   type MoeCellRef,
   type MoeSimResult,
@@ -342,7 +343,7 @@ function buildUnavailableMoeScene(params: {
       },
     },
     activeSelection,
-    stepperSteps: MOE_STEPPER_STEPS,
+    stepperSteps: moeStepperSteps(view.model.denoiserModel.config.routerPrecisionPolicy),
     provenanceBadges: [
       { label: towerRole === 'denoiser' ? 'DENOISER TOWER' : 'CONTEXT TOWER', tone: towerRole },
       { label: '0 B Stateless · No Cross-Tower Cache', tone: 'shared' },
@@ -613,6 +614,14 @@ export function buildTwoTowerMoeScene(
 
   const bayStr = `Bay ${String(bayId).padStart(2, '0')} (L${layerIndex})`;
   const towerLabel = towerRole === 'denoiser' ? 'Denoiser Tower' : 'Context Tower';
+  const precision = describeRouterPrecision(sim.routerPrecisionPolicy);
+  const steps = moeStepperSteps(sim.routerPrecisionPolicy).map(step => {
+    if (!sim.U_mod) return step;
+    if (step.index === 0) return { ...step, title: 'RMSNorm → AdaLN', summary: 'U_mod = U × (1 + scale) + shift feeds routing and both expert paths.' };
+    if (step.index === 1) return { ...step, summary: step.summary.replace('·U)', '·U_mod)') };
+    if (step.index === 5) return { ...step, summary: 'Y = X + gate × y_moe with the untouched input X.' };
+    return step;
+  });
   const marginText =
     `6th ${formatExpertId(selectionMargin.rank6ExpertId)} (${selectionMargin.rank6ChoiceScore.toFixed(4)}) vs ` +
     `7th ${formatExpertId(selectionMargin.rank7ExpertId)} (${selectionMargin.rank7ChoiceScore.toFixed(4)}) · ` +
@@ -624,7 +633,7 @@ export function buildTwoTowerMoeScene(
       ...nanoScene.partCatalog['w-router'],
       badge:
         sim.routerPrecisionPolicy === 'float64_reference'
-          ? 'FP64 Reference Router (TwoTower)'
+          ? `${precision.storage} storage · ${precision.arithmetic} scoring · Mini ${precision.miniature}`
           : nanoScene.partCatalog['w-router'].badge,
       specs: [
         ...nanoScene.partCatalog['w-router'].specs,
@@ -816,13 +825,14 @@ export function buildTwoTowerMoeScene(
     solidPickBoxes,
     fasciaPickBoxes: [],
     partCatalog,
-    activeOpPartIds: nanoScene.activeOpPartIds,
+    activeOpPartIds: sim.U_mod && (stepperStep === 0 || stepperStep === 1)
+      ? new Set([...(nanoScene.activeOpPartIds ?? []), 'u_mod']) : nanoScene.activeOpPartIds,
     activeCellGrids,
     cellPopover: nanoScene.cellPopover,
     activeFormula,
     focusedAccumulation: accum,
     activeSelection,
-    stepperSteps: MOE_STEPPER_STEPS,
+    stepperSteps: steps,
     provenanceBadges,
     epistemicNote:
       'Educational miniature TwoTower Float32/Float64 MoE simulator (d=8, 128 routed + 1 shared expert, 0 B stateless) preserving exact FP64 router precision, 6th-vs-7th margin, and non-spoiling partial denominator reveal; NOT 63.19B checkpoint weights.',
