@@ -128,23 +128,25 @@ export function buildTt209mSplicingScene(
     { label: '200-prompt accuracy', value: `${(task.acc_4way * 100).toFixed(1)}% (4-way)` },
   );
   const e1b = niah?.e1b4x256Companion.byArm[state.activeArmId];
-  if (state.showE1bCompanion && e1b) {
+  if (e1b) {
     const values = contiguous ? e1b.towerBSinkPos0_contiguous : e1b.towerBChunkStartSum_spliced_4x256;
     const byBlock = contiguous ? e1b.cBlkPos0ByBlock_contiguous : e1b.cBlkPos0ByBlock_spliced_4x256;
     const tensor = byBlock?.values ?? values;
     const plate = b.packMatrixToAtlas({ id: 'e1b_companion', x0: 0, y0: 56,
       cols: tensor.shape[1], rows: tensor.shape[0], values: tensor.values, mode: 1 });
-    const value = meanRow(values.values, 0, values.values.length);
-    b.addSheet({ center: [0, 0.08, 0.95], extent: [13, 0.16, 0.85], signal: Math.sqrt(value),
-      tint: GLASS.violet, texRect: plate.texRect, valueScale: plate.scale });
-    b.summaryMetrics.push({ label: contiguous ? 'E1b 4×256 Contig Tok0' : 'E1b 4×256 CS Sum',
-      value: `${(value * 100).toFixed(2)}% (${byBlock ? 'c_blk active' : 'Stage D companion'})` });
+    if (state.showE1bCompanion) {
+      const value = meanRow(values.values, 0, values.values.length);
+      b.addSheet({ center: [0, 0.08, 0.95], extent: [13, 0.16, 0.85], signal: Math.sqrt(value),
+        tint: GLASS.violet, texRect: plate.texRect, valueScale: plate.scale });
+      b.summaryMetrics.push({ label: contiguous ? 'E1b 4×256 Contig Tok0' : 'E1b 4×256 CS Sum',
+        value: `${(value * 100).toFixed(2)}% (${byBlock ? 'c_blk active' : 'Stage D companion'})` });
+    }
   }
   return b.build({
     viewId: 'splicing', title: 'Needle retrieval and attention sinks',
     subtitle: `${primary.label} vs ${compare.label} · ${available ? 'Columns show head means by layer' : status}`,
     epistemicBadge: available ? 'T4' : 'T2',
-    atlasKey: `splicing:${arms.join(':')}:${state.niahCondition}:${state.showE1bCompanion && !!e1b}:${available}`,
+    atlasKey: `splicing:${arms.join(':')}:${state.niahCondition}:${!!e1b}:${available}`,
     defaultCameraPose: desc.defaultCameraPose,
   });
 }

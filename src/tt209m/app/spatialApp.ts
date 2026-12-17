@@ -207,7 +207,7 @@ export function createTt209mSpatialApp(
 
   const syncLiveMiniForArmChange = (): void => {
     const st = session.getState();
-    if (st.mbeLiveSimMode && session.getActiveBranch().armId !== toCoreArmId(st.activeArmId)) {
+    if (st.mbeLiveSimMode && session.peekMbeRollback()?.armId !== toCoreArmId(st.activeArmId)) {
       session.runMiniMbeCheck();
     }
   };
@@ -413,7 +413,7 @@ export function createTt209mSpatialApp(
     retainedLogitBytes: () => tour.getState().retainedLogitBytes,
     onStateChanged: () => {
       const state = session.getState();
-      if (state.mbeLiveSimMode && !liveRollbackMatches(state, session.getActiveBranch().mbeRollback)) {
+      if (state.mbeLiveSimMode && !liveRollbackMatches(state, session.peekMbeRollback())) {
         session.patchState({ mbeLiveSimMode: false });
       }
       syncUi();
@@ -478,7 +478,8 @@ export function createTt209mSpatialApp(
       atlasTracker.clear();
       return null;
     }
-    const activeBranch = session.getActiveBranch();
+    const branchMeta = state.mbeLiveSimMode ? session.peekBranchMeta() : null;
+    const liveRollback = state.mbeLiveSimMode ? session.peekMbeRollback() : null;
     // The fixed Case B bridge is independent of the requested arm. Its
     // selected-arm explanation is in the dock, refreshed even on a cache hit.
     const key = state.viewId === 'bridge_dct' && state.bridgeSubmode === 'bridge'
@@ -493,7 +494,7 @@ export function createTt209mSpatialApp(
       state.bridgeSubmode,
       state.mbePolicy,
       state.mbeRollbackMode,
-      state.mbeLiveSimMode ? `1:${activeBranch.id}:${activeBranch.armId}:${activeBranch.stepCount}` : '0',
+      state.mbeLiveSimMode ? `1:${branchMeta?.id ?? 'none'}:${liveRollback?.armId ?? 'none'}:${branchMeta?.stepCount ?? 0}` : '0',
       traces ? 'T' : tracesError ? 'E' : 'S',
     ].join('|');
 
@@ -506,7 +507,7 @@ export function createTt209mSpatialApp(
       spec,
       state,
       traces,
-      activeBranch.mbeRollback,
+      liveRollback,
       tracesError,
     );
     currentSceneKey = key;
@@ -651,8 +652,8 @@ export function createTt209mSpatialApp(
     const state = session.getState();
     const visibleArms = session.getVisibleArmIds();
     const activeCoreArm = toCoreArmId(state.activeArmId);
-    const mini = session.getActiveBranch();
-    const live = liveRollbackMatches(state, mini.mbeRollback);
+    const miniMeta = session.peekBranchMeta();
+    const live = liveRollbackMatches(state, session.peekMbeRollback());
 
     if (state.viewId === 'macro') {
       controlDock.innerHTML = `
@@ -719,7 +720,7 @@ export function createTt209mSpatialApp(
           <button type="button" class="tt209m-dock-btn ${state.mbeRollbackMode === 'naive' ? 'is-active' : ''}" data-testid="tt209m-ctrl-rb-naive" data-dock-act="rb:naive">Naive Truncation</button>
         </div>
         <button type="button" class="tt209m-dock-btn ${live ? 'is-active' : ''}" aria-pressed="${live}" data-testid="tt209m-ctrl-mbe-livesim" data-dock-act="toggle:mbeLive">T3 Live Mini Rollback (${escapeHtml(activeCoreArm)})</button>
-        ${mini.armId === activeCoreArm ? '' : '<span class="tt209m-dock-note">Different mini arm; live rollback off. Activate to sync.</span>'}
+        ${!miniMeta || miniMeta.armId === activeCoreArm ? '' : '<span class="tt209m-dock-note">Different mini arm; live rollback off. Activate to sync.</span>'}
       `;
     } else if (state.viewId === 'repair') {
       const hasIterTrace = state.e3aItemIdx === 0 && !!traces?.diffusionRepairTrace.e3a.items[0].byArm[state.activeArmId]?.iterativeUnmasking;
@@ -872,7 +873,7 @@ export function createTt209mSpatialApp(
         spec,
         state,
         traces,
-        session.getActiveBranch().samplerRun,
+        session.peekSamplerRun(),
         tracesError,
       );
     }

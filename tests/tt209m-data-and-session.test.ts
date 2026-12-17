@@ -385,3 +385,71 @@ it('preserves the absent E1b attention measurements in Case B', () => {
     expect(arms.arm1_rope.phase3[key].e2b_tower_b_f_attn_tok0).toBeTypeOf('number');
   }
 });
+
+
+it('defers all mini simulator inference until first explicit request while preserving determinism (#69)', async () => {
+  const engine = await import('../src/tt209m/miniEngine');
+  const spyModel = vi.spyOn(engine, 'createMiniModelForArm');
+  const spyDenoise = vi.spyOn(engine, 'denoiseSingleBlock');
+  const spyMbe = vi.spyOn(engine, 'rollbackForMiniModel');
+  const spySample = vi.spyOn(engine, 'sampleMiniWithDraws');
+  const spyRunMbe = vi.spyOn(engine, 'runMiniMbeRollbackCheck');
+  const spyRunSmp = vi.spyOn(engine, 'runMiniSamplerBlock');
+  try {
+    const s = createTt209mSession();
+    expect(spyModel).not.toHaveBeenCalled();
+    expect(spyDenoise).not.toHaveBeenCalled();
+    expect(spyMbe).not.toHaveBeenCalled();
+    expect(spySample).not.toHaveBeenCalled();
+    expect(spyRunMbe).not.toHaveBeenCalled();
+    expect(spyRunSmp).not.toHaveBeenCalled();
+    expect(s.peekActiveBranch()).toBeNull();
+    expect(s.measureMemoryBytes()).toBe(0);
+    const emptySnap = s.snapshot();
+    expect(emptySnap.branches).toHaveLength(0);
+    s.restore(emptySnap);
+    expect(() => s.patchState({ activeBranchId: 'invalid' })).toThrow();
+    expect(spyModel).not.toHaveBeenCalled();
+
+    // Requesting only static_t16 sampler must not run MBE rollback or EDLM
+    const smp = s.runMiniSampler('static_t16');
+    expect(smp.samplerKind).toBe('static_t16');
+    expect(smp.nfe).toBe(4);
+    expect(spyModel).toHaveBeenCalledTimes(1);
+    expect(spyMbe).not.toHaveBeenCalled();
+    expect(spyRunMbe).not.toHaveBeenCalled();
+
+    // Fresh session: requesting only MBE rollback must not run sampler
+    spyModel.mockClear(); spyMbe.mockClear(); spySample.mockClear(); spyRunSmp.mockClear();
+    const sMbe = createTt209mSession();
+    const rb = sMbe.runMiniMbeCheck();
+    expect(rb.armId).toBe('arm3_dilution');
+    expect(rb.firewallSha1Invariant).toBe(true);
+    expect(spyModel).toHaveBeenCalledTimes(1);
+    expect(spySample).not.toHaveBeenCalled();
+    expect(spyRunSmp).not.toHaveBeenCalled();
+
+    // Fresh session: entering Mini Sim via getActiveBranch constructs model once and stays deterministic
+    spyModel.mockClear();
+    const sDet = createTt209mSession();
+    const main = sDet.getActiveBranch();
+    expect(spyModel).toHaveBeenCalledTimes(1);
+    expect(main.weightsSha256).toBe('3a5b6a4d3e3c5b8e8c414d90a43e319b27773c84895db2b7dfb7d6a78c236be7');
+    expect(main.lastLogitsSnapshot[0]).toBe(-0.3432272672653198);
+    expect(main.samplerRun.ess).toBeCloseTo(4.549793618614259, 12);
+    expect(sDet.measureMemoryBytes()).toBe(960);
+  } finally {
+    spyModel.mockRestore(); spyDenoise.mockRestore(); spyMbe.mockRestore();
+    spySample.mockRestore(); spyRunMbe.mockRestore(); spyRunSmp.mockRestore();
+  }
+});
+
+it('tracks EDLM batch-equivalent NFE (33) separately from actual denoise (32) and serial Tower A (8) calls (#41)', async () => {
+  const { runMiniSamplerBlock } = await import('../src/tt209m/miniEngine');
+  for (const arm of ['arm1_rope', 'arm2_nope', 'case_b', 'arm3_dilution'] as const) {
+    const res = runMiniSamplerBlock(arm, 'edlm_k8');
+    expect(res.nfe).toBe(33);
+    expect(res.denoiseCalls).toBe(32);
+    expect(res.towerACalls).toBe(8);
+  }
+});

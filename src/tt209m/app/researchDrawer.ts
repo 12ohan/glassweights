@@ -247,7 +247,7 @@ export function createTt209mResearchDrawer(
             <div><b>Slot-0 Top-5 Logits:</b> [${activeBranch.lastTop5Logits.map((v) => formatSafeFixed(v, 4)).join(', ')}]</div>
             <div><b>Read-only Cache SHA-1 Invariant:</b> ${String(activeBranch.mbeRollback.firewallSha1Invariant)}</div>
             <div><b>MBE Exact Rollback Err:</b> ${formatRollbackDrift(activeBranch.mbeRollback.maxCommittedErr)} vs Naive ${formatSafeFixed(activeBranch.mbeRollback.naiveTruncationCommittedErr, 4)}</div>
-            <div><b>Mini Sampler (${escapeHtml(activeBranch.samplerRun.samplerKind)}):</b> tokens=[${activeBranch.samplerRun.tokens.join(', ')}], NFE=${activeBranch.samplerRun.nfe}${activeBranch.samplerRun.samplerKind === 'edlm_k8' ? ' batch-equivalent (32 denoises + 1 scoring batch; 8 serial Tower A calls)' : ''}, ESS=${formatSafeFixed(activeBranch.samplerRun.ess, 4)}</div>
+            <div><b>Mini Sampler (${escapeHtml(activeBranch.samplerRun.samplerKind)}):</b> tokens=[${activeBranch.samplerRun.tokens.join(', ')}], NFE=${activeBranch.samplerRun.nfe}${activeBranch.samplerRun.samplerKind === 'edlm_k8' ? ` batch-equivalent (${activeBranch.samplerRun.denoiseCalls ?? 32} denoises + 1 scoring batch; ${activeBranch.samplerRun.towerACalls ?? 8} serial Tower A calls)` : ''}, ESS=${formatSafeFixed(activeBranch.samplerRun.ess, 4)}</div>
             <div><b>Tracked logits:</b> ${(trackedBytes / 1024).toFixed(2)} KiB (within 12 MiB: ${String(trackedBytes <= TT209M_SESSION_RAM_CAP_BYTES)})</div>
           </div>
         </div>
