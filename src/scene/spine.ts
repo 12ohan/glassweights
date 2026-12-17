@@ -163,6 +163,16 @@ export interface PhaseSectionAnchor {
   readonly midWorld: Vec3;
 }
 
+// Checkpoint storage, not compute precision. A binary shader flag cannot distinguish
+// the selective F32 router from the retained BF16 pre-norm.
+export function macroWeightPrecision(bay: Parameters<typeof bodyPrecision>[0], mode: PrecisionMode) {
+  return {
+    body: bodyPrecision(bay, mode),
+    preNorm: 'bf16',
+    router: mode === 'fp8_selective' ? 'fp32' : 'bf16',
+  } as const;
+}
+
 export interface MacroSceneGeometry {
   readonly solidData: Float32Array;
   readonly solidCount: number;
@@ -747,7 +757,8 @@ export function buildMacroSpine(options: BuildTowerOptions): MacroSceneGeometry 
     const isSelected = selectedBay === bay.id;
     const isHovered = hoveredBay === bay.id;
     const isActive = isSelected || isHovered;
-    const bodyIsFp8 = bodyPrecision(bay, precision) === 'fp8';
+    const weights = macroWeightPrecision(bay, precision);
+    const bodyIsFp8 = weights.body === 'fp8';
     const isPreservedBf16 = isFp8Mode && bay.sensitive;
 
     const waveDist = waveActive ? Math.abs(bay.id - waveBay) : Infinity;
@@ -806,14 +817,14 @@ export function buildMacroSpine(options: BuildTowerOptions): MacroSceneGeometry 
         cx: 3.25, cy, cz: 0,
         ex: 0.24, ey: 0.86, ez: 0.68,
         cellFamily: CELL_MOE_AMBER,
-        fp8Flag,
+        fp8Flag: 0, // weights.preNorm: BF16 in both checkpoints
         phase: bay.id,
         bayId: bay.id,
         cellScale: 0.18,
-        highlightFlag: onWaveCore ? 1 : highlightFlag,
-        lineStyle: onWaveCore ? LINE_STYLE_ACTIVE : lineStyle,
-        cssWidth: onWaveCore ? (isInstructional ? 1.7 : 1.55) : cssWidth,
-        lineAlpha: onWaveCore ? (isInstructional ? 0.98 : 0.96) : lineAlpha,
+        highlightFlag: onWaveCore || isActive ? 1 : isFp8Mode ? 2 : 0,
+        lineStyle: onWaveCore || isActive ? LINE_STYLE_ACTIVE : isFp8Mode ? LINE_STYLE_BF16_GOLD : lineStyle,
+        cssWidth: onWaveCore ? (isInstructional ? 1.7 : 1.55) : isFp8Mode && !isActive ? 1.2 : cssWidth,
+        lineAlpha: onWaveCore ? (isInstructional ? 0.98 : 0.96) : isFp8Mode && !isActive ? 0.82 : lineAlpha,
         pickPart: 'rmsnorm',
       },
       true,
@@ -997,12 +1008,12 @@ export function buildMacroSpine(options: BuildTowerOptions): MacroSceneGeometry 
           cx: -0.05, cy, cz: 0,
           ex: 0.42, ey: 0.92, ez: 0.84,
           cellFamily: CELL_MOE_AMBER,
-          fp8Flag,
+          fp8Flag: 0, // F32 under selective, BF16 otherwise
           phase: bay.id + clampedTokens,
           bayId: bay.id,
           cellScale: 0.18,
-          highlightFlag: moeFlashed ? 1 : highlightFlag,
-          lineStyle: moeFlashed ? LINE_STYLE_ACTIVE : lineStyle,
+          highlightFlag: moeFlashed || isActive ? 1 : 0,
+          lineStyle: moeFlashed || isActive ? LINE_STYLE_ACTIVE : LINE_STYLE_NEUTRAL,
           cssWidth: moeFlashed ? 1.65 : cssWidth,
           lineAlpha: moeFlashed ? 1.0 : lineAlpha,
           pickPart: 'router',

@@ -13,35 +13,23 @@ import {
   NEMOTRON_SPEC,
   type Vec3,
 } from '../model/spec';
+import type { CameraPose } from '../model/state';
+import type { AABB, ViewportMetrics } from '../render/camera';
 import {
-  DEFAULT_FOV_DEG,
-  MAX_CAMERA_DISTANCE,
-  MIN_CAMERA_DISTANCE,
-  type CameraPose,
-} from '../model/state';
-import {
-  aabbCorners,
-  computeCameraBasis,
-  dot3,
-  type AABB,
-  type ViewportMetrics,
-} from '../render/camera';
-import {
-  LINE_INSTANCE_FLOATS,
   LINE_STYLE_ACTIVE,
   LINE_STYLE_BF16_GOLD,
   LINE_STYLE_GUIDE,
-  pushBoxFrameXZ,
-  pushFreeGuideLine,
 } from '../render/linePacking';
-import type { PickBox } from '../render/pick';
-import { FlowRibbonBuilder, type FlowRibbonColor } from '../render/ribbons';
+import type { FlowRibbonColor } from '../render/ribbons';
+import {
+  fitHybridSpatialCamera,
+  HYBRID_SPATIAL_CAM_DEFAULTS,
+  HybridSpatialBuilder,
+} from './hybridPick';
 import {
   FRAME_XY_AXES,
   FRAME_XZ_AXES,
   FRAME_YZ_AXES,
-  makeSheetFrame3D,
-  sheetFrameWorldAabb,
   type SheetBasisAxes,
   type SheetFrame3D,
 } from '../render/sheetFrame';
@@ -53,10 +41,7 @@ import {
   SHEET_HL_OPERAND_A,
   SHEET_HL_OPERAND_B,
   SHEET_HL_PATHWAY,
-  SHEET_INSTANCE_FLOATS,
   SHEET_KIND_GHOST_RAIL,
-  SHEET_KIND_STANDARD,
-  SHEET_REVEAL_FLOATS,
   SHEET_REVEAL_NONE,
   SHEET_REVEAL_ROW_MAJOR,
   SHEET_REVEAL_UNCOMPUTED,
@@ -114,9 +99,6 @@ import {
   CELL_NEUTRAL,
   CELL_SSM_CYAN,
   CELL_WEIGHT_BLUE,
-  SOLID_INSTANCE_FLOATS,
-  type DimensionCaliper,
-  type LandmarkAnchor,
 } from './spine';
 
 /**
@@ -146,86 +128,7 @@ export function fitSpatialMambaCamera(
   metrics: ViewportMetrics,
   options?: SpatialMambaFitOptions,
 ): CameraPose {
-  const isNarrow = options?.isNarrow ?? metrics.innerWidth < 760;
-  const topInset = Math.max(0, options?.topInsetPx ?? (isNarrow ? 12 : 84));
-  const bottomInset = Math.max(0, options?.bottomInsetPx ?? (isNarrow ? 12 : 118));
-  const azimuthDeg = options?.azimuthDeg ?? (isNarrow ? 17 : 20);
-  const elevationDeg = options?.elevationDeg ?? (isNarrow ? 25 : 23.5);
-  const fovDeg = DEFAULT_FOV_DEG;
-  const fillX = isNarrow ? 0.94 : 0.96;
-  const fillY = isNarrow ? 0.90 : 0.93;
-
-  const basis = computeCameraBasis(azimuthDeg, elevationDeg);
-  const corners = aabbCorners(bounds);
-
-  let minR = Infinity;
-  let maxR = -Infinity;
-  let minU = Infinity;
-  let maxU = -Infinity;
-  let minE = Infinity;
-  let maxE = -Infinity;
-
-  for (const p of corners) {
-    const r = dot3(p, basis.right);
-    const u = dot3(p, basis.up);
-    const e = dot3(p, basis.eyeDir);
-    if (r < minR) minR = r;
-    if (r > maxR) maxR = r;
-    if (u < minU) minU = u;
-    if (u > maxU) maxU = u;
-    if (e < minE) minE = e;
-    if (e > maxE) maxE = e;
-  }
-
-  const midR = 0.5 * (minR + maxR);
-  const midU = 0.5 * (minU + maxU);
-  const midE = 0.5 * (minE + maxE);
-
-  const safeW = Math.max(1, metrics.innerWidth);
-  const safeH = Math.max(1, metrics.innerHeight);
-  const clampedTop = Math.min(topInset, safeH * 0.42);
-  const clampedBottom = Math.min(bottomInset, safeH * 0.42);
-  const usableH = Math.max(80, safeH - clampedTop - clampedBottom);
-  const usableFracY = Math.max(0.25, Math.min(1, usableH / safeH));
-
-  const aspect = Math.max(0.25, safeW / safeH);
-  const tanHalfFovY = Math.tan((fovDeg * 0.5) * (Math.PI / 180));
-  const tanHalfFovX = tanHalfFovY * aspect;
-
-  const ndcYCenter = (clampedBottom - clampedTop) / safeH;
-  const ndcYHalfSpan = Math.max(0.15, fillY * usableFracY);
-  const ndcYMax = ndcYCenter + ndcYHalfSpan;
-  const ndcYMin = ndcYCenter - ndcYHalfSpan;
-
-  let requiredDist = MIN_CAMERA_DISTANCE;
-  for (const p of corners) {
-    const dr = dot3(p, basis.right) - midR;
-    const du = dot3(p, basis.up) - midU;
-    const de = dot3(p, basis.eyeDir) - midE;
-
-    const dX = de + Math.abs(dr) / (tanHalfFovX * fillX);
-    const dYTop = (du / tanHalfFovY + de * ndcYMax) / ndcYHalfSpan;
-    const dYBot = (-du / tanHalfFovY - de * ndcYMin) / ndcYHalfSpan;
-    const dCorner = Math.max(dX, dYTop, dYBot, de + 2.0);
-    if (dCorner > requiredDist) requiredDist = dCorner;
-  }
-
-  const distance = Math.max(MIN_CAMERA_DISTANCE, Math.min(MAX_CAMERA_DISTANCE, requiredDist));
-  const targetShiftU = -ndcYCenter * distance * tanHalfFovY;
-
-  const target: Vec3 = [
-    midR * basis.right[0] + (midU + targetShiftU) * basis.up[0] + midE * basis.eyeDir[0],
-    midR * basis.right[1] + (midU + targetShiftU) * basis.up[1] + midE * basis.eyeDir[1],
-    midR * basis.right[2] + (midU + targetShiftU) * basis.up[2] + midE * basis.eyeDir[2],
-  ];
-
-  return {
-    target,
-    azimuthDeg,
-    elevationDeg,
-    distance,
-    fovDeg,
-  };
+  return fitHybridSpatialCamera(bounds, metrics, HYBRID_SPATIAL_CAM_DEFAULTS, options);
 }
 
 /**
@@ -1009,7 +912,7 @@ export function buildMambaActiveCellGrids(
         for (let c = 0; c < convDim; c++) {
           values[c] = readMambaConvTapValue(sim, c, stateTokIdx, slot).value;
         }
-        const lag = sim.convKernel - 1 - slot;
+        const tap = readMambaConvTapValue(sim, 0, stateTokIdx, slot);
         return {
           ...sheetGeomToGridBasis(rec),
           cols: convDim,
@@ -1019,7 +922,7 @@ export function buildMambaActiveCellGrids(
           activeCol: ac,
           activeRow: 0,
           colLabels: Array.from({ length: convDim }, (_, c) => `c${c}`),
-          rowLabels: [`slot ${slot} (t${sim.startTokenOffset + stateTokIdx - lag})`],
+          rowLabels: [`slot ${slot} (${tap.sourceKind === 'zero_pad' ? 'pad' : 't' + tap.absSrcT})`],
           colDimLabel: `Conv1D (${convDim})`,
           rowDimLabel: absTokLabel(stateTokIdx),
         };
@@ -1161,19 +1064,7 @@ export function buildMambaActiveCellGrids(
   return grids;
 }
 
-class SpatialMambaBuilder {
-  readonly sheetFloats: number[] = [];
-  readonly basisFloats: number[] = [];
-  readonly revealFloats: number[] = [];
-  readonly solidFloats: number[] = [];
-  readonly lineFloats: number[] = [];
-  readonly pickBoxes: PickBox[] = [];
-  readonly landmarks: LandmarkAnchor[] = [];
-  readonly calipers: DimensionCaliper[] = [];
-  readonly flow = new FlowRibbonBuilder();
-  readonly sheetRegistry = new Map<string, SheetGeomRecord>();
-  readonly activeOpPartIds = new Set<string>();
-  private readonly bayId: number;
+class SpatialMambaBuilder extends HybridSpatialBuilder {
   private readonly revealParams: MambaRevealParams | null;
   private readonly collectActiveOpParts: boolean;
 
@@ -1182,51 +1073,13 @@ class SpatialMambaBuilder {
     revealParams: MambaRevealParams | null = null,
     collectActiveOpParts = false,
   ) {
-    this.bayId = bayId;
+    super(bayId);
     this.revealParams = revealParams;
     this.collectActiveOpParts = collectActiveOpParts;
   }
 
   addSheet(s: SpatialMambaSheetSpec): SheetFrame3D {
-    const frame = makeSheetFrame3D(
-      [s.cx, s.cy, s.cz],
-      [s.ex, s.ey, s.ez],
-      s.axes.axisU,
-      s.axes.axisN,
-    );
-
-    const rect = s.atlasSlice ? s.atlasSlice.rect : ([0, 0, 0, 0] as const);
-    const scale = s.atlasSlice ? s.atlasSlice.scale : 1.0;
-    const modeFlag = s.atlasSlice ? s.atlasSlice.mode : 0;
-
-    // 1. SheetsPass instance (20 floats = 80 bytes)
-    this.sheetFloats.push(
-      s.cx, s.cy, s.cz,
-      s.ex, s.ey, s.ez,
-      s.gridCols, s.gridRows,
-      s.sheetKind ?? SHEET_KIND_STANDARD,
-      s.role,
-      s.fp8Flag,
-      s.highlight,
-      s.seed,
-      rect[0], rect[1], rect[2], rect[3],
-      scale,
-      modeFlag, 0,
-    );
-
-    // 2. Parallel 3D basis buffer (6 floats: axisU, axisN; axisV = U x N in shader)
-    this.basisFloats.push(
-      frame.axisU[0], frame.axisU[1], frame.axisU[2],
-      frame.axisN[0], frame.axisN[1], frame.axisN[2],
-    );
-
-    // 2b. Optional parallel V2 progressive reveal buffer (4 floats/sheet)
-    if (this.revealParams !== null) {
-      const [mode, colF, rowF, pulse] = computeMambaSheetReveal(this.revealParams, s);
-      this.revealFloats.push(mode, colF, rowF, pulse);
-    }
-
-    // 2c. Track participating target & operand partIds for V1/V3 label dimming
+    const rev = this.revealParams !== null ? computeMambaSheetReveal(this.revealParams, s) : undefined;
     if (
       this.collectActiveOpParts &&
       s.partId !== 'seq-rail' &&
@@ -1236,104 +1089,11 @@ class SpatialMambaBuilder {
     ) {
       this.activeOpPartIds.add(s.partId);
     }
-
-    // 3. 1-to-1 mirror in solidData (12 floats: fp8Flag at +7, seed/phase at +8)
-    this.solidFloats.push(
-      s.cx, s.cy, s.cz,
-      s.ex, s.ey, s.ez,
-      s.cellFamily,
-      s.fp8Flag,
-      s.seed,
-      this.bayId,
-      0.2,
-      s.highlight === SHEET_HL_ACTIVE ? 1 : s.highlight === SHEET_HL_BF16_GOLD ? 2 : 0,
-    );
-
-    // 4. Oriented PickBox (padded slightly along axisN so thin 3D sheets pick effortlessly)
-    const pickFrame = makeSheetFrame3D(
-      frame.center,
-      [frame.extent[0], Math.max(frame.extent[1], 0.085), frame.extent[2]],
-      frame.axisU,
-      frame.axisN,
-    );
-    const worldAabb = sheetFrameWorldAabb(pickFrame);
-    this.pickBoxes.push({
-      bayId: this.bayId,
-      partId: s.partId,
-      headIndex: s.headIndex,
-      groupIndex: s.groupIndex,
-      tensorKey: s.tensorKey,
-      gridCols: s.tensorKey ? s.gridCols : undefined,
-      gridRows: s.tensorKey ? s.gridRows : undefined,
-      tokenIndex: s.tokenIndex,
-      tapIndex: s.tapIndex,
-      stateTokenIndex: s.stateTokenIndex,
-      min: worldAabb.min,
-      max: worldAabb.max,
-      frame: pickFrame,
-    });
-
-    if (s.registryKey) {
-      this.sheetRegistry.set(s.registryKey, {
-        cx: s.cx,
-        cy: s.cy,
-        cz: s.cz,
-        ex: s.ex,
-        ey: s.ey,
-        ez: s.ez,
-        gridCols: s.gridCols,
-        gridRows: s.gridRows,
-        frame,
-      });
-    }
-
-    return frame;
-  }
-
-  addGuideLine(
-    ax: number, ay: number, az: number,
-    bx: number, by: number, bz: number,
-    cssWidth = 1.0,
-    style = LINE_STYLE_GUIDE,
-    alpha = 0.55,
-  ): void {
-    pushFreeGuideLine(this.lineFloats, ax, ay, az, bx, by, bz, cssWidth, style, alpha);
-  }
-
-  addBoxFrameXZ(
-    x0: number,
-    z0: number,
-    x1: number,
-    z1: number,
-    y: number,
-    cssWidth = 1.0,
-    style = LINE_STYLE_GUIDE,
-    alpha = 0.45,
-  ): void {
-    pushBoxFrameXZ(this.lineFloats, x0, z0, x1, z1, y, cssWidth, style, alpha);
+    return this.pushBaseSheet(s, rev).frame!;
   }
 
   pack() {
-    const flowPacked = this.flow.pack();
-    const sheetCount = this.sheetFloats.length / SHEET_INSTANCE_FLOATS;
-    const sheetRevealData =
-      this.revealParams !== null && this.revealFloats.length === sheetCount * SHEET_REVEAL_FLOATS
-        ? new Float32Array(this.revealFloats)
-        : undefined;
-    return {
-      sheetData: new Float32Array(this.sheetFloats),
-      sheetCount,
-      sheetBasisData: new Float32Array(this.basisFloats),
-      ...(sheetRevealData ? { sheetRevealData } : {}),
-      solidData: new Float32Array(this.solidFloats),
-      solidCount: this.solidFloats.length / SOLID_INSTANCE_FLOATS,
-      lineData: new Float32Array(this.lineFloats),
-      lineCount: this.lineFloats.length / LINE_INSTANCE_FLOATS,
-      ribbonData: new Float32Array(0),
-      ribbonCount: 0,
-      flowVertices: flowPacked.vertices,
-      flowIndices: flowPacked.indices,
-    };
+    return this.packBuffers(this.revealParams !== null);
   }
 }
 
@@ -1877,9 +1637,7 @@ export function buildMambaSpatialScene(ctx: BuildMambaSpatialContext): CutawaySc
   for (let slot = 0; slot < sim.convKernel; slot++) {
     const sx = xConvStart + slot * convStepX;
     const sy = convShelfBaseY + slot * convShelfStepY;
-    const lag = sim.convKernel - 1 - slot;
-    const srcT = stateTokIdx - lag;
-    const isZeroPadded = srcT < 0;
+    const isZeroPadded = readMambaConvTapValue(sim, 0, stateTokIdx, slot).sourceKind === 'zero_pad';
 
     const convFallback =
       activePart === 'conv1d'

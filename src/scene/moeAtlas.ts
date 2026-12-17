@@ -1,28 +1,7 @@
 /**
- * Packs live MoE (128+1) simulator Float32 tensors into a single 256×64 RG32F WebGL2
- * atlas texture for SheetsPass using the shared atlasPacker.
- *
- * Texel layout (width = 256, height = 64):
- *   y =  0.. 7 : Input X [T<=16 × 8] at x=0..7 (y=0..15)
- *                RMSNorm U [T<=16 × 8] at x=8..15 (y=0..15)
- *                Routed Sum [T<=16 × 8] at x=16..23 (y=0..15)
- *                Shared Out [T<=16 × 8] at x=24..31 (y=0..15)
- *                MoE Out [T<=16 × 8] at x=32..39 (y=0..15)
- *                Residual Y [T<=16 × 8] at x=40..47 (y=0..15)
- *                Router Bank (8×16 = 128) at x=48..63 (y=0..7)
- *                Top-6 Weights (1×6) at x=48..53 (y=8)
- *                Focused Routed W_up [4×8] at x=64..71 (y=0..3)
- *                Focused Routed Pre-Act h [4×1] at x=72 (y=0..3)
- *                Focused Routed ReLU² a [4×1] at x=73 (y=0..3)
- *                Focused Routed W_down [8×4] at x=74..77 (y=0..7)
- *                Shared W_up [8×8] at x=80..87 (y=0..7)
- *                Shared ReLU² [8×1] at x=88 (y=0..7)
- *                Shared W_down [8×8] at x=90..97 (y=0..7)
- *                W_router [128 × 8] packed as 8 cols × 128? Wait: atlas height is 64,
- *                so pack W_router transposed or in 2 strips? Wait: SheetsPass maps U→col, V→row!
- *                So if W_router sheet has gridCols=8, gridRows=16 (or atlas height=160!),
- *                making atlas height = 160 (256×160 RG32F = 320 KiB) lets W_router sit cleanly
- *                at (x=0..7, y=32..159) with exact 128 rows × 8 cols and zero subsampling!
+ * Channel-major activations occupy y=0..15 in a 128×160 RG32F atlas.
+ * Preserve the original Nano region positions; reserve x=112..119 for
+ * optional post-norm U_mod, beyond all six weighted branches (100..107).
  */
 
 import {
@@ -40,6 +19,7 @@ import {
 export interface MoeValueAtlas extends Rg32fValueAtlas {
   readonly input: AtlasSlice;
   readonly rmsnorm: AtlasSlice;
+  readonly U_mod?: AtlasSlice;
   readonly wRouter: AtlasSlice;
   readonly routerBankTiles: readonly AtlasSlice[]; // 128 individual [1×1] slices (E000..E127)
   readonly topkUnbiased: AtlasSlice; // [1 × 6] unbiased sigmoid scores (bias stripped before norm)
@@ -77,6 +57,7 @@ export function buildMoeValueAtlas(
     for (let i = 0; i < d; i++) {
       setTexel(i, t, sim.X[i * T + t]);
       setTexel(8 + i, t, sim.U[i * T + t]);
+      if (sim.U_mod) setTexel(112 + i, t, sim.U_mod[i * T + t]);
       setTexel(16 + i, t, sim.y_routed[i * T + t]);
       setTexel(24 + i, t, sim.y_shared[i * T + t]);
       setTexel(32 + i, t, sim.y_moe[i * T + t]);
@@ -278,6 +259,9 @@ export function buildMoeValueAtlas(
     data: atlas.data,
     input,
     rmsnorm,
+    ...(sim.U_mod ? {
+      U_mod: { rect: makeRect(112, 0, d, T), scale: 1 / computeMaxAbs(sim.U_mod, 0.4), mode: 0 as const },
+    } : {}),
     wRouter,
     routerBankTiles,
     topkUnbiased,

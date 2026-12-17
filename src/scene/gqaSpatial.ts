@@ -8,36 +8,26 @@ import {
   type GqaTensorKey,
 } from '../math/gqaSim';
 import type { Vec3 } from '../model/spec';
+import type { CameraPose } from '../model/state';
+import type { AABB, ViewportMetrics } from '../render/camera';
 import {
-  DEFAULT_FOV_DEG,
-  MAX_CAMERA_DISTANCE,
-  MIN_CAMERA_DISTANCE,
-  type CameraPose,
-} from '../model/state';
-import {
-  aabbCorners,
-  computeCameraBasis,
-  dot3,
-  type AABB,
-  type ViewportMetrics,
-} from '../render/camera';
-import {
-  LINE_INSTANCE_FLOATS,
   LINE_STYLE_ACTIVE,
   LINE_STYLE_GUIDE,
-  pushFreeGuideLine,
 } from '../render/linePacking';
-import type { PickBox } from '../render/pick';
-import { FlowRibbonBuilder, type FlowRibbonColor } from '../render/ribbons';
+import type { FlowRibbonColor } from '../render/ribbons';
 import {
   FRAME_XY_AXES,
   FRAME_XZ_AXES,
   FRAME_YZ_AXES,
   makeSheetFrame3D,
-  sheetFrameWorldAabb,
   type SheetBasisAxes,
   type SheetFrame3D,
 } from '../render/sheetFrame';
+import {
+  fitHybridSpatialCamera,
+  HYBRID_SPATIAL_CAM_DEFAULTS,
+  HybridSpatialBuilder,
+} from './hybridPick';
 import {
   SHEET_HL_ACTIVE,
   SHEET_HL_BF16_GOLD,
@@ -46,12 +36,10 @@ import {
   SHEET_HL_OPERAND_A,
   SHEET_HL_OPERAND_B,
   SHEET_HL_PATHWAY,
-  SHEET_INSTANCE_FLOATS,
   SHEET_KIND_CAUSAL_SCORES,
   SHEET_KIND_CAUSAL_SOFTMAX,
   SHEET_KIND_GHOST_RAIL,
   SHEET_KIND_STANDARD,
-  SHEET_REVEAL_FLOATS,
   SHEET_REVEAL_NONE,
   SHEET_REVEAL_ROW_MAJOR,
   SHEET_REVEAL_UNCOMPUTED,
@@ -64,7 +52,7 @@ import {
   SHEET_ROLE_SOFTMAX,
   SHEET_ROLE_WEIGHT,
 } from '../render/sheets';
-import type { ActiveSheetCellGrid, CellPopoverSpec } from '../ui/overlay';
+import type { ActiveSheetCellGrid, CellPopoverSpec } from '../shared/overlayLayout';
 import {
   computeGqaFocusedAccumulation,
   type FocusedAccumulationResult,
@@ -106,10 +94,7 @@ import {
   CELL_MOE_AMBER,
   CELL_NEUTRAL,
   CELL_WEIGHT_BLUE,
-  SOLID_INSTANCE_FLOATS,
-  type DimensionCaliper,
   type KvDepthTickAnchor,
-  type LandmarkAnchor,
 } from './spine';
 
 /**
@@ -140,84 +125,7 @@ export function fitSpatialGqaCamera(
   metrics: ViewportMetrics,
   options?: SpatialGqaFitOptions,
 ): CameraPose {
-  const isNarrow = options?.isNarrow ?? metrics.innerWidth < 760;
-  const topInset = Math.max(0, options?.topInsetPx ?? (isNarrow ? 12 : 84));
-  const bottomInset = Math.max(0, options?.bottomInsetPx ?? (isNarrow ? 12 : 118));
-  const azimuthDeg = options?.azimuthDeg ?? (isNarrow ? 17 : 20);
-  const elevationDeg = options?.elevationDeg ?? (isNarrow ? 25 : 23.5);
-  const fovDeg = DEFAULT_FOV_DEG;
-  const fillX = isNarrow ? 0.94 : 0.96;
-  const fillY = isNarrow ? 0.90 : 0.93;
-
-  const basis = computeCameraBasis(azimuthDeg, elevationDeg);
-  const corners = aabbCorners(bounds);
-
-  let minR = Infinity, maxR = -Infinity;
-  let minU = Infinity, maxU = -Infinity;
-  let minE = Infinity, maxE = -Infinity;
-
-  for (const p of corners) {
-    const r = dot3(p, basis.right);
-    const u = dot3(p, basis.up);
-    const e = dot3(p, basis.eyeDir);
-    if (r < minR) minR = r;
-    if (r > maxR) maxR = r;
-    if (u < minU) minU = u;
-    if (u > maxU) maxU = u;
-    if (e < minE) minE = e;
-    if (e > maxE) maxE = e;
-  }
-
-  const midR = 0.5 * (minR + maxR);
-  const midU = 0.5 * (minU + maxU);
-  const midE = 0.5 * (minE + maxE);
-
-  const safeW = Math.max(1, metrics.innerWidth);
-  const safeH = Math.max(1, metrics.innerHeight);
-  const clampedTop = Math.min(topInset, safeH * 0.42);
-  const clampedBottom = Math.min(bottomInset, safeH * 0.42);
-  const usableH = Math.max(80, safeH - clampedTop - clampedBottom);
-  const usableFracY = Math.max(0.25, Math.min(1, usableH / safeH));
-
-  const aspect = Math.max(0.25, safeW / safeH);
-  const tanHalfFovY = Math.tan((fovDeg * 0.5) * (Math.PI / 180));
-  const tanHalfFovX = tanHalfFovY * aspect;
-
-  // Target NDC vertical interval inside [clampedTop, safeH - clampedBottom]
-  const ndcYCenter = (clampedBottom - clampedTop) / safeH;
-  const ndcYHalfSpan = Math.max(0.15, fillY * usableFracY);
-  const ndcYMax = ndcYCenter + ndcYHalfSpan;
-  const ndcYMin = ndcYCenter - ndcYHalfSpan;
-
-  let requiredDist = MIN_CAMERA_DISTANCE;
-  for (const p of corners) {
-    const dr = dot3(p, basis.right) - midR;
-    const du = dot3(p, basis.up) - midU;
-    const de = dot3(p, basis.eyeDir) - midE;
-
-    const dX = de + Math.abs(dr) / (tanHalfFovX * fillX);
-    const dYTop = (du / tanHalfFovY + de * ndcYMax) / ndcYHalfSpan;
-    const dYBot = (-du / tanHalfFovY - de * ndcYMin) / ndcYHalfSpan;
-    const dCorner = Math.max(dX, dYTop, dYBot, de + 2.0);
-    if (dCorner > requiredDist) requiredDist = dCorner;
-  }
-
-  const distance = Math.max(MIN_CAMERA_DISTANCE, Math.min(MAX_CAMERA_DISTANCE, requiredDist));
-  const targetShiftU = -ndcYCenter * distance * tanHalfFovY;
-
-  const target: Vec3 = [
-    midR * basis.right[0] + (midU + targetShiftU) * basis.up[0] + midE * basis.eyeDir[0],
-    midR * basis.right[1] + (midU + targetShiftU) * basis.up[1] + midE * basis.eyeDir[1],
-    midR * basis.right[2] + (midU + targetShiftU) * basis.up[2] + midE * basis.eyeDir[2],
-  ];
-
-  return {
-    target,
-    azimuthDeg,
-    elevationDeg,
-    distance,
-    fovDeg,
-  };
+  return fitHybridSpatialCamera(bounds, metrics, HYBRID_SPATIAL_CAM_DEFAULTS, options);
 }
 
 /** Horizontal XZ sheet rotated 90° around +Y: cols run along +Z, rows run along -X, normal +Y. */
@@ -438,69 +346,19 @@ export function computeGqaSheetReveal(
   }
 }
 
-class SpatialGqaBuilder {
-  readonly sheetFloats: number[] = [];
-  readonly basisFloats: number[] = [];
-  readonly revealFloats: number[] = [];
-  readonly solidFloats: number[] = [];
-  readonly lineFloats: number[] = [];
-  readonly pickBoxes: PickBox[] = [];
-  readonly landmarks: LandmarkAnchor[] = [];
+class SpatialGqaBuilder extends HybridSpatialBuilder {
   readonly kvDepthTicks: KvDepthTickAnchor[] = [];
-  readonly calipers: DimensionCaliper[] = [];
-  readonly flow = new FlowRibbonBuilder();
-  readonly sheetRegistry = new Map<string, SheetGeomRecord>();
-  readonly activeOpPartIds = new Set<string>();
-  private readonly bayId: number;
   private readonly revealCtx: GqaRevealContext;
   private readonly collectActiveOpParts: boolean;
 
   constructor(bayId: number, revealCtx: GqaRevealContext, collectActiveOpParts: boolean) {
-    this.bayId = bayId;
+    super(bayId);
     this.revealCtx = revealCtx;
     this.collectActiveOpParts = collectActiveOpParts;
   }
 
   addSheet(s: SpatialSheetSpec): SheetFrame3D {
-    const frame = makeSheetFrame3D(
-      [s.cx, s.cy, s.cz],
-      [s.ex, s.ey, s.ez],
-      s.axes.axisU,
-      s.axes.axisN,
-    );
-
-    const rect = s.atlasSlice ? s.atlasSlice.rect : ([0, 0, 0, 0] as const);
-    const scale = s.atlasSlice ? s.atlasSlice.scale : 1.0;
-    const modeFlag = s.atlasSlice ? s.atlasSlice.mode : 0;
-
-    // 1. SheetsPass instance (20 floats — identical layout to XZ sheets)
-    this.sheetFloats.push(
-      s.cx, s.cy, s.cz,
-      s.ex, s.ey, s.ez,
-      s.gridCols, s.gridRows,
-      s.sheetKind,
-      s.role,
-      s.fp8Flag,
-      s.highlight,
-      s.seed,
-      rect[0], rect[1], rect[2], rect[3],
-      scale,
-      modeFlag, 0,
-    );
-
-    // 2. Parallel 3D basis buffer (6 floats: axisU, axisN; axisV = U x N in shader)
-    this.basisFloats.push(
-      frame.axisU[0], frame.axisU[1], frame.axisU[2],
-      frame.axisN[0], frame.axisN[1], frame.axisN[2],
-    );
-
-    // 2b. Optional parallel V2 progressive reveal buffer (4 floats: mode, colFrontier, rowFrontier, pulsePhase)
-    if (this.revealCtx.enabled) {
-      const [revMode, revCol, revRow, revPulse] = computeGqaSheetReveal(this.revealCtx, s);
-      this.revealFloats.push(revMode, revCol, revRow, revPulse);
-    }
-
-    // 2c. Track active-op partIds for V1/V3 secondary label dimming in MacroOverlay
+    const rev = this.revealCtx.enabled ? computeGqaSheetReveal(this.revealCtx, s) : undefined;
     if (
       this.collectActiveOpParts &&
       (s.highlight === SHEET_HL_ACTIVE ||
@@ -512,87 +370,19 @@ class SpatialGqaBuilder {
         this.activeOpPartIds.add(`q-head-${s.headIndex}`);
       }
     }
-
-    // 3. 1-to-1 mirror in solidData (12 floats)
-    this.solidFloats.push(
-      s.cx, s.cy, s.cz,
-      s.ex, s.ey, s.ez,
-      s.cellFamily,
-      s.fp8Flag,
-      s.seed,
-      this.bayId,
-      0.2,
-      s.highlight === SHEET_HL_ACTIVE ? 1 : s.highlight === SHEET_HL_BF16_GOLD ? 2 : 0,
-    );
-
-    // 4. Exact oriented PickBox (slightly padded thickness along axisN for effortless picking)
-    const pickFrame = makeSheetFrame3D(
-      frame.center,
-      [frame.extent[0], Math.max(frame.extent[1], 0.085), frame.extent[2]],
-      frame.axisU,
-      frame.axisN,
-    );
-    const worldAabb = sheetFrameWorldAabb(pickFrame);
-    this.pickBoxes.push({
-      bayId: this.bayId,
-      partId: s.partId,
-      headIndex: s.headIndex,
-      kvHeadIndex: s.kvHeadIndex,
-      tensorKey: s.tensorKey,
-      gridCols: s.tensorKey ? s.gridCols : undefined,
-      gridRows: s.tensorKey ? s.gridRows : undefined,
-      tokenIndex: s.tokenIndex,
-      min: worldAabb.min,
-      max: worldAabb.max,
-      frame: pickFrame,
-    });
-
-    if (s.registryKey) {
-      this.sheetRegistry.set(s.registryKey, {
-        cx: s.cx,
-        cy: s.cy,
-        cz: s.cz,
-        ex: s.ex,
-        ey: s.ey,
-        ez: s.ez,
-        gridCols: s.gridCols,
-        gridRows: s.gridRows,
-        frame,
-      });
-    }
-
-    return frame;
+    return this.pushBaseSheet(s, rev).frame!;
   }
 
-  addGuideLine(
+  override addGuideLine(
     ax: number, ay: number, az: number,
     bx: number, by: number, bz: number,
-    cssWidth = 1.0,
-    style = LINE_STYLE_GUIDE,
-    alpha = 0.6,
+    cssWidth = 1.0, style = LINE_STYLE_GUIDE, alpha = 0.6,
   ): void {
-    pushFreeGuideLine(this.lineFloats, ax, ay, az, bx, by, bz, cssWidth, style, alpha);
+    super.addGuideLine(ax, ay, az, bx, by, bz, cssWidth, style, alpha);
   }
 
   pack() {
-    const flowPacked = this.flow.pack();
-    const sheetCount = this.sheetFloats.length / SHEET_INSTANCE_FLOATS;
-    return {
-      sheetData: new Float32Array(this.sheetFloats),
-      sheetCount,
-      sheetBasisData: new Float32Array(this.basisFloats),
-      ...(this.revealCtx.enabled && this.revealFloats.length === sheetCount * SHEET_REVEAL_FLOATS
-        ? { sheetRevealData: new Float32Array(this.revealFloats) }
-        : {}),
-      solidData: new Float32Array(this.solidFloats),
-      solidCount: this.solidFloats.length / SOLID_INSTANCE_FLOATS,
-      lineData: new Float32Array(this.lineFloats),
-      lineCount: this.lineFloats.length / LINE_INSTANCE_FLOATS,
-      ribbonData: new Float32Array(0),
-      ribbonCount: 0,
-      flowVertices: flowPacked.vertices,
-      flowIndices: flowPacked.indices,
-    };
+    return this.packBuffers(this.revealCtx.enabled);
   }
 }
 

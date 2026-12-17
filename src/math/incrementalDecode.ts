@@ -41,7 +41,13 @@ import {
   type MoeSimResult,
 } from './moeSim';
 import {
-  DEFAULT_RETAINED_TRACE_BAYS,
+  addUniqueArrayBytes as addUniqueBytes,
+  collectTraceUniqueBytes,
+  computeDeltaRms,
+  computeStreamRms,
+  normalizeTokens,
+  retainTrace,
+  tracePolicy,
   applyRmsNorm,
   embedTokens,
   runUntiedLmHead,
@@ -51,6 +57,7 @@ import {
   type HybridModelParameters,
   type HybridPrediction,
 } from './hybridFlow';
+import { finite, positiveInt } from './cacheContracts';
 import type {
   DecodeCacheMemoryAccounting,
   ExternalDecodeCacheSeed,
@@ -330,10 +337,36 @@ export function measureDecodeCacheBytes(state: HybridDecodeCacheState): DecodeCa
   };
 }
 
-function assertAllFinite(arr: Float32Array, label: string): void {
-  for (let i = 0; i < arr.length; i++) {
-    if (!Number.isFinite(arr[i])) {
-      throw new RangeError(`Non-finite value (${arr[i]}) in ${label}[${i}]`);
+function kvStorage(precision: PrecisionMode) {
+  if (precision === 'fp8_selective') return 'fp8';
+  if (precision === 'bf16') return 'bf16';
+  throw new TypeError('Invalid precisionMetadata');
+}
+
+function validatePrefix(
+  model: HybridModelParameters, count: number,
+  ids?: Int32Array | readonly number[], labels?: readonly string[],
+): void {
+  if (ids !== undefined) {
+    if (!(ids instanceof Int32Array || Array.isArray(ids)) || ids.length !== count) {
+      throw new RangeError('Invalid prefixTokenIds length or type');
+    }
+    for (const id of ids) {
+      if (!Number.isInteger(id) || id < -1 || id >= model.vocab.length) throw new RangeError('Invalid prefix token ID');
+    }
+  }
+  if (labels !== undefined) {
+    if (!Array.isArray(labels) || labels.length !== count) throw new RangeError('Invalid prefixTokenLabels');
+    for (const label of labels) if (typeof label !== 'string') throw new TypeError('Invalid prefix label');
+  }
+}
+
+function checkMambaBuffers(m: Pick<MambaLayerBoundaryState, 'convState' | 'ssmState'>, p: number, id: number) {
+  for (const values of [m.convState, m.ssmState]) {
+    if (!(values instanceof Float32Array)) throw new TypeError('Expected Float32 Mamba state');
+    for (let i = 0; i < values.length; i++) {
+      if (!Number.isFinite(values[i])) throw new RangeError(`Non-finite Mamba state at bay ${id}[${i}]`);
+      if (p === 0 && values[i] !== 0) throw new RangeError('P=0 requires zero Mamba state');
     }
   }
 }
@@ -356,65 +389,25 @@ export function validateDecodeCacheState(
       `Decode cache parameterFingerprint mismatch: state=${state.parameterFingerprint} !== model=${model.parameterFingerprint}`,
     );
   }
-  if (!Number.isInteger(state.processedTokens) || state.processedTokens < 0) {
+  if (state.modelId !== model.modelId) throw new TypeError('Decode cache modelId mismatch');
+  const kvDtype = kvStorage(state.precisionMetadata);
+  positiveInt(state.maxTokens, 'maxTokens');
+  if (!Number.isInteger(state.processedTokens) || state.processedTokens < 0 || state.processedTokens > state.maxTokens) {
     throw new RangeError(`Invalid decode cache processedTokens: ${state.processedTokens}`);
   }
-  if (!Number.isInteger(state.maxTokens) || state.maxTokens < 1) {
-    throw new RangeError(`Invalid decode cache maxTokens: ${state.maxTokens}`);
+  if (!(state.prefixTokenIds instanceof Int32Array) || !Array.isArray(state.prefixTokenLabels)) {
+    throw new TypeError('Invalid prefix storage');
   }
-  if (state.processedTokens > state.maxTokens) {
-    throw new RangeError(
-      `Decode cache processedTokens (${state.processedTokens}) exceeds maxTokens (${state.maxTokens})`,
-    );
-  }
-  if (state.prefixTokenIds.length !== state.processedTokens) {
-    throw new RangeError(
-      `Decode cache prefixTokenIds length (${state.prefixTokenIds.length}) !== processedTokens (${state.processedTokens})`,
-    );
-  }
-  if (state.prefixTokenLabels.length !== state.processedTokens) {
-    throw new RangeError(
-      `Decode cache prefixTokenLabels length (${state.prefixTokenLabels.length}) !== processedTokens (${state.processedTokens})`,
-    );
-  }
+  validatePrefix(model, state.processedTokens, state.prefixTokenIds, state.prefixTokenLabels);
 
-  const pattern = model.config.pattern;
-  const expectedMambaIds: number[] = [];
-  const expectedGqaIds: number[] = [];
-  const expectedMoeIds: number[] = [];
-  for (let i = 0; i < pattern.length; i++) {
-    const bayId = i + 1;
-    const ch = pattern[i] as Kind;
-    if (ch === 'M') expectedMambaIds.push(bayId);
-    else if (ch === '*') expectedGqaIds.push(bayId);
-    else expectedMoeIds.push(bayId);
-  }
-
-  if (state.mambaStates.size !== expectedMambaIds.length) {
-    throw new RangeError(
-      `Decode cache mambaStates count (${state.mambaStates.size}) !== expected (${expectedMambaIds.length})`,
-    );
-  }
-  if (state.gqaCaches.size !== expectedGqaIds.length) {
-    throw new RangeError(
-      `Decode cache gqaCaches count (${state.gqaCaches.size}) !== expected (${expectedGqaIds.length})`,
-    );
-  }
-  if (state.moeLayerIds.length !== expectedMoeIds.length) {
-    throw new RangeError(
-      `Decode cache moeLayerIds count (${state.moeLayerIds.length}) !== expected (${expectedMoeIds.length})`,
-    );
-  }
-
+  const { pattern } = model.config;
   const moeSet = new Set(state.moeLayerIds);
-  if (moeSet.size !== expectedMoeIds.length) {
-    throw new RangeError('Decode cache moeLayerIds contains duplicates');
-  }
-  for (const bayId of expectedMoeIds) {
-    if (!moeSet.has(bayId)) {
-      throw new RangeError(`Decode cache missing stateless MoE bay ${bayId}`);
-    }
-  }
+  const check = (actual: number, expected: number, field: string) => {
+    if (actual !== expected) throw new RangeError(`${field} mismatch: ${actual} !== ${expected}`);
+  };
+  check(state.mambaStates.size, pattern.split('M').length - 1, 'mambaStates count');
+  check(state.gqaCaches.size, pattern.split('*').length - 1, 'gqaCaches count');
+  check(state.moeLayerIds.length, pattern.split('E').length - 1, 'moeLayerIds count');
 
   const seenBuffers = new Set<ArrayBufferLike>();
   const registerUniqueBuffer = (arr: ArrayBufferView, label: string) => {
@@ -428,12 +421,17 @@ export function validateDecodeCacheState(
   const expectedConvLen = MAMBA_SIM_CONFIG.convDim * MAMBA_SIM_CONFIG.convKernel;
   const expectedSsmLen = MAMBA_SIM_CONFIG.nHeads * MAMBA_SIM_CONFIG.dHead * MAMBA_SIM_CONFIG.dState;
 
-  for (const bayId of expectedMambaIds) {
+  for (let bayId = 1; bayId <= pattern.length; bayId++) {
+    if (pattern[bayId - 1] === 'E' && !moeSet.has(bayId)) {
+      throw new RangeError(`Missing MoE bay ${bayId}`);
+    }
+    if (pattern[bayId - 1] !== 'M') continue;
     const m = state.mambaStates.get(bayId);
     if (!m) {
       throw new RangeError(`Decode cache missing Mamba-2 state for bay ${bayId}`);
     }
-    if (m.bayId !== bayId || m.kind !== 'M') {
+    if (m.bayId !== bayId || m.kind !== 'M' ||
+      m.storageDtypeMetadata.conv1d !== 'bf16' || m.storageDtypeMetadata.ssm !== 'fp32') {
       throw new TypeError(`Mamba state metadata mismatch at bay ${bayId}`);
     }
     if (
@@ -445,65 +443,40 @@ export function validateDecodeCacheState(
     ) {
       throw new RangeError(`Mamba state dimension mismatch at bay ${bayId}`);
     }
-    if (m.convState.length !== expectedConvLen) {
-      throw new RangeError(
-        `Mamba bay ${bayId} convState length (${m.convState.length}) !== expected (${expectedConvLen})`,
-      );
-    }
-    if (m.ssmState.length !== expectedSsmLen) {
-      throw new RangeError(
-        `Mamba bay ${bayId} ssmState length (${m.ssmState.length}) !== expected (${expectedSsmLen})`,
-      );
-    }
-    if (m.processedTokens !== state.processedTokens) {
-      throw new RangeError(
-        `Mamba bay ${bayId} processedTokens (${m.processedTokens}) !== snapshot (${state.processedTokens})`,
-      );
-    }
+    check(m.convState.length, expectedConvLen, `Mamba bay ${bayId} convState length`);
+    check(m.ssmState.length, expectedSsmLen, `Mamba bay ${bayId} ssmState length`);
+    check(m.processedTokens, state.processedTokens, `Mamba bay ${bayId} processedTokens`);
+    checkMambaBuffers(m, state.processedTokens, bayId);
     registerUniqueBuffer(m.convState, `mamba[${bayId}].convState`);
     registerUniqueBuffer(m.ssmState, `mamba[${bayId}].ssmState`);
-    assertAllFinite(m.convState, `mamba[${bayId}].convState`);
-    assertAllFinite(m.ssmState, `mamba[${bayId}].ssmState`);
   }
 
   const kvRows = GQA_SIM_CONFIG.nKv * GQA_SIM_CONFIG.dHead;
   const expectedKvLen = kvRows * state.maxTokens;
-  for (const bayId of expectedGqaIds) {
+  for (let bayId = 1; bayId <= pattern.length; bayId++) {
+    if (pattern[bayId - 1] !== '*') continue;
     const g = state.gqaCaches.get(bayId);
     if (!g) {
       throw new RangeError(`Decode cache missing GQA KV cache for bay ${bayId}`);
     }
-    if (g.bayId !== bayId || g.kind !== '*') {
+    if (g.bayId !== bayId || g.kind !== '*' || g.storageDtypeMetadata !== kvDtype ||
+      !(g.K instanceof Float32Array && g.V instanceof Float32Array)) {
       throw new TypeError(`GQA KV cache metadata mismatch at bay ${bayId}`);
     }
     if (g.nKv !== GQA_SIM_CONFIG.nKv || g.dHead !== GQA_SIM_CONFIG.dHead) {
       throw new RangeError(`GQA KV cache head dimension mismatch at bay ${bayId}`);
     }
-    if (g.seqLen !== state.processedTokens) {
-      throw new RangeError(
-        `GQA bay ${bayId} seqLen (${g.seqLen}) !== snapshot processedTokens (${state.processedTokens})`,
-      );
-    }
-    if (g.maxTokens !== state.maxTokens) {
-      throw new RangeError(
-        `GQA bay ${bayId} maxTokens (${g.maxTokens}) !== snapshot maxTokens (${state.maxTokens})`,
-      );
-    }
-    if (g.K.length !== expectedKvLen || g.V.length !== expectedKvLen) {
-      throw new RangeError(
-        `GQA bay ${bayId} K/V length (${g.K.length}/${g.V.length}) !== expected (${expectedKvLen})`,
-      );
-    }
+    check(g.seqLen, state.processedTokens, `GQA bay ${bayId} seqLen`);
+    check(g.maxTokens, state.maxTokens, `GQA bay ${bayId} maxTokens`);
+    check(g.K.length, expectedKvLen, `GQA bay ${bayId} K length`);
+    check(g.V.length, expectedKvLen, `GQA bay ${bayId} V length`);
     registerUniqueBuffer(g.K, `gqa[${bayId}].K`);
     registerUniqueBuffer(g.V, `gqa[${bayId}].V`);
     for (let row = 0; row < kvRows; row++) {
       const off = row * g.maxTokens;
       for (let k = 0; k < g.seqLen; k++) {
-        if (!Number.isFinite(g.K[off + k])) {
-          throw new RangeError(`Non-finite value (${g.K[off + k]}) in gqa[${bayId}].K[${row},${k}]`);
-        }
-        if (!Number.isFinite(g.V[off + k])) {
-          throw new RangeError(`Non-finite value (${g.V[off + k]}) in gqa[${bayId}].V[${row},${k}]`);
+        if (!Number.isFinite(g.K[off + k]) || !Number.isFinite(g.V[off + k])) {
+          throw new RangeError(`Non-finite GQA KV at bay ${bayId}[${row},${k}]`);
         }
       }
     }
@@ -529,9 +502,9 @@ export function createZeroDecodeCacheState(
     readonly precisionMetadata?: PrecisionMode;
   },
 ): HybridDecodeCacheState {
-  const maxTokens = Math.max(1, Math.trunc(options?.maxTokens ?? DEFAULT_DECODE_MAX_TOKENS));
+  const maxTokens = positiveInt(options?.maxTokens ?? DEFAULT_DECODE_MAX_TOKENS, 'maxTokens');
   const precisionMetadata = options?.precisionMetadata ?? DEFAULT_DECODE_PRECISION_METADATA;
-  const kvDtype: 'bf16' | 'fp8' = precisionMetadata === 'fp8_selective' ? 'fp8' : 'bf16';
+  const kvDtype = kvStorage(precisionMetadata);
 
   const gqaCaches = new Map<number, GqaLayerKvCache>();
   const mambaStates = new Map<number, MambaLayerBoundaryState>();
@@ -618,6 +591,10 @@ export function createExternalDecodeCacheState(
   model: HybridModelParameters,
   seed: ExternalDecodeCacheSeed,
 ): HybridDecodeCacheState {
+  if ((seed.modelId !== undefined && seed.modelId !== model.modelId) ||
+      (seed.parameterFingerprint !== undefined && seed.parameterFingerprint !== model.parameterFingerprint)) {
+    throw new TypeError('External seed model mismatch');
+  }
   const P = seed.processedTokens;
   if (!Number.isInteger(P) || P < 0) {
     throw new RangeError(`External decode seed processedTokens must be integer >= 0, got ${P}`);
@@ -639,7 +616,9 @@ export function createExternalDecodeCacheState(
     maxTokens = Math.max(DEFAULT_DECODE_MAX_TOKENS, P);
   }
   const precisionMetadata = seed.precisionMetadata ?? DEFAULT_DECODE_PRECISION_METADATA;
-  const kvDtype: 'bf16' | 'fp8' = precisionMetadata === 'fp8_selective' ? 'fp8' : 'bf16';
+  const kvDtype = kvStorage(precisionMetadata);
+  positiveInt(maxTokens, 'maxTokens');
+  validatePrefix(model, P, seed.prefixTokenIds, seed.prefixTokenLabels);
 
   const prefixTokenIds = new Int32Array(P);
   const prefixTokenLabels: string[] = [];
@@ -674,6 +653,11 @@ export function createExternalDecodeCacheState(
           `External Mamba bay ${bayId} processedTokens (${src.processedTokens}) !== seed (${P})`,
         );
       }
+      const dtype = src.storageDtypeMetadata;
+      if (dtype !== undefined && (dtype.conv1d !== 'bf16' || dtype.ssm !== 'fp32')) {
+        throw new TypeError('External Mamba dtype mismatch');
+      }
+      checkMambaBuffers(src, P, bayId);
       if (src.convState.length !== convLen) {
         throw new RangeError(
           `External Mamba bay ${bayId} convState length (${src.convState.length}) !== ${convLen}`,
@@ -705,6 +689,12 @@ export function createExternalDecodeCacheState(
       if (!src) {
         throw new RangeError(`External decode seed missing GQA KV cache for bay ${bayId}`);
       }
+      if (!(src.K instanceof Float32Array && src.V instanceof Float32Array)) {
+        throw new TypeError('Expected Float32 GQA cache');
+      }
+      if (src.storageDtypeMetadata !== undefined && src.storageDtypeMetadata !== kvDtype) {
+        throw new TypeError('External GQA dtype mismatch');
+      }
       const srcSeqLen = src.seqLen ?? P;
       if (srcSeqLen !== P) {
         throw new RangeError(`External GQA bay ${bayId} seqLen (${srcSeqLen}) !== seed (${P})`);
@@ -730,9 +720,9 @@ export function createExternalDecodeCacheState(
           );
         }
       }
-      if (src.K.length < kvRows * srcStride || src.V.length < kvRows * srcStride) {
+      if (src.K.length !== kvRows * srcStride || src.V.length !== kvRows * srcStride) {
         throw new RangeError(
-          `External GQA bay ${bayId} K/V lengths (${src.K.length}/${src.V.length}) < ${kvRows * srcStride}`,
+          `External GQA bay ${bayId} K/V lengths (${src.K.length}/${src.V.length}) !== ${kvRows * srcStride}`,
         );
       }
       const K = new Float32Array(kvRows * maxTokens);
@@ -809,43 +799,6 @@ export function createExternalDecodeCacheState(
 // STEP EXECUTION (SHARED KERNELS, COPY-ON-STEP SNAPSHOT, LAZY TRACE REBUILD)
 // ============================================================================
 
-function computeStreamRms(stream: Float32Array, d: number, T: number): Float32Array {
-  const out = new Float32Array(T);
-  for (let t = 0; t < T; t++) {
-    let sumSq = 0;
-    for (let i = 0; i < d; i++) {
-      const v = stream[i * T + t];
-      sumSq += v * v;
-    }
-    out[t] = Math.fround(Math.sqrt(sumSq / d));
-  }
-  return out;
-}
-
-function computeDeltaRms(
-  prev: Float32Array,
-  next: Float32Array,
-  d: number,
-  T: number,
-): Float32Array {
-  const out = new Float32Array(T);
-  for (let t = 0; t < T; t++) {
-    let sumSq = 0;
-    for (let i = 0; i < d; i++) {
-      const diff = next[i * T + t] - prev[i * T + t];
-      sumSq += diff * diff;
-    }
-    out[t] = Math.fround(Math.sqrt(sumSq / d));
-  }
-  return out;
-}
-
-function addUniqueBytes(seen: Set<ArrayBufferLike>, arr: ArrayBufferView | undefined): number {
-  if (!arr || seen.has(arr.buffer)) return 0;
-  seen.add(arr.buffer);
-  return arr.buffer.byteLength;
-}
-
 function collectCacheStateUniqueBytes(
   seen: Set<ArrayBufferLike>,
   state: HybridDecodeCacheState,
@@ -871,28 +824,11 @@ function getOrCreatePrivateBoundarySnapshot(
   state: HybridDecodeCacheState,
 ): HybridDecodeCacheState {
   const existing = privateBoundarySnapshots.get(state);
-  if (existing) return existing;
-
-  if (state.processedTokens === 0) {
-    const emptySnap: HybridDecodeCacheState = Object.freeze({
-      modelId: state.modelId,
-      parameterFingerprint: state.parameterFingerprint,
-      stateDigest: state.stateDigest,
-      precisionMetadata: state.precisionMetadata,
-      processedTokens: 0,
-      maxTokens: state.maxTokens,
-      prefixTokenIds: new Int32Array(0),
-      prefixTokenLabels: Object.freeze([] as string[]),
-      gqaCaches: new Map<number, GqaLayerKvCache>(),
-      mambaStates: new Map<number, MambaLayerBoundaryState>(),
-      moeLayerIds: Object.freeze([...state.moeLayerIds]),
-    });
-    privateBoundarySnapshots.set(state, emptySnap);
-    return emptySnap;
-  }
+  if (existing && existing.stateDigest === state.stateDigest &&
+    existing.precisionMetadata === state.precisionMetadata && existing.modelId === state.modelId) return existing;
 
   const mambaStates = new Map<number, MambaLayerBoundaryState>();
-  for (const [bayId, m] of state.mambaStates.entries()) {
+  for (const [bayId, m] of state.processedTokens ? state.mambaStates : []) {
     mambaStates.set(
       bayId,
       Object.freeze({
@@ -905,7 +841,7 @@ function getOrCreatePrivateBoundarySnapshot(
   }
 
   const gqaCaches = new Map<number, GqaLayerKvCache>();
-  for (const [bayId, g] of state.gqaCaches.entries()) {
+  for (const [bayId, g] of state.processedTokens ? state.gqaCaches : []) {
     gqaCaches.set(
       bayId,
       Object.freeze({
@@ -942,100 +878,6 @@ const stepTracePruners = new WeakMap<
   HybridIncrementalStepResult,
   () => HybridIncrementalStepResult
 >();
-
-function collectIncrementalTraceBytes(
-  seen: Set<ArrayBufferLike>,
-  trace: HybridIncrementalLayerTrace,
-): number {
-  if (trace.kind === 'M') {
-    const s = trace.sim;
-    return (
-      addUniqueBytes(seen, s.tokenIds) +
-      addUniqueBytes(seen, s.initialConvState) +
-      addUniqueBytes(seen, s.initialSsmState) +
-      addUniqueBytes(seen, s.X) +
-      addUniqueBytes(seen, s.X_mod) +
-      addUniqueBytes(seen, s.X_norm) +
-      addUniqueBytes(seen, s.rms_in) +
-      addUniqueBytes(seen, s.U) +
-      addUniqueBytes(seen, s.z) +
-      addUniqueBytes(seen, s.xBC_pre) +
-      addUniqueBytes(seen, s.dt_raw) +
-      addUniqueBytes(seen, s.conv_buf) +
-      addUniqueBytes(seen, s.conv_out) +
-      addUniqueBytes(seen, s.xBC) +
-      addUniqueBytes(seen, s.x) +
-      addUniqueBytes(seen, s.B) +
-      addUniqueBytes(seen, s.C) +
-      addUniqueBytes(seen, s.A) +
-      addUniqueBytes(seen, s.dt) +
-      addUniqueBytes(seen, s.dA) +
-      addUniqueBytes(seen, s.H_prev) +
-      addUniqueBytes(seen, s.H) +
-      addUniqueBytes(seen, s.H_history) +
-      addUniqueBytes(seen, s.y_ssm) +
-      addUniqueBytes(seen, s.y) +
-      addUniqueBytes(seen, s.gated) +
-      addUniqueBytes(seen, s.rms_gate) +
-      addUniqueBytes(seen, s.y_norm_pre) +
-      addUniqueBytes(seen, s.y_norm) +
-      addUniqueBytes(seen, s.Mamba_out) +
-      addUniqueBytes(seen, s.residualGate) +
-      addUniqueBytes(seen, s.Y)
-    );
-  }
-  if (trace.kind === 'E') {
-    const s = trace.sim;
-    return (
-      addUniqueBytes(seen, s.tokenIds) +
-      addUniqueBytes(seen, s.X) +
-      addUniqueBytes(seen, s.rms) +
-      addUniqueBytes(seen, s.X_norm) +
-      addUniqueBytes(seen, s.U) +
-      addUniqueBytes(seen, s.U_mod) +
-      addUniqueBytes(seen, s.router_logits) +
-      addUniqueBytes(seen, s.scores) +
-      addUniqueBytes(seen, s.scores_for_choice) +
-      addUniqueBytes(seen, s.router_logits_f64) +
-      addUniqueBytes(seen, s.router_scores_f64) +
-      addUniqueBytes(seen, s.scores_for_choice_f64) +
-      addUniqueBytes(seen, s.topk_indices) +
-      addUniqueBytes(seen, s.topk_raw_scores) +
-      addUniqueBytes(seen, s.topk_norm_probs) +
-      addUniqueBytes(seen, s.topk_weights) +
-      addUniqueBytes(seen, s.active_h) +
-      addUniqueBytes(seen, s.active_a) +
-      addUniqueBytes(seen, s.active_y) +
-      addUniqueBytes(seen, s.shared_h) +
-      addUniqueBytes(seen, s.shared_a) +
-      addUniqueBytes(seen, s.y_shared) +
-      addUniqueBytes(seen, s.y_routed) +
-      addUniqueBytes(seen, s.y_moe) +
-      addUniqueBytes(seen, s.residualGate) +
-      addUniqueBytes(seen, s.Y)
-    );
-  }
-  const s = trace.sim;
-  return (
-    addUniqueBytes(seen, s.tokenIds) +
-    addUniqueBytes(seen, s.keyTokenIds) +
-    addUniqueBytes(seen, s.X) +
-    addUniqueBytes(seen, s.X_mod) +
-    addUniqueBytes(seen, s.X_norm) +
-    addUniqueBytes(seen, s.rms) +
-    addUniqueBytes(seen, s.U) +
-    addUniqueBytes(seen, s.Q) +
-    addUniqueBytes(seen, s.K) +
-    addUniqueBytes(seen, s.V) +
-    addUniqueBytes(seen, s.Scores) +
-    addUniqueBytes(seen, s.Softmax) +
-    addUniqueBytes(seen, s.V_out) +
-    addUniqueBytes(seen, s.Concat) +
-    addUniqueBytes(seen, s.Attn_out) +
-    addUniqueBytes(seen, s.residualGate) +
-    addUniqueBytes(seen, s.Y)
-  );
-}
 
 function runSingleIncrementalBay(
   model: HybridModelParameters,
@@ -1171,6 +1013,10 @@ export function runIncrementalDecodeStep(
     );
   }
   const S = rawIds.length;
+  const policy = tracePolicy(numLayers, input);
+  const { tokenIds: newTokenIds, tokenLabels: newTokenLabels } =
+    normalizeTokens(model, rawIds, input.newTokenLabels);
+
 
   const prevState =
     input.prevState !== null
@@ -1180,10 +1026,10 @@ export function runIncrementalDecodeStep(
           precisionMetadata: input.precisionMetadata ?? DEFAULT_DECODE_PRECISION_METADATA,
         });
   validateDecodeCacheState(model, prevState);
-  // Capture an isolated private boundary snapshot so post-step caller mutations to
-  // `prevState` (or its Maps/typed arrays) cannot corrupt lazy `getLayerTrace(bayId)` calls.
-  const privatePrevState = getOrCreatePrivateBoundarySnapshot(prevState);
-
+  if ((input.maxTokens !== undefined && input.maxTokens !== prevState.maxTokens) ||
+    (input.precisionMetadata !== undefined && input.precisionMetadata !== prevState.precisionMetadata)) {
+    throw new RangeError('Conflicting maxTokens or precisionMetadata');
+  }
   const P = prevState.processedTokens;
   const totalTokens = P + S;
   if (totalTokens > prevState.maxTokens) {
@@ -1192,15 +1038,9 @@ export function runIncrementalDecodeStep(
     );
   }
 
-  const newTokenIds = new Int32Array(S);
-  const newTokenLabelsArr: string[] = [];
-  for (let t = 0; t < S; t++) {
-    const id = Math.max(0, Math.min(vocabSize - 1, Math.trunc(rawIds[t])));
-    newTokenIds[t] = id;
-    newTokenLabelsArr.push(input.newTokenLabels?.[t] ?? model.vocab[id] ?? `id:${id}`);
-  }
-  const privateNewTokenIds = new Int32Array(newTokenIds);
-  const newTokenLabels = Object.freeze(newTokenLabelsArr);
+  // Clone only after validating the entire request, including any initial prefix.
+  const privatePrevState = getOrCreatePrivateBoundarySnapshot(prevState);
+  const privateNewTokenIds = newTokenIds.slice();
 
   const sequenceTokenIds = new Int32Array(totalTokens);
   sequenceTokenIds.set(privatePrevState.prefixTokenIds, 0);
@@ -1253,15 +1093,14 @@ export function runIncrementalDecodeStep(
   const privateResidualStreams: Float32Array[] = [X_embed.slice()];
   const baySummaries: HybridBaySummary[] = [];
 
-  const eagerSet = new Set<number>(input.retainedTraceBays ?? DEFAULT_RETAINED_TRACE_BAYS);
-  const maxRetainedTraces = Math.max(eagerSet.size, input.maxRetainedTraces ?? 12);
+  const { eagerSet } = policy;
   const eagerTracesRaw: HybridIncrementalLayerTrace[] = [];
 
   // Copy-on-step next cache maps (fresh owned Float32Arrays — NEVER mutates prevState)
   const nextGqaCaches = new Map<number, GqaLayerKvCache>();
   const nextMambaStates = new Map<number, MambaLayerBoundaryState>();
   const kvRows = GQA_SIM_CONFIG.nKv * GQA_SIM_CONFIG.dHead;
-  const kvDtype: 'bf16' | 'fp8' = prevState.precisionMetadata === 'fp8_selective' ? 'fp8' : 'bf16';
+  const kvDtype = kvStorage(prevState.precisionMetadata);
 
   let currentX = privateResidualStreams[0];
   let currentRms = computeStreamRms(currentX, d, S);
@@ -1390,7 +1229,7 @@ export function runIncrementalDecodeStep(
     precisionMetadata: prevState.precisionMetadata,
     processedTokens: totalTokens,
     maxTokens: prevState.maxTokens,
-    prefixTokenIds: sequenceTokenIds,
+    prefixTokenIds: sequenceTokenIds.slice(),
     prefixTokenLabels: sequenceTokenLabels,
     gqaCaches: nextGqaCaches,
     mambaStates: nextMambaStates,
@@ -1464,22 +1303,7 @@ export function runIncrementalDecodeStep(
         newTokenLabels,
         privatePrevState,
       );
-      retainedTraces.set(bayId, rebuilt);
-      while (retainedTraces.size > maxRetainedTraces) {
-        let evictId: number | null = null;
-        for (const k of retainedTraces.keys()) {
-          if (!eagerSet.has(k)) {
-            evictId = k;
-            break;
-          }
-        }
-        if (evictId === null) {
-          evictId = retainedTraces.keys().next().value ?? null;
-        }
-        if (evictId === null || evictId === bayId) break;
-        retainedTraces.delete(evictId);
-      }
-      return rebuilt;
+      return retainTrace(retainedTraces, policy, bayId, rebuilt);
     };
 
     const getMambaTrace = (bayId: number): MambaSimResult => {
@@ -1535,7 +1359,7 @@ export function runIncrementalDecodeStep(
           addUniqueBytes(seen, b.moeTopkIndices);
       }
       for (const tr of retainedTraces.values()) {
-        bytes += collectIncrementalTraceBytes(seen, tr);
+        bytes += collectTraceUniqueBytes(seen, tr);
       }
       return bytes;
     };
@@ -1642,11 +1466,7 @@ export interface PruneDecodeSessionOptions {
 }
 
 function validatePositiveIntBound(value: number | undefined, fallback: number, name: string): number {
-  if (value === undefined) return fallback;
-  if (!Number.isInteger(value) || value < 1) {
-    throw new RangeError(`${name} must be an integer >= 1, got ${value}`);
-  }
-  return value;
+  return positiveInt(value ?? fallback, name);
 }
 
 function countUniqueStepsAcrossBranches(
@@ -1669,8 +1489,6 @@ export function createDecodeSession(
   model: HybridModelParameters,
   options?: CreateDecodeSessionOptions,
 ): HybridDecodeSession {
-  const maxTokens = Math.max(1, Math.trunc(options?.maxTokens ?? DEFAULT_DECODE_MAX_TOKENS));
-  const precisionMetadata = options?.precisionMetadata ?? DEFAULT_DECODE_PRECISION_METADATA;
   const maxBranches = validatePositiveIntBound(
     options?.maxBranches,
     DEFAULT_SESSION_MAX_BRANCHES,
@@ -1690,8 +1508,8 @@ export function createDecodeSession(
     newTokenIds: promptTokenIds,
     newTokenLabels: options?.promptTokenLabels,
     prevState: options?.initialState ?? null,
-    maxTokens,
-    precisionMetadata,
+    maxTokens: options?.maxTokens,
+    precisionMetadata: options?.precisionMetadata,
     branchId: 'branch-0',
     parentStepExecutionId: null,
     stepIndex: 0,
@@ -1707,9 +1525,9 @@ export function createDecodeSession(
 
   return {
     model,
-    maxTokens,
-    precisionMetadata,
-    initialPromptTokenIds: Object.freeze(promptTokenIds),
+    maxTokens: rootStep.nextState.maxTokens,
+    precisionMetadata: rootStep.nextState.precisionMetadata,
+    initialPromptTokenIds: Object.freeze(Array.from(rootStep.newTokenIds)),
     activeBranchId: 'branch-0',
     activeStepIndex: 0,
     nextBranchNumber: 1,
@@ -1722,18 +1540,16 @@ export function createDecodeSession(
 
 /** Return the currently inspected step of `session`. */
 export function getActiveDecodeStep(session: HybridDecodeSession): HybridIncrementalStepResult {
-  const branch = session.branches.get(session.activeBranchId);
-  if (!branch || branch.steps.length === 0) {
-    throw new RangeError(`Active decode branch "${session.activeBranchId}" is missing`);
-  }
-  const idx = Math.max(0, Math.min(branch.steps.length - 1, session.activeStepIndex));
-  return branch.steps[idx];
+  const { steps } = getActiveDecodeBranch(session);
+  const idx = session.activeStepIndex;
+  if (!Number.isInteger(idx) || !steps[idx]) throw new RangeError('Invalid activeStepIndex');
+  return steps[idx];
 }
 
 /** Return the currently active branch of `session`. */
 export function getActiveDecodeBranch(session: HybridDecodeSession): HybridDecodeBranch {
   const branch = session.branches.get(session.activeBranchId);
-  if (!branch) {
+  if (!branch || !branch.steps.length) {
     throw new RangeError(`Active decode branch "${session.activeBranchId}" is missing`);
   }
   return branch;
@@ -1900,7 +1716,7 @@ export function stepDecodeSession(
 
   const nextStep = runIncrementalDecodeStep(session.model, {
     newTokenIds: [nextTokenId],
-    newTokenLabels: nextTokenLabel ? [nextTokenLabel] : undefined,
+    newTokenLabels: nextTokenLabel !== undefined ? [nextTokenLabel] : undefined,
     prevState: parentStep.nextState,
     maxTokens: session.maxTokens,
     precisionMetadata: session.precisionMetadata,
@@ -1948,7 +1764,7 @@ export function navigateDecodeSession(
   targetStepIndex: number,
 ): HybridDecodeSession {
   const branch = getActiveDecodeBranch(session);
-  const clamped = Math.max(0, Math.min(branch.steps.length - 1, Math.trunc(targetStepIndex)));
+  const clamped = Math.max(0, Math.min(branch.steps.length - 1, Math.trunc(finite(targetStepIndex))));
   if (clamped === session.activeStepIndex) return session;
   return { ...session, activeStepIndex: clamped };
 }
@@ -1959,7 +1775,7 @@ export function switchDecodeSessionBranch(
   branchId: string,
 ): HybridDecodeSession {
   const target = session.branches.get(branchId);
-  if (!target) {
+  if (!target || !target.steps.length) {
     throw new RangeError(`Unknown decode session branch "${branchId}"`);
   }
   return {

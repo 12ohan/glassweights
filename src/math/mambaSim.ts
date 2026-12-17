@@ -15,6 +15,7 @@
  * Precision toggles (BF16 / FP8 Selective) are displayed strictly as production metadata.
  */
 
+import { boundedIndex, finite, queryLength, rawInputRms } from './cacheContracts';
 import {
   EDUCATIONAL_TOKENS,
   formatEpsLabel,
@@ -139,6 +140,8 @@ export interface MambaSimResult {
   readonly hasInitialState: boolean;
   /** Defensive copy of the prior rolling Conv1D state [convDim, convKernel], if supplied. */
   readonly initialConvState?: Float32Array;
+  /** Actual history in the rolling buffer; valid zero samples are not padding. */
+  readonly initialConvHistory: number;
   /** Defensive copy of the prior FP32 SSM state H_{P-1} [nHeads, dHead, dState], if supplied. */
   readonly initialSsmState?: Float32Array;
   readonly tokenIds: Int32Array;
@@ -449,11 +452,7 @@ const DEFAULT_SIM_CACHE = new Map<number, MambaSimResult>();
  * Default calls (no fixture) are memoized per T for instant hover/scrubber updates.
  */
 export function runMambaSim(tokens: number, fixture?: MambaSimFixture): MambaSimResult {
-  const rawT = Math.round(tokens);
-  if (fixture && (!Number.isFinite(tokens) || rawT < 1 || rawT > 16)) {
-    throw new RangeError(`Mamba query length S (${tokens}) must be in [1..16]`);
-  }
-  const T = Math.max(1, Math.min(16, rawT));
+  const T = queryLength(tokens, 16, MAMBA_SIM_CONFIG.d, fixture);
   if (!fixture) {
     const cached = DEFAULT_SIM_CACHE.get(T);
     if (cached) return cached;
@@ -473,6 +472,7 @@ export function runMambaSim(tokens: number, fixture?: MambaSimFixture): MambaSim
     groupSize,
   } = MAMBA_SIM_CONFIG;
   const eps = fixture?.eps ?? MAMBA_SIM_CONFIG.rmsEps;
+  if (!(finite(eps) > 0)) throw new RangeError('Invalid RMS epsilon');
 
   const preNormMod = fixture?.preNormMod;
   if (preNormMod) {
@@ -496,52 +496,27 @@ export function runMambaSim(tokens: number, fixture?: MambaSimFixture): MambaSim
   const W_out = fixture?.W_out ?? DEFAULT_WEIGHTS.W_out;
 
   const { tokenIds, tokenLabels } = resolveSimTokens(T, fixture?.tokenIds, fixture?.tokenLabels);
-  const startTokenOffset = Math.max(0, Math.trunc(fixture?.startTokenOffset ?? 0));
+  const startTokenOffset = Math.max(0, Math.trunc(finite(fixture?.startTokenOffset ?? 0)));
 
   // Optional externally seeded boundary states (validated + defensively cloned so caller mutations cannot alias)
   const expectedConvLen = convDim * convKernel;
   const stateStride = nHeads * dHead * dState;
-  let initialConvState: Float32Array | undefined;
-  let initialSsmState: Float32Array | undefined;
-
-  if (fixture?.initialConvState) {
-    if (fixture.initialConvState.length !== expectedConvLen) {
-      throw new RangeError(
-        `Mamba initialConvState length ${fixture.initialConvState.length} !== expected ${expectedConvLen}`,
-      );
+  const copyState = (values: Float32Array | undefined, size: number) => {
+    if (values === undefined) return;
+    if (!(values instanceof Float32Array) || values.length !== size) {
+      throw new RangeError(`Expected ${size} Float32 Mamba state values`);
     }
-    const clonedConv = new Float32Array(fixture.initialConvState);
-    for (let i = 0; i < expectedConvLen; i++) {
-      if (!Number.isFinite(clonedConv[i])) {
-        throw new RangeError(
-          `Non-finite value (${clonedConv[i]}) in Mamba initialConvState[${i}]`,
-        );
-      }
-    }
-    initialConvState = clonedConv;
-  }
-  if (fixture?.initialSsmState) {
-    if (fixture.initialSsmState.length !== stateStride) {
-      throw new RangeError(
-        `Mamba initialSsmState length ${fixture.initialSsmState.length} !== expected ${stateStride}`,
-      );
-    }
-    const clonedSsm = new Float32Array(fixture.initialSsmState);
-    for (let i = 0; i < stateStride; i++) {
-      if (!Number.isFinite(clonedSsm[i])) {
-        throw new RangeError(
-          `Non-finite value (${clonedSsm[i]}) in Mamba initialSsmState[${i}]`,
-        );
-      }
-    }
-    initialSsmState = clonedSsm;
-  }
+    if (!values.every(Number.isFinite)) throw new RangeError('Non-finite Mamba state');
+    return new Float32Array(values);
+  };
+  const initialConvState = copyState(fixture?.initialConvState, expectedConvLen);
+  const initialSsmState = copyState(fixture?.initialSsmState, stateStride);
   const hasInitialState = initialConvState !== undefined || initialSsmState !== undefined;
 
   // 1. Input hidden state X [d, T]
   const X = new Float32Array(d * T);
   if (fixture?.X) {
-    X.set(fixture.X.subarray(0, d * T));
+    X.set(fixture.X);
   } else {
     for (let i = 0; i < d; i++) {
       for (let t = 0; t < T; t++) {
@@ -609,6 +584,9 @@ export function runMambaSim(tokens: number, fixture?: MambaSimFixture): MambaSim
   const conv_out = new Float32Array(convDim * T);
   const xBC = new Float32Array(convDim * T);
   const conv_buf = new Float32Array(convDim * convKernel);
+  const initialConvHistory = initialConvState
+    ? Math.min(convKernel, fixture?.startTokenOffset === undefined ? convKernel : startTokenOffset)
+    : 0;
 
   for (let c = 0; c < convDim; c++) {
     const wcOff = c * convKernel;
@@ -620,7 +598,7 @@ export function runMambaSim(tokens: number, fixture?: MambaSimFixture): MambaSim
         let sample = 0;
         if (srcT >= 0) {
           sample = xBC_pre[c * T + srcT];
-        } else if (initialConvState) {
+        } else if (initialConvState && -srcT <= initialConvHistory) {
           const initSlot = convKernel + srcT; // srcT in {-1, -2, -3} -> slot in {3, 2, 1}
           if (initSlot >= 0 && initSlot < convKernel) {
             sample = initialConvState[wcOff + initSlot];
@@ -640,7 +618,7 @@ export function runMambaSim(tokens: number, fixture?: MambaSimFixture): MambaSim
       const srcT = lastT - lag;
       if (srcT >= 0) {
         conv_buf[wcOff + s] = xBC_pre[c * T + srcT];
-      } else if (initialConvState) {
+      } else if (initialConvState && -srcT <= initialConvHistory) {
         const initSlot = convKernel + srcT;
         conv_buf[wcOff + s] =
           initSlot >= 0 && initSlot < convKernel ? initialConvState[wcOff + initSlot] : 0;
@@ -766,6 +744,7 @@ export function runMambaSim(tokens: number, fixture?: MambaSimFixture): MambaSim
     tokens: T,
     startTokenOffset,
     hasInitialState,
+    initialConvHistory,
     ...(initialConvState ? { initialConvState } : {}),
     ...(initialSsmState ? { initialSsmState } : {}),
     tokenIds,
@@ -940,7 +919,7 @@ export function readMambaConvTapValue(
     };
   }
   const initSlot = convKernel + localSrcT;
-  if (sim.initialConvState && initSlot >= 0 && initSlot < convKernel) {
+  if (sim.initialConvState && -localSrcT <= sim.initialConvHistory && initSlot < convKernel) {
     return {
       value: sim.initialConvState[channel * convKernel + initSlot],
       sourceKind: 'seeded_state',
@@ -1009,7 +988,7 @@ export function describeMambaCellFormula(
         isMasked: false,
         valueText: fmtSigned(val),
         equation: `X[${i}, t=${absT}] = ${fmtSigned(val)}  (miniature d=8 · prod 2,688)`,
-        subEquation: `Synthetic Float32 token embedding · RMS(X[:, t=${absT}]) = ${sim.rms_in[t].toFixed(3)} (ε=${formatEpsLabel(sim.eps)})`,
+        subEquation: `Synthetic Float32 token embedding · RMS(X[:, t=${absT}]) = ${rawInputRms(sim, t, sim.eps).toFixed(3)} (ε=${formatEpsLabel(sim.eps)})`,
         targetSpan: { tensor: 'input', rowStart: t, rowEnd: t, colStart: i, colEnd: i, role: 'target' },
         upstreamSpans: [],
       };
@@ -1562,12 +1541,12 @@ export function mambaStepperCellForState(
   subProgress: number,
 ): MambaCellRef {
   const T = sim.tokens;
-  const h = Math.max(0, Math.min(sim.nHeads - 1, activeHead));
+  const h = boundedIndex(activeHead, sim.nHeads);
   const g = mambaGroupForHead(h);
-  const p01 = Math.max(0, Math.min(0.9999, subProgress));
+  const p01 = Math.max(0, Math.min(0.9999, finite(subProgress)));
   const t = Math.min(T - 1, Math.floor(p01 * T));
 
-  switch (step) {
+  switch (boundedIndex(step, 6)) {
     case 0: {
       const i = Math.min(sim.d - 1, Math.floor(p01 * sim.d));
       return { tensor: 'rmsnorm', row: T - 1, col: i };

@@ -15,6 +15,7 @@
  *   `BF16` vs. `FP8 Selective` remains strictly production metadata.
  */
 
+import { finite, positiveInt } from './cacheContracts';
 import { HYBRID_OVERRIDE_PATTERN, NEMOTRON_SPEC, type Kind } from '../model/spec';
 import {
   EDUCATIONAL_TOKENS,
@@ -603,7 +604,7 @@ export interface CreateHybridModelOptions {
 export function createHybridModelParameters(
   options?: CreateHybridModelOptions,
 ): HybridModelParameters {
-  const seed = (options?.seed ?? DEFAULT_HYBRID_MODEL_SEED) >>> 0;
+  const seed = finite(options?.seed ?? DEFAULT_HYBRID_MODEL_SEED) >>> 0;
   const pattern = options?.pattern ?? HYBRID_OVERRIDE_PATTERN;
   const numLayers = pattern.length;
   if (numLayers < 1) {
@@ -617,23 +618,16 @@ export function createHybridModelParameters(
   }
   const vocab = options?.vocab ? Object.freeze([...options.vocab]) : MINI_VOCAB;
   const vocabSize = vocab.length;
-  if (vocabSize < 1) {
-    throw new RangeError('Hybrid model vocab must contain at least 1 token');
+  if (!vocabSize || vocab.some(word => typeof word !== 'string')) {
+    throw new RangeError('Invalid model vocab');
   }
   const routerPrecisionPolicy: RouterPrecisionPolicy =
     options?.routerPrecisionPolicy ?? 'float32_nano';
   let perturbation: HybridWeightPerturbation | undefined;
   if (options?.perturbation !== undefined) {
-    if (!Number.isFinite(options.perturbation.seed)) {
-      throw new RangeError(`Invalid perturbation.seed: ${options.perturbation.seed}`);
-    }
-    if (!Number.isFinite(options.perturbation.scale) || options.perturbation.scale < 0) {
-      throw new RangeError(
-        `Invalid perturbation.scale (${options.perturbation.scale}): must be finite >= 0`,
-      );
-    }
+    if (finite(options.perturbation.scale) < 0) throw new RangeError('Negative perturbation.scale');
     perturbation = Object.freeze({
-      seed: options.perturbation.seed >>> 0,
+      seed: finite(options.perturbation.seed) >>> 0,
       scale: options.perturbation.scale,
       ...(options.perturbation.sourceFingerprint !== undefined
         ? { sourceFingerprint: options.perturbation.sourceFingerprint }
@@ -644,9 +638,10 @@ export function createHybridModelParameters(
   const rmsNormEps = options?.rmsNormEps ?? HYBRID_UNIFIED_RMS_EPS;
   const residualOutputScale =
     options?.residualOutputScale ?? 1.42 / Math.sqrt(Math.max(2, 2 * numLayers));
-  const maxRetainedWeightBays = Math.max(
-    1,
-    Math.trunc(options?.maxRetainedWeightBays ?? DEFAULT_MAX_RETAINED_WEIGHT_BAYS),
+  if (!(finite(rmsNormEps) > 0)) throw new RangeError('Invalid rmsNormEps');
+  finite(residualOutputScale);
+  const maxRetainedWeightBays = positiveInt(
+    options?.maxRetainedWeightBays ?? DEFAULT_MAX_RETAINED_WEIGHT_BAYS, 'maxRetainedWeightBays',
   );
   const parameterFingerprint = computeModelParameterFingerprint({
     seed,
@@ -816,7 +811,7 @@ export interface HybridExecutionInput {
   readonly tokenLabels?: readonly string[];
   /** Override which bay IDs retain full simulator traces eagerly (defaults to `[1, 2, 6, 42, 43, 52]`). */
   readonly retainedTraceBays?: readonly number[];
-  /** Maximum number of full layer traces retained inside this execution result (bounded LRU). */
+  /** Positive integral LRU cap including eager pins. Explicit pins must fit. */
   readonly maxRetainedTraces?: number;
 }
 
@@ -873,7 +868,7 @@ export interface HybridExecutionResult {
   readonly tokenLabels: readonly string[];
   /** Untied Embedding output X_0 [d, T] (same values as residualStreams[0]). */
   readonly X_embed: Float32Array;
-  /** All `L + 1` (= 53) residual checkpoints: `residualStreams[0] = X_embed`, `residualStreams[k] = Y_k`. */
+  /** All `L + 1` (= 53) residual checkpoints: `residualStreams[0] is a copy of X_embed`, `residualStreams[k] = Y_k`. */
   readonly residualStreams: readonly Float32Array[];
   /** Per-bay residual telemetry across all `L` (= 52) layers. */
   readonly baySummaries: readonly HybridBaySummary[];
@@ -897,35 +892,64 @@ export interface HybridExecutionResult {
 
 /** Convenience helper producing default token IDs `[0, 1, ..., T-1]` for length `T in [1..16]`. */
 export function defaultTokenIdsForLength(tokens: number): number[] {
-  const T = Math.max(1, Math.min(16, Math.round(tokens)));
+  const T = Math.max(1, Math.min(16, Math.round(finite(tokens))));
   const ids: number[] = [];
   for (let t = 0; t < T; t++) ids.push(t);
   return ids;
 }
 
-/**
- * Build canonical deterministic execution ID distinguishing model display ID, complete parameter
- * fingerprint (prevents collisions even when display `modelId` is duplicated), token IDs, and labels.
- */
-function computeHybridExecutionId(
-  modelId: string,
-  tokenIds: readonly number[] | Int32Array,
-  tokenLabels: readonly string[],
-  parameterFingerprint?: string,
-): string {
-  const idPart = Array.from(tokenIds).join(',');
-  const labelPart = tokenLabels.join('\u001f');
-  // Compact FNV-1a hash of labels to keep key concise while strictly collision-safe for label overrides
-  let h = 2166136261 >>> 0;
-  for (let i = 0; i < labelPart.length; i++) {
-    h ^= labelPart.charCodeAt(i);
-    h = Math.imul(h, 16777619) >>> 0;
+
+/** Clamp finite IDs once, before indexing the vocabulary or writing to integer storage. */
+export function normalizeTokens(
+  model: HybridModelParameters,
+  ids: readonly number[] | Int32Array,
+  labels?: readonly string[],
+) {
+  if (labels !== undefined && labels.length !== ids.length) throw new RangeError('Token label count mismatch');
+  const tokenIds = new Int32Array(ids.length);
+  const tokenLabels: string[] = [];
+  for (let t = 0; t < ids.length; t++) {
+    const id = Math.max(0, Math.min(model.vocab.length - 1, Math.trunc(finite(ids[t]))));
+    const label = labels === undefined ? model.vocab[id] : labels[t];
+    if (typeof label !== 'string') throw new TypeError('Invalid token label');
+    tokenIds[t] = id;
+    tokenLabels.push(label);
   }
-  const fpPart = parameterFingerprint ? `|fp:${parameterFingerprint}` : '';
-  return `${modelId}${fpPart}|t[${idPart}]|l:${h.toString(16)}`;
+  return { tokenIds, tokenLabels: Object.freeze(tokenLabels) };
 }
 
-function computeStreamRms(stream: Float32Array, d: number, T: number): Float32Array {
+/** Explicit pins must fit. With just a cap, take as many default pins as fit this model. */
+export function tracePolicy(
+  layers: number,
+  input: Pick<HybridExecutionInput, 'maxRetainedTraces' | 'retainedTraceBays'>,
+) {
+  const pins = input.retainedTraceBays;
+  const cap = positiveInt(input.maxRetainedTraces ?? Math.max(12, pins?.length ?? 0), 'maxRetainedTraces');
+  const eagerSet = new Set(pins ?? DEFAULT_RETAINED_TRACE_BAYS.filter(b => b <= layers).slice(0, cap));
+  for (const bay of eagerSet) {
+    if (positiveInt(bay, 'bayId') > layers) throw new RangeError('Trace bay out of range');
+  }
+  if (eagerSet.size > cap) throw new RangeError('Pinned bays exceed maxRetainedTraces');
+  return { eagerSet, cap };
+}
+
+/** Evict only the oldest non-pin; if there is no victim return the trace uncached. */
+export function retainTrace<T>(
+  traces: Map<number, T>, policy: ReturnType<typeof tracePolicy>, bayId: number, trace: T,
+): T {
+  if (traces.size === policy.cap) {
+    for (const key of traces.keys()) {
+      if (!policy.eagerSet.has(key)) {
+        traces.delete(key);
+        break;
+      }
+    }
+  }
+  if (traces.size < policy.cap) traces.set(bayId, trace);
+  return trace;
+}
+
+export function computeStreamRms(stream: Float32Array, d: number, T: number): Float32Array {
   const out = new Float32Array(T);
   for (let t = 0; t < T; t++) {
     let sumSq = 0;
@@ -938,7 +962,7 @@ function computeStreamRms(stream: Float32Array, d: number, T: number): Float32Ar
   return out;
 }
 
-function computeDeltaRms(
+export function computeDeltaRms(
   prev: Float32Array,
   next: Float32Array,
   d: number,
@@ -956,18 +980,23 @@ function computeDeltaRms(
   return out;
 }
 
-function addUniqueArrayBytes(seen: Set<ArrayBufferLike>, arr: ArrayBufferView | undefined): number {
+export function addUniqueArrayBytes(seen: Set<ArrayBufferLike>, arr: ArrayBufferView | undefined): number {
   if (!arr || seen.has(arr.buffer)) return 0;
   seen.add(arr.buffer);
   return arr.buffer.byteLength;
 }
 
-function collectTraceUniqueBytes(seen: Set<ArrayBufferLike>, trace: HybridLayerTrace): number {
+export function collectTraceUniqueBytes(
+  seen: Set<ArrayBufferLike>,
+  trace: { kind: 'M'; sim: MambaSimResult } | { kind: 'E'; sim: MoeSimResult } | { kind: '*'; sim: GqaSimResult },
+): number {
   if (trace.kind === 'M') {
     const s = trace.sim;
     return (
       addUniqueArrayBytes(seen, s.tokenIds) +
       addUniqueArrayBytes(seen, s.X) +
+      addUniqueArrayBytes(seen, s.initialConvState) +
+      addUniqueArrayBytes(seen, s.initialSsmState) +
       addUniqueArrayBytes(seen, s.X_mod) +
       addUniqueArrayBytes(seen, s.X_norm) +
       addUniqueArrayBytes(seen, s.rms_in) +
@@ -1032,6 +1061,7 @@ function collectTraceUniqueBytes(seen: Set<ArrayBufferLike>, trace: HybridLayerT
   const s = trace.sim;
   return (
     addUniqueArrayBytes(seen, s.tokenIds) +
+    addUniqueArrayBytes(seen, s.keyTokenIds) +
     addUniqueArrayBytes(seen, s.X) +
     addUniqueArrayBytes(seen, s.X_mod) +
     addUniqueArrayBytes(seen, s.X_norm) +
@@ -1151,6 +1181,11 @@ export function embedTokens(
   d: number,
 ): Float32Array {
   const T = tokenIds.length;
+  positiveInt(d, 'd');
+  if (W_embed.length % d) throw new RangeError('Invalid embedding shape');
+  for (const id of tokenIds) {
+    if (!Number.isInteger(id) || id < 0 || id >= W_embed.length / d) throw new RangeError('Invalid embedding row');
+  }
   const X_embed = new Float32Array(d * T);
   for (let t = 0; t < T; t++) {
     const embRow = tokenIds[t] * d;
@@ -1219,6 +1254,7 @@ export function runUntiedLmHead(
 export function runHybridExecution(
   model: HybridModelParameters,
   input: HybridExecutionInput,
+  cache?: HybridExecutionCache,
 ): HybridExecutionResult {
   const { d, vocabSize, pattern, rmsNormEps } = model.config;
   const numLayers = pattern.length;
@@ -1228,29 +1264,23 @@ export function runHybridExecution(
   }
   const T = rawIds.length;
 
-  const tokenIds = new Int32Array(T);
-  const tokenLabels: string[] = [];
-  for (let t = 0; t < T; t++) {
-    const id = Math.max(0, Math.min(vocabSize - 1, Math.trunc(rawIds[t])));
-    tokenIds[t] = id;
-    tokenLabels.push(input.tokenLabels?.[t] ?? model.vocab[id] ?? `id:${id}`);
-  }
-  const frozenLabels = Object.freeze(tokenLabels);
-  const executionId = computeHybridExecutionId(
-    model.modelId,
-    tokenIds,
-    frozenLabels,
-    model.parameterFingerprint,
-  );
+  const policy = tracePolicy(numLayers, input);
+  const { tokenIds, tokenLabels: frozenLabels } = normalizeTokens(model, rawIds, input.tokenLabels);
+  // Length-prefix each label (including explicit empty strings). Distinct retention
+  // requests must not accidentally reuse an execution with a different cap/pin set.
+  const labels = frozenLabels.map(label => `${label.length}:${label}`).join('');
+  const executionId = `${model.modelId}|fp:${model.parameterFingerprint}|t[${tokenIds}]|l:${labels}|r:${policy.cap}:${[...policy.eagerSet]}`;
+  const hit = cache?.get(executionId);
+  if (hit) return hit;
 
   // Stage 0: Untied Token Embedding Lookup (strictly NoPE — zero positional embedding added)
   const X_embed = embedTokens(tokenIds, model.W_embed, d);
+  const exposedIds = tokenIds.slice();
 
-  const residualStreams: Float32Array[] = [X_embed];
+  const checkpoints: Float32Array[] = [X_embed.slice()];
   const baySummaries: HybridBaySummary[] = [];
 
-  const eagerSet = new Set<number>(input.retainedTraceBays ?? DEFAULT_RETAINED_TRACE_BAYS);
-  const maxRetainedTraces = Math.max(eagerSet.size, input.maxRetainedTraces ?? 12);
+  const { eagerSet } = policy;
   const retainedTraces = new Map<number, HybridLayerTrace>();
 
   // Stages 1..L: Sequential Hybrid Residual Chain (exact HYBRID_OVERRIDE_PATTERN)
@@ -1289,7 +1319,7 @@ export function runHybridExecution(
           };
 
     baySummaries.push(summary);
-    residualStreams.push(nextX);
+    checkpoints.push(eagerSet.has(bayId) ? nextX.slice() : nextX);
 
     if (eagerSet.has(bayId)) {
       retainedTraces.set(bayId, trace);
@@ -1300,7 +1330,8 @@ export function runHybridExecution(
   }
 
   // Stage L+1: Final RMSNorm (eps = rmsNormEps = 1e-5)
-  const finalX = residualStreams[numLayers];
+  const finalX = checkpoints[numLayers];
+  const residualStreams = Object.freeze(checkpoints.map(x => x.slice()));
   const { rms: finalRms, X_norm: finalXNorm, U: finalU } = applyRmsNorm(
     finalX,
     model.finalNormGamma,
@@ -1323,32 +1354,17 @@ export function runHybridExecution(
       retainedTraces.set(bayId, existing);
       return existing;
     }
-    // Deterministic lazy reconstruction from preserved residual checkpoint residualStreams[bayId - 1]
+    // Only use private inputs: exposed checkpoints and eager trace arrays are writable.
     const rebuilt = runSingleBay(
       model,
       executionId,
       bayId,
-      residualStreams[bayId - 1],
+      checkpoints[bayId - 1],
       T,
       tokenIds,
       frozenLabels,
     );
-    retainedTraces.set(bayId, rebuilt);
-    while (retainedTraces.size > maxRetainedTraces) {
-      let evictId: number | null = null;
-      for (const k of retainedTraces.keys()) {
-        if (!eagerSet.has(k)) {
-          evictId = k;
-          break;
-        }
-      }
-      if (evictId === null) {
-        evictId = retainedTraces.keys().next().value ?? null;
-      }
-      if (evictId === null || evictId === bayId) break;
-      retainedTraces.delete(evictId);
-    }
-    return rebuilt;
+    return retainTrace(retainedTraces, policy, bayId, rebuilt);
   };
 
   const getMambaTrace = (bayId: number): MambaSimResult => {
@@ -1381,11 +1397,14 @@ export function runHybridExecution(
     const seen = new Set<ArrayBufferLike>();
     let bytes =
       addUniqueArrayBytes(seen, tokenIds) +
+      addUniqueArrayBytes(seen, X_embed) +
+      addUniqueArrayBytes(seen, exposedIds) +
       addUniqueArrayBytes(seen, finalRms) +
       addUniqueArrayBytes(seen, finalXNorm) +
       addUniqueArrayBytes(seen, finalU) +
       addUniqueArrayBytes(seen, logits) +
       addUniqueArrayBytes(seen, probs);
+    for (const s of checkpoints) bytes += addUniqueArrayBytes(seen, s);
     for (const s of residualStreams) bytes += addUniqueArrayBytes(seen, s);
     for (const b of baySummaries) {
       bytes +=
@@ -1400,7 +1419,7 @@ export function runHybridExecution(
     return bytes;
   };
 
-  return {
+  const result: HybridExecutionResult = {
     modelId: model.modelId,
     parameterFingerprint: model.parameterFingerprint,
     executionId,
@@ -1408,7 +1427,7 @@ export function runHybridExecution(
     d,
     vocabSize,
     vocab: model.vocab,
-    tokenIds,
+    tokenIds: exposedIds,
     tokenLabels: frozenLabels,
     X_embed,
     residualStreams,
@@ -1428,6 +1447,8 @@ export function runHybridExecution(
     retainedTraceBayIds,
     retainedTypedArrayBytes,
   };
+  cache?.set(result);
+  return result;
 }
 
 /**
@@ -1441,7 +1462,7 @@ export class HybridExecutionCache {
   private readonly entries = new Map<string, HybridExecutionResult>();
 
   constructor(maxEntries = 16) {
-    this.maxEntries = Math.max(1, Math.trunc(maxEntries));
+    this.maxEntries = positiveInt(maxEntries, 'maxEntries');
   }
 
   get size(): number {
@@ -1498,32 +1519,5 @@ export function getOrRunHybridExecution(
   cache: HybridExecutionCache,
   input: HybridExecutionInput,
 ): HybridExecutionResult {
-  const { vocabSize } = model.config;
-  const T = input.tokenIds.length;
-  if (T < 1 || T > 16) {
-    throw new RangeError(`Expected 1..16 tokenIds, received ${T}`);
-  }
-  const normalizedIds: number[] = [];
-  const resolvedLabels: string[] = [];
-  for (let t = 0; t < T; t++) {
-    const id = Math.max(0, Math.min(vocabSize - 1, Math.trunc(input.tokenIds[t])));
-    normalizedIds.push(id);
-    resolvedLabels.push(input.tokenLabels?.[t] ?? model.vocab[id] ?? `id:${id}`);
-  }
-  const key = computeHybridExecutionId(
-    model.modelId,
-    normalizedIds,
-    resolvedLabels,
-    model.parameterFingerprint,
-  );
-  const hit = cache.get(key);
-  if (hit) return hit;
-
-  const exec = runHybridExecution(model, {
-    ...input,
-    tokenIds: normalizedIds,
-    tokenLabels: resolvedLabels,
-  });
-  cache.set(exec);
-  return exec;
+  return runHybridExecution(model, input, cache);
 }
