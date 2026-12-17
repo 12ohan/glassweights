@@ -195,6 +195,7 @@ export interface UniRgbPreviewDescriptor {
   /** Optional `4x4` VQ padding-lock overlay mask (`U18`, `1` = locked border cell). */
   readonly paddingLockMask?: UniSourcePaddingVqMask;
   /** Optional `<LOC_0..16>` bounding boxes (`U27`). */
+  readonly groundingSlotLabels?: readonly string[];
   readonly groundingBoxes?: readonly UniGroundingBox[];
   readonly honestyBadge: string;
 }
@@ -217,6 +218,7 @@ export interface UniPickIdentity {
   readonly rotaryPlane: number | null;
   readonly treeDepth: number | null;
   readonly tokenIndex: number | null;
+  readonly keyIndex?: number | null;
   readonly absPosition: number | null;
   readonly row: number | null;
   readonly col: number | null;

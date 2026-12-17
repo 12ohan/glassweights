@@ -775,6 +775,7 @@ export function groundObjects(
     });
     const fwdLogits = fwd.textLogits!;
 
+    const rawScores = new Float32Array(totalSlots);
     const slotConfidences = new Float32Array(totalSlots);
     const rawTop1TokenIds = new Int32Array(totalSlots);
     const proposals = new Int32Array(totalSlots);
@@ -815,11 +816,12 @@ export function groundObjects(
       if (isMasked && intervened) {
         guardIntervenedSlotIndices.push(k);
       }
+      rawScores[k] = logitsRow[proposals[k]];
     }
 
     const quota = Math.ceil(remainingSlots.length / (stepsRequested - s));
     const ranked = [...remainingSlots].sort((a, b) => {
-      const diff = slotConfidences[b] - slotConfidences[a];
+      const diff = rawScores[b] - rawScores[a];
       if (diff !== 0) return diff;
       return a - b;
     });

@@ -405,12 +405,15 @@ export function runVisualInputPipelines(
   let sourceImage: UniRgbImage;
   let isTextOnlyFallback = false;
 
+  const useBranchSource = taskMode !== 'text_understanding' && taskMode !== 'text_to_image' &&
+    options?.sourceImage === undefined &&
+    (options?.scenePresetId === undefined || options.scenePresetId === ctx.branch.scenePresetId);
   if (options?.sourceImage !== undefined) {
     sourceImage = options.sourceImage;
-  } else if (options?.scenePresetId !== undefined) {
+  } else if (!useBranchSource && options?.scenePresetId !== undefined) {
     sourceImage = createUniScenePreset(options.scenePresetId);
-  } else if (ctx.branch.scenePresetId !== undefined) {
-    sourceImage = createUniScenePreset(ctx.branch.scenePresetId);
+  } else if (taskMode !== 'text_understanding' && taskMode !== 'text_to_image') {
+    sourceImage = session.getSourceImage(ctx.branch.branchId);
   } else {
     sourceImage = createUniScenePreset(UNI_VISUAL_INPUT_DEFAULT_PRESET);
     isTextOnlyFallback =
@@ -455,7 +458,7 @@ export function runVisualInputPipelines(
 
   // 2. Discrete Stream: Square letterbox (`16×16`) -> U18 paddingLockMask -> Emu3VQ -> PackedLinearImageCodec
   const letterbox = padToSquareAndResize(sourceImage, UNI_MINI_CONFIG.imageResolution);
-  const paddingLockMask = computeSourcePaddingVqMask(
+  const paddingLockMask = (taskMode === 'image_edit' && useBranchSource ? ctx.branch.sourcePaddingMask : undefined) ?? computeSourcePaddingVqMask(
     letterbox.info,
     UNI_MINI_CONFIG.vitPatchSize,
   );

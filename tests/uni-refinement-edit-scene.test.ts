@@ -358,7 +358,7 @@ describe('UNI5 Views 5 (refinement) & 6 (output_edit)', () => {
         scenePresetId: 'harbor_panorama_16x8',
         activationSteps: 8,
         refinementSteps: 4,
-        guidanceMode: 'legacy',
+        guidanceMode: 'ip2p',
       });
 
       const scene = buildUniOutputEditScene(session, {
@@ -408,21 +408,10 @@ describe('UNI5 Views 5 (refinement) & 6 (output_edit)', () => {
       assertAllGZero(indepPlate.gValues);
       assertAllGZero(ip2pPlate.gValues);
 
-      // Live Dual-CFG mixer formulas produce distinct logit slices across legacy/independent/ip2p
-      let maxLegacyIndepDiff = 0;
-      let maxLegacyIp2pDiff = 0;
-      for (let i = 0; i < legacyPlate.rValues.length; i++) {
-        maxLegacyIndepDiff = Math.max(
-          maxLegacyIndepDiff,
-          Math.abs(legacyPlate.rValues[i]! - indepPlate.rValues[i]!),
-        );
-        maxLegacyIp2pDiff = Math.max(
-          maxLegacyIp2pDiff,
-          Math.abs(legacyPlate.rValues[i]! - ip2pPlate.rValues[i]!),
-        );
-      }
-      expect(maxLegacyIndepDiff).toBeGreaterThan(1e-4);
-      expect(maxLegacyIp2pDiff).toBeGreaterThan(1e-4);
+      // V isn't present in an IP2P run. Never pretend M is the legacy/independent middle.
+      expect(legacyPlate.rValues.every(v => v === 0)).toBe(true);
+      expect(indepPlate.rValues.every(v => v === 0)).toBe(true);
+      expect(ip2pPlate.rValues.some(v => v !== 0)).toBe(true);
 
       // editGuidanceMode: 'ip2p' highlights cfg_mixer_ip2p with SHEET_HL_ACTIVE
       const ip2pIdx = scene.pickBoxes.findIndex((p) => p.tensorKey === 'cfg_mixer_ip2p');
@@ -619,7 +608,7 @@ describe('UNI5 Views 5 (refinement) & 6 (output_edit)', () => {
         const gPreview = s.rgbPreviews.find((p) => p.kind === 'grounding');
         expect(gPreview).toBeDefined();
         expect(gPreview!.groundingBoxes).toBeDefined();
-        expect(gPreview!.groundingBoxes!.length).toBeGreaterThanOrEqual(1);
+        expect(gPreview!.groundingBoxes!.length).toBe(s === groundScene ? 2 : 0);
 
         for (const box of gPreview!.groundingBoxes!) {
           for (let k = 0; k < 4; k++) {

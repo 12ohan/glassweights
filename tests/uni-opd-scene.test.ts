@@ -132,7 +132,7 @@ describe('UNI5 Slice 5C · View 7 (opd_readonly) — Read-Only Cross-Paradigm OP
     });
     expect(readRegionTexels(scene, 'opd_matched_sigmas').region).toMatchObject({
       rows: 2,
-      cols: 40,
+      cols: 34,
       isMaskOrScore: false,
     });
     expect(readRegionTexels(scene, 'opd_flow_latents').region).toMatchObject({
@@ -204,7 +204,8 @@ describe('UNI5 Slice 5C · View 7 (opd_readonly) — Read-Only Cross-Paradigm OP
     const sigmas = readRegionTexels(scene, 'opd_matched_sigmas');
     const matched = scene.opdReadOnly!.flowEditingOpd.matchedSigmas;
     expect(Array.from(sigmas.gValues).every((g) => g === 0.0)).toBe(true);
-    for (let k = 0; k < 40; k++) {
+    for (let k = 0; k < matched.sampleCount; k++) {
+      expect(sigmas.rValues[k+matched.sampleCount]).toBe(matched.selected[k]);
       expect(sigmas.rValues[k]).toBeCloseTo(matched.sigmas[k]!, 6);
     }
 
@@ -309,7 +310,7 @@ describe('UNI5 Slice 5C · View 7 (opd_readonly) — Read-Only Cross-Paradigm OP
     expect(sceneA.opdReadOnly!.flowEditingOpd.matchedSigmas.seqLen).toBe(2048);
 
     const sig24 = readRegionTexels(sceneA, 'opd_matched_sigmas');
-    expect(sig24.region).toMatchObject({ rows: 2, cols: 24 });
+    expect(sig24.region).toMatchObject({ rows: 2, cols: sceneA.opdReadOnly!.flowEditingOpd.matchedSigmas.sampleCount });
     expect(Array.from(sig24.gValues).every((g) => g === 0.0)).toBe(true);
 
     // selectedBay === 'understanding': left plates highlighted OPERAND_A, right plates DIMMED
@@ -325,13 +326,13 @@ describe('UNI5 Slice 5C · View 7 (opd_readonly) — Read-Only Cross-Paradigm OP
     expect(Math.round(editingScene.sheetData[4 * SHEET_INSTANCE_FLOATS + 11]!)).toBe(SHEET_HL_OPERAND_B);
 
     // Wrapped custom steps > 88 (e.g., steps = 100): fits inside 128x64, G=0.0 on 0..99, G=1.0 ONLY on 100..127 padding
-    const wrappedScene = buildUniOpdExplorerScene(null, { steps: 100 });
+    const wrappedScene = buildUniOpdExplorerScene(null, { r: 1, steps: 100 });
     expect(validateSceneGeometryFinite(wrappedScene).valid).toBe(true);
     assertCleanOpdAtlasAudit(wrappedScene);
     const sig100 = readRegionTexels(wrappedScene, 'opd_matched_sigmas');
-    expect(sig100.region).toMatchObject({ rows: 2, cols: 64 });
-    for (let i = 0; i < 128; i++) {
-      if (i < 100) {
+    expect(sig100.region).toMatchObject({ rows: 4, cols: 64 });
+    for (let i = 0; i < 256; i++) {
+      if (i % 128 < 100) {
         expect(sig100.gValues[i]).toBe(0.0);
         expect(sig100.rValues[i]).toBeGreaterThan(0);
       } else {

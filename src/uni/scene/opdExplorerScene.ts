@@ -292,7 +292,10 @@ export function packUniOpdExplorerAtlas(
   flowEditingOpd: UniFlowEditingOpdResult,
   extraKeyTag = '',
 ): UniOpdAtlasPackResult {
-  const writer = createRg32fAtlas(UNI_OPD_ATLAS_WIDTH, UNI_OPD_ATLAS_HEIGHT);
+  const { sampleCount } = flowEditingOpd.matchedSigmas;
+  if (sampleCount > 2560) throw new RangeError('OPD supports up to 2560 selected samples');
+  const height = sampleCount > 1280 ? 128 : UNI_OPD_ATLAS_HEIGHT;
+  const writer = createRg32fAtlas(UNI_OPD_ATLAS_WIDTH, height);
 
   // --- Rect 1: 32×32 Dual-Stream [noisy || clean] SBD block_diffusion_mask (L=16, B=4) ---
   const cleanLen = UNI_OPD_SBD_CLEAN_LEN;
@@ -380,45 +383,18 @@ export function packUniOpdExplorerAtlas(
 
   // --- Rect 4: Continuous-Flow Editing matched_sigmas(r, seqLen, steps) ---
   const matched = flowEditingOpd.matchedSigmas;
-  const stepCount = matched.steps;
-  const expMu = Math.exp(matched.mu);
-  const tStart = matched.sigmaStart / (matched.sigmaStart + expMu * (1 - matched.sigmaStart));
-  const tEnd = matched.sigmaEnd / (matched.sigmaEnd + expMu * (1 - matched.sigmaEnd));
-
-  const maxLinearSteps = 88; // x0 = 36 -> 36 + 88 = 124 <= 128
-  const matchedSigmasWrapped = stepCount > maxLinearSteps;
-  let sigmaRows: number;
-  let sigmaCols: number;
-  let sigmaVals: Float32Array;
-  let sigmaG: Float32Array | undefined;
-
-  if (!matchedSigmasWrapped) {
-    // 2×steps: Row 0 = dynamic-shifted sigma_k (r -> 0.02), Row 1 = unshifted linear t_k (G = 0.0 everywhere)
-    sigmaRows = 2;
-    sigmaCols = stepCount;
-    sigmaVals = new Float32Array(sigmaRows * sigmaCols);
-    for (let k = 0; k < stepCount; k++) {
-      sigmaVals[k] = matched.sigmas[k]!;
-      const t = tStart + (tEnd - tStart) * (k / (stepCount - 1));
-      sigmaVals[stepCount + k] = Math.fround(t);
-    }
-  } else {
-    // Wrapped multi-row layout (cols = 64, rows <= 40) with G = 1.0 ONLY on unused trailing padding
-    sigmaCols = 64;
-    sigmaRows = Math.min(40, Math.ceil(stepCount / sigmaCols));
-    const totalSlots = sigmaRows * sigmaCols;
-    sigmaVals = new Float32Array(totalSlots);
-    sigmaG = new Float32Array(totalSlots);
-    for (let idx = 0; idx < totalSlots; idx++) {
-      if (idx < stepCount) {
-        sigmaVals[idx] = matched.sigmas[idx]!;
-        sigmaG[idx] = 0.0;
-      } else {
-        sigmaVals[idx] = 0.0;
-        sigmaG[idx] = 1.0;
-      }
-    }
-  }
+  const stepCount = matched.sampleCount;
+  const matchedSigmasWrapped = stepCount > 88;
+  const sigmaCols = matchedSigmasWrapped ? 64 : stepCount;
+  const bandRows = Math.ceil(stepCount / sigmaCols);
+  const sigmaRows = 2 * bandRows;
+  const band = sigmaCols * bandRows;
+  const sigmaVals = new Float32Array(2 * band);
+  const sigmaG = new Float32Array(2 * band);
+  sigmaVals.set(matched.sigmas);
+  sigmaVals.set(matched.selected, band);
+  sigmaG.fill(1, stepCount, band);
+  sigmaG.fill(1, band + stepCount);
 
   const sigmasEntry = packOpdMatrixToRg32f(writer, {
     id: 'opd_matched_sigmas',
@@ -466,9 +442,9 @@ export function packUniOpdExplorerAtlas(
 
   const audit = auditAtlasRegions(
     UNI_OPD_ATLAS_WIDTH,
-    UNI_OPD_ATLAS_HEIGHT,
+    height,
     regions,
-    UNI_OPD_ATLAS_BUDGET_BYTES,
+    height * UNI_OPD_ATLAS_WIDTH * 8,
   );
 
   if (audit.hasOverlap || audit.outOfBoundsIds.length > 0 || !audit.withinBudget) {
@@ -479,7 +455,7 @@ export function packUniOpdExplorerAtlas(
 
   const atlas: Rg32fValueAtlas = Object.freeze({
     width: UNI_OPD_ATLAS_WIDTH,
-    height: UNI_OPD_ATLAS_HEIGHT,
+    height,
     data: writer.data,
   });
 
@@ -606,7 +582,7 @@ export function buildUniOpdExplorerScene(
   });
 
   // Pack 128×64 RG32F scalar/mask atlas (exactly 5 non-overlapping rects, 65,536 B)
-  const extraTag = `s${seed}_r${r.toFixed(3)}_st${steps}_q${seqLen}`;
+  const extraTag = `s${seed}_r${r}_n${flowEditingOpd.matchedSigmas.sampleCount}_st${steps}_q${seqLen}`;
   const packed = packUniOpdExplorerAtlas(understandingOpd, flowEditingOpd, extraTag);
 
   // Initialize 5-pass GPU builders
@@ -772,7 +748,7 @@ export function buildUniOpdExplorerScene(
         'branch=u;bay=understanding;stage=transitive_tail_kl;op=reverse_tail_kl_129;readonly=1',
       label: 'Transitive AR OPD · 129-Bucket tail_kl (6×43)',
       sublabel: `Rows 0..2 AR Teacher vs Rows 3..5 Student AR · 4.0 × D_KL = ${understandingOpd.arOpdLoss.toFixed(4)} (rev=${arTail.reverseKl.toFixed(4)}, tail=${arTail.pTargetTailMass.toFixed(3)}/${arTail.pStudentTailMass.toFixed(3)})`,
-      badge: '128 Union + 1 Tail',
+      badge: '128 Union + 1 Tail · generic, not trainer redistribution',
     },
     {
       id: 'opd_self_consistency_kl',
@@ -823,10 +799,10 @@ export function buildUniOpdExplorerScene(
       ez: 1.4,
       sheetKind: SHEET_KIND_STANDARD,
       role: SHEET_ROLE_NORM,
-      semanticTag: `branch=g;bay=editing;stage=matched_sigmas;op=qwen_time_shift;steps=${steps};seqLen=${seqLen};readonly=1`,
+      semanticTag: `branch=g;bay=editing;stage=matched_sigmas;op=qwen_time_shift;steps=${matched.sampleCount};grid=${steps};seqLen=${seqLen};readonly=1`,
       label: `Qwen-Image matched_sigmas (${matchedRegion.rows}×${matchedRegion.cols})`,
-      sublabel: `σ: ${matched.sigmas[0]!.toFixed(3)} → ${matched.sigmas[matched.steps - 1]!.toFixed(3)} · μ(${seqLen}) = ${matched.mu.toFixed(4)} · ${steps} ODE steps`,
-      badge: `steps = ${steps}`,
+      sublabel: `σ: ${matched.sigmas[0]!.toFixed(3)} → ${matched.sigmas[matched.sampleCount - 1]!.toFixed(3)} · μ(${seqLen}) = ${matched.mu.toFixed(4)} · ${matched.sampleCount} samples`,
+      badge: `effective / raw · ${matched.sampleCount} of ${steps}`,
     },
   ];
 
@@ -1111,10 +1087,10 @@ export function buildUniOpdExplorerScene(
       ey: CARD_EY,
       ez: 1.1,
       cellFamily: CELL_ACTIVATION_GREEN,
-      semanticTag: `branch=g;bay=editing;stage=teacher_ode;op=multistep_teacher_ode;steps=${steps};readonly=1`,
+      semanticTag: `branch=g;bay=editing;stage=teacher_ode;op=multistep_teacher_ode;steps=${matched.sampleCount};grid=${steps};readonly=1`,
       anchorId: 'anchor_opd_g_teacher_ode',
       label: 'Multi-Step Teacher ODE (Qwen-Image)',
-      sublabel: `ODE denoise x^r → x̂^0 over ${steps} matched_sigmas steps (true_cfg_scale=4.0)`,
+      sublabel: `ODE denoise x^r → x̂^0 over ${matched.sampleCount} matched_sigmas steps (true_cfg_scale=4.0)`,
       tone: 'g_teal',
       badge: 'Continuous Flow ODE',
     },
@@ -1471,7 +1447,7 @@ export function buildUniOpdExplorerScene(
       tone: 'warn',
     }),
     Object.freeze({
-      label: 'D4: 128×64 RG32F Scalar/Mask Only (64.00 KiB · 0 RGB Previews)',
+      label: 'D4: RG32F Scalar/Mask Only (0 RGB Previews)',
       tone: 'muted',
     }),
     Object.freeze({

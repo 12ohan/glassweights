@@ -456,7 +456,7 @@ function resolveRefinementDataState(ctx: UniResolvedSessionContext): RefinementD
       activeFinalNorm.subarray(fixedPrefixCount * d, (fixedPrefixCount + parentCount) * d),
     );
   } else {
-    fixedPrefixTokens = embedFixedPrefixTokens(core.genEmbedding, d).subarray(
+    fixedPrefixTokens = embedFixedPrefixTokens(core.genEmbedding, d, gainPresetId).subarray(
       0,
       fixedPrefixCount * d,
     );
@@ -1273,8 +1273,8 @@ export function buildUniRefinementCanvasScene(
       const childCz =
         codeFrame.center[2] + (((pr * 2 + 1) / 4) - 0.5) * codeFrame.extent[2];
       const parentIdx = pr * 3 + pc;
-      const parentCx = parentFrame.center[0] + (((parentIdx + 0.5) / 6) - 0.5) * parentFrame.extent[0] * 0.65;
-      const parentTopZ = parentFrame.center[2] - parentFrame.extent[2] * 0.5 - 0.06;
+      const parentCx = parentFrame.center[0];
+      const parentTopZ = parentFrame.center[2] + ((parentIdx + 0.5) / 6 - 0.5) * parentFrame.extent[2];
 
       // Bracket frame on child 2x2 patch
       const bw = codeFrame.extent[0] / 3.2;
@@ -1291,7 +1291,7 @@ export function buildUniRefinementCanvasScene(
       );
 
       flow.addCubicXZ(
-        xz(childCx, codeFrame.center[2] + codeFrame.extent[2] * 0.5 + 0.05),
+        xz(childCx, childCz),
         xz(childCx, parentTopZ - 1.2),
         xz(parentCx, codeFrame.center[2] + codeFrame.extent[2] * 0.5 + 1.4),
         xz(parentCx, parentTopZ),

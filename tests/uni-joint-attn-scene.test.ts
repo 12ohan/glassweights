@@ -314,8 +314,8 @@ describe('UNI4 View 3 (joint_attn): 256x256 RG32F Atlas & Cutaway Scene', () => 
 
     expect(hfScene.prefillMode).toBe('hf_faithful');
     expect(prunedScene.prefillMode).toBe('elastic_pruned');
-    expect(hfScene.d5Comparison?.stage2UlpDiff).toBe(0);
-    expect(prunedScene.d5Comparison?.stage2UlpDiff).toBe(0);
+    expect(hfScene.d5Comparison?.stage2UlpDiff).toBeNull();
+    expect(prunedScene.d5Comparison?.stage2UlpDiff).toBeNull();
     expect(hfScene.d5Comparison!.prodSavedPrefixKvBytes).toBeGreaterThan(0);
 
     // 0-ULP Stage-2 output equality in the RG32F valueAtlas across scores, softmax, and layer_out

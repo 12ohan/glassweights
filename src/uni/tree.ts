@@ -817,6 +817,7 @@ function fisherYatesShuffle(
 export function stratifiedRandom(
   n: number = UNI_MINI_CONFIG.vqGridSize,
   seed: number = UNI_STRATIFIED_DEFAULT_SEED,
+  shuffleLevel?: (cells: number[]) => void,
 ): Int32Array {
   if (!isPowerOfTwo(n)) {
     throw new RangeError(`n must be a power of two >= 1, got ${n}`);
@@ -824,75 +825,27 @@ export function stratifiedRandom(
 
   const rng = createXoshiro128ss(seed);
   const total = n * n;
-  const levels = Math.round(Math.log2(n));
-  const occupied = new Uint8Array(total);
+  if (n === 1) return Int32Array.of(0);
+  // HF pmj.py: shuffle the complete level, not one parent at a time.
+  // The miniature uses its own seeded PRNG, not Python's random module.
   const order = new Int32Array(total);
   let cursor = 0;
-
-  for (let k = 0; k < levels; k++) {
-    const blocksPerSide = 1 << k;
-    const numBlocks = blocksPerSide * blocksPerSide;
-    const childSize = n >> (k + 1);
-    const blockSize = childSize * 2;
-    const childArea = childSize * childSize;
-
-    const blockOrder: number[] = [];
-    for (let b = 0; b < numBlocks; b++) {
-      blockOrder.push(b);
+  for (let side = 2; side <= n; side *= 2) {
+    const size = n / side;
+    const cells = Array.from({length: side * side}, (_, i) => i);
+    if (shuffleLevel) shuffleLevel(cells);
+    else fisherYatesShuffle(cells, rng);
+    const occupied = new Set<number>();
+    for (const flat of order.subarray(0, cursor)) {
+      occupied.add(Math.floor(flat / n / size) * side + Math.floor((flat % n) / size));
     }
-    fisherYatesShuffle(blockOrder, rng);
-
-    for (let bi = 0; bi < numBlocks; bi++) {
-      const bIdx = blockOrder[bi];
-      const br = Math.floor(bIdx / blocksPerSide);
-      const bc = bIdx % blocksPerSide;
-
-      const quadOrder = [0, 1, 2, 3];
-      fisherYatesShuffle(quadOrder, rng);
-
-      for (let qi = 0; qi < 4; qi++) {
-        const q = quadOrder[qi];
-        const qr = q >> 1;
-        const qc = q & 1;
-        const r0 = br * blockSize + qr * childSize;
-        const c0 = bc * blockSize + qc * childSize;
-
-        let hasOccupied = false;
-        for (let dr = 0; dr < childSize && !hasOccupied; dr++) {
-          const rowBase = (r0 + dr) * n + c0;
-          for (let dc = 0; dc < childSize; dc++) {
-            if (occupied[rowBase + dc] === 1) {
-              hasOccupied = true;
-              break;
-            }
-          }
-        }
-
-        if (!hasOccupied) {
-          const pick = rng.nextUint32() % childArea;
-          const dr = Math.floor(pick / childSize);
-          const dc = pick % childSize;
-          const flat = (r0 + dr) * n + (c0 + dc);
-          occupied[flat] = 1;
-          order[cursor++] = flat;
-        }
-      }
+    for (const cell of cells) {
+      if (occupied.has(cell)) continue;
+      const pick = rng.nextUint32() % (size * size);
+      const row = Math.floor(cell / side) * size + Math.floor(pick / size);
+      order[cursor++] = row * n + (cell % side) * size + pick % size;
     }
   }
-
-  if (cursor < total) {
-    const remaining: number[] = [];
-    for (let flat = 0; flat < total; flat++) {
-      if (occupied[flat] === 0) {
-        remaining.push(flat);
-      }
-    }
-    fisherYatesShuffle(remaining, rng);
-    for (let i = 0; i < remaining.length; i++) {
-      order[cursor++] = remaining[i];
-    }
-  }
-
   return order;
 }
 

@@ -1163,6 +1163,7 @@ def run_grounding_case(
             past_kvs=cache_kvs,
         )
 
+        scores = [0.0] * total_slots
         slot_confs = [0.0] * total_slots
         raw_top1s = [0] * total_slots
         proposals = [0] * total_slots
@@ -1178,6 +1179,7 @@ def run_grounding_case(
             masked[UNI_LOC_START_ID : UNI_LOC_END_ID + 1] = row_logits[UNI_LOC_START_ID : UNI_LOC_END_ID + 1]
             probs = torch.softmax(masked, dim=-1)
             prop = int(masked.argmax(dim=-1).item())
+            scores[k] = float(masked[prop].item())
             slot_confs[k] = float(probs[prop].item())
             proposals[k] = prop
 
@@ -1185,7 +1187,7 @@ def run_grounding_case(
                 guard_slots.append(k)
 
         quota = math.ceil(len(remaining) / (steps - s))
-        ranked = sorted(remaining, key=lambda k: (-slot_confs[k], k))
+        ranked = sorted(remaining, key=lambda k: (-scores[k], k))
         selected = sorted(ranked[:quota])
         for k in selected:
             suffix_tokens[slot_suffix_indices[k]] = proposals[k]
@@ -1264,6 +1266,7 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(description="Generate PyTorch 2.15.0 UNI multimodal fixtures")
     parser.add_argument("--params-dir", type=Path, default=DEFAULT_PARAMS_DIR)
+    parser.add_argument("--phase1", action="store_true", help="write changed fields for tests/uni-ground-reference.json")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT_PATH)
     args = parser.parse_args()
 
@@ -1479,6 +1482,10 @@ def main() -> None:
         },
     }
 
+    if args.phase1:
+        fixture = {k: fixture[k] for k in (
+            "torchVersion", "pythonVersion", "weightsSha256", "objectGrounding"
+        )}
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(fixture, separators=(",", ":"), allow_nan=False) + "\n", encoding="utf-8")
     print(

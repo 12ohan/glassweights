@@ -437,7 +437,9 @@ export function runUniForwardPass(
   const { embeddings, seqLen, routing } = resolveInputsAndRouting(model, options);
   const routingPlan = canonicalizeTokenRouting(routing);
   const canonicalRouting = routingPlan.canonical;
-  const prefillMode: UniElasticPrefillMode = options.prefillMode ?? 'hf_faithful';
+  const prefillMode: UniElasticPrefillMode =
+    options.downstreamTarget === 'g' && !options.computeTextHead
+      ? options.prefillMode ?? 'hf_faithful' : 'hf_faithful';
 
   const { pastLen, pastRouting } = resolvePastState(model, options);
   const kvLen = pastLen + seqLen;

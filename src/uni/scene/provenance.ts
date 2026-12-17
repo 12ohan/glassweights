@@ -186,7 +186,7 @@ export function resolveUniSessionContext(
   const viewReadout =
     viewReadouts.find((v) => v.viewId === executionViewId) ?? viewReadouts[0]!;
   const prefixTokens = Math.max(1, branch.prefixCache.seqLen);
-  const d5Comparison = buildUniElasticD5Comparison(executionViewId, prefixTokens);
+  const d5Comparison = buildUniElasticD5Comparison(executionViewId, prefixTokens, branch.prefixCache);
 
   const badges: UniProvenanceBadge[] = [
     {
@@ -199,7 +199,7 @@ export function resolveUniSessionContext(
     {
       label:
         branch.prefillMode === 'elastic_pruned'
-          ? 'D5: Elastic-Pruned (18L U + 34L G · 0 ULP)'
+          ? 'D5: Elastic-Pruned (18L U + 34L G · unmeasured)'
           : 'D5: HF-Faithful (34L U Prefill)',
       tone: branch.prefillMode === 'elastic_pruned' ? 'g_teal' : 'gold',
     },
@@ -429,15 +429,33 @@ export function pickHitToUniCell(
     rotaryPlane = hit.hitCol % (UNI_MINI_CONFIG.headDim / 2);
   }
 
-  const tokenIndex =
-    hit.tokenIndex !== undefined
-      ? hit.tokenIndex
-      : hit.hitRow !== undefined
-        ? hit.hitRow
-        : null;
-
-  const absPosition =
-    hit.absoluteTokenOffset !== undefined ? hit.absoluteTokenOffset : null;
+  let tokenIndex = hit.tokenIndex ?? hit.hitRow ?? null;
+  let absPosition = hit.absoluteTokenOffset ?? null;
+  let keyIndex: number | null = null;
+  let semanticTag = hit.semanticTag ?? null;
+  if (viewMode === 'joint_attn') {
+    const row = hit.hitRow ?? 0;
+    const col = hit.hitCol ?? 0;
+    const q0 = parseTagInt(tag, 'q0');
+    const positions = /;positions=([0-9,-]+)/.exec(tag)?.[1].split(',').map(Number);
+    semanticTag = tag.replace(/;positions=[0-9,-]+/, '');
+    tokenIndex = q0 === null ? null : q0 + row;
+    absPosition = positions?.[row] ?? null;
+    if (tKey === 'softmax_overview') {
+      const width = parseTagInt(tag, 'keys');
+      if (width && width > 0) {
+        qHeadIndex = Math.floor(col / width);
+        keyIndex = (parseTagInt(tag, 'k0') ?? 0) + col % width;
+        kvHeadIndex = Math.floor(qHeadIndex / UNI_MINI_CONFIG.kvGroupSize);
+      }
+    } else if (tKey === 'rope_llama4_table') {
+      rotaryPlane = col < 8 ? col % 4 : col === 9 && row < 4 ? row : null;
+      const kind = col < 4 ? 'cos' : col < 8 ? 'sin' : col === 8 ? 'scale' : row < 4 ? 'invFreq' : 'padding';
+      semanticTag += `;column=${kind}`;
+    } else if (tKey === 'd5_prefix_kv') {
+      keyIndex = col;
+    }
+  }
 
   return Object.freeze({
     viewMode,
@@ -455,7 +473,8 @@ export function pickHitToUniCell(
     absPosition,
     row: hit.hitRow ?? null,
     col: hit.hitCol ?? null,
-    semanticTag: hit.semanticTag ?? null,
+    keyIndex,
+    semanticTag,
   });
 }
 

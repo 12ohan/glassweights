@@ -291,7 +291,9 @@ export function buildFixedPrefixTokenIds(): Int32Array {
 export function embedFixedPrefixTokens(
   genEmbedding: Float32Array,
   hiddenSize: number = UNI_MINI_CONFIG.hiddenSize,
+  gainPresetId: UniGainPresetId = UNI_MINI_CONFIG.defaultGainPreset,
 ): Float32Array {
+  const gain = Math.fround(UNI_GAIN_PRESETS[gainPresetId].generationEmbeddingScale);
   const count = UNI_MINI_GEN_FIXED_PREFIX_COUNT;
   const start = UNI_MINI_GEN_FIXED_PREFIX_START_ID;
   const minLength = (start + count) * hiddenSize;
@@ -306,7 +308,7 @@ export function embedFixedPrefixTokens(
     const srcBase = (start + i) * hiddenSize;
     const dstBase = i * hiddenSize;
     for (let d = 0; d < hiddenSize; d++) {
-      out[dstBase + d] = genEmbedding[srcBase + d];
+      out[dstBase + d] = genEmbedding[srcBase + d] * gain;
     }
   }
   return out;

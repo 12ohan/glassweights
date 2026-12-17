@@ -74,22 +74,18 @@ import {
   expandPackedImageHiddenStates,
   stripGenerationRowMarkers,
 } from '../codec';
-import { embedUniGenTokens, embedUniTextTokens, runUniForwardPass } from '../forward';
-import { cropUniKvCache, extractRowPastKvs } from '../kvCache';
+import { embedUniGenTokens } from '../forward';
 import {
   applyEditDualCfgLogits,
-  applyT2iCfgLogits,
   decodeMarkedCodesToImage,
 } from '../imageSampler';
 import type { UniSession } from '../session';
-import { groundObjects, locBinsToPixelBox } from '../textSampler';
+import { locBinsToPixelBox } from '../textSampler';
 import { initSemanticTreeState } from '../tree';
 import {
   UNI_MINI_LOC_END_ID,
-  UNI_MINI_LOC_END_TOKEN_ID,
   UNI_MINI_LOC_START_ID,
   UNI_MINI_MASK_TOKEN_ID,
-  UNI_MINI_UND_PAD_TOKEN_ID,
   UNI_MINI_VOCAB,
   UNI_MINI_VQ_CODEBOOK_SIZE,
   type UniEditGuidanceMode,
@@ -98,11 +94,7 @@ import {
   type UniSourcePaddingVqMask,
 } from '../types';
 import {
-  createUniScenePreset,
-  fixOnePrompt,
   padToSquareAndResize,
-  runMiniVisionPipeline,
-  spliceVisualEmbeddingsIntoPrompt,
 } from '../vision';
 import {
   auditAtlasRegions,
@@ -391,7 +383,7 @@ function buildGenerationOutputEditScene(
 
   const isEdit = branch.taskMode === 'image_edit';
   const activeMode: UniEditGuidanceMode =
-    options?.editGuidanceMode ?? branch.guidanceMode ?? 'legacy';
+    branch.guidanceMode ?? 'legacy';
   const showPaddingLockOverlay = options?.showPaddingLockOverlay ?? true;
   const cropToSource = options?.cropToSource ?? true;
 
@@ -454,60 +446,41 @@ function buildGenerationOutputEditScene(
 
   if (isEdit && hasDenoiseState && ctx.cfgBatchSize === 3) {
     const uncond = headLogits.perBranchGenLogits[0] ?? expandedLogits;
-    const vqDrop = headLogits.perBranchGenLogits[1] ?? expandedLogits;
-    const full = headLogits.perBranchGenLogits[2] ?? expandedLogits;
-    mixerLegacyFull = applyEditDualCfgLogits(uncond, vqDrop, full, 'legacy', wTxt, wImg);
-    mixerIndependentFull = applyEditDualCfgLogits(uncond, vqDrop, full, 'independent', wTxt, wImg);
-    mixerIp2pFull = applyEditDualCfgLogits(uncond, vqDrop, full, 'ip2p', wTxt, wImg);
+    const middle = headLogits.perBranchGenLogits[1]!;
+    const full = headLogits.perBranchGenLogits[2]!;
+    const imageOnly = activeMode === 'ip2p';
+    const unavailable = new Float32Array(full.length);
+    mixerLegacyFull = imageOnly || wImg <= -1 ? unavailable
+      : applyEditDualCfgLogits(uncond, middle, full, 'legacy', wTxt, wImg);
+    mixerIndependentFull = imageOnly ? unavailable
+      : applyEditDualCfgLogits(uncond, middle, full, 'independent', wTxt, wImg);
+    mixerIp2pFull = imageOnly ? headLogits.guidedGenLogits! : unavailable;
     mixerLabels = [
-      `Dual-CFG · legacy (w_txt=${wTxt}, w_img=${wImg})`,
-      `Dual-CFG · independent (w_txt=${wTxt}, w_img=${wImg})`,
-      `Dual-CFG · ip2p (w_txt=${wTxt}, w_img=${wImg})`,
+      imageOnly || wImg <= -1 ? 'Legacy unavailable' : 'Dual-CFG · legacy',
+      imageOnly ? 'Independent unavailable' : 'Dual-CFG · independent',
+      imageOnly ? 'Dual-CFG · ip2p' : 'IP2P unavailable · needs image-only prefill',
     ];
-  } else if (!isEdit && hasDenoiseState && ctx.cfgBatchSize >= 2) {
-    const uncond = headLogits.perBranchGenLogits[0] ?? expandedLogits;
-    const cond = headLogits.perBranchGenLogits[1] ?? expandedLogits;
-    const guided = headLogits.guidedGenLogits ?? applyT2iCfgLogits(uncond, cond, wTxt);
-    // Exact T2I guidance (wImg = 0): legacy and independent both reduce to uncond + wTxt * (cond - uncond)
-    mixerLegacyFull = applyEditDualCfgLogits(uncond, uncond, cond, 'legacy', wTxt, 0);
-    mixerIndependentFull = applyEditDualCfgLogits(uncond, uncond, cond, 'independent', wTxt, 0);
-    mixerIp2pFull = guided;
+  } else if (!isEdit && hasDenoiseState) {
+    const full = headLogits.perBranchGenLogits[ctx.cfgBatchSize - 1]!;
+    mixerLegacyFull = ctx.cfgBatchSize === 2 ? headLogits.perBranchGenLogits[0]! : new Float32Array(full.length);
+    mixerIndependentFull = full;
+    mixerIp2pFull = headLogits.guidedGenLogits ?? full;
     mixerLabels = [
-      `T2I CFG · legacy (w_txt=${wTxt}, w_img=0)`,
-      `T2I CFG · independent (w_txt=${wTxt}, w_img=0)`,
-      `T2I CFG · Guided Output (w_txt=${wTxt})`,
+      ctx.cfgBatchSize === 2 ? 'Unconditional' : 'No unconditional row',
+      'Conditional',
+      `T2I output (B=${ctx.cfgBatchSize}, text=${wTxt})`,
     ];
   } else {
-    mixerLegacyFull = expandedLogits;
-    mixerIndependentFull = applyEditDualCfgLogits(
-      expandedLogits,
-      expandedLogits,
-      expandedLogits,
-      'independent',
-      wTxt,
-      wImg,
-    );
-    mixerIp2pFull = applyEditDualCfgLogits(
-      expandedLogits,
-      expandedLogits,
-      expandedLogits,
-      'ip2p',
-      wTxt,
-      wImg,
-    );
-    mixerLabels = [
-      `Dual-CFG Sim · legacy`,
-      `Dual-CFG Sim · independent`,
-      `Dual-CFG Sim · ip2p`,
-    ];
+    mixerLegacyFull = mixerIndependentFull = mixerIp2pFull = new Float32Array(expandedLogits.length);
+    mixerLabels = ['Awaiting denoise', 'Awaiting denoise', 'Awaiting denoise'];
   }
 
-  const activeGuidedFull =
-    activeMode === 'legacy'
-      ? mixerLegacyFull
-      : activeMode === 'independent'
-        ? mixerIndependentFull
-        : mixerIp2pFull;
+  // Only the recorded branch can supply candidate logits for this trajectory.
+  const activeGuidedFull = headLogits.guidedGenLogits ?? mixerIp2pFull;
+  const selectedMode = isEdit ? activeMode : 'ip2p'; // stable third plate = guided result
+  const outputLabel = !hasDenoiseState ? 'Prefill · predictor preview; mixer pending'
+    : isEdit ? `U16 Dual-CFG Mode: ${activeMode} (w_txt=${wTxt}, w_img=${wImg})`
+      : `T2I · B=${ctx.cfgBatchSize} · text=${wTxt}`;
 
   const selectedCols = selectTopVqColumns(
     activeGuidedFull,
@@ -518,7 +491,7 @@ function buildGenerationOutputEditScene(
   );
   const genPredictorTop32 = sliceVqLogits(expandedLogits, selectedCols, gridLen, vqVocab);
   const strippedContentLogits = stripMarkedRowsFromLogits(
-    genPredictorTop32,
+    sliceVqLogits(activeGuidedFull, selectedCols, gridLen, vqVocab),
     gridRows,
     markedCols,
     gridRows,
@@ -539,7 +512,7 @@ function buildGenerationOutputEditScene(
   let paddingLockMask: UniSourcePaddingVqMask | undefined = branch.sourcePaddingMask;
 
   if (isEdit) {
-    sourceImage = createUniScenePreset(branch.scenePresetId ?? 'harbor_panorama_16x8');
+    sourceImage = ctx.session.getSourceImage(branch.branchId);
     letterboxResult = padToSquareAndResize(sourceImage, cfg.imageResolution);
     if (!paddingLockMask) {
       paddingLockMask = {
@@ -674,7 +647,7 @@ function buildGenerationOutputEditScene(
   const atlasKey = computeAtlasContentKey(
     'output_edit',
     atlas,
-    `${record.recordId}:${activeMode}:${cropToSource ? 'crop' : 'pad'}`,
+    `${record.recordId}:${activeMode}`,
   );
 
   // Build 5-pass 3D geometry
@@ -777,12 +750,13 @@ function buildGenerationOutputEditScene(
       ez: 2.1,
       sheetKind: SHEET_KIND_STANDARD,
       role: SHEET_ROLE_SCORES,
-      highlight: activeMode === 'legacy' ? SHEET_HL_ACTIVE : SHEET_HL_OPERAND_B,
-      groupIndex: 0,
-      semanticTag: 'branch=g;groupRole=cfg;cfg=0;mode=legacy',
+      highlight: selectedMode === 'legacy' ? SHEET_HL_ACTIVE : SHEET_HL_OPERAND_B,
+      ...(isEdit ? {groupIndex: 0} : {}),
+      semanticTag: isEdit ? 'branch=g;groupRole=cfg;cfg=0;mode=legacy' : ctx.cfgBatchSize === 2 ? 'branch=g;cfg=0;role=unconditional' : 'branch=g;role=absent',
       label: mixerLabels[0],
-      sublabel: 'cond = (full + w_img*vq_drop)/(1+w_img); (1+w_txt)*cond - w_txt*uncond (G = 0.0)',
-      badge: activeMode === 'legacy' ? 'Active · legacy' : 'cfg=0',
+      sublabel: isEdit && hasDenoiseState && !mixerLabels[0].includes('unavailable')
+        ? 'cond = (full + w_img*vq_drop)/(1+w_img); (1+w_txt)*cond - w_txt*uncond (G = 0.0)' : mixerLabels[0],
+      badge: selectedMode === 'legacy' && hasDenoiseState ? 'Active output' : '',
     },
     {
       id: 'cfg_mixer_independent',
@@ -792,12 +766,13 @@ function buildGenerationOutputEditScene(
       ez: 2.1,
       sheetKind: SHEET_KIND_STANDARD,
       role: SHEET_ROLE_SCORES,
-      highlight: activeMode === 'independent' ? SHEET_HL_ACTIVE : SHEET_HL_OPERAND_B,
-      groupIndex: 1,
-      semanticTag: 'branch=g;groupRole=cfg;cfg=1;mode=independent',
+      highlight: selectedMode === 'independent' ? SHEET_HL_ACTIVE : SHEET_HL_OPERAND_B,
+      ...(isEdit ? {groupIndex: 1} : {}),
+      semanticTag: isEdit ? 'branch=g;groupRole=cfg;cfg=1;mode=independent' : `branch=g;cfg=${ctx.cfgBatchSize - 1};role=conditional`,
       label: mixerLabels[1],
-      sublabel: 'uncond + w_txt*(full - uncond) + w_img*(full - vq_drop) (G = 0.0)',
-      badge: activeMode === 'independent' ? 'Active · independent' : 'cfg=1',
+      sublabel: isEdit && hasDenoiseState && !mixerLabels[1].includes('unavailable')
+        ? 'full + w_txt*(full - uncond) + w_img*(full - vq_drop) (G = 0.0)' : mixerLabels[1],
+      badge: selectedMode === 'independent' && hasDenoiseState ? 'Active output' : '',
     },
     {
       id: 'cfg_mixer_ip2p',
@@ -807,12 +782,13 @@ function buildGenerationOutputEditScene(
       ez: 2.1,
       sheetKind: SHEET_KIND_STANDARD,
       role: SHEET_ROLE_SCORES,
-      highlight: activeMode === 'ip2p' ? SHEET_HL_ACTIVE : SHEET_HL_OPERAND_B,
-      groupIndex: 2,
-      semanticTag: 'branch=g;groupRole=cfg;cfg=2;mode=ip2p',
+      highlight: selectedMode === 'ip2p' ? SHEET_HL_ACTIVE : SHEET_HL_OPERAND_B,
+      ...(isEdit ? {groupIndex: 2} : {}),
+      semanticTag: isEdit ? 'branch=g;groupRole=cfg;cfg=2;mode=ip2p' : 'branch=g;role=guided',
       label: mixerLabels[2],
-      sublabel: 'uncond + w_img*(vq_drop - uncond) + w_txt*(full - vq_drop) (G = 0.0)',
-      badge: activeMode === 'ip2p' ? 'Active · ip2p' : 'cfg=2',
+      sublabel: isEdit && hasDenoiseState && !mixerLabels[2].includes('unavailable')
+        ? 'U + (1+i)(M-U) + (1+t)(F-M) (G = 0.0)' : mixerLabels[2],
+      badge: selectedMode === 'ip2p' && hasDenoiseState ? 'Active output' : '',
     },
     {
       id: 'u18_padding_lock_mask',
@@ -961,7 +937,7 @@ function buildGenerationOutputEditScene(
     );
   }
 
-  // Flow ribbons connecting expand -> gen_predictor -> strip -> Dual-CFG mixers -> lock mask -> luma -> RGB dock
+  // Predictor → active guidance → content candidates → tree update → decode.
   const xz = (x: number, z: number) => ({ x, z });
   flow.addPolylineXZ(
     [
@@ -983,73 +959,40 @@ function buildGenerationOutputEditScene(
     UNI_FLOW_COLORS.gTeal,
     true,
   );
-  flow.addPolylineXZ(
-    [
-      xz(
-        stageFrames.gen_predictor_top32.center[0] +
-          stageFrames.gen_predictor_top32.extent[0] * 0.5 +
-          0.06,
-        -4.6,
-      ),
-      xz(
-        stageFrames.stripped_content_logits.center[0] -
-          stageFrames.stripped_content_logits.extent[0] * 0.5 -
-          0.06,
-        -4.6,
-      ),
-    ],
-    RIBBON_Y,
-    0.16,
-    UNI_FLOW_COLORS.gTeal,
-    true,
-  );
-
   const activeMixerId: UniOutputEditGenStageId =
-    activeMode === 'legacy'
+    selectedMode === 'legacy'
       ? 'cfg_mixer_legacy'
-      : activeMode === 'independent'
+      : selectedMode === 'independent'
         ? 'cfg_mixer_independent'
         : 'cfg_mixer_ip2p';
   const activeMixerFrame = stageFrames[activeMixerId];
 
-  flow.addCubicXZ(
-    xz(
-      stageFrames.stripped_content_logits.center[0],
-      stageFrames.stripped_content_logits.center[2] +
-        stageFrames.stripped_content_logits.extent[2] * 0.5 +
-        0.06,
-    ),
-    xz(stageFrames.stripped_content_logits.center[0], -1.8),
-    xz(activeMixerFrame.center[0], -1.8),
-    xz(
-      activeMixerFrame.center[0],
-      activeMixerFrame.center[2] - activeMixerFrame.extent[2] * 0.5 - 0.06,
-    ),
-    RIBBON_Y,
-    0.16,
-    UNI_FLOW_COLORS.gTeal,
-    true,
-    20,
-  );
-  flow.addCubicXZ(
-    xz(
-      activeMixerFrame.center[0],
-      activeMixerFrame.center[2] + activeMixerFrame.extent[2] * 0.5 + 0.06,
-    ),
-    xz(activeMixerFrame.center[0], 3.1),
-    xz(stageFrames.decoded_luma_16x16.center[0], 3.1),
-    xz(
-      stageFrames.decoded_luma_16x16.center[0],
-      stageFrames.decoded_luma_16x16.center[2] -
-        stageFrames.decoded_luma_16x16.extent[2] * 0.5 -
-        0.06,
-    ),
-    RIBBON_Y,
-    0.18,
-    UNI_FLOW_COLORS.gTeal,
-    true,
-    20,
-  );
+  const predictor = stageFrames.gen_predictor_top32;
+  const strip = stageFrames.stripped_content_logits;
+  const decoder = stageFrames.decoded_luma_16x16;
+  if (hasDenoiseState) {
+    flow.addCubicXZ(
+      xz(predictor.center[0], predictor.center[2] + predictor.extent[2] / 2),
+      xz(predictor.center[0], -2), xz(activeMixerFrame.center[0] - 0.55, -2),
+      xz(activeMixerFrame.center[0] - 0.55, activeMixerFrame.center[2] - activeMixerFrame.extent[2] / 2),
+      RIBBON_Y, 0.16, UNI_FLOW_COLORS.gTeal, true, 20,
+    );
+    flow.addCubicXZ(
+      xz(activeMixerFrame.center[0] + 0.55, activeMixerFrame.center[2] - activeMixerFrame.extent[2] / 2),
+      xz(activeMixerFrame.center[0] + 0.55, -1.4), xz(strip.center[0], -1.4),
+      xz(strip.center[0], strip.center[2] + strip.extent[2] / 2),
+      RIBBON_Y, 0.16, UNI_FLOW_COLORS.gTeal, true, 20,
+    );
+    flow.addPolylineXZ([
+      xz(strip.center[0] + strip.extent[0] / 2, strip.center[2]),
+      xz(6.3, strip.center[2]), xz(6.3, 3.2), xz(decoder.center[0], 3.2),
+      xz(decoder.center[0], decoder.center[2] - decoder.extent[2] / 2),
+    ], RIBBON_Y, 0.16, UNI_FLOW_COLORS.gTeal, true);
+    overlayAnchors.push({
+      id: 'sample_codes', label: 'Sample candidates → update tree → decode codes',
+      worldPos: [6.3, 0.32, 3.2], tone: 'g_teal',
+    });
+  }
   flow.addPolylineXZ(
     [
       xz(
@@ -1180,7 +1123,7 @@ function buildGenerationOutputEditScene(
     ...ctx.provenanceBadges,
     Object.freeze({ label: UNI_SCENE_VISUAL_HONESTY_BADGE, tone: 'muted' as const }),
     Object.freeze({
-      label: `U16 Dual-CFG Mode: ${activeMode} (w_txt=${wTxt}, w_img=${wImg})`,
+      label: outputLabel,
       tone: 'g_teal' as const,
     }),
     Object.freeze({
@@ -1213,7 +1156,7 @@ function buildGenerationOutputEditScene(
     title: isEdit
       ? 'View 6 · Output, Dual-CFG Editing & U18 Crop Pipeline'
       : 'View 6 · Output & PackedLinearImageCodec Expand Pipeline (T2I)',
-    subtitle: `${ctx.viewReadout.label} · ${activeMode} · ${regions.length} RG32F rects (${audit.utilizationPct.toFixed(1)}%)`,
+    subtitle: `${ctx.viewReadout.label} · ${outputLabel} · ${regions.length} RG32F rects (${audit.utilizationPct.toFixed(1)}%)`,
     layerIndex: null,
     executionViewId: ctx.executionViewId,
     prefillMode: ctx.prefillMode,
@@ -1257,188 +1200,48 @@ function buildGenerationOutputEditScene(
 // UNDERSTANDING / GROUNDING PIPELINE SCENE
 // ============================================================================
 
-const EMPTY_TRACE_LAYERS: ReadonlySet<number> = new Set<number>();
-
-function resolveCausalTailLogits(
-  ctx: UniResolvedSessionContext,
-  vocabSize: number,
-): Float32Array {
-  const curStartPos = ctx.record.positionIds[0] ?? 0;
-  let cursorId = ctx.record.parentRecordId;
-  let hops = 0;
-  while (cursorId !== null && hops < 128) {
-    const rec = ctx.session.getRecord(cursorId);
-    if (!rec) break;
-    const recStartPos = rec.positionIds[0] ?? 0;
-    // Multi-block Understanding: when stepping back into the immediately preceding committed
-    // text_block_step (whose start position strictly precedes the active block), reconstruct
-    // that block's causal commit tail logits directly (even when its denoising record has
-    // maskMode === 'bidirectional'), matching UniSession.finalizeTextBlockCommit at 0 ULP.
-    if (
-      rec.kind === 'text_block_step' &&
-      rec.textState &&
-      recStartPos < curStartPos
-    ) {
-      if (rec.maskMode === 'causal') {
-        const head = ctx.session.reconstructStepHeadLogits(rec.recordId);
-        const logits = head.perBranchTextLogits[0];
-        if (logits && logits.length >= vocabSize) {
-          return new Float32Array(logits.subarray(logits.length - vocabSize, logits.length));
-        }
-      } else if (recStartPos <= ctx.branch.prefixCache.seqLen) {
-        const { pastKvs, pastRouting } = extractRowPastKvs(
-          cropUniKvCache(ctx.branch.prefixCache, recStartPos),
-          0,
-        );
-        const commit = runUniForwardPass(ctx.bundle.core, {
-          tokenIds: rec.textState.tokenIds,
-          maskMode: 'causal',
-          useCache: false,
-          prefillMode: 'hf_faithful',
-          downstreamTarget: 'u',
-          pastKvs,
-          pastRouting,
-          computeTextHead: true,
-          computeGenHead: false,
-          retainedTraceLayers: EMPTY_TRACE_LAYERS,
-        });
-        const logits = commit.textLogits;
-        if (logits && logits.length >= vocabSize) {
-          return new Float32Array(logits.subarray(logits.length - vocabSize, logits.length));
-        }
-      }
-    }
-    if (rec.kind === 'prefill' || rec.maskMode === 'causal') {
-      const head = ctx.session.reconstructStepHeadLogits(rec.recordId);
-      const logits = head.perBranchTextLogits[0];
-      if (logits && logits.length >= vocabSize) {
-        return new Float32Array(logits.subarray(logits.length - vocabSize, logits.length));
-      }
-    }
-    cursorId = rec.parentRecordId;
-    hops += 1;
-  }
-  const curHead = ctx.resolveStepHeadLogits();
-  const curLogits = curHead.perBranchTextLogits[0];
-  if (curLogits && curLogits.length >= vocabSize) {
-    return new Float32Array(curLogits.subarray(curLogits.length - vocabSize, curLogits.length));
-  }
-  return new Float32Array(vocabSize);
-}
-
 function buildGroundingBoxesFromContext(
   ctx: UniResolvedSessionContext,
   sourceImage: UniRgbImage,
   shiftedLogits: Float32Array,
-  slotTokens: Int32Array,
-): readonly UniGroundingBox[] {
+  tokens: Int32Array,
+) {
+  const layout = ctx.session.getGroundingLayout(ctx.branch.branchId);
+  const boxes: UniGroundingBox[] = [];
+  const labels: string[] = [];
   const vocabSize = ctx.bundle.core.config.vocabSize;
-
-  // If currently on a grounding_step with live coordinate slots, decode directly from slotTokens + shiftedLogits
-  if (ctx.record.kind === 'grounding_step' && slotTokens.length >= 4) {
-    const slotIndices: number[] = [];
-    for (let i = 0; i < slotTokens.length; i++) {
-      const id = slotTokens[i]!;
-      if (
-        id === UNI_MINI_MASK_TOKEN_ID ||
-        (id >= UNI_MINI_LOC_START_ID && id <= UNI_MINI_LOC_END_ID)
-      ) {
-        slotIndices.push(i);
-      }
+  const isLoc = (id: number) => id >= UNI_MINI_LOC_START_ID && id <= UNI_MINI_LOC_END_ID;
+  let stripped = 0;
+  layout?.tags.forEach((tag, b) => {
+    const offsets = Array.from(layout.indices.slice(4 * b, 4 * b + 4));
+    const ids = offsets.map(offset => tokens[offset]!);
+    stripped += ids.filter(isLoc).length;
+    if (!ids.every(isLoc)) {
+      const state = ids.some(id => !isLoc(id) && id !== UNI_MINI_MASK_TOKEN_ID) ? 'invalid' : 'pending';
+      labels.push(`${tag} · ${state} <LOC_*>: ${ids.map(id => UNI_MINI_VOCAB[id] ?? id).join(' ')}`);
+      return;
     }
-    const numBoxes = Math.floor(slotIndices.length / 4);
-    if (numBoxes >= 1) {
-      const boxes: UniGroundingBox[] = [];
-      const gtTags = sourceImage.groundTruthBoxes ?? [];
-      for (let b = 0; b < numBoxes; b++) {
-        const ids: number[] = [];
-        const strs: string[] = [];
-        const bins: number[] = [];
-        const rawIds: number[] = [];
-        let intervened = 0;
-
-        for (let k = 0; k < 4; k++) {
-          const slotPos = slotIndices[b * 4 + k]!;
-          const tok = slotTokens[slotPos]!;
-          const rowBase = Math.min(slotPos, Math.floor(shiftedLogits.length / vocabSize) - 1) * vocabSize;
-          let rawTop1 = 0;
-          let rawBest = -Infinity;
-          let locBestId: number = UNI_MINI_LOC_START_ID;
-          let locBestVal = -Infinity;
-          for (let v = 0; v < vocabSize; v++) {
-            const val = shiftedLogits[rowBase + v]!;
-            if (val > rawBest) {
-              rawBest = val;
-              rawTop1 = v;
-            }
-            if (v >= UNI_MINI_LOC_START_ID && v <= UNI_MINI_LOC_END_ID && val > locBestVal) {
-              locBestVal = val;
-              locBestId = v;
-            }
-          }
-          const resolvedId =
-            tok >= UNI_MINI_LOC_START_ID && tok <= UNI_MINI_LOC_END_ID ? tok : locBestId;
-          if (rawTop1 < UNI_MINI_LOC_START_ID || rawTop1 > UNI_MINI_LOC_END_ID) {
-            intervened += 1;
-          }
-          ids.push(resolvedId);
-          strs.push(UNI_MINI_VOCAB[resolvedId]!);
-          bins.push(resolvedId - UNI_MINI_LOC_START_ID);
-          rawIds.push(rawTop1);
-        }
-
-        const normBins = [bins[0]!, bins[1]!, bins[2]!, bins[3]!] as const;
-        boxes.push(
-          Object.freeze({
-            tag: gtTags[b]?.tag ?? (b === 0 ? 'cat' : `obj_${b}`),
-            locTokenIds: [ids[0]!, ids[1]!, ids[2]!, ids[3]!] as const,
-            locTokenStrings: [strs[0]!, strs[1]!, strs[2]!, strs[3]!] as const,
-            normalizedBins: normBins,
-            pixelBox: locBinsToPixelBox(normBins, sourceImage.width, sourceImage.height, 16),
-            rawTop1Ids: [rawIds[0]!, rawIds[1]!, rawIds[2]!, rawIds[3]!] as const,
-            guardIntervenedCount: intervened,
-          }),
-        );
+    const raw = offsets.map(offset => {
+      const start = offset * vocabSize;
+      let best = 0;
+      for (let i = 1; i < vocabSize; i++) {
+        if (shiftedLogits[start + i]! > shiftedLogits[start + best]!) best = i;
       }
-      return Object.freeze(boxes);
-    }
-  }
-
-  // Otherwise run clean-room `groundObjects` on the source image using Mini RADIO-H features
-  const visionTrace = runMiniVisionPipeline(
-    sourceImage,
-    ctx.bundle.vision,
-    ctx.gainPresetId,
-  );
-  const basePrompt = Int32Array.from([1, 10, UNI_MINI_UND_PAD_TOKEN_ID, 26, 27]);
-  const fixed = fixOnePrompt(
-    basePrompt,
-    visionTrace.projector.tokenGridRows,
-    visionTrace.projector.tokenGridCols,
-  );
-  const textEmbeds = embedUniTextTokens(fixed.expandedTokenIds, ctx.bundle.core);
-  const promptEmbeds = spliceVisualEmbeddingsIntoPrompt(
-    fixed.expandedTokenIds,
-    textEmbeds,
-    fixed.visualSlotIndices,
-    visionTrace.projector.visualEmbeddings,
-    ctx.bundle.core.config.hiddenSize,
-  );
-  const tags =
-    sourceImage.groundTruthBoxes && sourceImage.groundTruthBoxes.length > 0
-      ? sourceImage.groundTruthBoxes.map((b) => b.tag)
-      : ['cat'];
-
-  const grounded = groundObjects(ctx.bundle.core, {
-    promptTokenIds: fixed.expandedTokenIds,
-    promptInputsEmbeds: promptEmbeds,
-    imageWidth: sourceImage.width,
-    imageHeight: sourceImage.height,
-    tags,
-    steps: 2,
-    enforceLocDomainGuard: true,
+      return best;
+    });
+    const tuple = <T>(xs: T[]) => [xs[0]!, xs[1]!, xs[2]!, xs[3]!] as const;
+    const normalizedBins = tuple(ids.map(id => id - UNI_MINI_LOC_START_ID));
+    boxes.push(Object.freeze({
+      tag,
+      locTokenIds: tuple(ids),
+      locTokenStrings: tuple(ids.map(id => UNI_MINI_VOCAB[id]!)),
+      normalizedBins,
+      pixelBox: locBinsToPixelBox(normalizedBins, sourceImage.width, sourceImage.height, 16),
+      rawTop1Ids: tuple(raw),
+      guardIntervenedCount: layout.guarded ? raw.filter(id => !isLoc(id)).length : 0,
+    }));
   });
-  return grounded.boxes;
+  return { boxes, labels, stripped };
 }
 
 function buildUnderstandingOutputScene(
@@ -1454,47 +1257,24 @@ function buildUnderstandingOutputScene(
     branch.taskMode === 'visual_understanding' || branch.taskMode === 'object_grounding';
 
   const sourceImage: UniRgbImage | undefined = hasSourceImage
-    ? createUniScenePreset(branch.scenePresetId ?? 'sunlit_cat_16x16')
+    ? ctx.session.getSourceImage(branch.branchId)
     : undefined;
 
   const headLogits = ctx.resolveStepHeadLogits();
   const fwdLogits = headLogits.perBranchTextLogits[0] ?? new Float32Array(vocabSize);
   const fwdFinalNorm = headLogits.perBranchFinalNorm[0] ?? new Float32Array(d);
-  const prevLogits = resolveCausalTailLogits(ctx, vocabSize);
+  const prevLogits = ctx.session.getCausalTail(ctx.record.recordId);
 
-  // Build shifted FLARE diffusion_head logits (`shift_logits = true`, B = 4 in understanding)
-  let slotTokens: Int32Array;
-  let blockRows: number;
-  if (record.kind === 'text_block_step' && record.textState) {
-    blockRows = Math.max(1, Math.min(16, record.textState.tokenIds.length));
-    slotTokens = record.textState.tokenIds.subarray(0, blockRows);
-  } else if (record.kind === 'grounding_step' && record.textState) {
-    blockRows = Math.max(4, Math.min(16, record.textState.tokenIds.length));
-    slotTokens = record.textState.tokenIds.subarray(0, blockRows);
-  } else if (isGrounding) {
-    blockRows = 6;
-    slotTokens = Int32Array.from([
-      UNI_MINI_MASK_TOKEN_ID,
-      UNI_MINI_MASK_TOKEN_ID,
-      UNI_MINI_MASK_TOKEN_ID,
-      UNI_MINI_MASK_TOKEN_ID,
-      UNI_MINI_LOC_END_TOKEN_ID,
-      cfg.eosTokenId,
-    ]);
-  } else {
-    blockRows = 4; // B = 4 block-diffusion default
-    slotTokens = new Int32Array(blockRows).fill(UNI_MINI_MASK_TOKEN_ID);
-  }
-
-  const shiftedLogits = new Float32Array(blockRows * vocabSize);
-  shiftedLogits.set(prevLogits.subarray(0, vocabSize), 0);
-  const availRows = Math.floor(fwdLogits.length / vocabSize);
-  for (let j = 1; j < blockRows; j++) {
-    const srcRow = Math.min(j - 1, Math.max(0, availRows - 1));
-    shiftedLogits.set(
-      fwdLogits.subarray(srcRow * vocabSize, (srcRow + 1) * vocabSize),
-      j * vocabSize,
-    );
+  // The display is windowed; semantic decoding must never use the window.
+  const layout = ctx.session.getGroundingLayout(branch.branchId);
+  const slotTokens = record.textState?.tokenIds ?? layout?.initial ?? new Int32Array(4).fill(UNI_MINI_MASK_TOKEN_ID);
+  const blockRows = Math.min(16, slotTokens.length);
+  const shiftedLogits = new Float32Array(slotTokens.length * vocabSize);
+  shiftedLogits.set(prevLogits.subarray(0, vocabSize));
+  if (record.textState) {
+    const required = (slotTokens.length - 1) * vocabSize;
+    if (fwdLogits.length < required) throw new Error('Missing shifted logits for block');
+    shiftedLogits.set(fwdLogits.subarray(0, required), vocabSize);
   }
 
   const shiftedProbs = softmaxRows(shiftedLogits, blockRows, vocabSize);
@@ -1594,8 +1374,8 @@ function buildUnderstandingOutputScene(
   });
   add({
     id: 'final_norm_hidden',
-    x0: 72,
-    y0: 0,
+    x0: 84,
+    y0: 20,
     rows: hiddenRows,
     cols: d,
     values: hiddenSlice,
@@ -1902,20 +1682,24 @@ function buildUnderstandingOutputScene(
   const rgbPreviews: UniRgbPreviewDescriptor[] = [];
   let groundingBoxes: readonly UniGroundingBox[] = [];
   if (sourceImage !== undefined) {
-    groundingBoxes = buildGroundingBoxesFromContext(
+    const decoded = buildGroundingBoxesFromContext(
       ctx,
       sourceImage,
       shiftedLogits,
       slotTokens,
     );
+    groundingBoxes = decoded.boxes;
     rgbPreviews.push(
       Object.freeze({
         id: 'output_edit_grounding',
         kind: 'grounding' as const,
         label: isGrounding
           ? `Object Grounding <LOC_0..16> (${sourceImage.width}×${sourceImage.height})`
-          : `Visual Grounding Overlay (${sourceImage.width}×${sourceImage.height})`,
-        caption: `U27: Direct ID decode preserves ${groundingBoxes.length} <LOC_0..16> box(es) (skip_special_tokens=True would strip!)`,
+          : `Visual input (${sourceImage.width}×${sourceImage.height})`,
+        caption: isGrounding
+          ? `U27 · ${groundingBoxes.length} complete · ${decoded.labels.length} pending/invalid · skip_special_tokens=True would strip ${decoded.stripped} LOC IDs · ${layout?.guarded ? 'mini LOC guard' : 'unguarded'}`
+          : 'Source image · understanding only, no grounding run',
+        groundingSlotLabels: decoded.labels,
         width: sourceImage.width,
         height: sourceImage.height,
         rgbChw: new Float32Array(sourceImage.data),
@@ -1964,7 +1748,7 @@ function buildUnderstandingOutputScene(
     ...ctx.provenanceBadges,
     Object.freeze({ label: UNI_SCENE_VISUAL_HONESTY_BADGE, tone: 'muted' as const }),
     Object.freeze({
-      label: `FLARE Block-Diffusion: B=${blockRows} · shift_logits=true (diffusion_head)`,
+      label: `FLARE Block-Diffusion: B=${slotTokens.length} · display 1–${blockRows}${record.textState ? '' : ' · prefill only, prediction pending'} · shift_logits=true (diffusion_head)`,
       tone: 'u_indigo' as const,
     }),
   ];

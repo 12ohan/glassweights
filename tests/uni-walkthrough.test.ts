@@ -241,7 +241,7 @@ describe('UNI6 Slice 6A — 5-Act, 28-Beat Guided Pedagogical Tour', () => {
     // Act I: D5 HF-Faithful (beat 2) vs Elastic-Pruned (beat 3)
     expect(scenes[2]!.prefillMode).toBe('hf_faithful');
     expect(scenes[2]!.d5Comparison?.wastedPrefixKvFraction).toBeCloseTo(16 / 34, 6);
-    expect(scenes[2]!.d5Comparison?.stage2UlpDiff).toBe(0);
+    expect(scenes[2]!.d5Comparison?.stage2UlpDiff).toBeNull();
     expect(scenes[3]!.prefillMode).toBe('elastic_pruned');
 
     // Act II: 16×8 panorama letterbox & U18 8/16 border-lock mask (beats 5–6)

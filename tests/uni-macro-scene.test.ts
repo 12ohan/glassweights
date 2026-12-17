@@ -6,7 +6,7 @@
  *      visually separated `L18..33` split towers, `L17 | L18` divider landmark, all 8 I/O bookends).
  *   3. Live `D5` toggle (`hf_faithful` vs `elastic_pruned`) on T2I (`47.1%`) & Editing (`31.4%`):
  *      distinct geometry/highlights/ribbons/anchors/landmarks/calipers + exact `d5Comparison` telemetry
- *      (`16` vs `0` wasted split-U layers, `stage2UlpDiff === 0`).
+ *      (`16` vs `0` wasted split-U layers, `stage2UlpDiff === null`).
  *   4. Strictly `0 B` `RG32F` atlas (`valueAtlas: null`, `rgbPreviews: []`, `sheetCount: 0`) and
  *      `validateSceneGeometryFinite(scene).valid === true` across all modes.
  *   5. Real raycast (`pickMacroBay`) -> `pickHitToUniCell` round-trip across all 34 U bays,
@@ -145,7 +145,7 @@ describe('UNI4 View 1 (macro) — Elastic Macro Architecture 34L Scene', () => {
         expect(scene.viewReadout?.viewId).toBe(viewId);
         expect(scene.d5Comparison?.viewId).toBe(viewId);
         expect(scene.d5Comparison?.prefixTokens).toBe(16);
-        expect(scene.d5Comparison?.stage2UlpDiff).toBe(0);
+        expect(scene.d5Comparison?.stage2UlpDiff).toBeNull();
 
         // Interleaved provenance badge strictly on interleaved_mixed
         const hasInterleavedBadge = scene.provenanceBadges.some(
@@ -269,7 +269,7 @@ describe('UNI4 View 1 (macro) — Elastic Macro Architecture 34L Scene', () => {
       },
       {
         viewId: 'image_edit',
-        expectedPct: '31.4',
+        expectedPct: '43.1',
         expectedCfgBranches: 3,
         expectedPrunedLayersExecuted: 34,
       },
@@ -305,8 +305,8 @@ describe('UNI4 View 1 (macro) — Elastic Macro Architecture 34L Scene', () => {
       expect((faithful.d5Comparison!.wastedPrefixKvFraction * 100).toFixed(1)).toBe(
         tc.expectedPct,
       );
-      expect(faithful.d5Comparison!.stage2UlpDiff).toBe(0);
-      expect(pruned.d5Comparison!.stage2UlpDiff).toBe(0);
+      expect(faithful.d5Comparison!.stage2UlpDiff).toBeNull();
+      expect(pruned.d5Comparison!.stage2UlpDiff).toBeNull();
 
       // Distinct geometry: HF-Faithful adds 16 protruding amber wasted KV slabs on U L18..33
       expect(faithful.solidCount - pruned.solidCount).toBe(16);

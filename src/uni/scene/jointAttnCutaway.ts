@@ -405,9 +405,10 @@ export function buildUniJointAttnScene(
         ...(spec.kvHeadIndex !== undefined ? { kvHeadIndex: spec.kvHeadIndex } : {}),
         ...(spec.tapIndex !== undefined ? { tapIndex: spec.tapIndex } : {}),
         ...(spec.towerRole !== undefined ? { towerRole: spec.towerRole } : {}),
-        tokenIndex: focusRow,
-        absoluteTokenOffset: focusPosId,
-        semanticTag: spec.semanticTag,
+        // Project the real row window once, not the current UI focus.
+        semanticTag: spec.tensorKey.startsWith('w_') || spec.tensorKey === 'rope_llama4_table'
+          ? spec.semanticTag
+          : `${spec.semanticTag};q0=${atlasPack.qOffset};positions=${ctx.record.positionIds.slice(atlasPack.qOffset, atlasPack.qOffset + S).join(',')}`,
       }),
     );
 
@@ -717,9 +718,8 @@ export function buildUniJointAttnScene(
     role: SHEET_ROLE_NORM,
     highlight: llama4HighActive ? SHEET_HL_BF16_GOLD : SHEET_HL_NORMAL,
     slice: atlasPack.slices.ropeLlama4Table,
-    tapIndex: hoveredPlane,
     towerRole: 'shared',
-    semanticTag: `branch=joint;cfg=${batchRow};plane=${hoveredPlane}`,
+    semanticTag: `branch=joint;cfg=${batchRow}`,
     landmarkTier: 'detail',
     landmarkTone: 'gold',
   });
@@ -916,11 +916,8 @@ export function buildUniJointAttnScene(
     role: SHEET_ROLE_SOFTMAX,
     highlight: SHEET_HL_NORMAL,
     slice: atlasPack.slices.softmaxOverview,
-    headIndex: selectedQHead,
-    groupIndex: selectedKvHead,
-    kvHeadIndex: selectedKvHead,
     towerRole: 'shared',
-    semanticTag: `branch=joint;cfg=${batchRow};kv=${selectedKvHead}`,
+    semanticTag: `branch=joint;cfg=${batchRow};keys=${K};k0=${atlasPack.kOffset}`,
     landmarkTier: 'detail',
   });
 
@@ -952,8 +949,8 @@ export function buildUniJointAttnScene(
   // D5 Prefix-KV Cache Overlay on L18..33 (and active prefix KV rail on L0..17)
   const prefixSeqLen = ctx.branch.prefixCache.seqLen;
   const pastRouting = resolveBatchRowPastRouting(ctx, batchRow, prefixSeqLen);
-  const shownPrefixSlots = Math.min(Math.max(1, prefixSeqLen), 16);
-  const prefixPitchX = 5.4 / shownPrefixSlots;
+  const shownPrefixSlots = Math.min(prefixSeqLen, 16);
+  const prefixPitchX = 5.4 / Math.max(1, shownPrefixSlots);
   const prefixStartX = 2.05;
   const prefixZ = 3.85;
 
@@ -961,7 +958,7 @@ export function buildUniJointAttnScene(
   let activePrefixGCount = 0;
   let activePrefixUCount = 0;
 
-  for (let t = 0; t < shownPrefixSlots; t++) {
+  for (let t = 0; t < prefixSeqLen; t++) {
     const r = t < pastRouting.length ? pastRouting[t]! : UNI_ROUTE_U;
     const isU = r === UNI_ROUTE_U;
     const isG = r === UNI_ROUTE_G;
@@ -984,6 +981,7 @@ export function buildUniJointAttnScene(
       activePrefixUCount += 1;
     }
 
+    if (t >= shownPrefixSlots) continue;
     let cellFamily = CELL_WEIGHT_BLUE;
     let ribbonColorId = RIBBON_COLOR_PERIWINKLE;
     let cy = 0.14;
@@ -1061,35 +1059,39 @@ export function buildUniJointAttnScene(
     });
   }
 
-  const d5RailFrame = makeSheetFrame3D(
-    [4.75, 0.12, prefixZ],
-    [5.6, 0.32, 0.9],
-    FRAME_XZ_AXES.axisU,
-    FRAME_XZ_AXES.axisN,
-  );
-  pickBoxes.push(
-    packPickBoxFromFrame(d5RailFrame, {
-      bayId,
-      partId: 'd5_prefix_kv',
-      tensorKey: 'd5_prefix_kv',
-      gridCols: shownPrefixSlots,
-      gridRows: 1,
-      groupIndex: batchRow,
-      towerRole: 'shared',
-      semanticTag: `branch=joint;groupRole=cfg;cfg=${batchRow};d5=${prefillMode}`,
-    }),
-  );
+  const railInset = prefixPitchX * 0.14;
+  if (shownPrefixSlots > 0) {
+    const d5RailFrame = makeSheetFrame3D(
+      [4.75, 0.12, prefixZ],
+      [5.4 - 2 * railInset, 0.32, 0.9],
+      FRAME_XZ_AXES.axisU,
+      FRAME_XZ_AXES.axisN,
+    );
+    pickBoxes.push(
+      packPickBoxFromFrame(d5RailFrame, {
+        bayId,
+        partId: 'd5_prefix_kv',
+        tensorKey: 'd5_prefix_kv',
+        gridCols: shownPrefixSlots,
+        gridRows: 1,
+        groupIndex: batchRow,
+        towerRole: 'shared',
+        semanticTag: `branch=joint;groupRole=cfg;cfg=${batchRow};d5=${prefillMode}`,
+      }),
+    );
 
-  // Caliper showing D5 Prefix KV waste vs 0-ULP equivalence
+  }
+
+  // Caliper counts the entire history; the rail only shows the first 16.
   calipers.push({
     id: 'cal-d5-prefix-kv',
-    aWorld: [prefixStartX, 0.36, prefixZ + 0.65],
-    bWorld: [prefixStartX + 5.4, 0.36, prefixZ + 0.65],
-    label: isSplitLayer
+    aWorld: [prefixStartX + railInset, 0.36, prefixZ + 0.65],
+    bWorld: [prefixStartX + 5.4 - railInset, 0.36, prefixZ + 0.65],
+    label: (prefixSeqLen > shownPrefixSlots ? `Showing 1–${shownPrefixSlots} of ${prefixSeqLen} · ` : '') + (isSplitLayer
       ? prefillMode === 'hf_faithful'
-        ? `D5 HF-Faithful L${layerIndex}: ${droppedPrefixUCount} dead/dropped U prefix KV · Wasted ${formatSiIecBytes(ctx.d5Comparison.prodSavedPrefixKvBytes)}`
-        : `D5 Elastic-Pruned L${layerIndex}: ${droppedPrefixUCount} U prefix KV pruned · 0 ULP Stage-2 equiv`
-      : `Joint L${layerIndex}: ${activePrefixUCount}U + ${activePrefixGCount}G prefix KV active (cross-modal)`,
+        ? `D5 HF-Faithful L${layerIndex}: ${droppedPrefixUCount} dead/dropped U prefix KV · production estimate ${formatSiIecBytes(ctx.d5Comparison.prodSavedPrefixKvBytes)}`
+        : `D5 Elastic-Pruned L${layerIndex}: ${droppedPrefixUCount} U prefix KV pruned · Stage-2 unmeasured`
+      : `Joint L${layerIndex}: ${activePrefixUCount}U + ${activePrefixGCount}G prefix KV active (cross-modal)`),
     partIds: ['d5_prefix_kv', 'scores_selected', 'softmax_selected'],
   });
 
@@ -1557,7 +1559,7 @@ export function buildUniJointAttnScene(
       label: isSplitLayer
         ? `Split-Tower Layer L${layerIndex} (U⊥G Isolation · L18..33)`
         : `Joint-Attention Layer L${layerIndex} (U↔G Cross-Modal · L0..17)`,
-      sublabel: `D5 [${prefillMode}]: ${droppedPrefixUCount} U prefix KV ${prefillMode === 'hf_faithful' ? 'dead/dropped' : 'pruned'} · Stage-2 0 ULP`,
+      sublabel: `D5 [${prefillMode}]: ${droppedPrefixUCount} U prefix KV ${prefillMode === 'hf_faithful' ? 'dead/dropped' : 'pruned'} · Stage-2 unmeasured`,
       worldPos: [4.75, 0.58, -2.0],
       tone: isSplitLayer ? 'split' : 'joint',
       badge: isSplitLayer ? 'SPLIT L18..33' : 'JOINT L0..17',
@@ -1587,8 +1589,8 @@ export function buildUniJointAttnScene(
     {
       label:
         prefillMode === 'hf_faithful'
-          ? `D5 Overlay [hf_faithful]: ${droppedPrefixUCount} dead/dropped U prefix KV slices · Stage-2 0 ULP`
-          : `D5 Overlay [elastic_pruned]: ${droppedPrefixUCount} pruned U prefix KV slices · Stage-2 0 ULP`,
+          ? `D5 Overlay [hf_faithful]: ${droppedPrefixUCount} dead/dropped U prefix KV slices · Stage-2 unmeasured`
+          : `D5 Overlay [elastic_pruned]: ${droppedPrefixUCount} pruned U prefix KV slices · Stage-2 unmeasured`,
       tone: prefillMode === 'elastic_pruned' ? 'g_teal' : 'warn',
     },
   ];
@@ -1620,7 +1622,7 @@ export function buildUniJointAttnScene(
   const scene: UniSpatialScene = {
     viewMode: 'joint_attn',
     title: `View 3 · L${layerIndex} ${isSplitLayer ? 'Split-Tower (U⊥G)' : 'Joint Attention (U↔G)'} & Dual-SwiGLU`,
-    subtitle: `${ctx.viewReadout.label} · CFG row ${batchRow}/${ctx.cfgBatchSize - 1} · Q${selectedQHead}→KV${selectedKvHead} · tok[${focusRow}]=${tokenBranchLabel} (pos ${focusPosId}) · D5 ${prefillMode} (0 ULP)`,
+    subtitle: `${ctx.viewReadout.label} · CFG row ${batchRow}/${ctx.cfgBatchSize - 1} · Q${selectedQHead}→KV${selectedKvHead} · tok[${focusRow}]=${tokenBranchLabel} (pos ${focusPosId}) · D5 ${prefillMode} (unmeasured)`,
     layerIndex,
     executionViewId: ctx.executionViewId,
     prefillMode,
