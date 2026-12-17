@@ -199,6 +199,14 @@ export interface PairedGqaKvRevealRecord {
   readonly revealMode: number;
 }
 
+export interface PairedGqaTowerDiagnostics {
+  readonly attentionMaskMode: AttentionMaskMode;
+  readonly queryLen: number;
+  readonly prefixKvLen: number;
+  readonly blockKvLen: number;
+  readonly attendedKvLen: number;
+}
+
 export interface PairedGqaDiagnostics {
   readonly bayId: number;
   readonly layerIndex: number;
@@ -210,6 +218,9 @@ export interface PairedGqaDiagnostics {
   readonly blockKvLen: number;
   readonly allocatedKvCapacity: number;
   readonly lengths: PairedGqaLengthDiagnostics;
+  readonly activeTower: 'context' | 'denoiser';
+  readonly contextDiagnostics: PairedGqaTowerDiagnostics;
+  readonly denoiserDiagnostics: PairedGqaTowerDiagnostics | null;
   readonly contextTraceStatus: 'available' | 'pruned_unavailable';
   readonly contextTraceOrigin: 'context_computed' | 'context_reconstructed' | 'persistent_cache';
   readonly denoiserPassStatus: 'active_on_record' | 'historical_prior_record' | 'none_yet';
@@ -1068,6 +1079,110 @@ function cachedKvFormula(cache: GqaLayerKvCache, cell: GqaCellRef): GqaCellFormu
   };
 }
 
+interface CachedGqaAtlasEntry {
+  readonly primaryRole: 'denoiser' | 'context' | 'cache_only';
+  readonly primarySim: GqaSimResult | null;
+  readonly secondarySim: GqaSimResult | null;
+  readonly fallbackKvCache: GqaLayerKvCache | null;
+  readonly cacheDigest: string;
+  readonly recordId: string;
+  readonly ctxExecId: string;
+  readonly denExecId: string;
+  readonly bayId: number;
+  readonly towerFocus: TwoTowerPairedFocus;
+  readonly effG0: number;
+  readonly effG1: number;
+  readonly gqaAtlas: TwoTowerGqaValueAtlas | null;
+  readonly fallbackSlices: TwoTowerGqaSecondaryAtlasSlices | null;
+  readonly fallbackCacheAtlas: Rg32fValueAtlas | null;
+}
+
+const MAX_CACHED_GQA_ATLASES = 4;
+const recentGqaAtlases: CachedGqaAtlasEntry[] = [];
+
+function resolveCachedGqaAtlas(params: {
+  readonly primaryRole: 'denoiser' | 'context' | 'cache_only';
+  readonly primarySim: GqaSimResult | null;
+  readonly secondarySim: GqaSimResult | null;
+  readonly fallbackKvCache: GqaLayerKvCache | null;
+  readonly cacheDigest: string;
+  readonly recordId: string;
+  readonly ctxExecId: string;
+  readonly denExecId: string;
+  readonly bayId: number;
+  readonly towerFocus: TwoTowerPairedFocus;
+  readonly effG0: number;
+  readonly effG1: number;
+}): {
+  readonly gqaAtlas: TwoTowerGqaValueAtlas | null;
+  readonly fallbackSlices: TwoTowerGqaSecondaryAtlasSlices | null;
+  readonly fallbackCacheAtlas: Rg32fValueAtlas | null;
+} {
+  for (let i = 0; i < recentGqaAtlases.length; i++) {
+    const e = recentGqaAtlases[i];
+    if (
+      e.primaryRole === params.primaryRole &&
+      e.primarySim === params.primarySim &&
+      e.secondarySim === params.secondarySim &&
+      e.fallbackKvCache === params.fallbackKvCache &&
+      e.cacheDigest === params.cacheDigest &&
+      e.recordId === params.recordId &&
+      e.ctxExecId === params.ctxExecId &&
+      e.denExecId === params.denExecId &&
+      e.bayId === params.bayId &&
+      e.towerFocus === params.towerFocus &&
+      e.effG0 === params.effG0 &&
+      e.effG1 === params.effG1
+    ) {
+      if (i > 0) {
+        recentGqaAtlases.splice(i, 1);
+        recentGqaAtlases.unshift(e);
+      }
+      return e;
+    }
+  }
+
+  let gqaAtlas: TwoTowerGqaValueAtlas | null = null;
+  let fallbackSlices: TwoTowerGqaSecondaryAtlasSlices | null = null;
+  let fallbackCacheAtlas: Rg32fValueAtlas | null = null;
+  if (params.primaryRole === 'denoiser' && params.primarySim !== null) {
+    gqaAtlas = buildTwoTowerGqaValueAtlas({
+      primarySim: params.primarySim,
+      secondarySim: params.secondarySim,
+      secondaryKvCacheFallback: params.secondarySim === null ? params.fallbackKvCache : null,
+      group0Head: params.effG0,
+      group1Head: params.effG1,
+    });
+  } else if (params.primaryRole === 'context' && params.primarySim !== null) {
+    gqaAtlas = buildTwoTowerGqaValueAtlas({
+      primarySim: params.primarySim,
+      secondarySim: null,
+      group0Head: params.effG0,
+      group1Head: params.effG1,
+    });
+  } else if (params.fallbackKvCache !== null) {
+    const writer = createRg32fAtlas(TWOTOWER_GQA_ATLAS_WIDTH, TWOTOWER_GQA_ATLAS_HEIGHT);
+    fallbackSlices = packContextKv(writer, params.fallbackKvCache);
+    fallbackCacheAtlas = {
+      width: TWOTOWER_GQA_ATLAS_WIDTH,
+      height: TWOTOWER_GQA_ATLAS_HEIGHT,
+      data: writer.data,
+    };
+  }
+
+  const entry: CachedGqaAtlasEntry = {
+    ...params,
+    gqaAtlas,
+    fallbackSlices,
+    fallbackCacheAtlas,
+  };
+  recentGqaAtlases.unshift(entry);
+  if (recentGqaAtlases.length > MAX_CACHED_GQA_ATLASES) {
+    recentGqaAtlases.pop();
+  }
+  return entry;
+}
+
 export function buildTwoTowerPairedGqaScene(
   session: TwoTowerSession,
   options?: BuildPairedGqaOptions,
@@ -1090,39 +1205,8 @@ export function buildTwoTowerPairedGqaScene(
   const denoiserSim: GqaSimResult | null =
     denoiserTrace?.kind === '*' ? denoiserTrace.sim : null;
 
-  // Build dedicated 128×128 TwoTower GQA value atlas without ever inventing Nano fixtures
-  let gqaAtlas: TwoTowerGqaValueAtlas | null = null;
-  let fallbackSlices: TwoTowerGqaSecondaryAtlasSlices | null = null;
-  let fallbackCacheAtlas: Rg32fValueAtlas | null = null;
-  let primaryRole: 'denoiser' | 'context' | 'cache_only' = 'cache_only';
-
-  if (denoiserSim !== null) {
-    primaryRole = 'denoiser';
-    gqaAtlas = buildTwoTowerGqaValueAtlas({
-      primarySim: denoiserSim,
-      secondarySim: contextSim,
-      secondaryKvCacheFallback: contextSim === null ? ctxKvCache : null,
-      group0Head,
-      group1Head,
-    });
-  } else if (contextSim !== null) {
-    primaryRole = 'context';
-    gqaAtlas = buildTwoTowerGqaValueAtlas({
-      primarySim: contextSim,
-      secondarySim: null,
-      group0Head,
-      group1Head,
-    });
-  } else if (ctxKvCache !== null) {
-    // Pruned Context-only state: pack only the persistent KV cache without running any fake sim
-    const writer = createRg32fAtlas(TWOTOWER_GQA_ATLAS_WIDTH, TWOTOWER_GQA_ATLAS_HEIGHT);
-    fallbackSlices = packContextKv(writer, ctxKvCache);
-    fallbackCacheAtlas = {
-      width: TWOTOWER_GQA_ATLAS_WIDTH,
-      height: TWOTOWER_GQA_ATLAS_HEIGHT,
-      data: writer.data,
-    };
-  }
+  const primaryRole: 'denoiser' | 'context' | 'cache_only' =
+    denoiserSim !== null ? 'denoiser' : contextSim !== null ? 'context' : 'cache_only';
 
   const dl = view.denoiserLookup;
   const isHistoricalDenoiser = towerFocus !== 'context_solo' && dl.isHistoricalInspection;
@@ -1166,7 +1250,11 @@ export function buildTwoTowerPairedGqaScene(
   const reducedMotion = options?.reducedMotion ?? false;
   const revealEnabled = stepperStep !== null && !reducedMotion;
 
-  const requestedCell = options?.hoveredCell ?? options?.selectedCell ?? null;
+  const rawRequestedCell = options?.hoveredCell ?? options?.selectedCell ?? null;
+  const requestedCell =
+    towerFocus === 'context_solo' && rawRequestedCell?.tower === 'denoiser'
+      ? null
+      : rawRequestedCell;
   let activeTower: 'context' | 'denoiser' =
     requestedCell?.tower ??
     (towerFocus === 'context_solo'
@@ -1174,7 +1262,7 @@ export function buildTwoTowerPairedGqaScene(
       : denoiserSim !== null
         ? 'denoiser'
         : 'context');
-  if (activeTower === 'denoiser' && denoiserSim === null && contextSim !== null) {
+  if (towerFocus === 'context_solo' || (activeTower === 'denoiser' && denoiserSim === null && contextSim !== null)) {
     activeTower = 'context';
   }
   if (!requestedCell && towerFocus !== 'context_solo' && activeTower === 'context' && contextSim === null && denoiserSim !== null) {
@@ -1204,26 +1292,32 @@ export function buildTwoTowerPairedGqaScene(
   const effG1 = inferredHead !== null && inferredHead >= 16 ? inferredHead : group1Head;
   const displayedHeads: readonly [number, number] = [effG0, effG1];
 
-  // Rebuild atlas only if activeCell shifted the displayed group head away from options
-  if (gqaAtlas !== null && (effG0 !== gqaAtlas.group0Head || effG1 !== gqaAtlas.group1Head)) {
-    gqaAtlas =
-      primaryRole === 'denoiser' && denoiserSim !== null
-        ? buildTwoTowerGqaValueAtlas({
-            primarySim: denoiserSim,
-            secondarySim: contextSim,
-            secondaryKvCacheFallback: contextSim === null ? ctxKvCache : null,
-            group0Head: effG0,
-            group1Head: effG1,
-          })
-        : contextSim !== null
-          ? buildTwoTowerGqaValueAtlas({
-              primarySim: contextSim,
-              secondarySim: null,
-              group0Head: effG0,
-              group1Head: effG1,
-            })
-          : gqaAtlas;
-  }
+  const ctxExecId =
+    ctxLookup.segment?.stepExecutionId ?? view.contextSnapshot.ctxState.stateDigest;
+  const denExecId =
+    view.denoiserLookup.pass?.passExecutionId ?? view.identity.recordId;
+  const denExecIdForAtlas = towerFocus === 'context_solo' ? 'ctx-only' : denExecId;
+
+  // Resolve bounded recent 128×128 GQA value atlas AFTER effective heads (effG0, effG1) are known
+  const { gqaAtlas, fallbackSlices, fallbackCacheAtlas } = resolveCachedGqaAtlas({
+    primaryRole,
+    primarySim: primaryRole === 'denoiser' ? denoiserSim : primaryRole === 'context' ? contextSim : null,
+    secondarySim: primaryRole === 'denoiser' ? contextSim : null,
+    fallbackKvCache:
+      primaryRole === 'denoiser'
+        ? contextSim === null ? ctxKvCache : null
+        : primaryRole === 'cache_only'
+          ? ctxKvCache
+          : null,
+    cacheDigest: view.contextSnapshot.ctxState.stateDigest,
+    recordId: view.identity.recordId,
+    ctxExecId,
+    denExecId: denExecIdForAtlas,
+    bayId,
+    towerFocus,
+    effG0: primaryRole === 'cache_only' ? -1 : effG0,
+    effG1: primaryRole === 'cache_only' ? -1 : effG1,
+  });
 
   const rawFormula =
     activeSim !== null && activeCell !== null ? describeCellFormula(activeSim, activeCell) : null;
@@ -1285,10 +1379,7 @@ export function buildTwoTowerPairedGqaScene(
   const BASE_Y = 0.23;
   const DECK_Y = 0.57;
 
-  const ctxExecId =
-    ctxLookup.segment?.stepExecutionId ?? view.contextSnapshot.ctxState.stateDigest;
-  const denExecId =
-    view.denoiserLookup.pass?.passExecutionId ?? view.identity.recordId;
+
 
   const showContextWing = towerFocus !== 'denoiser_solo';
   const showDenoiserWing = towerFocus !== 'context_solo';
@@ -2465,7 +2556,7 @@ export function buildTwoTowerPairedGqaScene(
       summary: `Persistent causal KV cache owned exclusively by Context Tower (${currentContextPrefixLen}/${allocatedKvCapacity} populated slots).`,
       specs: [
         `Current Context prefix: KV[0..${Math.max(0, currentContextPrefixLen - 1)}] (P = ${currentContextPrefixLen})`,
-        `Denoiser pass conditioning prefix: contextPrefixKvLen = ${contextPrefixKvLen}${historicalBoundaryMismatch ? ` (historical Rec #${dl.sourceRecordIndex} ≠ current P=${currentContextPrefixLen})` : ''}`,
+        towerFocus === 'context_solo' ? `Context causal attended KV prefix: K = ${totalAttendedKvLen} (Block = 0)` : `Denoiser pass conditioning prefix: contextPrefixKvLen = ${contextPrefixKvLen}${historicalBoundaryMismatch ? ` (historical Rec #${dl.sourceRecordIndex} ≠ current P=${currentContextPrefixLen})` : ''}`,
         `Complete miniature GQA inventory: ${miniGqa.queryHeads} query heads / ${miniGqa.kvHeads} KV heads, head width dHead = ${miniGqa.headDim} (16:1 grouping)`,
         `allocatedKvCapacity = ${allocatedKvCapacity}`,
         `Context fingerprint: ${view.model.contextModel.parameterFingerprint}`,
@@ -2595,6 +2686,24 @@ export function buildTwoTowerPairedGqaScene(
         ? DENOISER_SOLO_GQA_FIT_BOUNDS
         : PAIRED_GQA_FIT_BOUNDS;
 
+  const contextDiagnostics: PairedGqaTowerDiagnostics = Object.freeze({
+    attentionMaskMode: contextSim?.attentionMaskMode ?? 'causal',
+    queryLen: contextSim?.tokens ?? 0,
+    prefixKvLen: currentContextPrefixLen,
+    blockKvLen: 0,
+    attendedKvLen: contextSim?.keyTokens ?? currentContextPrefixLen,
+  });
+  const denoiserDiagnostics: PairedGqaTowerDiagnostics | null =
+    denoiserSim !== null
+      ? Object.freeze({
+          attentionMaskMode: denoiserSim.attentionMaskMode,
+          queryLen: denoiserSim.tokens,
+          prefixKvLen: denoiserSim.prefixTokens,
+          blockKvLen: denoiserSim.tokens,
+          attendedKvLen: denoiserSim.keyTokens,
+        })
+      : null;
+
   const lengths: PairedGqaLengthDiagnostics = Object.freeze({
     queryLen,
     contextPrefixKvLen,
@@ -2615,6 +2724,9 @@ export function buildTwoTowerPairedGqaScene(
     blockKvLen,
     allocatedKvCapacity,
     lengths,
+    activeTower,
+    contextDiagnostics,
+    denoiserDiagnostics,
     contextTraceStatus: ctxLookup.status,
     contextTraceOrigin: ctxLookup.traceOrigin,
     denoiserPassStatus: dl.status,
@@ -2669,7 +2781,7 @@ export function buildTwoTowerPairedGqaScene(
   if (showContextWing) seatWing(ctxX(0.5), ctxSpan, 7.3, GLASS.ice);
   if (showDenoiserWing) seatWing(denX(0.5), denSpan, 7.5, GLASS.sapphire);
   const glass = makeCutawayGlass(packed, valueAtlas, { contacts, y: -0.285, radius: 32, spacing: 1.25 });
-  const atlasKey = `tt-gqa:${view.identity.recordId}:${ctxExecId}:${denExecId}:b${bayId}:f${towerFocus}:g0-${effG0}:g1-${effG1}`;
+  const atlasKey = `tt-gqa:${view.identity.recordId}:${ctxExecId}:${denExecIdForAtlas}:b${bayId}:f${towerFocus}:g0-${effG0}:g1-${effG1}`;
 
   const displayFormula =
     activeFormula && focusedAccumulation?.active

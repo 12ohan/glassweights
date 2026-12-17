@@ -1538,3 +1538,174 @@ test('updates the prospective transaction and reports the same retained bytes ac
   expect(actual?.variateDigest).toBe(forecast?.variateDigest);
   guards.assertClean();
 });
+
+
+test('preserves keyboard-only stepper Play/Pause and tour endpoint focus with zero steady-session timeline mutations', async ({
+  page,
+}) => {
+  const guards = attachRuntimeGuards(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await page.goto(`${ROOT_BASE_URL}/twotower/`, { waitUntil: 'networkidle' });
+  await openInspector(page);
+  await page.getByTestId('sp-btn-init').click();
+  await page.getByTestId('sp-btn-refine').click();
+  await page.getByTestId('view-tab-paired_gqa').click();
+  await waitForTwoTowerSettled(page);
+
+  // Issue #11: Keyboard Enter on operation-step button keeps focus on that button
+  const step2 = page.getByTestId('stepper-step-2');
+  await step2.focus();
+  await page.keyboard.press('Enter');
+  await waitFrames(page, 3);
+  await expect(step2).toBeFocused();
+  await expect(step2).toHaveAttribute('aria-pressed', 'true');
+
+  // Issue #11 + #13: Attach MutationObservers before starting keyboard-only Play/Pause
+  await page.evaluate(() => {
+    const track = document.querySelector('[data-testid="tt-timeline-track"]')!;
+    const branch = document.querySelector('[data-testid="sp-branch-select"]')!;
+    const counts = { track: 0, branch: 0 };
+    const obsTrack = new MutationObserver((recs) => {
+      counts.track += recs.length;
+    });
+    const obsBranch = new MutationObserver((recs) => {
+      counts.branch += recs.length;
+    });
+    obsTrack.observe(track, { childList: true });
+    obsBranch.observe(branch, { childList: true });
+    Object.assign(window, {
+      __ttMutCounts: counts,
+      __ttDisconnectMut: () => {
+        obsTrack.disconnect();
+        obsBranch.disconnect();
+      },
+    });
+  });
+
+  const beforePlay = await getTelemetry(page);
+  const playBtn = page.getByTestId('stepper-play');
+  await playBtn.focus();
+  await page.keyboard.press('Enter');
+  await expect(playBtn).toHaveText('Pause');
+  await expect(playBtn).toBeFocused();
+
+  // Wait for multiple stepper term-tick geometry rebuilds while playing
+  await expect
+    .poll(async () => (await getTelemetry(page)).geometryRebuilds, { timeout: 6000 })
+    .toBeGreaterThanOrEqual(beforePlay.geometryRebuilds + 4);
+  await expect(playBtn).toBeFocused();
+  await expect(playBtn).toHaveText('Pause');
+
+  const duringPlay = await getTelemetry(page);
+  expect(duringPlay.atlasUploads).toBe(beforePlay.atlasUploads);
+  const steadyMutations = await page.evaluate(() => {
+    const c = { ...(Reflect.get(window, '__ttMutCounts') as { track: number; branch: number }) };
+    (Reflect.get(window, '__ttDisconnectMut') as () => void)();
+    return c;
+  });
+  expect(steadyMutations).toEqual({ track: 0, branch: 0 });
+
+  // Press Enter again on the same focused control to Pause
+  await page.keyboard.press('Enter');
+  await expect(playBtn).toHaveText('Play');
+  await expect(playBtn).toBeFocused();
+
+  // Issue #13: Verify navigation, branch fork, retention, and tour still update timeline/branch UI
+  await page.getByTestId('sp-btn-back').click();
+  await expect(page.getByTestId('sp-branch-select')).toContainText('#1');
+  await page.getByTestId('sp-btn-fork').click();
+  await expect(page.getByTestId('sp-branch-select')).toHaveValue('branch-1');
+  expect(await page.getByTestId('sp-branch-select').locator('option').count()).toBe(2);
+  const retainedBeforeBay = await page.getByTestId('tt-timeline-retention').getAttribute('data-retained-bytes');
+  await page.getByTestId('gqa-bay-select').selectOption('13');
+  await waitForTwoTowerSettled(page);
+  const retainedAfterBay = await page.getByTestId('tt-timeline-retention').getAttribute('data-retained-bytes');
+  expect(Number(retainedAfterBay)).toBeGreaterThan(Number(retainedBeforeBay));
+
+  // Issue #11 + #13: Guided Tour updates timeline and preserves logical successor focus at endpoint
+  await page.getByTestId('tt-tour-toggle').click();
+  await expect(page.getByTestId('tt-timeline-track')).toContainText('Tour Trajectory');
+  await page.evaluate(() => window.__TWOTOWER_SPATIAL_DEBUG__!.goToTourBeat(26));
+  const tourNext = page.getByTestId('tour-btn-next');
+  await tourNext.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId('tour-beat-counter')).toContainText('Beat 28 / 28');
+  await expect(tourNext).toBeDisabled();
+  await expect(page.getByTestId('tour-btn-play')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('tt-timeline-track')).not.toContainText('Tour Trajectory');
+  guards.assertClean();
+});
+
+test('keeps Mamba and GQA Context Solo bound to Context traces after Refine and attributes Paired GQA', async ({
+  page,
+}) => {
+  const guards = attachRuntimeGuards(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto(`${ROOT_BASE_URL}/twotower/`, { waitUntil: 'networkidle' });
+  await openInspector(page);
+
+  // Issue #7: Mamba Context Solo before and after Init Block -> Refine
+  await page.getByTestId('view-tab-paired_mamba').click();
+  await page.getByTestId('tower-focus-context_solo').click();
+  await waitForTwoTowerSettled(page);
+  const beforeMamba = await page.evaluate(() => ({
+    sel: window.__TWOTOWER_APP__!.getState().activeSelection,
+    posOptions: Array.from(
+      document.querySelectorAll<HTMLOptionElement>('[data-testid="mamba-pos-select"] option'),
+    ).map((o) => o.textContent),
+    diagText: document.querySelector('[data-testid="view-diagnostic-card"]')?.textContent ?? '',
+  }));
+  expect(beforeMamba.posOptions).toEqual(['pos 0/0']);
+  expect(beforeMamba.sel).toMatchObject({
+    towerRole: 'context',
+    absoluteTokenPosition: 7,
+    absoluteTokenRange: [7, 7],
+  });
+
+  await page.getByTestId('sp-btn-init').click();
+  await page.getByTestId('sp-btn-refine').click();
+  await waitForTwoTowerSettled(page);
+
+  const afterMamba = await page.evaluate(() => ({
+    sel: window.__TWOTOWER_APP__!.getState().activeSelection,
+    posOptions: Array.from(
+      document.querySelectorAll<HTMLOptionElement>('[data-testid="mamba-pos-select"] option'),
+    ).map((o) => o.textContent),
+    diagText: document.querySelector('[data-testid="view-diagnostic-card"]')?.textContent ?? '',
+  }));
+  expect(afterMamba.posOptions).toEqual(['pos 0/0']);
+  expect(afterMamba.sel).toMatchObject({
+    towerRole: 'context',
+    executionId: beforeMamba.sel!.executionId,
+    absoluteTokenPosition: 7,
+    absoluteTokenRange: [7, 7],
+  });
+  expect(afterMamba.diagText).toBe(beforeMamba.diagText);
+
+  // Issue #14: GQA Context Solo reports causal Q=1, K=8, Block=0 even when Denoiser refinement exists
+  await page.getByTestId('view-tab-paired_gqa').click();
+  await waitForTwoTowerSettled(page);
+  const gqaSoloCard = page.getByTestId('view-diagnostic-card');
+  await expect(gqaSoloCard).toContainText('Context Solo GQA Mask & Lengths');
+  await expect(gqaSoloCard).toContainText('causal');
+  await expect(gqaSoloCard).not.toContainText('bidirectional_block');
+  const gqaSoloDiag = await page.evaluate(() => window.__TWOTOWER_APP__!.getState().diagnostics);
+  expect(gqaSoloDiag).toMatchObject({
+    attentionMaskMode: 'causal',
+    queryLen: 1,
+    contextPrefixKvLen: 8,
+    blockKvLen: 0,
+  });
+
+  // Issue #14: Paired GQA attributes Context (causal) and Denoiser (bidirectional_block) separately
+  await page.getByTestId('tower-focus-paired').click();
+  await waitForTwoTowerSettled(page);
+  await expect(gqaSoloCard).toContainText('Context (causal)');
+  await expect(gqaSoloCard).toContainText('Q=1 · K=8 · Prefix=8 · Block=0');
+  await expect(gqaSoloCard).toContainText('Denoiser (bidirectional_block)');
+  await expect(gqaSoloCard).toContainText('Q=4 · K=12 · Prefix=8 · Block=4');
+  guards.assertClean();
+});

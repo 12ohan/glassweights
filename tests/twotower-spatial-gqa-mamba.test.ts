@@ -23,6 +23,7 @@ import {
   getActiveRecord,
   getLatestContextExecution,
   initTwoTowerDiffusionBlock,
+  navigateTwoTowerSession,
   runTwoTowerDiffusionRefinement,
   stepTwoTowerSessionMockAr,
   validateContextSnapshot,
@@ -1037,4 +1038,314 @@ it('keeps the selected KV group and Q29 on the GQA operation stepper', () => {
   });
   expect(scene.activeSelection).toMatchObject({ headIndex: 29, kvHeadIndex: 1 });
   expect(scene.activeFormula?.coordLabel).toContain('Q29');
+});
+
+
+describe("Issue #7, #12, #14 regressions: atlas reuse, Context Solo truth & Paired attribution", () => {
+  function countExactFloat32Allocs<T>(targetLength: number, fn: () => T): { result: T; count: number } {
+    const OrigF32 = globalThis.Float32Array;
+    let count = 0;
+    const TrackedF32 = new Proxy(OrigF32, {
+      construct(target, args, newTarget) {
+        if (typeof args[0] === "number" && args[0] === targetLength) {
+          count += 1;
+        }
+        return Reflect.construct(target, args, newTarget);
+      },
+    });
+    (globalThis as unknown as { Float32Array: typeof Float32Array }).Float32Array = TrackedF32;
+    try {
+      const result = fn();
+      return { result, count };
+    } finally {
+      (globalThis as unknown as { Float32Array: typeof Float32Array }).Float32Array = OrigF32;
+    }
+  }
+
+  it("Issue #12: resolves effective GQA heads before packing and reuses GQA/Mamba atlases across 24 stepper combinations with exact invalidation", () => {
+    const model = createDefaultTwoTowerModel();
+    const s0 = createTwoTowerSession(model);
+    const sInit = initTwoTowerDiffusionBlock(s0);
+    const sRef0 = runTwoTowerDiffusionRefinement(sInit);
+    const sConf0 = commitTwoTowerRefinementConfidence(sRef0);
+    const sRef1 = runTwoTowerDiffusionRefinement(sConf0);
+    const sBackToPrefill = navigateTwoTowerSession(sRef0, 0);
+
+    const GQA_LEN = TWOTOWER_GQA_ATLAS_WIDTH * TWOTOWER_GQA_ATLAS_HEIGHT * 2;
+    const MAMBA_LEN = TWOTOWER_MAMBA_ATLAS_WIDTH * TWOTOWER_MAMBA_ATLAS_HEIGHT * 2;
+
+    // 1. GQA: selecting a cell on Q29 while options.group1Head is 16 must pack ONCE (not twice!)
+    const singlePack = countExactFloat32Allocs(GQA_LEN, () =>
+      buildTwoTowerPairedGqaScene(sRef0, {
+        bayId: 6,
+        group0Head: 0,
+        group1Head: 16,
+        selectedCell: {
+          tower: "denoiser",
+          cell: { tensor: "scores", row: 1, col: 2, headIndex: 29 },
+        },
+      }),
+    );
+    expect(singlePack.count).toBe(1);
+
+    // 2. GQA: 24 stepper stage/term combinations on one refinement record reuse ONE atlas (zero extra allocations)
+    const gqaAtlases: Float32Array[] = [];
+    const gqaFormulas = new Set<string>();
+    const gqa24 = countExactFloat32Allocs(GQA_LEN, () => {
+      for (let step = 0; step < 6; step++) {
+        for (const termProgress of [0.25, 0.5, 0.75, 1.0]) {
+          const sc = buildTwoTowerPairedGqaScene(sRef0, {
+            bayId: 6,
+            group0Head: 0,
+            group1Head: 29,
+            activeGroup: 1,
+            stepperStep: step,
+            stepProgress: 0.25,
+            termProgress,
+          });
+          gqaAtlases.push(sc.valueAtlas!.data);
+          gqaFormulas.add(sc.activeFormula?.equation ?? "none");
+        }
+      }
+    });
+    expect(gqaAtlases.length).toBe(24);
+    expect(new Set(gqaAtlases).size).toBe(1);
+    expect(gqa24.count).toBeLessThanOrEqual(1);
+    expect(gqaFormulas.size).toBeGreaterThan(3);
+
+    // Byte-identical against a fresh uncached atlas build & reveal data remains stepper-independent
+    const refView = resolveTwoTowerSessionViewState(sRef0);
+    const denGqaTrace = refView.resolveDenoiserBayTrace(6)!;
+    const ctxGqaTrace = refView.resolveContextBayTrace(6);
+    if (denGqaTrace.kind !== '*' || ctxGqaTrace.trace?.kind !== '*') throw new Error('expected GQA traces');
+    const freshGqa = buildTwoTowerGqaValueAtlas({
+      primarySim: denGqaTrace.sim,
+      secondarySim: ctxGqaTrace.trace.sim,
+      group0Head: 0,
+      group1Head: 29,
+    });
+    expect(Array.from(gqaAtlases[0])).toEqual(Array.from(freshGqa.data));
+    const gqaStep0 = buildTwoTowerPairedGqaScene(sRef0, { bayId: 6, group0Head: 0, group1Head: 29, stepperStep: 0, termProgress: 0.25 });
+    const gqaStep3 = buildTwoTowerPairedGqaScene(sRef0, { bayId: 6, group0Head: 0, group1Head: 29, stepperStep: 3, termProgress: 0.75 });
+    expect(gqaStep0.valueAtlas!.data).toBe(gqaStep3.valueAtlas!.data);
+    expect(Array.from(gqaStep0.sheetRevealData!)).not.toEqual(Array.from(gqaStep3.sheetRevealData!));
+
+    // GQA invalidation on head change, trace/cache change (r0 -> r1), and historical navigation
+    const gqaDiffHead = buildTwoTowerPairedGqaScene(sRef0, { bayId: 6, group0Head: 3, group1Head: 29 });
+    expect(gqaDiffHead.valueAtlas!.data).not.toBe(gqaAtlases[0]);
+    const gqaRef1 = buildTwoTowerPairedGqaScene(sRef1, { bayId: 6, group0Head: 0, group1Head: 29 });
+    expect(gqaRef1.valueAtlas!.data).not.toBe(gqaAtlases[0]);
+    const gqaHist = buildTwoTowerPairedGqaScene(sBackToPrefill, { bayId: 6, group0Head: 0, group1Head: 29 });
+    expect(gqaHist.valueAtlas!.data).not.toBe(gqaAtlases[0]);
+
+    // 3. Mamba: 24 stepper stage/term combinations reuse ONE atlas (zero extra allocations)
+    const mambaAtlases: Float32Array[] = [];
+    const mambaFormulas = new Set<string>();
+    const mamba24 = countExactFloat32Allocs(MAMBA_LEN, () => {
+      for (let step = 0; step < 6; step++) {
+        for (const termProgress of [0.25, 0.5, 0.75, 1.0]) {
+          const sc = buildTwoTowerPairedMambaScene(sRef0, {
+            bayId: 1,
+            activeHead: 2,
+            localTokenIndex: 1,
+            stepperStep: step,
+            stepProgress: 0.25,
+            termProgress,
+          });
+          mambaAtlases.push(sc.valueAtlas!.data);
+          mambaFormulas.add(sc.activeFormula?.equation ?? "none");
+        }
+      }
+    });
+    expect(mambaAtlases.length).toBe(24);
+    expect(new Set(mambaAtlases).size).toBe(1);
+    expect(mamba24.count).toBe(1);
+    expect(mambaFormulas.size).toBeGreaterThan(3);
+
+    // Byte-identical against fresh uncached Mamba atlas & reveal data remains stepper-independent
+    const denMambaTrace = refView.resolveDenoiserBayTrace(1)!;
+    const ctxMambaTrace = refView.resolveContextBayTrace(1);
+    if (denMambaTrace.kind !== 'M' || ctxMambaTrace.trace?.kind !== 'M') throw new Error('expected Mamba traces');
+    const freshMamba = buildTwoTowerMambaValueAtlas({
+      primarySim: denMambaTrace.sim,
+      decomposition: extractMambaFullBlockPositionState(denMambaTrace.sim, 2, 1, { bayId: 1 }),
+      contextBoundaryState: refView.denoiserLookup.conditioning!.mambaSeedStates.get(1) ?? null,
+      secondaryContextSim: ctxMambaTrace.trace.sim,
+    });
+    expect(Array.from(mambaAtlases[0])).toEqual(Array.from(freshMamba.data));
+    const mStep0 = buildTwoTowerPairedMambaScene(sRef0, { bayId: 1, activeHead: 2, localTokenIndex: 1, stepperStep: 0, termProgress: 0.25 });
+    const mStep3 = buildTwoTowerPairedMambaScene(sRef0, { bayId: 1, activeHead: 2, localTokenIndex: 1, stepperStep: 3, termProgress: 0.75 });
+    expect(mStep0.valueAtlas!.data).toBe(mStep3.valueAtlas!.data);
+    expect(Array.from(mStep0.sheetRevealData!)).not.toEqual(Array.from(mStep3.sheetRevealData!));
+
+    // Mamba invalidation on head change, position change, trace/cache change, and historical navigation
+    const mambaDiffHead = buildTwoTowerPairedMambaScene(sRef0, { bayId: 1, activeHead: 5, localTokenIndex: 1 });
+    expect(mambaDiffHead.valueAtlas!.data).not.toBe(mambaAtlases[0]);
+    const mambaDiffPos = buildTwoTowerPairedMambaScene(sRef0, { bayId: 1, activeHead: 2, localTokenIndex: 3 });
+    expect(mambaDiffPos.valueAtlas!.data).not.toBe(mambaAtlases[0]);
+    const mambaRef1 = buildTwoTowerPairedMambaScene(sRef1, { bayId: 1, activeHead: 2, localTokenIndex: 1 });
+    expect(mambaRef1.valueAtlas!.data).not.toBe(mambaAtlases[0]);
+    const mambaHist = buildTwoTowerPairedMambaScene(sBackToPrefill, { bayId: 1, activeHead: 2, localTokenIndex: 0 });
+    expect(mambaHist.valueAtlas!.data).not.toBe(mambaAtlases[0]);
+
+    // Bounded cache eviction check (>4 distinct slice keys evicts oldest cleanly)
+    const firstEvictRef = buildTwoTowerPairedGqaScene(sRef0, { bayId: 6, group0Head: 1, group1Head: 17 }).valueAtlas!.data;
+    for (let h = 2; h <= 6; h++) {
+      buildTwoTowerPairedGqaScene(sRef0, { bayId: 6, group0Head: h, group1Head: 16 + h });
+    }
+    const afterEvict = countExactFloat32Allocs(GQA_LEN, () =>
+      buildTwoTowerPairedGqaScene(sRef0, { bayId: 6, group0Head: 1, group1Head: 17 }),
+    );
+    expect(afterEvict.count).toBe(1);
+    expect(afterEvict.result.valueAtlas!.data).not.toBe(firstEvictRef);
+  });
+
+  it("Issue #7: Mamba Context Solo agrees with Context trace (positions, recurrence, provenance, formula) and handles pruned Context without Denoiser leakage", () => {
+    const model = createDefaultTwoTowerModel();
+    const sPrefill = createTwoTowerSession(model);
+    const sRefined = runTwoTowerDiffusionRefinement(initTwoTowerDiffusionBlock(sPrefill));
+
+    const prefillSolo = buildTwoTowerPairedMambaScene(sPrefill, { bayId: 1, towerFocus: "context_solo" });
+    const refinedSolo = buildTwoTowerPairedMambaScene(sRefined, {
+      bayId: 1,
+      towerFocus: "context_solo",
+      selectedCell: {
+        tower: "denoiser",
+        cell: { tensor: "h_curr", row: 1, col: 2, headIndex: 4, tokenIndex: 3 },
+      },
+    });
+    const preDiag = prefillSolo.diagnostics as unknown as PairedMambaDiagnostics;
+    const refDiag = refinedSolo.diagnostics as unknown as PairedMambaDiagnostics;
+
+    expect(refDiag.blockLength).toBe(1);
+    expect(refDiag.refinementIndex).toBeNull();
+    expect(refinedSolo.activeSelection).toMatchObject({
+      towerRole: "context",
+      executionId: prefillSolo.activeSelection!.executionId,
+      absoluteTokenPosition: 7,
+      absoluteTokenRange: [7, 7],
+    });
+    expect(refDiag.decomposition!.absoluteTokenPosition).toBe(7);
+    expect(refDiag.decomposition!.hCurrL2Norm).toBeCloseTo(preDiag.decomposition!.hCurrL2Norm, 6);
+    expect(Array.from(refDiag.decomposition!.H_curr)).toEqual(Array.from(preDiag.decomposition!.H_curr));
+    expect(refinedSolo.provenanceBadges.some((b) => b.label.includes("r=0"))).toBe(false);
+    const refinedSoloFormula = buildTwoTowerPairedMambaScene(sRefined, { bayId: 1, towerFocus: "context_solo", stepperStep: 3 });
+    expect(refinedSoloFormula.activeFormula?.tensorLabel).toContain("Context");
+    expect(refinedSoloFormula.activeFormula?.subEquation).toContain("Context Tower");
+
+    // Denoiser Solo preserved
+    const denSolo = buildTwoTowerPairedMambaScene(sRefined, { bayId: 1, towerFocus: "denoiser_solo" });
+    const denDiag = denSolo.diagnostics as unknown as PairedMambaDiagnostics;
+    expect(denDiag.blockLength).toBe(4);
+    expect(denSolo.activeSelection?.absoluteTokenRange).toEqual([8, 11]);
+
+    // Pruned Context trace while Denoiser refinement pass IS present
+    const sPruned = runTwoTowerDiffusionRefinement(
+      commitTwoTowerRefinementConfidence(
+        runTwoTowerDiffusionRefinement(initTwoTowerDiffusionBlock(createTwoTowerSession(model, { maxRecords: 3 }))),
+      ),
+    );
+    expect(getLatestContextExecution(sPruned)).toBeNull();
+    const prunedSolo = buildTwoTowerPairedMambaScene(sPruned, {
+      bayId: 1,
+      towerFocus: "context_solo",
+      selectedCell: {
+        tower: "denoiser",
+        cell: { tensor: "h_curr", row: 0, col: 0, headIndex: 0, tokenIndex: 2 },
+      },
+    });
+    const prunedDiag = prunedSolo.diagnostics as unknown as PairedMambaDiagnostics;
+    expect(prunedDiag.contextTraceStatus).toBe("pruned_unavailable");
+    expect(prunedDiag.decomposition).toBeNull();
+    expect(prunedDiag.blockLength).toBe(1);
+    expect(prunedDiag.refinementIndex).toBeNull();
+    expect(prunedSolo.activeSelection?.towerRole).toBe("context");
+    expect(prunedSolo.activeSelection?.executionId).toBe(
+      getActiveRecord(sPruned).contextSnapshot.ctxState.stateDigest,
+    );
+    expect(prunedSolo.warningBanner?.toLowerCase()).toContain("prun");
+  });
+
+  it("Issue #14: GQA Context Solo describes causal Context trace/cache (full and pruned) and Paired view attributes both towers", () => {
+    const model = createDefaultTwoTowerModel();
+    const sPrefill = createTwoTowerSession(model);
+    const sRefined = runTwoTowerDiffusionRefinement(initTwoTowerDiffusionBlock(sPrefill));
+
+    const soloCtx = buildTwoTowerPairedGqaScene(sRefined, { bayId: 6, towerFocus: "context_solo" });
+    const soloCtxDiag = soloCtx.diagnostics as unknown as PairedGqaDiagnostics;
+    expect(soloCtxDiag.attentionMaskMode).toBe("causal");
+    expect(soloCtxDiag.queryLen).toBe(1);
+    expect(soloCtxDiag.contextPrefixKvLen).toBe(8);
+    expect(soloCtxDiag.blockKvLen).toBe(0);
+    expect(soloCtxDiag.lengths).toMatchObject({
+      queryLen: 1,
+      contextPrefixKvLen: 8,
+      blockKvLen: 0,
+      totalAttendedKvLen: 8,
+    });
+    expect(soloCtxDiag.contextDiagnostics).toMatchObject({
+      attentionMaskMode: "causal",
+      queryLen: 1,
+      prefixKvLen: 8,
+      blockKvLen: 0,
+      attendedKvLen: 8,
+    });
+    expect(soloCtxDiag.denoiserDiagnostics).toBeNull();
+
+    // Denoiser Solo intact
+    const soloDen = buildTwoTowerPairedGqaScene(sRefined, { bayId: 6, towerFocus: "denoiser_solo" });
+    const soloDenDiag = soloDen.diagnostics as unknown as PairedGqaDiagnostics;
+    expect(soloDenDiag.attentionMaskMode).toBe("bidirectional_block");
+    expect(soloDenDiag.queryLen).toBe(4);
+    expect(soloDenDiag.contextPrefixKvLen).toBe(8);
+    expect(soloDenDiag.blockKvLen).toBe(4);
+    expect(soloDenDiag.lengths.totalAttendedKvLen).toBe(12);
+
+    // Paired view attributes both towers cleanly (even when selecting a Context cell)
+    const pairedWithCtxCell = buildTwoTowerPairedGqaScene(sRefined, {
+      bayId: 6,
+      towerFocus: "paired",
+      selectedCell: { tower: "context", cell: { tensor: "q", row: 0, col: 0, headIndex: 0 } },
+    });
+    const pairedDiag = pairedWithCtxCell.diagnostics as unknown as PairedGqaDiagnostics;
+    expect(pairedDiag.contextDiagnostics).toMatchObject({
+      attentionMaskMode: "causal",
+      queryLen: 1,
+      prefixKvLen: 8,
+      blockKvLen: 0,
+      attendedKvLen: 8,
+    });
+    expect(pairedDiag.denoiserDiagnostics).toMatchObject({
+      attentionMaskMode: "bidirectional_block",
+      queryLen: 4,
+      prefixKvLen: 8,
+      blockKvLen: 4,
+      attendedKvLen: 12,
+    });
+
+    // Pruned Context trace while Denoiser refinement pass IS present
+    const sPruned = runTwoTowerDiffusionRefinement(
+      commitTwoTowerRefinementConfidence(
+        runTwoTowerDiffusionRefinement(initTwoTowerDiffusionBlock(createTwoTowerSession(model, { maxRecords: 3 }))),
+      ),
+    );
+    expect(getLatestContextExecution(sPruned)).toBeNull();
+    const prunedSolo = buildTwoTowerPairedGqaScene(sPruned, {
+      bayId: 6,
+      towerFocus: "context_solo",
+      selectedCell: {
+        tower: "denoiser",
+        cell: { tensor: "scores", row: 0, col: 0, headIndex: 0 },
+      },
+    });
+    const prunedDiag = prunedSolo.diagnostics as unknown as PairedGqaDiagnostics;
+    expect(prunedSolo.activeSelection?.towerRole).toBe("context");
+    expect(prunedDiag.contextTraceStatus).toBe("pruned_unavailable");
+    expect(prunedDiag.attentionMaskMode).toBe("causal");
+    expect(prunedDiag.queryLen).toBe(0);
+    expect(prunedDiag.contextPrefixKvLen).toBe(8);
+    expect(prunedDiag.blockKvLen).toBe(0);
+    expect(prunedDiag.lengths.totalAttendedKvLen).toBe(8);
+    expect(prunedDiag.denoiserDiagnostics).toBeNull();
+  });
 });

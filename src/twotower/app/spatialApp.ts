@@ -2315,17 +2315,29 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         ? 'Fork a new branch from the current record'
         : 'Disabled: maxBranches < 2';
 
-    spBranchSelect.textContent = '';
-    for (const br of timeline.branches) {
-      const opt = el(
-        'option',
-        undefined,
-        `${br.branchId} (#${br.currentRecordIndex})`,
-      );
-      opt.value = br.branchId;
-      spBranchSelect.append(opt);
+    if (spBranchSelect.options.length === timeline.branches.length) {
+      for (let i = 0; i < timeline.branches.length; i++) {
+        const br = timeline.branches[i];
+        const opt = spBranchSelect.options[i];
+        const label = `${br.branchId} (#${br.currentRecordIndex})`;
+        if (opt.value !== br.branchId) opt.value = br.branchId;
+        if (opt.textContent !== label) opt.textContent = label;
+      }
+    } else {
+      spBranchSelect.textContent = '';
+      for (const br of timeline.branches) {
+        const opt = el(
+          'option',
+          undefined,
+          `${br.branchId} (#${br.currentRecordIndex})`,
+        );
+        opt.value = br.branchId;
+        spBranchSelect.append(opt);
+      }
     }
-    spBranchSelect.value = timeline.activeBranchId;
+    if (spBranchSelect.value !== timeline.activeBranchId) {
+      spBranchSelect.value = timeline.activeBranchId;
+    }
     spBranchSelect.disabled = lockedByTour;
 
     // Delete Branch: strictly disabled on active branch when no other branch exists!
@@ -2356,7 +2368,11 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         ? ' · Historical Context execution trace pruned (persistent cache remains authoritative)'
         : '');
 
-    // Render nested milestone nodes
+    // Render nested milestone nodes (preserving focused node & horizontal scroll)
+    const focusedTlId = tlTrack.contains(document.activeElement)
+      ? (document.activeElement as HTMLElement).dataset.testid
+      : undefined;
+    const prevScrollLeft = tlTrack.scrollLeft;
     tlTrack.textContent = '';
     if (tourActive && tourSnapshot) {
       tlTrack.append(
@@ -2408,7 +2424,8 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       tlTrack.append(segEl);
     }
 
-    // Auto-scroll active milestone smoothly into view (horizontal only)
+    // Restore horizontal scroll before ensuring active milestone is visible, and preserve keyboard focus
+    tlTrack.scrollLeft = prevScrollLeft;
     const activeNodeEl = tlTrack.querySelector('.sp-tl-node.is-active') as HTMLElement | null;
     if (activeNodeEl && typeof activeNodeEl.scrollIntoView === 'function') {
       activeNodeEl.scrollIntoView({
@@ -2416,6 +2433,13 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         inline: 'nearest',
         block: 'nearest',
       });
+    }
+    if (focusedTlId) {
+      const replacement = tlTrack.querySelector<HTMLButtonElement>(`[data-testid="${focusedTlId}"]`);
+      const target = replacement && !replacement.disabled ? replacement : activeNodeEl;
+      if (target && !(target as HTMLButtonElement).disabled) {
+        target.focus({ preventScroll: true });
+      }
     }
   }
 
@@ -2656,6 +2680,10 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         b.setAttribute('aria-pressed', isAct ? 'true' : 'false');
         b.addEventListener('click', () => {
           towerFocus = val;
+          if (val === 'context_solo') {
+            if (gqaSelectedCell?.tower === 'denoiser') gqaSelectedCell = null;
+            if (gqaHoveredCell?.tower === 'denoiser') gqaHoveredCell = null;
+          }
           geometryDirty = true;
           rebuildSceneIfNeeded();
           if (currentScene) flyToPose(computeFitPoseForScene(currentScene));
@@ -2732,6 +2760,13 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         b.setAttribute('aria-pressed', isAct ? 'true' : 'false');
         b.addEventListener('click', () => {
           towerFocus = val;
+          if (val === 'context_solo') {
+            if (mambaSelectedCell?.tower === 'denoiser') mambaSelectedCell = null;
+            if (mambaHoveredCell?.tower === 'denoiser') mambaHoveredCell = null;
+          } else if (val === 'denoiser_solo') {
+            if (mambaSelectedCell?.tower === 'context') mambaSelectedCell = null;
+            if (mambaHoveredCell?.tower === 'context') mambaHoveredCell = null;
+          }
           geometryDirty = true;
           rebuildSceneIfNeeded();
           if (currentScene) flyToPose(computeFitPoseForScene(currentScene));
@@ -4099,8 +4134,14 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     if (scene.viewMode === 'paired_gqa') {
       const d = scene.diagnostics as PairedGqaDiagnostics | undefined;
       const head = el('div', 'sp-card-head');
+      const gqaTitle =
+        d?.towerFocus === 'context_solo'
+          ? 'Context Solo GQA Mask & Lengths'
+          : d?.towerFocus === 'denoiser_solo'
+            ? 'Denoiser Solo GQA 4-Length & Mask Audit'
+            : 'Paired GQA 4-Length & Mask Audit';
       head.append(
-        el('h2', 'sp-card-title', 'Paired GQA 4-Length & Mask Audit'),
+        el('h2', 'sp-card-title', gqaTitle),
         el(
           'span',
           d?.attentionMaskMode === 'bidirectional_block'
@@ -4115,7 +4156,22 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       addKvCell(dl, 'queryLen (Q)', String(d?.queryLen ?? 0));
       addKvCell(dl, 'contextPrefixKvLen', String(d?.contextPrefixKvLen ?? 0));
       addKvCell(dl, 'blockKvLen', String(d?.blockKvLen ?? 0));
+      addKvCell(dl, 'attendedKvLen (K)', String(d?.lengths.totalAttendedKvLen ?? 0));
       addKvCell(dl, 'allocatedKvCapacity', String(d?.allocatedKvCapacity ?? 24));
+      if (d?.towerFocus === 'paired' && d.denoiserDiagnostics) {
+        addKvCell(
+          dl,
+          `Context (${d.contextDiagnostics.attentionMaskMode})`,
+          `Q=${d.contextDiagnostics.queryLen} · K=${d.contextDiagnostics.attendedKvLen} · Prefix=${d.contextDiagnostics.prefixKvLen} · Block=0`,
+          true,
+        );
+        addKvCell(
+          dl,
+          `Denoiser (${d.denoiserDiagnostics.attentionMaskMode})`,
+          `Q=${d.denoiserDiagnostics.queryLen} · K=${d.denoiserDiagnostics.attendedKvLen} · Prefix=${d.denoiserDiagnostics.prefixKvLen} · Block=${d.denoiserDiagnostics.blockKvLen}`,
+          true,
+        );
+      }
       addKvCell(
         dl,
         'RG32F Atlas',
@@ -5032,7 +5088,16 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       moeBayId, moeTowerRole, moeFocusToken, moeFocusExpert, embedTowerRole, embedFocusToken,
       outputTowerRole, outputFocusToken, tourActive].join('|');
     if (key !== dockKey || record !== dockRecord) {
+      const focusedDockId = bottomDock.contains(document.activeElement)
+        ? (document.activeElement as HTMLElement).dataset.testid
+        : undefined;
       renderBottomDock(scene);
+      if (focusedDockId) {
+        const replacement = bottomDock.querySelector<HTMLElement>(`[data-testid="${focusedDockId}"]`);
+        if (replacement && !(replacement as HTMLButtonElement).disabled) {
+          replacement.focus({ preventScroll: true });
+        }
+      }
       dockKey = key;
       dockRecord = record;
     }
