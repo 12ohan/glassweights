@@ -1718,3 +1718,71 @@ test('Nano Full and AR breadcrumbs dispatch only exact supported destinations', 
     await follow(43, 'Bay 43');
   }
 });
+
+test('Nano memory chart blocks tour ArrowRight and mode shortcuts while guided tour is active', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto(ROOT_BASE_URL);
+  await expect(page.locator('.tour-counter')).toContainText('1 / 22');
+  await page.locator('#fit-btn').focus();
+  await page.keyboard.press('m');
+  const memory = page.locator('#memory-chart-drawer');
+  await expect(memory).toBeVisible();
+  await expect(memory.locator('.mem-close-btn')).toBeFocused();
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('4');
+  await expect(page.locator('.tour-counter')).toContainText('1 / 22');
+  await expect(page.locator('[data-mode="tower"]')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('#shortcuts-popover')).toBeHidden();
+  await expect(memory.locator('.mem-close-btn')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(memory).toBeHidden();
+  await expect(page.locator('#fit-btn')).toBeFocused();
+});
+
+test('Nano lazy free-explore AR prefill preserves branches across both entry orders and tour restarts', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto(ROOT_BASE_URL);
+  // Boots in Full Sequence
+  await expect(page.locator('#exec-mode-full')).toHaveAttribute('aria-checked', 'true');
+  await expect(page.locator('#token-value')).toHaveText('8 / 16');
+
+  // Entry order A: Tour AR first (Beat 7.2, 8P+1S=9), then exit to Free Explore AR (lazy 4-token prefill)
+  await page.locator('[data-tour-beat="19"]').click();
+  await expect(page.locator('#exec-mode-decode')).toHaveAttribute('aria-checked', 'true');
+  await expect(page.locator('#token-value')).toHaveText('9 / 16 (AR)');
+  await page.locator('#tour-exit-btn').click();
+  await expect(page.locator('#token-value')).toHaveText('4 / 16 (AR)');
+
+  // Entry order B: Fresh reload -> Free Explore AR first -> step + fork branch -> view switches -> Tour AR -> Tour Restart -> Free Explore AR preserved
+  await page.goto(ROOT_BASE_URL);
+  await expect(page.locator('#exec-mode-full')).toHaveAttribute('aria-checked', 'true');
+  await page.locator('#tour-toggle-btn').click();
+  await page.locator('#exec-mode-decode').click();
+  await expect(page.locator('#token-value')).toHaveText('4 / 16 (AR)');
+  await page.getByTestId('ar-step-greedy').click();
+  await expect(page.locator('#token-value')).toHaveText('5 / 16 (AR)');
+  await page.getByTestId('ar-step-prev').click();
+  await page.locator('.ar-cand-row').nth(1).click();
+  await page.getByTestId('ar-insert-selected').click();
+  await expect(page.locator('.ar-seq-chip').last()).toContainText('t4 growing');
+
+  // Switch views and Full Sequence -> return to AR Decode preserves branched free-explore session
+  await page.locator('[data-mode="cutaway_gqa"]').click();
+  await page.locator('#exec-mode-full').click();
+  await page.locator('[data-mode="tower"]').click();
+  await page.locator('#exec-mode-decode').click();
+  await expect(page.locator('#token-value')).toHaveText('5 / 16 (AR)');
+  await expect(page.locator('.ar-seq-chip').last()).toContainText('t4 growing');
+
+  // Re-enter Tour -> Beat 7.2 (independent 9-token tour session) -> Beat 7.4 Restart -> exit -> Free Explore branch intact
+  await page.locator('#tour-toggle-btn').click();
+  await page.locator('[data-tour-beat="19"]').click();
+  await expect(page.locator('#token-value')).toHaveText('9 / 16 (AR)');
+  await page.locator('[data-tour-beat="21"]').click();
+  await page.getByRole('button', { name: 'Restart' }).click();
+  await expect(page.locator('.tour-counter')).toContainText('1 / 22');
+  await page.locator('#tour-exit-btn').click();
+  await page.locator('#exec-mode-decode').click();
+  await expect(page.locator('#token-value')).toHaveText('5 / 16 (AR)');
+  await expect(page.locator('.ar-seq-chip').last()).toContainText('t4 growing');
+});

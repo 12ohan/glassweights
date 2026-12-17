@@ -120,6 +120,7 @@ export interface DiffusionSpatialDebugHandle {
   readonly loraActiveOnDraft: boolean;
   readonly rafActive: boolean;
   readonly tourActive: boolean;
+  readonly tourInitialized: boolean;
   readonly tourBeatIndex: number | null;
   readonly tourTotalBeats: number;
   readonly inspectorTab: DiffusionInspectorTabId;
@@ -406,7 +407,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   let rafId: number | null = null;
   let rafActive = false;
   let dirty = true;
-  let sceneUploadPending = true;
+  let pendingUploadMode: 'none' | 'reveal' | 'full' = 'full';
   let disposed = false;
 
   const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -786,7 +787,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     const pct = Math.max(0, Math.min(100, Number(swigluSlider.value) || 0));
     swigluReadout.textContent = `${Number(pct.toFixed(2))}%`;
     focus = { ...focus, swigluAccumReveal: pct / 100 };
-    rebuildSceneOnly(false, true);
+    rebuildSceneOnly(false, true, true);
   });
   swigluWrap.append(swigluSlider, swigluReadout);
 
@@ -1252,7 +1253,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     floorPass?.dispose(); floorPass = null;
     glassPass?.dispose(); glassPass = null;
     residentAtlases.clear();
-    sceneUploadPending = true;
+    pendingUploadMode = 'full';
     atlasWidth = atlasHeight = 0;
   }
 
@@ -1303,7 +1304,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
       device.ensureSize(measureViewport());
       uploadSceneBuffersToGpu();
       pollGlErrors();
-      if (device.isLost || sceneUploadPending || glErrorCount !== errorsBefore) {
+      if (device.isLost || pendingUploadMode !== 'none' || glErrorCount !== errorsBefore) {
         throw new Error('Incomplete WebGL2 scene upload');
       }
       // Scheduling remains disabled until even lazy passes drew successfully.
@@ -1360,6 +1361,12 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
       return;
     }
 
+    if (pendingUploadMode === 'reveal' && !scene.glass && scene.sheetRevealData
+      && sheetsPass.uploadReveal(scene.sheetRevealData)) {
+      pendingUploadMode = 'none';
+      return;
+    }
+
     if (scene.glass) {
       glassPass?.uploadSlabs(scene.glass.slabs);
     } else {
@@ -1403,7 +1410,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
       atlasHeight = 0;
     }
 
-    sceneUploadPending = false;
+    pendingUploadMode = 'none';
   }
 
   function pollGlErrors(): void {
@@ -1448,7 +1455,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     lastSnapshot = snapshot;
 
     if (device && !device.isLost && solidsPass && linesPass && ribbonsPass && flatFlowPass && sheetsPass) {
-      if (sceneUploadPending) {
+      if (pendingUploadMode !== 'none') {
         uploadSceneBuffersToGpu();
       }
       const fb = device.ensureSize(metrics);
@@ -1920,7 +1927,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     resolvedCtx = tour.getTourContext();
     refreshMemoryReport();
     scene = buildDiffusionSpatialScene(resolvedCtx, focus);
-    sceneUploadPending = true;
+    pendingUploadMode = 'full';
     syncChromeUi();
     if (entering || prevView !== focus.viewMode) {
       fitCameraToScene(true);
@@ -1974,7 +1981,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     resolvedCtx = resolveDiffusionSessionContext(session);
     refreshMemoryReport();
     scene = buildDiffusionSpatialScene(resolvedCtx, focus);
-    sceneUploadPending = true;
+    pendingUploadMode = 'full';
     syncChromeUi();
     if (freePanel && (stage.clientWidth !== freePanel.width || stage.clientHeight !== freePanel.height)) {
       fitCameraToScene(false);
@@ -2363,7 +2370,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     focus = { ...focus, pinnedCell: null, hoveredCell: null,
       selectedTokenRow: Math.min(focus.selectedTokenRow, resolvedCtx.record.primaryPassCheckpoint.inputTokenIds.length - 1) };
     scene = buildDiffusionSpatialScene(resolvedCtx, focus);
-    sceneUploadPending = true;
+    pendingUploadMode = 'full';
     syncChromeUi();
     if (refitCamera) {
       fitCameraToScene(true);
@@ -2372,9 +2379,24 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     }
   }
 
-  function rebuildSceneOnly(refitCamera: boolean, cellOnly = false): void {
+  function rebuildSceneOnly(refitCamera: boolean, cellOnly = false, revealOnly = false): void {
+    const prevScene = scene;
     scene = buildDiffusionSpatialScene(resolvedCtx, focus);
-    sceneUploadPending = true;
+    const canRevealOnly =
+      revealOnly &&
+      focus.viewMode === 'swiglu' &&
+      !scene.glass &&
+      !prevScene.glass &&
+      pendingUploadMode !== 'full' &&
+      Boolean(scene.atlasKey) &&
+      prevScene.atlasKey === scene.atlasKey &&
+      prevScene.sheetCount === scene.sheetCount &&
+      prevScene.solidCount === scene.solidCount &&
+      prevScene.lineCount === scene.lineCount &&
+      prevScene.ribbonCount === scene.ribbonCount &&
+      (prevScene.flowVertices?.length ?? 0) === (scene.flowVertices?.length ?? 0) &&
+      (prevScene.flowIndices?.length ?? 0) === (scene.flowIndices?.length ?? 0);
+    pendingUploadMode = canRevealOnly ? 'reveal' : 'full';
     if (cellOnly) {
       syncFormula();
       if (inspectorOpen) syncInspectorUi();
@@ -2607,6 +2629,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
       loraActiveOnDraft: resolvedCtx.loraActiveOnDraft,
       rafActive,
       tourActive,
+      tourInitialized: tour.isInitialized(),
       tourBeatIndex: tourActive ? tour.getCurrentBeatIndex() : null,
       tourTotalBeats: tour.getBeatCount(),
       inspectorTab,
@@ -2667,6 +2690,9 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     get tourActive() {
       return tour.isActive();
     },
+    get tourInitialized() {
+      return tour.isInitialized();
+    },
     get tourBeatIndex() {
       return tour.isActive() ? tour.getCurrentBeatIndex() : null;
     },
@@ -2725,7 +2751,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
       modelSwitcher.destroy();
       overlay.clearMetricCache();
       clearSpecPreview(session);
-      clearSpecPreview(tour.getTourSession());
+      if (tour.isInitialized()) clearSpecPreview(tour.getTourSession());
       shell.remove();
       releasePasses();
       device?.dispose();

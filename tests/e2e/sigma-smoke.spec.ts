@@ -934,3 +934,285 @@ test('Sigma scores deferred tokens, retains ranked results on return from A-60, 
   }
   guards.assertClean();
 });
+
+test('Sigma Issue #18 & #20: Fault Lab 3B->8B->3B/step invalidation & coalesced A-16 disk drag replay', async ({
+  page,
+}) => {
+  const guards = attachRuntimeGuards(page);
+  await loadSigmaProbe(page);
+
+  // ---- Issue #18: Fault Lab provenance + invalidation across 3B->8B->3B & same-branch Step Forward ----
+  await page.getByTestId('sigma-drawer-toggle-btn').click();
+  await page.getByTestId('sigma-drawer-tab-fault_lab').click();
+  await page.getByTestId('sigma-fault-run-steered_feedback_leak').click();
+  const faultComp = page.getByTestId('sigma-fault-comparison-panel');
+  const invBadge = page.getByTestId('sigma-invariant-summary-badge');
+  await expect(faultComp).toBeVisible();
+  await expect(faultComp).toContainText('Source: 3B');
+  await expect(invBadge).toContainText('Fault Clone');
+
+  // Close drawer -> switch 3B -> 8B -> reopen drawer: stale 3B comparison must be cleared
+  await page.getByTestId('sigma-drawer-close-btn').click();
+  await page.getByTestId('sigma-ctrl-scale-8b').click();
+  await waitForSigmaSettled(page);
+  await page.getByTestId('sigma-drawer-toggle-btn').click();
+  await expect(faultComp).toBeHidden();
+  await expect(invBadge).toContainText('Healthy Branch');
+
+  // Switch back to 3B branch pill 0: must stay cleared (no resurrection / silent rerun)
+  await page.getByTestId('sigma-branch-pill-0').click();
+  await waitForSigmaSettled(page);
+  await expect(faultComp).toBeHidden();
+  await expect(invBadge).toContainText('Healthy Branch');
+
+  // Rerun on 3B, then Step Forward same branch -> comparison clears & KV advances
+  await page.getByTestId('sigma-fault-run-steered_feedback_leak').click();
+  await expect(faultComp).toBeVisible();
+  const kvBefore = await page.evaluate(
+    () => (window.__sigmaSpatialDebug as SigmaDebug).getSession().getActiveBranch().kvCache.materializedLen,
+  );
+  await page.getByTestId('sigma-dock-step-forward').click();
+  await waitForSigmaSettled(page);
+  const kvAfter = await page.evaluate(
+    () => (window.__sigmaSpatialDebug as SigmaDebug).getSession().getActiveBranch().kvCache.materializedLen,
+  );
+  expect(kvAfter).toBeGreaterThan(kvBefore);
+  await expect(faultComp).toBeHidden();
+  await expect(invBadge).toContainText('Healthy Branch');
+  await page.getByTestId('sigma-drawer-close-btn').click();
+
+  // ---- Issue #20: Measure 20-move A-16 disk drag replay (coalesced DOM, atlas & GL work) ----
+  await page.getByTestId('sigma-view-tab-steering').click();
+  await waitForSigmaSettled(page);
+
+  const replayMetrics = await page.evaluate(async () => {
+    const debug = window.__sigmaSpatialDebug as SigmaDebug;
+    const diskHost = document.querySelector<HTMLElement>('[data-testid=sigma-view3-a16-host]')!;
+    const quadHost = document.querySelector<HTMLElement>('[data-testid=sigma-view3-a37-host]')!;
+    const svg = diskHost.querySelector<SVGSVGElement>('[data-testid=sigma-a16-disk-svg]')!;
+    const rect = svg.getBoundingClientRect();
+
+    let diskMutations = 0;
+    let quadMutations = 0;
+    const diskObs = new MutationObserver(() => {
+      diskMutations += 1;
+    });
+    const quadObs = new MutationObserver(() => {
+      quadMutations += 1;
+    });
+    diskObs.observe(diskHost, { childList: true });
+    quadObs.observe(quadHost, { childList: true });
+
+    const atlasStart = debug.getSnapshot().atlasUploadCount;
+    const startX = rect.left + rect.width * 0.56;
+    const startY = rect.top + rect.height * 0.44;
+    const endX = rect.left + rect.width * 0.84;
+    const endY = rect.top + rect.height * 0.24;
+
+    svg.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        bubbles: true,
+        cancelable: true,
+        clientX: startX,
+        clientY: startY,
+        pointerId: 1,
+      }),
+    );
+    // Burst 20 pointermove samples across the A-16 cone in one frame
+    for (let i = 1; i <= 20; i += 1) {
+      const t = i / 20;
+      window.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          cancelable: true,
+          clientX: startX + (endX - startX) * t,
+          clientY: startY + (endY - startY) * t,
+          pointerId: 1,
+        }),
+      );
+    }
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    window.dispatchEvent(
+      new PointerEvent('pointerup', {
+        bubbles: true,
+        cancelable: true,
+        clientX: endX,
+        clientY: endY,
+        pointerId: 1,
+      }),
+    );
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+    const burstDiskMutations = diskMutations;
+    const burstQuadMutations = quadMutations;
+    const burstAtlasUploads = debug.getSnapshot().atlasUploadCount - atlasStart;
+
+    // Clamped no-op burst: 10 moves at identical extreme clamped corner
+    diskMutations = 0;
+    quadMutations = 0;
+    const atlasBeforeClamp = debug.getSnapshot().atlasUploadCount;
+    const curSvg = diskHost.querySelector<SVGSVGElement>('[data-testid=sigma-a16-disk-svg]')!;
+    // Opposite the (+x, -y) positive cone: strictly clamped at apex (w=1.00, tau=1.00) for all 10 moves
+    curSvg.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        bubbles: true,
+        cancelable: true,
+        clientX: rect.left - rect.width * 5,
+        clientY: rect.top + rect.height * 5,
+        pointerId: 2,
+      }),
+    );
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    for (let i = 0; i < 10; i += 1) {
+      window.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          cancelable: true,
+          clientX: rect.left - rect.width * (5 + i),
+          clientY: rect.top + rect.height * (5 + i),
+          pointerId: 2,
+        }),
+      );
+      await new Promise((r) => requestAnimationFrame(r));
+    }
+    window.dispatchEvent(
+      new PointerEvent('pointerup', {
+        bubbles: true,
+        cancelable: true,
+        clientX: rect.left - rect.width * 16,
+        clientY: rect.top + rect.height * 16,
+        pointerId: 2,
+      }),
+    );
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+    const clampedDiskMutations = diskMutations;
+    const clampedQuadMutations = quadMutations;
+    const clampedAtlasUploads = debug.getSnapshot().atlasUploadCount - atlasBeforeClamp;
+
+    // Keyboard slider w-only input must NOT rebuild A-37 quadrant panel
+    quadMutations = 0;
+    const wSlider = document.querySelector<HTMLInputElement>('[data-testid=sigma-ctrl-w]')!;
+    wSlider.value = '2.35';
+    wSlider.dispatchEvent(new Event('input', { bubbles: true }));
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const sliderWQuadMutations = quadMutations;
+
+    diskObs.disconnect();
+    quadObs.disconnect();
+
+    return {
+      burstDiskMutations,
+      burstQuadMutations,
+      burstAtlasUploads,
+      clampedDiskMutations,
+      clampedQuadMutations,
+      clampedAtlasUploads,
+      sliderWQuadMutations,
+      finalW: debug.getState().steeringW,
+      glErrorCount: debug.getSnapshot().glErrorCount,
+    };
+  });
+
+  console.log('[Sigma-Issue20-Replay]', JSON.stringify(replayMetrics));
+  // Measured dramatic reduction from 22 disk / 22 A-37 / 21 atlas uploads down to <= 3!
+  expect(replayMetrics.burstDiskMutations).toBeLessThanOrEqual(3);
+  expect(replayMetrics.burstQuadMutations).toBeLessThanOrEqual(3);
+  expect(replayMetrics.burstAtlasUploads).toBeLessThanOrEqual(3);
+  expect(replayMetrics.clampedDiskMutations).toBeLessThanOrEqual(2);
+  expect(replayMetrics.clampedQuadMutations).toBeLessThanOrEqual(2);
+  expect(replayMetrics.clampedAtlasUploads).toBeLessThanOrEqual(2);
+  expect(replayMetrics.sliderWQuadMutations).toBe(0);
+  expect(replayMetrics.finalW).toBeCloseTo(2.35, 2);
+  expect(replayMetrics.glErrorCount).toBe(0);
+  guards.assertClean();
+});
+
+test('15. Issue #21: Each 3D frame clears the WebGL framebuffer exactly once with Sigma background across all 4 views (desktop & mobile)', async ({
+  page,
+}) => {
+  const guards = attachRuntimeGuards(page);
+  await page.goto(`${ROOT_BASE_URL}/sigma/`, { waitUntil: 'networkidle' });
+  await waitForSigmaSettled(page);
+
+  const canvas = getAppCanvasLocator(page, 'sigma');
+  await canvas.evaluate((c) => {
+    const gl = (c as HTMLCanvasElement).getContext('webgl2')!;
+    const probe = {
+      lastColor: [0, 0, 0, 0] as number[],
+      inFrameClears: 0,
+      perFrameClears: [] as number[],
+      clearColors: [] as number[][],
+    };
+    Object.assign(window, { __sigmaClearProbe: probe });
+    gl.clearColor = new Proxy(gl.clearColor, {
+      apply(target, receiver, args) {
+        probe.lastColor = [Number(args[0]), Number(args[1]), Number(args[2]), Number(args[3])];
+        return Reflect.apply(target, receiver, args);
+      },
+    });
+    gl.clear = new Proxy(gl.clear, {
+      apply(target, receiver, args) {
+        if (probe.inFrameClears === 0) {
+          queueMicrotask(() => {
+            probe.perFrameClears.push(probe.inFrameClears);
+            probe.inFrameClears = 0;
+          });
+        }
+        probe.inFrameClears += 1;
+        probe.clearColors.push([...probe.lastColor]);
+        return Reflect.apply(target, receiver, args);
+      },
+    });
+  });
+
+  const viewOrder: readonly SigmaViewId[] = ['representation', 'steering', 'formation', 'macro'];
+  const viewports = [
+    { label: 'desktop', width: 1440, height: 900 },
+    { label: 'mobile', width: 320, height: 568 },
+  ] as const;
+
+  for (const vp of viewports) {
+    await page.setViewportSize({ width: vp.width, height: vp.height });
+    await waitFrames(page, 2);
+
+    for (const viewId of viewOrder) {
+      await page.evaluate(() => {
+        const p = (window as unknown as Window & {
+          __sigmaClearProbe: { perFrameClears: number[]; clearColors: number[][] };
+        }).__sigmaClearProbe;
+        p.perFrameClears.length = 0;
+        p.clearColors.length = 0;
+      });
+
+      await page.getByTestId(`sigma-view-tab-${viewId}`).click();
+      await waitForSigmaSettled(page);
+      await waitFrames(page, 2);
+
+      const sample = await page.evaluate(() => {
+        const p = (window as unknown as Window & {
+          __sigmaClearProbe: { perFrameClears: number[]; clearColors: number[][] };
+        }).__sigmaClearProbe;
+        return {
+          perFrameClears: [...p.perFrameClears],
+          clearColors: p.clearColors.map((c) => [...c]),
+        };
+      });
+
+      expect(sample.perFrameClears.length, `${vp.label}/${viewId}: at least 1 rendered frame`).toBeGreaterThanOrEqual(1);
+      for (const n of sample.perFrameClears) {
+        expect(n, `${vp.label}/${viewId}: exactly 1 gl.clear per 3D frame`).toBe(1);
+      }
+      for (const rgba of sample.clearColors) {
+        expect(rgba[0]).toBeCloseTo(0.9686, 4);
+        expect(rgba[1]).toBeCloseTo(0.9725, 4);
+        expect(rgba[2]).toBeCloseTo(0.9804, 4);
+        expect(rgba[3]).toBeCloseTo(1.0, 4);
+      }
+      await assertCanvasNonBlank(canvas, `${vp.label} 3D view ${viewId}`);
+      expect((await getSigmaDebug(page)).glErrorCount, `${vp.label}/${viewId} GL errors`).toBe(0);
+    }
+  }
+
+  guards.assertClean();
+});

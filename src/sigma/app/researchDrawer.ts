@@ -1639,6 +1639,11 @@ export function createSigmaResearchDrawer(
     });
     head.appendChild(clearBtn);
 
+    const sourceBranch = resolveSession().getBranch(comp.sourceBranchId) ?? comp.oracleBranch;
+    const scaleLabel = comp.oracleBranch.modelScale.toUpperCase();
+    const modeLabel = comp.oracleBranch.mode === 'A_prime' ? "A'" : comp.oracleBranch.mode;
+    const branchLabel = sourceBranch.label || comp.sourceBranchId;
+
     const sealRow = makeEl('div', 'sigma-fault-seal-row');
     sealRow.append(
       makeEl(
@@ -1650,6 +1655,11 @@ export function createSigmaResearchDrawer(
         'span',
         'sigma-fault-violated-chip',
         `Violated: ${comp.violatedInvariants.length > 0 ? comp.violatedInvariants.join(', ') : 'none'}`,
+      ),
+      makeEl(
+        'span',
+        'sigma-fault-safe-chip',
+        `Source: ${scaleLabel} · ${branchLabel} · Mode ${modeLabel} · KV ${comp.oracleSnapshot.kvMaterializedLen}`,
       ),
       makeEl(
         'span',
@@ -1984,14 +1994,14 @@ export function createSigmaResearchDrawer(
         localFaultSource = source;
         localFaultRevision = source.revision;
       }
+      // Never silently rerun Fault Lab when context changes; only display an explicitly
+      // supplied comparison or a local comparison captured on this exact branch + revision.
       const comp = tourActive
         ? null
         : state.activeFaultComparison !== undefined
           ? state.activeFaultComparison
-          : state.activeFaultId !== null
-            ? localFaultComparison?.faultId === state.activeFaultId
-              ? localFaultComparison
-              : (localFaultComparison = resolveSession().runFaultBreakerComparison(state.activeFaultId))
+          : state.activeFaultId !== null && localFaultComparison?.faultId === state.activeFaultId
+            ? localFaultComparison
             : null;
       renderFaultComparison(comp);
       if (comp) {

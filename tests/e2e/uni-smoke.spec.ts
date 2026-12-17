@@ -935,3 +935,290 @@ test('WebGL2 restore twice on glass and sheets, allocation failure and clean ret
   await assertCanvasNonBlank(canvas,'retry after failed resource allocation');
   guards.assertClean();
 });
+
+
+test('Uni Issue Regressions: Visual Input sync (#26), Terminal Fork (#28), U-only D5 (#29), Collapsed Inspector a11y (#51), Tab Arrow Isolation (#52), Crop Dedup (#55)', async ({ page }) => {
+  test.setTimeout(120_000);
+  const guards = attachRuntimeGuards(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`${ROOT_BASE_URL}/uni/`, { waitUntil: 'networkidle' });
+  await waitForUniSettled(page);
+
+  // #26: Visual Input Emu3 codec-stream checkbox matches initial T2I stream, toggles on 1st click both ways, and locks on Edit round-trip
+  await page.getByTestId('uni-view-tab-visual_input').click();
+  await waitForUniSettled(page);
+  const discCb = page.getByTestId('uni-visual-discrete-toggle');
+  await expect(discCb).toBeVisible();
+  await expect(discCb).not.toBeChecked();
+  await expect(discCb).toBeEnabled();
+  const t2iUOnlyKey = (await getUniDebug(page)).atlasKey;
+  expect(t2iUOnlyKey).toContain(':u:');
+
+  await discCb.click();
+  await waitForUniSettled(page);
+  await expect(discCb).toBeChecked();
+  const t2iWithGKey = (await getUniDebug(page)).atlasKey;
+  expect(t2iWithGKey).toContain(':ug:');
+  expect(t2iWithGKey).not.toBe(t2iUOnlyKey);
+
+  await discCb.click();
+  await waitForUniSettled(page);
+  await expect(discCb).not.toBeChecked();
+  expect((await getUniDebug(page)).atlasKey).toBe(t2iUOnlyKey);
+
+  await page.getByTestId('uni-dock-task-image_edit').click();
+  await waitForUniSettled(page);
+  await expect(discCb).toBeChecked();
+  await expect(discCb).toBeDisabled();
+  await expect(discCb.locator('..')).toHaveClass(/is-disabled/);
+  await expect(discCb.locator('..')).toContainText(/required for Edit/i);
+  expect((await getUniDebug(page)).atlasKey).toContain(':ug:');
+
+  // #55: Crop toggle in Edit -> Output & Edit updates previews without re-uploading unchanged RG32F atlas
+  await page.getByTestId('uni-view-tab-output_edit').click();
+  await waitForUniSettled(page);
+  const beforeCrop = await getUniDebug(page);
+  expect(beforeCrop.rgbPreviewCount).toBe(4);
+  const cropCb = page.getByTestId('uni-inspector-controls-slot').locator('input[type="checkbox"]').first();
+  for (let i = 0; i < 6; i++) {
+    await cropCb.click();
+    await waitForUniSettled(page);
+    const snap = await getUniDebug(page);
+    expect(snap.atlasKey).toBe(beforeCrop.atlasKey);
+    expect(snap.atlasUploadCount).toBe(beforeCrop.atlasUploadCount);
+    expect(snap.rgbPreviewCount).toBe(i % 2 === 0 ? 3 : 4);
+  }
+
+  // Round-trip back to T2I on Visual Input restores editable unchecked checkbox
+  await page.getByTestId('uni-view-tab-visual_input').click();
+  await page.getByTestId('uni-dock-task-t2i').click();
+  await waitForUniSettled(page);
+  await expect(discCb).toBeEnabled();
+  await expect(discCb).not.toBeChecked();
+  expect((await getUniDebug(page)).atlasKey).toBe(t2iUOnlyKey);
+
+  // #29 & #28: T2I (Elastic-Pruned) -> Ground & Understand disables Elastic-Pruned in BOTH Dock & Inspector with 34L explanation,
+  // disables terminal Ground Fork with explanation, preserves historical Ground Fork, and preserves Elastic-Pruned when returning to T2I
+  await page.getByTestId('uni-view-tab-macro').click();
+  await waitForUniSettled(page);
+  expect((await getUniDebug(page)).prefillMode).toBe('elastic_pruned');
+  await expect(page.getByTestId('uni-inspector-d5-pruned')).toBeEnabled();
+
+  for (const uTask of ['grounding', 'understanding'] as const) {
+    await page.getByTestId(`uni-dock-task-${uTask}`).click();
+    await waitForUniSettled(page);
+    expect((await getUniDebug(page)).prefillMode).toBe('hf_faithful');
+    await expect(page.getByTestId('uni-dock-prefill-elastic_pruned')).toBeDisabled();
+    await expect(page.getByTestId('uni-dock-prefill-elastic_pruned')).toHaveAttribute('title', /34/);
+    await expect(page.getByTestId('uni-inspector-d5-pruned')).toBeDisabled();
+    await expect(page.getByTestId('uni-inspector-d5-pruned')).toHaveAttribute('title', /34/);
+    await expect(page.getByTestId('uni-inspector-d5-uonly-note')).toBeVisible();
+    await expect(page.getByTestId('uni-inspector-d5-hf')).toHaveClass(/is-active/);
+    await expect(page.getByTestId('uni-inspector-diagnostics-slot')).toContainText('hf_faithful');
+    await expect(page.getByTestId('uni-inspector-diagnostics-slot')).toContainText('34 / 34');
+  }
+
+  // #28: On completed Ground, Fork is disabled with explanation; scrubbing back to step 1 enables navigable non-terminal Fork
+  await page.getByTestId('uni-dock-task-grounding').click();
+  await waitForUniSettled(page);
+  const forkBtn = page.getByTestId('uni-dock-fork-branch');
+  await expect(forkBtn).toBeDisabled();
+  await expect(forkBtn).toHaveAttribute('title', /completed|scrub/i);
+  const groundBranchCount = (await getUniDebug(page)).branchCount;
+  await page.getByTestId('uni-dock-step-back').click();
+  await waitForUniSettled(page);
+  await expect(forkBtn).toBeEnabled();
+  await forkBtn.click();
+  await waitForUniSettled(page);
+  const afterFork = await getUniDebug(page);
+  expect(afterFork.branchCount).toBe(groundBranchCount + 1);
+  expect(afterFork.activeRecordId).not.toBeNull();
+
+  // Returning to T2I preserves Elastic-Pruned and re-enables the toggle
+  await page.getByTestId('uni-dock-task-t2i').click();
+  await waitForUniSettled(page);
+  expect((await getUniDebug(page)).prefillMode).toBe('elastic_pruned');
+  await expect(page.getByTestId('uni-inspector-d5-pruned')).toBeEnabled();
+  await expect(page.getByTestId('uni-inspector-d5-uonly-note')).toHaveCount(0);
+
+  // #52: Both ArrowRight and ArrowLeft on Inspector tabs switch only tabs during and outside the tour
+  const tabInspect = page.getByTestId('uni-inspector-tab-inspect');
+  const tabArch = page.getByTestId('uni-inspector-tab-architecture');
+  await tabInspect.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(tabArch).toBeFocused();
+  await expect(tabArch).toHaveAttribute('aria-selected', 'true');
+  await page.keyboard.press('ArrowLeft');
+  await expect(tabInspect).toBeFocused();
+
+  await page.getByTestId('uni-tour-launch-btn').click();
+  await waitForUniSettled(page);
+  expect((await getUniDebug(page)).tourBeatIndex).toBe(0);
+  await tabInspect.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(tabArch).toBeFocused();
+  expect((await getUniDebug(page)).tourBeatIndex).toBe(0);
+  await page.keyboard.press('ArrowLeft');
+  await expect(tabInspect).toBeFocused();
+  expect((await getUniDebug(page)).tourBeatIndex).toBe(0);
+  // Non-tab context still advances/retreats the tour with ArrowRight/ArrowLeft
+  await page.evaluate(() => (document.activeElement as HTMLElement)?.blur());
+  await page.keyboard.press('ArrowRight');
+  await waitForUniSettled(page);
+  expect((await getUniDebug(page)).tourBeatIndex).toBe(1);
+  await page.keyboard.press('ArrowLeft');
+  await waitForUniSettled(page);
+  expect((await getUniDebug(page)).tourBeatIndex).toBe(0);
+  await page.getByTestId('uni-tour-exit-btn').click();
+  await waitForUniSettled(page);
+
+  // #51: Collapsed Inspector excluded from Tab & Shift+Tab and a11y tree; closing while focused inside moves focus to visible toggle
+  const drawer = page.getByTestId('uni-inspector-drawer');
+  const toggleBtn = page.getByTestId('uni-inspector-toggle-btn');
+  await page.getByTestId('uni-inspector-body').focus();
+  await page.keyboard.press('i');
+  await waitFrames(page, 2);
+  await expect(drawer).toHaveClass(/is-collapsed/);
+  await expect(drawer).toHaveAttribute('aria-hidden', 'true');
+  expect(await drawer.evaluate((el) => (el as HTMLElement).inert)).toBe(true);
+  await expect(toggleBtn).toBeFocused();
+
+  // Tab past last dock button must NOT enter collapsed inspector
+  await page.getByTestId('uni-dock-prefill-elastic_pruned').focus();
+  await page.keyboard.press('Tab');
+  expect(await drawer.evaluate((el) => el.contains(document.activeElement))).toBe(false);
+
+  // Shift+Tab from first topbar focusable control must NOT enter collapsed inspector
+  await page.getByTestId('uni-view-tab-macro').focus();
+  await page.keyboard.press('Shift+Tab');
+  expect(await drawer.evaluate((el) => el.contains(document.activeElement))).toBe(false);
+
+  // Reopen Inspector: Tab from last dock button enters inspector cleanly, Shift+Tab leaves cleanly
+  await toggleBtn.click();
+  await waitFrames(page, 2);
+  await expect(drawer).not.toHaveClass(/is-collapsed/);
+  await expect(drawer).not.toHaveAttribute('aria-hidden', 'true');
+  expect(await drawer.evaluate((el) => (el as HTMLElement).inert)).toBe(false);
+  await page.getByTestId('uni-dock-prefill-elastic_pruned').focus();
+  await page.keyboard.press('Tab');
+  expect(await drawer.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+  await page.keyboard.press('Shift+Tab');
+  expect(await drawer.evaluate((el) => el.contains(document.activeElement))).toBe(false);
+
+  expect((await getUniDebug(page)).glErrorCount).toBe(0);
+  guards.assertClean();
+});
+
+test.describe('Uni Phone 390x844 Touch & Keyboard Regressions (#53, #54)', () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
+
+  test('Edit RGB previews are keyboard & touch reachable (#53) and open Inspector never blocks Guided Tour controls (#54)', async ({ page }) => {
+    test.setTimeout(120_000);
+    const guards = attachRuntimeGuards(page);
+    await page.goto(`${ROOT_BASE_URL}/uni/`, { waitUntil: 'networkidle' });
+    await waitForUniSettled(page);
+
+    // #53: Edit -> Output & Edit at 390x844 shows all 4 cards + captions reachable via keyboard & scroll
+    await page.getByTestId('uni-dock-task-image_edit').click();
+    await page.getByTestId('uni-view-tab-output_edit').click();
+    await waitForUniSettled(page);
+
+    const strip = page.getByTestId('uni-pixel-strip');
+    await expect(strip).toBeVisible();
+    expect(await strip.getAttribute('tabindex')).toBe('0');
+    const cardIds = [
+      'uni-pixel-card-output_edit_source',
+      'uni-pixel-card-output_edit_letterboxed',
+      'uni-pixel-card-output_edit_decoded',
+      'uni-pixel-card-output_edit_cropped',
+    ] as const;
+
+    // Keyboard scroll through all 4 cards and verify each card + caption is inside the viewport & unclipped
+    await strip.focus();
+    await expect(strip).toBeFocused();
+    for (let i = 0; i < cardIds.length; i++) {
+      if (i > 0) {
+        await page.keyboard.press('ArrowRight');
+        await waitFrames(page, 2);
+      }
+      const check = await page.evaluate((id) => {
+        const card = document.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+        const cap = card?.querySelector<HTMLElement>('.uni-pixel-caption');
+        const stripEl = document.querySelector<HTMLElement>('[data-testid="uni-pixel-strip"]');
+        if (!card || !cap || !stripEl) return null;
+        const cr = card.getBoundingClientRect();
+        const capr = cap.getBoundingClientRect();
+        const sr = stripEl.getBoundingClientRect();
+        return {
+          inStripX: cr.left >= sr.left - 4 && cr.right <= sr.right + 4,
+          inStripY: cr.top >= sr.top - 2 && capr.bottom <= sr.bottom + 2,
+          inViewport: cr.top >= 0 && capr.bottom <= 844 && cr.left >= 0 && cr.right <= 390,
+          overflowY: card.scrollHeight > card.clientHeight + 1,
+        };
+      }, cardIds[i]);
+      expect(check, `Card ${cardIds[i]} must be fully visible after keyboard step ${i}`).toEqual({
+        inStripX: true,
+        inStripY: true,
+        inViewport: true,
+        overflowY: false,
+      });
+    }
+    // ArrowLeft returns cleanly back to source card
+    for (let i = 0; i < 3; i++) {
+      await page.keyboard.press('ArrowLeft');
+      await waitFrames(page, 1);
+    }
+    expect(await strip.evaluate((el) => el.scrollLeft)).toBeLessThanOrEqual(4);
+
+    // #54: Open Inspector FIRST at 390x844, then launch Guided Tour -> Next, Prev, Exit must be hit-testable & touch-activatable
+    await page.getByTestId('uni-inspector-toggle-btn').tap();
+    await waitFrames(page, 2);
+    const drawer = page.getByTestId('uni-inspector-drawer');
+    await expect(drawer).not.toHaveClass(/is-collapsed/);
+
+    await page.getByTestId('uni-tour-launch-btn').tap();
+    await waitForUniSettled(page);
+    expect((await getUniDebug(page)).tourActive).toBe(true);
+    await expect(drawer).toHaveClass(/is-collapsed/);
+
+    const hitCheck = await page.evaluate(() => {
+      const checkBtn = (id: string) => {
+        const el = document.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+        if (!el) return { reachable: false, id };
+        const r = el.getBoundingClientRect();
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return {
+          id,
+          inViewport: r.top >= 0 && r.bottom <= 844 && r.left >= 0 && r.right <= 390,
+          reachable: el === hit || (hit !== null && el.contains(hit)),
+        };
+      };
+      return [
+        checkBtn('uni-tour-next-btn'),
+        checkBtn('uni-tour-prev-btn'),
+        checkBtn('uni-tour-exit-btn'),
+      ];
+    });
+    expect(hitCheck).toEqual([
+      { id: 'uni-tour-next-btn', inViewport: true, reachable: true },
+      { id: 'uni-tour-prev-btn', inViewport: true, reachable: true },
+      { id: 'uni-tour-exit-btn', inViewport: true, reachable: true },
+    ]);
+
+    // Real touch activation of Next -> Prev -> Exit
+    await page.getByTestId('uni-tour-next-btn').tap();
+    await waitForUniSettled(page);
+    expect((await getUniDebug(page)).tourBeatIndex).toBe(1);
+
+    await page.getByTestId('uni-tour-prev-btn').tap();
+    await waitForUniSettled(page);
+    expect((await getUniDebug(page)).tourBeatIndex).toBe(0);
+
+    await page.getByTestId('uni-tour-exit-btn').tap();
+    await waitForUniSettled(page);
+    expect((await getUniDebug(page)).tourActive).toBe(false);
+
+    expect((await getUniDebug(page)).glErrorCount).toBe(0);
+    guards.assertClean();
+  });
+});

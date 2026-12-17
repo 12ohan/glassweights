@@ -1057,6 +1057,8 @@ export interface MiniSamplerRunResult {
   readonly samplerKind: 'static_t16' | 's2d2_reject_only' | 'edlm_k8';
   readonly tokens: readonly number[];
   readonly nfe: number;
+  readonly denoiseCalls?: number;
+  readonly towerACalls?: number;
   readonly accepted: number;
   readonly rejected: number;
   readonly ess: number;
@@ -1142,7 +1144,7 @@ export function sampleMiniWithDraws<K extends MiniSamplerRunResult['samplerKind'
       );
       xB[bestPos] = tokens[0]!;
     }
-    return { armId, samplerKind, tokens: Array.from(xB), nfe, accepted: blockSize, rejected: 0, ess: 1.0 };
+    return { armId, samplerKind, tokens: Array.from(xB), nfe, denoiseCalls: nfe, towerACalls: 0, accepted: blockSize, rejected: 0, ess: 1.0 };
   }
 
   if (samplerKind === 's2d2_reject_only') {
@@ -1151,6 +1153,7 @@ export function sampleMiniWithDraws<K extends MiniSamplerRunResult['samplerKind'
     const xB = new Int32Array(blockSize).fill(maskId);
     let nfe = 0;
     let steps = 0;
+    let towerACalls = 0;
     let acceptedCount = 0;
     let rejectedCount = 0;
     for (let step = 0; step < blockSize; step++) {
@@ -1194,7 +1197,7 @@ export function sampleMiniWithDraws<K extends MiniSamplerRunResult['samplerKind'
             ? [anchorTok, ...Array.from(xB.subarray(0, a)), ...Array.from(hatX.subarray(a, c))]
             : [...Array.from(xB.subarray(0, a)), ...Array.from(hatX.subarray(a, c))];
         const aLogits =
-          tilde.length > 0 ? towerAReadonlyStep(model, tilde, cache).logits : new Float32Array(0);
+          tilde.length > 0 ? (towerACalls += 1, towerAReadonlyStep(model, tilde, cache).logits) : new Float32Array(0);
         const getVerRow = (k: number): Float32Array =>
           anchorTok !== null
             ? aLogits.subarray((a + k) * vocabSize, (a + k) * vocabSize + vReal)
@@ -1268,6 +1271,8 @@ export function sampleMiniWithDraws<K extends MiniSamplerRunResult['samplerKind'
       samplerKind,
       tokens: Array.from(xB),
       nfe,
+      denoiseCalls: steps,
+      towerACalls,
       steps, verifications: nfe - steps,
       accepted: acceptedCount,
       rejected: rejectedCount,
@@ -1283,6 +1288,8 @@ export function sampleMiniWithDraws<K extends MiniSamplerRunResult['samplerKind'
   const logPb = new Array<number>(kDrafts).fill(0);
   const logPa = new Array<number>(kDrafts).fill(0);
   let nfe = 0;
+  let denoiseCalls = 0;
+  let towerACalls = 0;
 
   for (let step = 0; step < blockSize; step++) {
     for (let d = 0; d < kDrafts; d++) {
@@ -1291,6 +1298,7 @@ export function sampleMiniWithDraws<K extends MiniSamplerRunResult['samplerKind'
       for (let i = 0; i < blockSize; i++) if (xD[i] === maskId) mPos.push(i);
       if (mPos.length === 0) continue;
       nfe += 1;
+      denoiseCalls += 1;
       const logits = denoiseSingleBlock(model, Array.from(xD), cache, {
         blockOffset: promptIds.length,
         blockSize,
@@ -1320,6 +1328,7 @@ export function sampleMiniWithDraws<K extends MiniSamplerRunResult['samplerKind'
       anchorTok !== null
         ? [anchorTok, ...Array.from(xD.subarray(0, blockSize - 1))]
         : Array.from(xD);
+    towerACalls += 1;
     const aOut = towerAReadonlyStep(model, aFeed, cache);
     let lpa = 0;
     for (let s = 0; s < blockSize; s++) {
@@ -1350,6 +1359,8 @@ export function sampleMiniWithDraws<K extends MiniSamplerRunResult['samplerKind'
     samplerKind,
     tokens: Array.from(drafts[jStar]!),
     nfe,
+    denoiseCalls,
+    towerACalls,
     accepted: blockSize,
     rejected: 0,
     ess: essExactFp64,

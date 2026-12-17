@@ -308,7 +308,7 @@ export class RenderDevice {
     this.fboAllocFailed = !this.target;
   }
 
-  beginFrame(fb: FramebufferViewport): void {
+  beginFrame(fb: FramebufferViewport, clearColor?: readonly [number, number, number, number]): void {
     const gl = this.gl;
     if (!this.isReady) return;
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.target?.primary ?? null);
@@ -316,12 +316,8 @@ export class RenderDevice {
     gl.viewport(0, 0, fb.backingWidth, fb.backingHeight);
     gl.depthMask(true);
     gl.colorMask(true, true, true, true);
-    gl.clearColor(
-      PALETTE.studioWhite[0],
-      PALETTE.studioWhite[1],
-      PALETTE.studioWhite[2],
-      1.0,
-    );
+    const c = clearColor ?? PALETTE.studioWhite;
+    gl.clearColor(c[0], c[1], c[2], clearColor ? clearColor[3] : 1.0);
     gl.clearDepth(1.0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 

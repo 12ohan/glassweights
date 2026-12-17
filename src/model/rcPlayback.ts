@@ -255,7 +255,7 @@ export function moeAccumTermBucket(
 const FREE_EXPLORE_DEFAULT_PROMPT_IDS: readonly number[] = Object.freeze([0, 1, 2, 3]);
 
 export interface DualDecodeSessionStore {
-  readonly freeExplore: HybridDecodeSession;
+  readonly freeExplore: HybridDecodeSession | null;
   readonly tour: HybridDecodeSession | null;
 }
 
@@ -272,16 +272,10 @@ export function isTourArDecodeContext(tourActive: boolean, tourBeat: number): bo
 }
 
 export function createDualDecodeSessionStore(
-  model: HybridModelParameters,
-  precision: PrecisionMode = 'bf16',
+  _model?: HybridModelParameters,
+  _precision: PrecisionMode = 'bf16',
 ): DualDecodeSessionStore {
-  return {
-    freeExplore: createDecodeSession(model, {
-      promptTokenIds: FREE_EXPLORE_DEFAULT_PROMPT_IDS,
-      precisionMetadata: precision,
-    }),
-    tour: null,
-  };
+  return { freeExplore: null, tour: null };
 }
 
 /**
@@ -340,9 +334,16 @@ export function resolveActiveDecodeSession(
       isTour: true,
     };
   }
+  if (store.freeExplore) {
+    return { store, session: store.freeExplore, isTour: false };
+  }
+  const freeExplore = createDecodeSession(model, {
+    promptTokenIds: FREE_EXPLORE_DEFAULT_PROMPT_IDS,
+    precisionMetadata: precision,
+  });
   return {
-    store,
-    session: store.freeExplore,
+    store: { freeExplore, tour: store.tour },
+    session: freeExplore,
     isTour: false,
   };
 }

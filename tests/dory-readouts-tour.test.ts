@@ -2223,3 +2223,44 @@ it('B5: re-entry changes beats without overwriting the original free pose', () =
   expect(tour.getState().beatIndex).toBe(6);
   expect(tour.exit()).toEqual(save);
 });
+
+it('Issue #75: labels Q5_K_M as pinned GGUF v3 container and limits 0 B diff safetensors labels to the 3 safetensors formats', async () => {
+  const { buildDoryBookendsScene } = await import('../src/dory/scene/bookendsScene');
+  const session = createDorySession();
+
+  for (const fmt of ['bf16', 'mxfp8', 'nvfp4', 'q5_k_m'] as const) {
+    const scene = buildDoryBookendsScene(session, { selectedCheckpointFormat: fmt });
+    const anchor = scene.overlayAnchors.find(a => a.id === 'anchor_bookend_checkpoints')!;
+    const ckptBox = scene.pickBoxes.find(b => b.partId === `bookend_ckpt_${fmt}`)!;
+    const hit = pickMacroBay(
+      {
+        origin: [
+          (ckptBox.min[0] + ckptBox.max[0]) * 0.5,
+          ckptBox.max[1] + 2,
+          (ckptBox.min[2] + ckptBox.max[2]) * 0.5,
+        ],
+        direction: [0, -1, 0],
+      },
+      [ckptBox],
+      [],
+    )!;
+    const cell = pickHitToDoryCell(hit, 'bookends')!;
+    const popover = scene.resolvePopover!(cell)!;
+
+    if (fmt === 'q5_k_m') {
+      expect(anchor.sublabel).toContain('3.421 GiB (3.673 GB)');
+      expect(anchor.sublabel).toContain('GGUF v3');
+      expect(anchor.sublabel).not.toMatch(/0 B diff|safetensors/i);
+      expect(anchor.badge).toContain('GGUF v3');
+      expect(anchor.badge).not.toMatch(/0 B DIFF/i);
+      expect(scene.subtitle).toContain('GGUF v3');
+      expect(scene.subtitle).not.toMatch(/0 B Diff/i);
+      expect(popover.coordLabel).toContain('GGUF v3');
+      expect(popover.coordLabel).not.toMatch(/0 B DIFF/i);
+    } else {
+      expect(anchor.sublabel).toContain('0 B diff safetensors');
+      expect(anchor.badge).toBe('0 B DIFF · READ-ONLY');
+      expect(popover.coordLabel).toContain('0 B DIFF VERIFIED');
+    }
+  }
+});

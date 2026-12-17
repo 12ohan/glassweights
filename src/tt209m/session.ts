@@ -10,11 +10,13 @@ import {
   createMiniModelForArm,
   denoiseSingleBlock,
   prefillPromptForMiniModel,
-  runMiniMbeRollbackCheck,
-  runMiniSamplerBlock,
+  rollbackForMiniModel,
+  sampleMiniWithDraws,
   type MiniMbeRollbackCheckResult,
   type MiniSamplerRunResult,
+  type MiniTwoTowerModel,
 } from './miniEngine';
+import { DeterministicPrng } from './prng';
 import {
   ALL_ARM_IDS,
   CORE_ARM_IDS,
@@ -47,6 +49,21 @@ export interface Tt209mMiniBranchState {
   readonly lastLogitsSnapshot: Float32Array;
   readonly mbeRollback: MiniMbeRollbackCheckResult;
   readonly samplerRun: MiniSamplerRunResult;
+}
+
+export interface Tt209mLazyBranchRecord {
+  readonly id: string;
+  readonly label: string;
+  readonly armId: Tt209mCoreArmId;
+  readonly seed: number;
+  readonly stepCount: number;
+  readonly defaultSamplerKind: 'static_t16' | 's2d2_reject_only' | 'edlm_k8';
+  readonly weightsSha256?: string;
+  readonly lastTop5Indices?: readonly number[];
+  readonly lastTop5Logits?: readonly number[];
+  readonly lastLogitsSnapshot?: Float32Array;
+  readonly mbeRollback?: MiniMbeRollbackCheckResult;
+  readonly samplerRun?: MiniSamplerRunResult;
 }
 
 export interface Tt209mSessionState {
@@ -86,6 +103,13 @@ export interface MiniWorkspace {
   readonly state: Tt209mSessionState;
   readonly branches: readonly Tt209mMiniBranchState[];
   readonly sequence: number;
+  readonly lazyBranches?: readonly Tt209mLazyBranchRecord[];
+}
+
+export interface Tt209mBranchMeta {
+  readonly id: string;
+  readonly armId: Tt209mCoreArmId;
+  readonly stepCount: number;
 }
 
 export function liveRollbackMatches(state: Tt209mSessionState, result?: MiniMbeRollbackCheckResult | null) {
@@ -99,6 +123,10 @@ export interface TwoTower209mSession {
   getState(): Tt209mSessionState;
   patchState(patch: Partial<Tt209mSessionState>): Tt209mSessionState;
   getVisibleArmIds(): readonly Tt209mArmId[];
+  peekBranchMeta(): Tt209mBranchMeta | null;
+  peekActiveBranch(): Tt209mMiniBranchState | null;
+  peekMbeRollback(): MiniMbeRollbackCheckResult | null;
+  peekSamplerRun(): MiniSamplerRunResult | null;
   getBranches(): readonly Tt209mMiniBranchState[];
   getActiveBranch(): Tt209mMiniBranchState;
   runMiniForward(armId?: Tt209mCoreArmId): Tt209mMiniBranchState;
@@ -119,15 +147,7 @@ export function toCoreArm(armId: Tt209mArmId): Tt209mCoreArmId {
   return armId;
 }
 
-function computeBranchEval(
-  id: string,
-  label: string,
-  armId: Tt209mCoreArmId,
-  seed: number,
-  stepCount: number,
-  samplerKind: 'static_t16' | 's2d2_reject_only' | 'edlm_k8',
-): Tt209mMiniBranchState {
-  const model = createMiniModelForArm(armId, seed);
+function evalForwardForModel(model: MiniTwoTowerModel) {
   const promptIds = [3, 11, 27, 42];
   const blockIds = [12, TT209M_MINI_CONFIG.maskId, 29, TT209M_MINI_CONFIG.maskId];
   const { cache, anchorTok } = prefillPromptForMiniModel(model, promptIds);
@@ -136,30 +156,96 @@ function computeBranchEval(
     blockSize: TT209M_MINI_CONFIG.blockSize,
     anchorTok,
   });
-
-  // Top-5 at slot 0
   const { vReal } = TT209M_MINI_CONFIG;
   const idx = Array.from({ length: vReal }, (_, i) => i);
   idx.sort((a, b) => logits[b]! - logits[a]!);
   const top5Indices = idx.slice(0, 5);
   const top5Logits = top5Indices.map((i) => logits[i]!);
-
-  const mbeRollback = runMiniMbeRollbackCheck(armId, seed);
-  const samplerRun = runMiniSamplerBlock(armId, samplerKind, 7777 + stepCount, seed);
-
   return {
+    weightsSha256: model.weightsDigestSha256,
+    lastTop5Indices: top5Indices,
+    lastTop5Logits: top5Logits,
+    lastLogitsSnapshot: logits,
+  };
+}
+
+function evalSamplerForModel(
+  model: MiniTwoTowerModel,
+  samplerKind: 'static_t16' | 's2d2_reject_only' | 'edlm_k8',
+  samplerSeed: number,
+): MiniSamplerRunResult {
+  const rng = new DeterministicPrng(samplerSeed);
+  return sampleMiniWithDraws(model, samplerKind, () => rng.nextFloat64());
+}
+
+function isMaterialized(branch: Tt209mLazyBranchRecord): branch is Tt209mLazyBranchRecord & Tt209mMiniBranchState {
+  return Boolean(
+    branch.weightsSha256 !== undefined &&
+    branch.lastTop5Indices !== undefined &&
+    branch.lastTop5Logits !== undefined &&
+    branch.lastLogitsSnapshot !== undefined &&
+    branch.mbeRollback !== undefined &&
+    branch.samplerRun !== undefined,
+  );
+}
+
+function toMaterialized(branch: Tt209mLazyBranchRecord & Tt209mMiniBranchState): Tt209mMiniBranchState {
+  return {
+    id: branch.id,
+    label: branch.label,
+    armId: branch.armId,
+    seed: branch.seed,
+    stepCount: branch.stepCount,
+    weightsSha256: branch.weightsSha256,
+    lastTop5Indices: branch.lastTop5Indices,
+    lastTop5Logits: branch.lastTop5Logits,
+    lastLogitsSnapshot: branch.lastLogitsSnapshot,
+    mbeRollback: branch.mbeRollback,
+    samplerRun: branch.samplerRun,
+  };
+}
+
+function materializeRecord(branch: Tt209mLazyBranchRecord): Tt209mLazyBranchRecord & Tt209mMiniBranchState {
+  if (isMaterialized(branch)) return branch;
+  const model = createMiniModelForArm(branch.armId, branch.seed);
+  const forward = branch.lastLogitsSnapshot !== undefined &&
+    branch.weightsSha256 !== undefined &&
+    branch.lastTop5Indices !== undefined &&
+    branch.lastTop5Logits !== undefined
+    ? {
+        weightsSha256: branch.weightsSha256,
+        lastTop5Indices: branch.lastTop5Indices,
+        lastTop5Logits: branch.lastTop5Logits,
+        lastLogitsSnapshot: branch.lastLogitsSnapshot,
+      }
+    : evalForwardForModel(model);
+  const mbeRollback = branch.mbeRollback ?? rollbackForMiniModel(model);
+  const samplerRun = branch.samplerRun ??
+    evalSamplerForModel(model, branch.defaultSamplerKind, 7777 + branch.stepCount);
+  return {
+    ...branch,
+    ...forward,
+    mbeRollback,
+    samplerRun,
+  };
+}
+
+function computeBranchEval(
+  id: string,
+  label: string,
+  armId: Tt209mCoreArmId,
+  seed: number,
+  stepCount: number,
+  samplerKind: 'static_t16' | 's2d2_reject_only' | 'edlm_k8',
+): Tt209mLazyBranchRecord & Tt209mMiniBranchState {
+  return materializeRecord({
     id,
     label,
     armId,
     seed,
     stepCount,
-    weightsSha256: model.weightsDigestSha256,
-    lastTop5Indices: top5Indices,
-    lastTop5Logits: top5Logits,
-    lastLogitsSnapshot: logits,
-    mbeRollback,
-    samplerRun,
-  };
+    defaultSamplerKind: samplerKind,
+  });
 }
 
 function normalizeState(base: Tt209mSessionState, patch: Partial<Tt209mSessionState>): Tt209mSessionState {
@@ -222,25 +308,40 @@ export function createTt209mSession(
   }, initialState ?? {});
   if (state.activeBranchId !== 'b0') throw Error('Unknown initial branch');
 
+  // Defer miniature weight construction and inference until the first explicit request.
   let branchSeq = 1;
-  const branches: Tt209mMiniBranchState[] = [
-    computeBranchEval(
-      'b0',
-      `Main (${toCoreArm(state.activeArmId)})`,
-      toCoreArm(state.activeArmId),
-      20261204,
-      0,
-      state.samplerKind,
-    ),
-  ];
+  const branches: Tt209mLazyBranchRecord[] = [];
 
-  const getActiveBranch = (): Tt209mMiniBranchState => {
-    const branch = branches.find(b => b.id === state.activeBranchId);
-    if (!branch) throw Error('Unknown active branch');
-    return branch;
+  const findActiveRecord = (): Tt209mLazyBranchRecord | null =>
+    branches.find((b) => b.id === state.activeBranchId) ?? null;
+
+  const ensureActiveMaterialized = (): Tt209mLazyBranchRecord & Tt209mMiniBranchState => {
+    if (branches.length === 0) {
+      const built = computeBranchEval(
+        'b0',
+        `Main (${toCoreArm(state.activeArmId)})`,
+        toCoreArm(state.activeArmId),
+        20261204,
+        0,
+        state.samplerKind,
+      );
+      branches.push(built);
+      return built;
+    }
+    const idx = branches.findIndex((b) => b.id === state.activeBranchId);
+    if (idx < 0) throw Error('Unknown active branch');
+    const cur = branches[idx]!;
+    if (isMaterialized(cur)) return cur;
+    const mat = materializeRecord(cur);
+    branches[idx] = mat;
+    return mat;
   };
 
-  const replaceActiveBranch = (next: Tt209mMiniBranchState): void => {
+  const upsertActiveRecord = (next: Tt209mLazyBranchRecord): void => {
+    if (branches.length === 0) {
+      branches.push(next);
+      return;
+    }
     const idx = branches.findIndex((b) => b.id === state.activeBranchId);
     if (idx >= 0) branches[idx] = next;
     else throw Error('Unknown active branch');
@@ -250,6 +351,7 @@ export function createTt209mSession(
     const seen = new Set<ArrayBufferLike>();
     let total = 0;
     for (const b of branches) {
+      if (!b.lastLogitsSnapshot) continue;
       const buf = b.lastLogitsSnapshot.buffer;
       if (!seen.has(buf)) {
         seen.add(buf);
@@ -260,14 +362,32 @@ export function createTt209mSession(
   };
 
   return {
-    snapshot: () => structuredClone({ state, branches, sequence: branchSeq }),
+    snapshot: () => {
+      const allMat = branches.every(isMaterialized);
+      return structuredClone({
+        state,
+        branches: allMat ? branches.map((b) => toMaterialized(b as Tt209mLazyBranchRecord & Tt209mMiniBranchState)) : [],
+        sequence: branchSeq,
+        ...(allMat ? {} : { lazyBranches: branches }),
+      });
+    },
     restore(workspace) {
-      const { state: saved, branches: next, sequence } = structuredClone(workspace);
+      const { state: saved, branches: savedMat, sequence, lazyBranches } = structuredClone(workspace);
       const normalized = normalizeState(state, saved);
-      if (next.length > MAX_TT209M_BRANCHES || new Set(next.map(b => b.id)).size !== next.length ||
-          !next.some(b => b.id === normalized.activeBranchId) || !Number.isSafeInteger(sequence) ||
-          next.some(b => !/^b[0-9]+$/.test(b.id) || Number(b.id.slice(1)) >= sequence))
+      const next: readonly Tt209mLazyBranchRecord[] = lazyBranches !== undefined
+        ? lazyBranches
+        : savedMat.map((b) => ({ ...b, defaultSamplerKind: b.samplerRun.samplerKind }));
+      if (next.length === 0) {
+        if (normalized.activeBranchId !== 'b0' || sequence !== 1) throw Error('Invalid mini workspace');
+      } else if (
+        next.length > MAX_TT209M_BRANCHES ||
+        new Set(next.map((b) => b.id)).size !== next.length ||
+        !next.some((b) => b.id === normalized.activeBranchId) ||
+        !Number.isSafeInteger(sequence) ||
+        next.some((b) => !/^b[0-9]+$/.test(b.id) || Number(b.id.slice(1)) >= sequence)
+      ) {
         throw Error('Invalid mini workspace');
+      }
       branches.splice(0, branches.length, ...next);
       state = normalized;
       branchSeq = sequence;
@@ -276,68 +396,135 @@ export function createTt209mSession(
     getState: () => ({ ...state }),
     patchState: (patch) => {
       const next = normalizeState(state, patch);
-      if (!branches.some(b => b.id === next.activeBranchId)) throw Error('Unknown branch');
+      if (branches.length === 0) {
+        if (next.activeBranchId !== 'b0') throw Error('Unknown branch');
+      } else if (!branches.some((b) => b.id === next.activeBranchId)) {
+        throw Error('Unknown branch');
+      }
       state = next;
       return { ...state };
     },
     getVisibleArmIds: () => (state.showBonusArms ? ALL_ARM_IDS : CORE_ARM_IDS),
-    getBranches: () => structuredClone(branches),
-    getActiveBranch: () => structuredClone(getActiveBranch()),
+    peekBranchMeta: () => {
+      const cur = findActiveRecord();
+      return cur ? { id: cur.id, armId: cur.armId, stepCount: cur.stepCount } : null;
+    },
+    peekActiveBranch: () => {
+      const cur = findActiveRecord();
+      return cur && isMaterialized(cur) ? structuredClone(toMaterialized(cur)) : null;
+    },
+    peekMbeRollback: () => {
+      const cur = findActiveRecord();
+      return cur?.mbeRollback ? structuredClone(cur.mbeRollback) : null;
+    },
+    peekSamplerRun: () => {
+      const cur = findActiveRecord();
+      return cur?.samplerRun ? structuredClone(cur.samplerRun) : null;
+    },
+    getBranches: () => {
+      if (branches.length === 0) {
+        ensureActiveMaterialized();
+      } else {
+        for (let i = 0; i < branches.length; i++) {
+          if (!isMaterialized(branches[i]!)) {
+            branches[i] = materializeRecord(branches[i]!);
+          }
+        }
+      }
+      return structuredClone(
+        branches.map((b) => toMaterialized(b as Tt209mLazyBranchRecord & Tt209mMiniBranchState)),
+      );
+    },
+    getActiveBranch: () => structuredClone(toMaterialized(ensureActiveMaterialized())),
     runMiniForward: (armOverride) => {
-      const cur = getActiveBranch();
+      const cur = findActiveRecord();
       const targetArm = armOverride ?? toCoreArm(state.activeArmId);
+      const id = cur?.id ?? 'b0';
+      const seed = cur?.seed ?? 20261204;
+      const stepCount = (cur?.stepCount ?? 0) + 1;
       const next = computeBranchEval(
-        cur.id,
-        `Branch ${cur.id.slice(1)} (${targetArm})`,
+        id,
+        `Branch ${id.slice(1)} (${targetArm})`,
         targetArm,
-        cur.seed,
-        cur.stepCount + 1,
+        seed,
+        stepCount,
         state.samplerKind,
       );
-      replaceActiveBranch(next);
-      return structuredClone(next);
+      upsertActiveRecord(next);
+      return structuredClone(toMaterialized(next));
     },
     runMiniMbeCheck: (armOverride) => {
-      const cur = getActiveBranch();
+      const cur = findActiveRecord();
       const targetArm = armOverride ?? toCoreArm(state.activeArmId);
-      if (targetArm !== cur.armId) {
-        const rebuilt = computeBranchEval(
-          cur.id,
-          `Branch ${cur.id.slice(1)} (${targetArm})`,
-          targetArm,
-          cur.seed,
-          cur.stepCount + 1,
-          state.samplerKind,
-        );
-        replaceActiveBranch(rebuilt);
-        return structuredClone(rebuilt.mbeRollback);
+      const id = cur?.id ?? 'b0';
+      const seed = cur?.seed ?? 20261204;
+      const model = createMiniModelForArm(targetArm, seed);
+      const res = rollbackForMiniModel(model);
+      if (!cur) {
+        upsertActiveRecord({
+          id: 'b0',
+          label: `Main (${targetArm})`,
+          armId: targetArm,
+          seed,
+          stepCount: 0,
+          defaultSamplerKind: state.samplerKind,
+          weightsSha256: model.weightsDigestSha256,
+          mbeRollback: res,
+        });
+      } else if (targetArm !== cur.armId) {
+        upsertActiveRecord({
+          id,
+          label: `Branch ${id.slice(1)} (${targetArm})`,
+          armId: targetArm,
+          seed,
+          stepCount: cur.stepCount + 1,
+          defaultSamplerKind: state.samplerKind,
+          weightsSha256: model.weightsDigestSha256,
+          mbeRollback: res,
+        });
+      } else {
+        upsertActiveRecord({ ...cur, mbeRollback: res });
       }
-      const res = runMiniMbeRollbackCheck(targetArm, cur.seed);
-      replaceActiveBranch({ ...cur, mbeRollback: res });
       return structuredClone(res);
     },
     runMiniSampler: (samplerKindOverride, armOverride) => {
-      const cur = getActiveBranch();
+      const cur = findActiveRecord();
       const targetArm = armOverride ?? toCoreArm(state.activeArmId);
       const kind = samplerKindOverride ?? state.samplerKind;
-      if (targetArm !== cur.armId) {
-        const rebuilt = computeBranchEval(
-          cur.id,
-          `Branch ${cur.id.slice(1)} (${targetArm})`,
-          targetArm,
-          cur.seed,
-          cur.stepCount + 1,
-          kind,
-        );
-        replaceActiveBranch(rebuilt);
-        return structuredClone(rebuilt.samplerRun);
+      const id = cur?.id ?? 'b0';
+      const seed = cur?.seed ?? 20261204;
+      const nextStep = (cur?.stepCount ?? 0) + 1;
+      const model = createMiniModelForArm(targetArm, seed);
+      const run = evalSamplerForModel(model, kind, 7777 + nextStep);
+      if (!cur) {
+        upsertActiveRecord({
+          id: 'b0',
+          label: `Main (${targetArm})`,
+          armId: targetArm,
+          seed,
+          stepCount: nextStep,
+          defaultSamplerKind: kind,
+          weightsSha256: model.weightsDigestSha256,
+          samplerRun: run,
+        });
+      } else if (targetArm !== cur.armId) {
+        upsertActiveRecord({
+          id,
+          label: `Branch ${id.slice(1)} (${targetArm})`,
+          armId: targetArm,
+          seed,
+          stepCount: nextStep,
+          defaultSamplerKind: kind,
+          weightsSha256: model.weightsDigestSha256,
+          samplerRun: run,
+        });
+      } else {
+        upsertActiveRecord({ ...cur, stepCount: nextStep, defaultSamplerKind: kind, samplerRun: run });
       }
-      const run = runMiniSamplerBlock(targetArm, kind, 7777 + cur.stepCount + 1, cur.seed);
-      replaceActiveBranch({ ...cur, stepCount: cur.stepCount + 1, samplerRun: run });
       return structuredClone(run);
     },
     forkMiniBranch: () => {
-      const cur = getActiveBranch();
+      const cur = ensureActiveMaterialized();
       const newId = `b${branchSeq}`;
       const forked = computeBranchEval(
         newId,
@@ -348,20 +535,26 @@ export function createTt209mSession(
         state.samplerKind,
       );
       if (branches.length >= MAX_TT209M_BRANCHES) {
-        branches.splice(branches.findIndex(b => b.id !== cur.id), 1);
+        branches.splice(branches.findIndex((b) => b.id !== cur.id), 1);
       }
       branchSeq++;
       branches.push(forked);
       state = { ...state, activeBranchId: newId };
-      return structuredClone(forked);
+      return structuredClone(toMaterialized(forked));
     },
     switchMiniBranch: (branchId) => {
-      const found = branches.find((b) => b.id === branchId);
-      if (!found) {
+      if (branches.length === 0 && branchId === 'b0') {
+        const mat = ensureActiveMaterialized();
+        return structuredClone(toMaterialized(mat));
+      }
+      const idx = branches.findIndex((b) => b.id === branchId);
+      if (idx < 0) {
         throw Error('Unknown branch');
       }
-      state = { ...state, activeBranchId: found.id };
-      return structuredClone(found);
+      state = { ...state, activeBranchId: branches[idx]!.id };
+      const mat = materializeRecord(branches[idx]!);
+      branches[idx] = mat;
+      return structuredClone(toMaterialized(mat));
     },
     measureMemoryBytes,
     assertTt209mInvariants: (traces) => {

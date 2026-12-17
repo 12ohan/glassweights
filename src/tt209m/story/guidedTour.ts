@@ -243,9 +243,9 @@ export function createTt209mGuidedTour(): Tt209mGuidedTourController {
   const snapshotState = (): Tt209mTourRuntimeState => ({
     active,
     // Each branch owns a dedicated logits slab, cloned again on tour entry.
-    retainedLogitBytes: restoreSnapshot?.workspace?.branches.reduce(
-      (total, branch) => total + branch.lastLogitsSnapshot.byteLength, 0,
-    ) ?? 0,
+    retainedLogitBytes: (restoreSnapshot?.workspace?.lazyBranches ?? restoreSnapshot?.workspace?.branches ?? []).reduce(
+      (total, branch) => total + (branch.lastLogitsSnapshot?.byteLength ?? 0), 0,
+    ),
     currentIndex,
     totalBeats: TT209M_TOUR_BEATS.length,
     currentBeat: TT209M_TOUR_BEATS[currentIndex]!,

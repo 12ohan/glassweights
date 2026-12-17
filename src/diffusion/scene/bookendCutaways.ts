@@ -44,7 +44,9 @@ import {
   sheetFrameWorldAabb,
 } from '../../render/sheetFrame';
 import {
+  SHEET_HL_ACTIVE,
   SHEET_HL_BF16_GOLD,
+  SHEET_HL_DIMMED,
   SHEET_HL_NORMAL,
   SHEET_HL_OPERAND_A,
   SHEET_HL_OPERAND_B,
@@ -222,6 +224,8 @@ export function buildDiffusionEmbeddingCutaway(
   const page = queryWindow(record.primaryPassCheckpoint, focus.selectedTokenRow);
   const cp = page.checkpoint;
   const S = Math.max(1, Math.min(cp.inputTokenIds.length, MAX_BOOKEND_SEQ));
+  const activeStep = clampInt(focus.activeStepperStep, 0, DIFFUSION_EMBED_STEPPER_STEPS.length - 1);
+  const stepDef = DIFFUSION_EMBED_STEPPER_STEPS[activeStep]!;
 
   const size = DIFFUSION_BOOKEND_ATLAS_SIZE;
   const writer = createRg32fAtlas(size, size);
@@ -288,7 +292,7 @@ export function buildDiffusionEmbeddingCutaway(
     gridRows: V,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_WEIGHT,
-    highlight: SHEET_HL_NORMAL,
+    highlight: activeStep === 1 ? SHEET_HL_ACTIVE : activeStep === 2 ? SHEET_HL_DIMMED : SHEET_HL_NORMAL,
     slice: embedSlice,
     frame: tableFrame,
   });
@@ -326,7 +330,7 @@ export function buildDiffusionEmbeddingCutaway(
     gridRows: S,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_ACTIVATION,
-    highlight: SHEET_HL_PATHWAY,
+    highlight: activeStep === 0 ? SHEET_HL_ACTIVE : activeStep === 2 ? SHEET_HL_OPERAND_A : SHEET_HL_PATHWAY,
     slice: activeSlice,
     frame: actFrame,
   });
@@ -365,7 +369,7 @@ export function buildDiffusionEmbeddingCutaway(
     gridRows: 4,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_NORM,
-    highlight: SHEET_HL_BF16_GOLD,
+    highlight: activeStep === 1 ? SHEET_HL_DIMMED : SHEET_HL_BF16_GOLD,
     slice: specialSlice,
     frame: specFrame,
   });
@@ -388,16 +392,29 @@ export function buildDiffusionEmbeddingCutaway(
     const srcZ = tableCz - tableEz * 0.5 + ((tokId + 0.5) / V) * tableEz;
     const dstZ = actCz - actEz * 0.5 + ((t + 0.5) / S) * actEz;
     const isSel = t === selRow;
+    const boostLookup = activeStep === 1;
     flow.addCubicXZ(
       { x: tableCx + tableEx * 0.5 + 0.06, z: srcZ },
       { x: -0.6, z: srcZ },
       { x: 0.3, z: dstZ },
       { x: actCx - actEx * 0.5 - 0.06, z: dstZ },
       0.06,
-      isSel ? 0.14 : 0.07,
-      isSel ? RIBBON_ACTIVE : RIBBON_QUIET,
-      isSel,
+      isSel ? 0.14 : boostLookup ? 0.10 : 0.07,
+      isSel || boostLookup ? RIBBON_ACTIVE : RIBBON_QUIET,
+      isSel || boostLookup,
       20,
+    );
+  }
+  if (activeStep === 2) {
+    lines.addBoxFrameXZ(
+      actCx - actEx * 0.5 - 0.10,
+      actCz - actEz * 0.5 - 0.10,
+      actCx + actEx * 0.5 + 0.10,
+      actCz + actEz * 0.5 + 0.10,
+      0.07,
+      1.6,
+      LINE_STYLE_BF16_GOLD,
+      0.92,
     );
   }
 
@@ -536,16 +553,40 @@ export function buildDiffusionEmbeddingCutaway(
     activeCell?.tensorKey === 'active_embeddings' ? `embed_tokens[${focusTokId},${focusCol}] · ${model.vocab[focusTokId]}` : undefined);
 
   const equation = `h_0[t=${focusTokRow}, d=${focusCol}] = embed_tokens[id=${focusTokId} (${model.vocab[focusTokId]}), ${focusCol}] = ${fmtSigned(val)}`;
-  const activeFormula: LayerFormulaReadout = picked?.formula ?? {
-    tensorLabel: 'encoder.embed_tokens Lookup',
-    coordLabel: `${activeRowLabels[focusTokRow]}, d=${focusCol}`,
-    headBadge: 'Untied · Zero Pos Emb',
-    value: val,
-    isMasked: false,
-    valueText: `= ${fmtSigned(val)}`,
-    equation,
-    subEquation: 'Positional encoding is injected exclusively via per-layer YaRN RoPE inside attention (zero learned positional table).',
-  };
+  const defaultEmbFormula: LayerFormulaReadout =
+    activeStep === 1
+      ? {
+          tensorLabel: 'Untied encoder.embed_tokens Table Lookup',
+          coordLabel: `id=${focusTokId} (${model.vocab[focusTokId]}), d=${focusCol}`,
+          headBadge: 'Step 2/3 · Table Lookup',
+          value: val,
+          isMasked: false,
+          valueText: `= ${fmtSigned(val)}`,
+          equation: `E[id=${focusTokId}, d=${focusCol}] = ${fmtSigned(val)} · row gather [${V}×${d}] → h_0[${focusTokRow}]`,
+          subEquation: `${stepDef.summary} · YaRN RoPE injects positions inside attention.`,
+        }
+      : activeStep === 2
+        ? {
+            tensorLabel: 'Zero Learned Positional Table',
+            coordLabel: `${activeRowLabels[focusTokRow]} (p=${cp.positionIds[focusTokRow] ?? focusTokRow})`,
+            headBadge: 'Step 3/3 · Zero Pos Emb',
+            value: val,
+            isMasked: false,
+            valueText: `= ${fmtSigned(val)}`,
+            equation: `h_0[t=${focusTokRow}] = E[${focusTokId}] + 0 (no pos_emb; RoPE rotates Q/K per layer)`,
+            subEquation: `${stepDef.summary} (zero learned positional table).`,
+          }
+        : {
+            tensorLabel: 'encoder.embed_tokens Lookup',
+            coordLabel: `${activeRowLabels[focusTokRow]}, d=${focusCol}`,
+            headBadge: 'Step 1/3 · Token IDs',
+            value: val,
+            isMasked: false,
+            valueText: `= ${fmtSigned(val)}`,
+            equation,
+            subEquation: 'Positional encoding is injected exclusively via per-layer YaRN RoPE inside attention (zero learned positional table).',
+          };
+  const activeFormula: LayerFormulaReadout = picked?.formula ?? defaultEmbFormula;
 
   const cellPopover: CellPopoverSpec | null = picked?.popover ?? null;
 
@@ -601,7 +642,7 @@ export function buildDiffusionEmbeddingCutaway(
   return {
     viewMode: 'embedding',
     title: 'Input Embedding Bookend Cutaway (encoder.embed_tokens)',
-    subtitle: `${page.label} · Untied V=${V} × d=${d} lookup highlighting 32 [MASK], 33 <|im_end|>, 34 <s>, 35 </think> · Positional encoding via per-layer YaRN RoPE only`,
+    subtitle: `${page.label} · Step ${activeStep + 1}/3 (${stepDef.shortLabel}) · Untied V=${V} × d=${d} lookup highlighting 32 [MASK], 33 <|im_end|>, 34 <s>, 35 </think> · Positional encoding via per-layer YaRN RoPE only`,
     layerIndex: null,
     solidData: solidPacked.data,
     solidCount: solidPacked.count,
@@ -663,6 +704,8 @@ export function buildDiffusionOutputCutaway(
   const cp = page.checkpoint;
   const S = Math.max(1, Math.min(cp.inputTokenIds.length, MAX_BOOKEND_SEQ));
   const cfg = record.configAtStep;
+  const activeStep = clampInt(focus.activeStepperStep, 0, DIFFUSION_OUTPUT_STEPPER_STEPS.length - 1);
+  const stepDef = DIFFUSION_OUTPUT_STEPPER_STEPS[activeStep]!;
 
   const size = DIFFUSION_BOOKEND_ATLAS_SIZE;
   const writer = createRg32fAtlas(size, size);
@@ -738,7 +781,7 @@ export function buildDiffusionOutputCutaway(
     gridRows: S,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_NORM,
-    highlight: SHEET_HL_NORMAL,
+    highlight: activeStep === 0 ? SHEET_HL_ACTIVE : activeStep === 1 ? SHEET_HL_PATHWAY : SHEET_HL_DIMMED,
     slice: normSlice,
     frame: normFrame,
   });
@@ -775,7 +818,7 @@ export function buildDiffusionOutputCutaway(
     gridRows: V,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_WEIGHT,
-    highlight: SHEET_HL_PATHWAY,
+    highlight: activeStep === 1 ? SHEET_HL_ACTIVE : activeStep === 0 || activeStep === 2 ? SHEET_HL_PATHWAY : SHEET_HL_DIMMED,
     slice: headSlice,
     frame: headFrame,
   });
@@ -811,7 +854,7 @@ export function buildDiffusionOutputCutaway(
     gridRows: S,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_ACTIVATION,
-    highlight: SHEET_HL_NORMAL,
+    highlight: activeStep === 2 ? SHEET_HL_ACTIVE : activeStep === 1 ? SHEET_HL_PATHWAY : SHEET_HL_DIMMED,
     slice: logitsSlice,
     frame: logitsFrame,
   });
@@ -848,7 +891,7 @@ export function buildDiffusionOutputCutaway(
     gridRows: S,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_SOFTMAX,
-    highlight: SHEET_HL_OPERAND_A,
+    highlight: activeStep === 3 ? SHEET_HL_OPERAND_A : activeStep === 2 ? SHEET_HL_NORMAL : SHEET_HL_DIMMED,
     slice: probsSlice,
     frame: probsFrame,
   });
@@ -885,7 +928,7 @@ export function buildDiffusionOutputCutaway(
     gridRows: S,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_RESIDUAL,
-    highlight: SHEET_HL_OPERAND_B,
+    highlight: activeStep === 3 ? SHEET_HL_OPERAND_B : SHEET_HL_DIMMED,
     slice: tempProbsSlice,
     frame: tempFrame,
   });
@@ -982,7 +1025,7 @@ export function buildDiffusionOutputCutaway(
     ez: 0.44,
     kind: 0,
     colorId: 3, // amber
-    alpha: 0.22,
+    alpha: activeStep === 3 ? 0.38 : 0.18,
   });
 
   // Dual alignment ribbons emerging from shared diffusion_head:
@@ -994,8 +1037,8 @@ export function buildDiffusionOutputCutaway(
       { x: headCx - headEx * 0.5 - 0.08, z: normCz },
     ],
     0.06,
-    0.16,
-    RIBBON_QUIET,
+    activeStep === 0 || activeStep === 1 ? 0.18 : 0.12,
+    activeStep === 0 || activeStep === 1 ? RIBBON_ACTIVE : RIBBON_QUIET,
     true,
   );
   flow.addCubicXZ(
@@ -1167,16 +1210,53 @@ export function buildDiffusionOutputCutaway(
     activeCell?.tensorKey === 'final_norm' ? 'RMSNorm before projection' :
     `${alignNote} · ${equation} · P([MASK])=${(maskProb*100).toFixed(2)}%`);
 
-  const activeFormula: LayerFormulaReadout = picked?.formula ?? {
-    tensorLabel: 'Untied diffusion_head Output',
-    coordLabel: `row=${inspectRow} (p=${selAbsPos}), vocab=${inspectCol} (${model.vocab[inspectCol]})`,
-    headBadge: isCausalPass ? 'Causal Shifted (+1)' : 'Diffusion Same-Pos (+0)',
-    value: cellProbA,
-    isMasked: false,
-    valueText: `P_A = ${(cellProbA * 100).toFixed(2)}%`,
-    equation,
-    subEquation: `${alignNote} · Live P([MASK] id=32) = ${(maskProb * 100).toFixed(2)}% (un-suppressed)`,
-  };
+  const normVal0 = finalNorm[inspectRow * d] ?? 0;
+  const headVal0 = model.diffusionHead[inspectCol * d] ?? 0;
+  const defaultOutFormula: LayerFormulaReadout =
+    activeStep === 0
+      ? {
+          tensorLabel: 'Final Ministral3RMSNorm (encoder.norm)',
+          coordLabel: `row=${inspectRow} (p=${selAbsPos}), d=0`,
+          headBadge: 'Step 1/4 · Final Norm',
+          value: normVal0,
+          isMasked: false,
+          valueText: `= ${fmtSigned(normVal0)}`,
+          equation: `final_norm[row=${inspectRow}, d=0] = ${fmtSigned(normVal0)} · RMSNorm(h^(40), ε=1e-5)`,
+          subEquation: `${stepDef.summary} · ${alignNote}`,
+        }
+      : activeStep === 1
+        ? {
+            tensorLabel: 'Shared Untied diffusion_head [36 × 8]',
+            coordLabel: `vocab=${inspectCol} (${model.vocab[inspectCol]}), d=0`,
+            headBadge: isCausalPass ? 'Step 2/4 · Causal (+1)' : 'Step 2/4 · Diffusion (+0)',
+            value: headVal0,
+            isMasked: false,
+            valueText: `= ${fmtSigned(headVal0)}`,
+            equation: `logits = final_norm · diffusion_headᵀ · W[${inspectCol},0]=${fmtSigned(headVal0)} → z=${fmtSigned(cellLogit)}`,
+            subEquation: `${alignNote} · ${stepDef.summary}`,
+          }
+        : activeStep === 2
+          ? {
+              tensorLabel: 'Raw Un-Suppressed Logits ([MASK] Live)',
+              coordLabel: `row=${inspectRow} (p=${selAbsPos}), vocab=${inspectCol} (${model.vocab[inspectCol]})`,
+              headBadge: 'Step 3/4 · Raw Logits',
+              value: cellLogit,
+              isMasked: false,
+              valueText: `z = ${fmtSigned(cellLogit)}`,
+              equation: `logit[row=${inspectRow}, tok=${inspectCol} (${model.vocab[inspectCol]})] = ${fmtSigned(cellLogit)} · logit[MASK]=${fmtSigned(maskLogit)}`,
+              subEquation: `${stepDef.summary} · Live P([MASK]) = ${(maskProb * 100).toFixed(2)}%`,
+            }
+          : {
+              tensorLabel: 'Sampler A (Unscaled) vs Sampler B (T-Scaled)',
+              coordLabel: `row=${inspectRow} (p=${selAbsPos}), vocab=${inspectCol} (${model.vocab[inspectCol]})`,
+              headBadge: isCausalPass ? 'Step 4/4 · Causal (+1)' : 'Step 4/4 · Diffusion (+0)',
+              value: cellProbA,
+              isMasked: false,
+              valueText: `P_A = ${(cellProbA * 100).toFixed(2)}%`,
+              equation,
+              subEquation: `${alignNote} · Live P([MASK] id=32) = ${(maskProb * 100).toFixed(2)}% (un-suppressed)`,
+            };
+  const activeFormula: LayerFormulaReadout = picked?.formula ?? defaultOutFormula;
 
   const cellPopover: CellPopoverSpec | null = picked?.popover ?? null;
 
@@ -1253,7 +1333,7 @@ export function buildDiffusionOutputCutaway(
   return {
     viewMode: 'output',
     title: 'Output diffusion_head Bookend Cutaway',
-    subtitle: `${page.label} · Untied diffusion_head [${V}×${d}] · Causal (+1) vs Diffusion (+0) alignment · Sampler A (unscaled) vs Sampler B (T-scaled) · Live [MASK]=${(maskProb * 100).toFixed(2)}%`,
+    subtitle: `${page.label} · Step ${activeStep + 1}/4 (${stepDef.shortLabel}) · Untied diffusion_head [${V}×${d}] · Causal (+1) vs Diffusion (+0) alignment · Sampler A (unscaled) vs Sampler B (T-scaled) · Live [MASK]=${(maskProb * 100).toFixed(2)}%`,
     layerIndex: null,
     solidData: solidPacked.data,
     solidCount: solidPacked.count,

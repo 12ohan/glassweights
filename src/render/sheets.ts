@@ -610,6 +610,7 @@ export class SheetsPass {
   private instanceCount = 0;
   private hasBasisBuffer = false;
   private hasRevealBuffer = false;
+  private revealBytes = 0;
 
   constructor(gl: WebGL2RenderingContext) {
     this.gl = gl;
@@ -640,6 +641,7 @@ export class SheetsPass {
     this.boundValueTex = null;
     this.hasBasisBuffer = false;
     this.hasRevealBuffer = false;
+    this.revealBytes = 0;
 
     // 1x1 neutral zero texture fallback
     gl.bindTexture(gl.TEXTURE_2D, this.dummyValueTex);
@@ -755,13 +757,34 @@ export class SheetsPass {
       gl.bufferData(gl.ARRAY_BUFFER, revealData, gl.DYNAMIC_DRAW);
       gl.enableVertexAttribArray(12);
       this.hasRevealBuffer = true;
+      this.revealBytes = revealData.byteLength;
     } else {
       gl.disableVertexAttribArray(12);
       gl.vertexAttrib4f(12, 0, 0, 0, 0);
       this.hasRevealBuffer = false;
+      this.revealBytes = 0;
     }
     gl.bindVertexArray(null);
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
+  }
+
+  uploadReveal(revealData: Float32Array): boolean {
+    if (!this.resources.ready || this.instanceCount <= 0
+      || revealData.length !== this.instanceCount * SHEET_REVEAL_FLOATS) return false;
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.revealVbo);
+    if (this.hasRevealBuffer && revealData.byteLength === this.revealBytes) {
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, revealData);
+    } else {
+      gl.bufferData(gl.ARRAY_BUFFER, revealData, gl.DYNAMIC_DRAW);
+      gl.bindVertexArray(this.vao);
+      gl.enableVertexAttribArray(12);
+      gl.bindVertexArray(null);
+      this.hasRevealBuffer = true;
+      this.revealBytes = revealData.byteLength;
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    return true;
   }
 
   draw(viewProj: Float32Array): void {

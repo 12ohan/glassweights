@@ -464,6 +464,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     batchRow: 1,
     cfgBranchRow: 1,
   };
+  let preferredGenPrefillMode: UniElasticPrefillMode = 'elastic_pruned';
 
   let hoveredCell: UniPickIdentity | null = null;
   let selectedCell: UniPickIdentity | null = null;
@@ -1125,6 +1126,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
       currentScene = tour.buildBeatScene(tourState.beatIndex);
     } else {
       const activeRecId = activeSess.getActiveRecordId();
+      const activeRec = activeRecId ? activeSess.getRecord(activeRecId) : undefined;
       const activeBranchId = activeSess.getActiveBranchId();
       const activeBranch = activeBranchId ? activeSess.getBranch(activeBranchId) : undefined;
       const scope = pickScope();
@@ -1143,6 +1145,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
       );
       const nextFocus: UniSpatialFocusState = {
         ...focus,
+        prefillMode: activeRec?.prefillMode ?? activeBranch?.prefillMode ?? focus.prefillMode,
         batchRow: clampedRow,
         cfgBranchRow: clampedCfgRow,
         hoveredPartId: selectedPartId,
@@ -1231,7 +1234,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     if (tour.isActive()) {
       exitTourInternal(false);
     }
-    ensureFreeBranchForTask(taskMode, focus.prefillMode);
+    ensureFreeBranchForTask(taskMode, preferredGenPrefillMode);
     const activeBranch = freeSession.getActiveBranchId()
       ? freeSession.getBranch(freeSession.getActiveBranchId()!)
       : undefined;
@@ -1265,6 +1268,9 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     if (!current || !current.schedule || (change.guidanceMode && current.taskMode !== 'image_edit')) return;
     if (change.prefillMode === current.prefillMode || change.guidanceMode && change.guidanceMode === current.guidanceMode) return;
     const next = freeSession.compareGeneration(change);
+    if (next.taskMode === 'text_to_image' || next.taskMode === 'image_edit') {
+      preferredGenPrefillMode = next.prefillMode;
+    }
     stopPlayback();
     focus = { ...focus, prefillMode: next.prefillMode,
       editGuidanceMode: next.guidanceMode ?? focus.editGuidanceMode };
@@ -1339,6 +1345,9 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     const nextScenePresetId: UniScenePresetId =
       branch.scenePresetId ??
       (branch.taskMode === 'image_edit' ? 'harbor_panorama_16x8' : 'sunlit_cat_16x16');
+    if (branch.taskMode === 'text_to_image' || branch.taskMode === 'image_edit') {
+      preferredGenPrefillMode = branch.prefillMode;
+    }
     focus = {
       ...focus,
       executionViewId: branch.taskMode,
@@ -1449,6 +1458,9 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
       return;
     }
     stopPlayback();
+    if (narrowScreen.matches && !inspectorCollapsed) {
+      applyInspectorCollapsedDom(true);
+    }
     const restore: UniFreeExploreRestoreState = {
       viewMode,
       focus: { ...focus },
@@ -1530,11 +1542,24 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   }
 
   function applyInspectorCollapsedDom(collapsed: boolean): void {
+    const focusWasInside =
+      collapsed &&
+      typeof document !== 'undefined' &&
+      document.activeElement !== null &&
+      inspectorDrawer.contains(document.activeElement);
     inspectorCollapsed = collapsed;
     inspectorDrawer.inert = inspectorCollapsed;
+    if (inspectorCollapsed) {
+      inspectorDrawer.setAttribute('aria-hidden', 'true');
+    } else {
+      inspectorDrawer.removeAttribute('aria-hidden');
+    }
     inspectorDrawer.classList.toggle('is-collapsed', inspectorCollapsed);
     inspectorToggleBtn.textContent = inspectorCollapsed ? 'Show Inspector' : 'Hide Inspector';
     inspectorToggleBtn.setAttribute('aria-expanded', inspectorCollapsed ? 'false' : 'true');
+    if (focusWasInside && typeof inspectorToggleBtn.focus === 'function') {
+      inspectorToggleBtn.focus();
+    }
   }
 
   function renderViewControlsSection(container: HTMLElement, cfgSize: number): () => void {
@@ -1577,12 +1602,16 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
         setPrefillModeInternal('hf_faithful');
       });
 
+      const uOnlyTask = task !== undefined && task !== 'text_to_image' && task !== 'image_edit';
       const prunedBtn = el('button', 'uni-chip-btn uni-chip-btn--teal', 'Elastic-Pruned (18L U)');
       prunedBtn.type = 'button';
       prunedBtn.dataset.testid = 'uni-inspector-d5-pruned';
-      prunedBtn.disabled = tourLocked;
+      prunedBtn.disabled = tourLocked || uOnlyTask;
+      prunedBtn.title = uOnlyTask
+        ? 'U-only tasks execute all 34 understanding layers (HF-Faithful); Elastic-Pruned applies only to T2I and Edit'
+        : 'Elastic-Pruned 18L U prefill';
       prunedBtn.addEventListener('click', () => {
-        if (tour.isActive()) return;
+        if (tour.isActive() || uOnlyTask) return;
         setPrefillModeInternal('elastic_pruned');
       });
 
@@ -1593,6 +1622,15 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
 
       d5Chips.append(hfBtn, prunedBtn);
       d5Row.appendChild(d5Chips);
+      if (uOnlyTask) {
+        const uOnlyNote = el(
+          'p',
+          'uni-note-text',
+          'U-only task executes all 34 layers (HF-Faithful); Elastic-Pruned applies to T2I and Edit.',
+        );
+        uOnlyNote.dataset.testid = 'uni-inspector-d5-uonly-note';
+        d5Row.appendChild(uOnlyNote);
+      }
       sec.appendChild(d5Row);
 
       // Layer Presets (L0, L17, L18, L33) + 0..33 Slider (stable DOM node preserved mid-drag)
@@ -1733,13 +1771,18 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
       gainRow.appendChild(gChips);
       sec.appendChild(gainRow);
 
+      const discDisabled = tourLocked || task === 'image_edit';
       const discLabel = el(
         'label',
-        `uni-checkbox-label${tourLocked ? ' is-disabled' : ''}`,
+        `uni-checkbox-label${discDisabled ? ' is-disabled' : ''}`,
       );
+      discLabel.title = task === 'image_edit'
+        ? 'Image Editing requires the Emu3 IBQ + Packed Codec (G) stream for source VQ tokens'
+        : 'Toggle Emu3 IBQ + Packed Codec (G) stream';
       const discCb = el('input');
       discCb.type = 'checkbox';
-      discCb.disabled = tourLocked || task === 'image_edit';
+      discCb.dataset.testid = 'uni-visual-discrete-toggle';
+      discCb.disabled = discDisabled;
       discCb.addEventListener('change', () => {
         if (tour.isActive()) return;
         focus = { ...focus, includeDiscreteStream: discCb.checked };

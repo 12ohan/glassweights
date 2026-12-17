@@ -28,6 +28,15 @@ import {
   type ControlsElements,
 } from '../src/ui/controls';
 import { MemoryScalingDrawer } from '../src/ui/memoryChart';
+import { runGqaSim } from '../src/math/gqaSim';
+import { runMambaSim } from '../src/math/mambaSim';
+import { buildGqaValueAtlas } from '../src/scene/gqaAtlas';
+import { buildGqaCutaway } from '../src/scene/gqaCutaway';
+import { buildMambaValueAtlas } from '../src/scene/mambaAtlas';
+import { buildMambaCutaway } from '../src/scene/mambaCutaway';
+import { runMoeSim } from '../src/math/moeSim';
+import { buildMoeValueAtlas } from '../src/scene/moeAtlas';
+import { buildMoECutaway } from '../src/scene/moeCutaway';
 
 // ============================================================================
 // Minimal Interactive DOM Shim (supports focus, closest, querySelectorAll, keydown)
@@ -1277,5 +1286,155 @@ describe('PR-11 / PR-12 / PR-14: Idle RAF gate, atlasContentKey invariance, and 
     expect(transitions).toContain('instructional:final_norm:none');
     expect(transitions).toContain('instructional:output:none');
     expect(transitions[transitions.length - 1]).toBe('idle');
+  });
+
+  it('Issue #5: buildGqaCutaway, buildMambaCutaway, and buildMoECutaway reuse packed RG32F value atlases across hover/stepper-only rebuilds and invalidate on head, token, or sim changes', () => {
+    const gqaSim = runGqaSim(8);
+    const gqaBase = buildGqaCutaway({
+      bayId: 6,
+      tokens: 8,
+      precision: 'bf16',
+      selectedPart: null,
+      hoveredPart: null,
+      activeGroup0Head: 0,
+      activeGroup1Head: 16,
+      viewAngle: 'three_quarter',
+      simOverride: gqaSim,
+    });
+    const gqaExpected = buildGqaValueAtlas(gqaSim, 0, 16);
+    expect(gqaBase.valueAtlas!.data).toEqual(gqaExpected.data);
+    const gqaAtlases = new Set([gqaBase.valueAtlas]);
+    for (let i = 0; i < 50; i++) {
+      const rebuilt = buildGqaCutaway({
+        bayId: 6,
+        tokens: 8,
+        precision: i % 2 === 0 ? 'bf16' : 'fp8_selective',
+        selectedPart: null,
+        hoveredPart: i % 3 === 0 ? 'input-x' : null,
+        activeGroup0Head: 0,
+        activeGroup1Head: 16,
+        activeCell: { tensor: 'input', row: i % 8, col: i % 8 },
+        stepperActive: true,
+        stepperStep: i % 6,
+        stepperPulsePhase: (i % 10) / 10,
+        termProgress: (i % 5) / 5,
+        reducedMotion: i % 2 === 1,
+        viewAngle: 'three_quarter',
+        simOverride: gqaSim,
+      });
+      gqaAtlases.add(rebuilt.valueAtlas);
+      expect(rebuilt.valueAtlas!.data).toBe(gqaBase.valueAtlas!.data);
+    }
+    expect(gqaAtlases.size).toBe(1);
+    // Invalidation on group0Head, group1Head, hovered query head, and simulation change
+    const gqaH5 = buildGqaCutaway({
+      bayId: 6, tokens: 8, precision: 'bf16', selectedPart: null, hoveredPart: null,
+      activeGroup0Head: 5, activeGroup1Head: 16, viewAngle: 'three_quarter', simOverride: gqaSim,
+    });
+    expect(gqaH5.valueAtlas).not.toBe(gqaBase.valueAtlas);
+    expect(gqaH5.valueAtlas!.data).toEqual(buildGqaValueAtlas(gqaSim, 5, 16).data);
+    const gqaH27 = buildGqaCutaway({
+      bayId: 6, tokens: 8, precision: 'bf16', selectedPart: null, hoveredPart: 'q-head-27',
+      activeGroup0Head: 5, activeGroup1Head: 16, viewAngle: 'three_quarter', simOverride: gqaSim,
+    });
+    expect(gqaH27.valueAtlas).not.toBe(gqaH5.valueAtlas);
+    expect(gqaH27.valueAtlas!.data).toEqual(buildGqaValueAtlas(gqaSim, 5, 27).data);
+    const gqaSim4 = runGqaSim(4);
+    const gqaT4 = buildGqaCutaway({
+      bayId: 6, tokens: 4, precision: 'bf16', selectedPart: null, hoveredPart: null,
+      activeGroup0Head: 5, activeGroup1Head: 27, viewAngle: 'three_quarter', simOverride: gqaSim4,
+    });
+    expect(gqaT4.valueAtlas).not.toBe(gqaH27.valueAtlas);
+    expect(gqaT4.valueAtlas!.data).toEqual(buildGqaValueAtlas(gqaSim4, 5, 27).data);
+
+    // Mamba packed atlas reuse and invalidation
+    const mambaSim = runMambaSim(8);
+    const mambaBase = buildMambaCutaway({
+      bayId: 1, tokens: 8, precision: 'bf16', selectedPart: null, hoveredPart: null,
+      activeHead: 0, stateTokenIndex: 7, viewAngle: 'three_quarter', simOverride: mambaSim,
+    });
+    expect(mambaBase.valueAtlas!.data).toEqual(buildMambaValueAtlas(mambaSim, 0, 7).data);
+    const mambaAtlases = new Set([mambaBase.valueAtlas]);
+    for (let i = 0; i < 20; i++) {
+      const rebuilt = buildMambaCutaway({
+        bayId: 1, tokens: 8, precision: i % 2 === 0 ? 'bf16' : 'fp8_selective',
+        selectedPart: null, hoveredPart: i % 2 === 0 ? 'input-x' : null,
+        activeHead: 0, stateTokenIndex: 7,
+        activeCell: { tensor: 'input', row: 7, col: i % 8 },
+        stepperActive: true, stepperStep: i % 6, stepperSubProgress: (i % 5) / 5,
+        termProgress: (i % 4) / 4, reducedMotion: i % 2 === 1,
+        viewAngle: 'three_quarter', simOverride: mambaSim,
+      });
+      mambaAtlases.add(rebuilt.valueAtlas);
+      expect(rebuilt.valueAtlas!.data).toBe(mambaBase.valueAtlas!.data);
+    }
+    expect(mambaAtlases.size).toBe(1);
+    const mambaHead3 = buildMambaCutaway({
+      bayId: 1, tokens: 8, precision: 'bf16', selectedPart: null, hoveredPart: null,
+      activeHead: 3, stateTokenIndex: 7, viewAngle: 'three_quarter', simOverride: mambaSim,
+    });
+    expect(mambaHead3.valueAtlas).not.toBe(mambaBase.valueAtlas);
+    expect(mambaHead3.valueAtlas!.data).toEqual(buildMambaValueAtlas(mambaSim, 3, 7).data);
+    const mambaTok2 = buildMambaCutaway({
+      bayId: 1, tokens: 8, precision: 'bf16', selectedPart: null, hoveredPart: null,
+      activeHead: 3, stateTokenIndex: 2, viewAngle: 'three_quarter', simOverride: mambaSim,
+    });
+    expect(mambaTok2.valueAtlas).not.toBe(mambaHead3.valueAtlas);
+    expect(mambaTok2.valueAtlas!.data).toEqual(buildMambaValueAtlas(mambaSim, 3, 2).data);
+    const mambaSim4 = runMambaSim(4);
+    const mambaT4 = buildMambaCutaway({
+      bayId: 1, tokens: 4, precision: 'bf16', selectedPart: null, hoveredPart: null,
+      activeHead: 3, stateTokenIndex: 2, viewAngle: 'three_quarter', simOverride: mambaSim4,
+    });
+    expect(mambaT4.valueAtlas).not.toBe(mambaTok2.valueAtlas);
+    expect(mambaT4.valueAtlas!.data).toEqual(buildMambaValueAtlas(mambaSim4, 3, 2).data);
+
+    // MoE packed atlas reuse and invalidation (#5 shared fix)
+    const moeSim = runMoeSim(8);
+    const moeBase = buildMoECutaway({
+      bayId: 2, tokens: 8, precision: 'bf16', selectedPart: null, hoveredPart: null,
+      focusToken: 7, activeExpert: 0, viewAngle: 'three_quarter', simOverride: moeSim,
+    });
+    expect(moeBase.valueAtlas!.data).toEqual(buildMoeValueAtlas(moeSim, 7, 0).data);
+    const moeAtlases = new Set([moeBase.valueAtlas]);
+    for (let i = 0; i < 30; i++) {
+      const rebuilt = buildMoECutaway({
+        bayId: 2, tokens: 8, precision: i % 2 === 0 ? 'bf16' : 'fp8_selective',
+        selectedPart: null, hoveredPart: i % 3 === 0 ? 'input-x' : null,
+        focusToken: 7, activeExpert: 0,
+        activeCell: { tensor: 'input', row: 7, col: i % 8, tokenIndex: 7 },
+        stepperActive: true, stepperStep: i % 6, stepperSubProgress: (i % 5) / 5,
+        termProgress: (i % 4) / 4, reducedMotion: i % 2 === 1,
+        viewAngle: 'three_quarter', simOverride: moeSim,
+      });
+      moeAtlases.add(rebuilt.valueAtlas);
+      expect(rebuilt.valueAtlas!.data).toBe(moeBase.valueAtlas!.data);
+    }
+    expect(moeAtlases.size).toBe(1);
+    const moeExp5 = buildMoECutaway({
+      bayId: 2, tokens: 8, precision: 'bf16', selectedPart: null, hoveredPart: null,
+      focusToken: 7, activeExpert: 5, viewAngle: 'three_quarter', simOverride: moeSim,
+    });
+    expect(moeExp5.valueAtlas).not.toBe(moeBase.valueAtlas);
+    expect(moeExp5.valueAtlas!.data).toEqual(buildMoeValueAtlas(moeSim, 7, 5).data);
+    const moeHoverExp12 = buildMoECutaway({
+      bayId: 2, tokens: 8, precision: 'bf16', selectedPart: null, hoveredPart: 'moe-expert-12',
+      focusToken: 7, activeExpert: 5, viewAngle: 'three_quarter', simOverride: moeSim,
+    });
+    expect(moeHoverExp12.valueAtlas).not.toBe(moeExp5.valueAtlas);
+    expect(moeHoverExp12.valueAtlas!.data).toEqual(buildMoeValueAtlas(moeSim, 7, 12).data);
+    const moeTok2 = buildMoECutaway({
+      bayId: 2, tokens: 8, precision: 'bf16', selectedPart: null, hoveredPart: null,
+      focusToken: 2, activeExpert: 5, viewAngle: 'three_quarter', simOverride: moeSim,
+    });
+    expect(moeTok2.valueAtlas).not.toBe(moeHoverExp12.valueAtlas);
+    expect(moeTok2.valueAtlas!.data).toEqual(buildMoeValueAtlas(moeSim, 2, 5).data);
+    const moeSim4 = runMoeSim(4);
+    const moeT4 = buildMoECutaway({
+      bayId: 2, tokens: 4, precision: 'bf16', selectedPart: null, hoveredPart: null,
+      focusToken: 2, activeExpert: 5, viewAngle: 'three_quarter', simOverride: moeSim4,
+    });
+    expect(moeT4.valueAtlas).not.toBe(moeTok2.valueAtlas);
+    expect(moeT4.valueAtlas!.data).toEqual(buildMoeValueAtlas(moeSim4, 2, 5).data);
   });
 });

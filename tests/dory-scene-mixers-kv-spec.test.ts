@@ -2481,3 +2481,157 @@ it('B6: deep-only final token and short live verify have no invented draft or fi
     expect(scene.pickBoxes.some(b => b.partId === 'spec_pos_bar_' + (31 - length) + '_q')).toBe(false);
   }
 });
+
+it('Issue #49: aligns P16 and P22 verify attention plates with explicit pass-4 data (distinct from pass-1) and keeps P56 coda intact', async () => {
+  const { DORY_PROMPT_PRESETS } = await import('../src/dory/app/types');
+  const { buildDorySelfSpecScene } = await import('../src/dory/scene/selfSpecScene');
+  const s = createDorySession({
+    initialBranch: {
+      promptTokens: DORY_PROMPT_PRESETS[0]!.tokens,
+      executionMode: 'self_spec',
+      sampling: { temperature: 0 },
+    },
+  });
+  const rec = s.step();
+  const reconstructed = s.reconstructStepTrace(rec.recordId);
+  const verifyTrace = reconstructed.specCycleResult!.verifyTrace!;
+
+  for (const [phys, expectedSlot] of [[16, 68], [22, 71]] as const) {
+    const sc = buildDorySelfSpecScene(s, { recordId: rec.recordId, selectedAttentionLayerIdx: phys });
+    const probsBox = sc.pickBoxes.find(b => b.partId === 'spec_verify_attn_probs')!;
+    const dec = pickHitToDoryCell(
+      pickMacroBay(makeDirectRayAtBox(probsBox, 0, 0, 4), [probsBox], []),
+      'self_spec',
+    )!;
+    expect(dec.physicalLayerIdx).toBe(phys);
+    expect(dec.loopIteration).toBe(4);
+    expect(dec.kvBankSlotId).toBe(expectedSlot);
+    expect(dec.cacheRole).toBe('spec_verify_deep');
+
+    const pass1 = verifyTrace.executedSublayers.find(
+      e => e.coord.physicalLayerIdx === phys && e.coord.loopIteration === 1 && e.trace.kind === 'attention',
+    )!.trace;
+    const pass4 = verifyTrace.executedSublayers.find(
+      e => e.coord.physicalLayerIdx === phys && e.coord.loopIteration === 4 && e.trace.kind === 'attention',
+    )!.trace;
+    if (pass1.kind !== 'attention' || pass4.kind !== 'attention') throw new Error('expected attention trace');
+
+    const grid = sc.activeCellGrids.find(g => g.rows === pass4.seqLen && g.cols === pass4.kvLen)!;
+    expect(grid).toBeDefined();
+    // Displayed plate must match loop-4 verifier probs and differ from loop-1 probs
+    let maxDiffPass4 = 0;
+    let maxDiffPass1 = 0;
+    for (let r = 0; r < pass4.seqLen; r += 1) {
+      for (let c = 0; c < pass4.kvLen; c += 1) {
+        const idx = r * pass4.kvLen + c;
+        maxDiffPass4 = Math.max(maxDiffPass4, Math.abs(grid.values[idx]! - pass4.probs[idx]!));
+        maxDiffPass1 = Math.max(maxDiffPass1, Math.abs(grid.values[idx]! - pass1.probs[idx]!));
+      }
+    }
+    expect(maxDiffPass4).toBe(0);
+    expect(maxDiffPass1).toBeGreaterThan(1e-4);
+  }
+
+  // P56 coda remains loop 0, bank 88, output_deep
+  const coda = buildDorySelfSpecScene(s, { recordId: rec.recordId, selectedAttentionLayerIdx: 56 });
+  const codaBox = coda.pickBoxes.find(b => b.partId === 'spec_verify_attn_probs')!;
+  const codaDec = pickHitToDoryCell(
+    pickMacroBay(makeDirectRayAtBox(codaBox, 0, 0, 4), [codaBox], []),
+    'self_spec',
+  )!;
+  expect(codaDec).toMatchObject({
+    physicalLayerIdx: 56,
+    loopIteration: 0,
+    kvBankSlotId: 88,
+    kvBankKind: 'output_deep',
+    cacheRole: 'spec_verify_deep',
+  });
+});
+
+it('Issue #50: distinguishes draftless final_slot_deep_decode from shortened gamma, EOS, and full acceptance cycles', async () => {
+  const { DORY_PROMPT_PRESETS } = await import('../src/dory/app/types');
+  const short6 = DORY_PROMPT_PRESETS.find(pr => pr.id === 'short_probe_6')!;
+
+  // 1. Short 6, Self-Spec, greedy run to 32/32 -> final_slot_deep_decode
+  const finalSession = createDorySession({
+    initialBranch: {
+      promptTokens: short6.tokens,
+      executionMode: 'self_spec',
+      sampling: { temperature: 0 },
+    },
+  });
+  let lastRec = finalSession.getActiveRecord()!;
+  while (lastRec.committedLen < 32 && lastRec.haltReason === null) {
+    lastRec = finalSession.step();
+  }
+  expect(lastRec.committedLen).toBe(32);
+  expect(lastRec.specSummary!.outcome).toBe('final_slot_deep_decode');
+  expect(lastRec.specSummary!.draftCount).toBe(0);
+  expect(lastRec.specSummary!.acceptedDraftCount).toBe(0);
+  expect(lastRec.specSummary!.reusedActivationPositions).toBe(0);
+  expect(lastRec.specSummary!.verifiedPositions).toBe(1);
+
+  const finalScene = buildDorySelfSpecScene(finalSession, { selectedVerifyOffset: 4 });
+  expect(finalScene.selfSpecMetadata!.selectedVerifyOffset).toBe(0);
+  expect(finalScene.selfSpecMetadata!.positionBars).toHaveLength(1);
+  expect(finalScene.selfSpecMetadata!.positionBars[0]!.isBonusSlot).toBe(false);
+  expect(finalScene.selfSpecMetadata!.positionBars[0]!.proposalProb).toBeNull();
+  const reuseCallout = finalScene.callouts.find(c => c.id === 'callout_spec_reuse_and_coda')!;
+  const rejCallout = finalScene.callouts.find(c => c.id === 'callout_spec_binary64_rejection')!;
+  expect(reuseCallout.body.toLowerCase()).toContain('final-slot deep decode');
+  expect(reuseCallout.body.toLowerCase()).not.toContain('bonus slot');
+  expect(rejCallout.body.toLowerCase()).toContain('final-slot deep decode');
+  expect(rejCallout.body.toLowerCase()).not.toContain('bonus/correction');
+
+  // 2. Shortened gamma (29-token prompt -> gammaEffective = 2, 3 verify positions: d_1, d_2, Bonus)
+  const shortGammaSession = createDorySession({
+    initialBranch: {
+      promptTokens: Array.from({ length: 29 }, (_, i) => 6 + (7 * i) % 55),
+      executionMode: 'self_spec',
+      sampling: { temperature: 0 },
+    },
+  });
+  const shortGammaRec = shortGammaSession.step();
+  const shortGammaScene = buildDorySelfSpecScene(shortGammaSession, { selectedVerifyOffset: 4 });
+  expect(shortGammaRec.specSummary!.draftCount).toBe(2);
+  expect(shortGammaScene.selfSpecMetadata!.positionBars).toHaveLength(3);
+  expect(shortGammaScene.selfSpecMetadata!.selectedVerifyOffset).toBe(2);
+  expect(shortGammaScene.selfSpecMetadata!.positionBars[2]!.isBonusSlot).toBe(true);
+
+  // 3. Draft EOS early stop (full_accept_eos: accepted drafts stop cleanly on EOS, no bonus slot, shallowCodaCatchupExecuted === false)
+  const eosSession = createDorySession({
+    initialBranch: {
+      promptTokens: [1, 10, 4, 18, 40, 25, 26, 57],
+      executionMode: 'self_spec',
+      sampling: { temperature: 1.0, topK: 0, topP: 1.0 },
+      initialSampleUniform: 0.37215986415682784,
+    },
+  });
+  const eosRec = eosSession.step({
+    specExplicitVariates: {
+      draftSampleUniforms: [0.3408311707313072, 0.050997731895780635],
+      acceptUniforms: [0.0, 0.0],
+    },
+  });
+  expect(eosRec.specSummary!.outcome).toBe('full_accept_eos');
+  expect(eosRec.specSummary!.shallowCodaCatchupExecuted).toBe(false);
+  expect(eosRec.haltReason).toBe('eos');
+  const eosScene = buildDorySelfSpecScene(eosSession);
+  expect(eosScene.selfSpecMetadata!.positionBars.some(b => b.isBonusSlot)).toBe(false);
+  expect(eosScene.selfSpecMetadata!.shallowCodaCatchupExecuted).toBe(false);
+
+  // 4. Full acceptance cycle (Reasoning 12 greedy -> full_accept_bonus, 5 positions, shallow catchup true)
+  const fullAcceptSession = createDorySession({
+    initialBranch: {
+      promptTokens: DORY_PROMPT_PRESETS[0]!.tokens,
+      executionMode: 'self_spec',
+      sampling: { temperature: 0 },
+    },
+  });
+  const fullRec = fullAcceptSession.step();
+  expect(fullRec.specSummary!.outcome).toBe('full_accept_bonus');
+  expect(fullRec.specSummary!.shallowCodaCatchupExecuted).toBe(true);
+  const fullScene = buildDorySelfSpecScene(fullAcceptSession);
+  expect(fullScene.selfSpecMetadata!.positionBars).toHaveLength(5);
+  expect(fullScene.selfSpecMetadata!.positionBars[4]!.isBonusSlot).toBe(true);
+});

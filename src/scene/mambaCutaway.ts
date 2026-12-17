@@ -64,7 +64,7 @@ import {
 } from '../render/sheets';
 import type { AtlasSlice } from './atlasPacker';
 import type { CutawayPartInfo, CutawaySceneGeometry } from './cutaways';
-import { buildMambaValueAtlas } from './mambaAtlas';
+import { buildMambaValueAtlas, type MambaValueAtlas } from './mambaAtlas';
 import {
   buildMambaActiveCellGrids,
   buildMambaCellPopover,
@@ -625,6 +625,8 @@ function buildMambaPartCatalog(params: {
  *   - `viewAngle === 'three_quarter'`: true 3D multi-plane Spatial Mamba-2 architecture (`mambaSpatial.ts`)
  *   - `viewAngle === 'near_plan'` (default): preserved coplanar XZ drafting-table schematic
  */
+let lastMambaAtlas: { sim: MambaSimResult; head: number; tok: number; atlas: MambaValueAtlas } | null = null;
+
 export function buildMambaCutaway(opts: MambaCutawayOptions): CutawaySceneGeometry {
   const { bayId, precision, selectedPart, hoveredPart } = opts;
   const clampedT = opts.simOverride
@@ -660,7 +662,10 @@ export function buildMambaCutaway(opts: MambaCutawayOptions): CutawaySceneGeomet
   const stateTokIdx = cellTokIdx ?? explicitTokIdx ?? clampedT - 1;
   const explicitTokenPlayback = explicitTokIdx !== null;
 
-  const atlas = buildMambaValueAtlas(sim, activeHead, stateTokIdx);
+  const atlas =
+    lastMambaAtlas && lastMambaAtlas.sim === sim && lastMambaAtlas.head === activeHead && lastMambaAtlas.tok === stateTokIdx
+      ? lastMambaAtlas.atlas
+      : (lastMambaAtlas = { sim, head: activeHead, tok: stateTokIdx, atlas: buildMambaValueAtlas(sim, activeHead, stateTokIdx) }).atlas;
   const activeFormula: MambaCellFormula | null = opts.activeCell
     ? describeMambaCellFormula(sim, opts.activeCell)
     : null;

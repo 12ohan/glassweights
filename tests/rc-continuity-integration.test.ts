@@ -133,7 +133,7 @@ describe('RC2 · Isolated tourDecodeSession vs. freeExploreDecodeSession continu
       stepIndex: 0,
     });
     store = res.store;
-    const altCand = getActiveDecodeStep(store.freeExplore).predictedNextTokens[1].tokenId;
+    const altCand = getActiveDecodeStep(store.freeExplore!).predictedNextTokens[1].tokenId;
     res = applyDecodeActionToActiveSession(store, false, 0, model, 'bf16', {
       type: 'step_token',
       tokenId: altCand,
@@ -144,10 +144,10 @@ describe('RC2 · Isolated tourDecodeSession vs. freeExploreDecodeSession continu
     });
     store = res.store;
 
-    const savedFreeBranchId = store.freeExplore.activeBranchId;
-    const savedFreeStepIdx = store.freeExplore.activeStepIndex;
-    const savedFreeDigest = getActiveDecodeStep(store.freeExplore).provenance.nextStateDigest;
-    const savedFreeTotalTokens = getActiveDecodeStep(store.freeExplore).totalTokens;
+    const savedFreeBranchId = store.freeExplore!.activeBranchId;
+    const savedFreeStepIdx = store.freeExplore!.activeStepIndex;
+    const savedFreeDigest = getActiveDecodeStep(store.freeExplore!).provenance.nextStateDigest;
+    const savedFreeTotalTokens = getActiveDecodeStep(store.freeExplore!).totalTokens;
     expect(savedFreeBranchId).toBe('branch-1');
     expect(savedFreeTotalTokens).toBe(6); // 4 prefill + 2 steps
 
@@ -182,9 +182,9 @@ describe('RC2 · Isolated tourDecodeSession vs. freeExploreDecodeSession continu
     expect(getActiveDecodeStep(store.tour!).totalTokens).toBe(9);
 
     // Free Explore session is 100% untouched!
-    expect(store.freeExplore.activeBranchId).toBe(savedFreeBranchId);
-    expect(store.freeExplore.activeStepIndex).toBe(savedFreeStepIdx);
-    expect(getActiveDecodeStep(store.freeExplore).provenance.nextStateDigest).toBe(savedFreeDigest);
+    expect(store.freeExplore!.activeBranchId).toBe(savedFreeBranchId);
+    expect(store.freeExplore!.activeStepIndex).toBe(savedFreeStepIdx);
+    expect(getActiveDecodeStep(store.freeExplore!).provenance.nextStateDigest).toBe(savedFreeDigest);
 
     // 4. Backward navigation (7.3 -> 7.1): Beat 7.1 is Full Seq (not Tour AR context), both sessions stay intact
     expect(isTourArDecodeContext(true, BEAT_7_1_IDX)).toBe(false);
@@ -213,9 +213,9 @@ describe('RC2 · Isolated tourDecodeSession vs. freeExploreDecodeSession continu
     // 5. Tour Restart resets ONLY tourDecodeSession to null, preserving freeExploreDecodeSession completely
     store = resetTourOnlyDecodeSession(store);
     expect(store.tour).toBeNull();
-    expect(store.freeExplore.activeBranchId).toBe(savedFreeBranchId);
-    expect(store.freeExplore.activeStepIndex).toBe(savedFreeStepIdx);
-    expect(getActiveDecodeStep(store.freeExplore).provenance.nextStateDigest).toBe(savedFreeDigest);
+    expect(store.freeExplore!.activeBranchId).toBe(savedFreeBranchId);
+    expect(store.freeExplore!.activeStepIndex).toBe(savedFreeStepIdx);
+    expect(getActiveDecodeStep(store.freeExplore!).provenance.nextStateDigest).toBe(savedFreeDigest);
 
     // Next pass into Beat 7.2 re-seeds cleanly at canonical branch-0 8P + 1S = 9
     store = ensureTourArDecodeSession(store, model, 'fp8_selective');
@@ -467,4 +467,51 @@ it('shares one MoE merge split and guards nonfinite playback inputs', () => {
   expect(() => resolveActiveMoeFocusToken(null, Infinity)).toThrow();
   const wave = startSpineWavePlayback('fast', false);
   expect(advanceSpineWavePlayback({ ...wave, elapsedMs: NaN }, 10, false).next.elapsedMs).toBe(10);
+});
+
+
+describe('Issue #6 · Lazy free-explore AR prefill lifecycle', () => {
+  it('defers free-explore prefill until first free-explore AR visit, creates it once, and preserves both sessions across both entry orders and tour restarts', () => {
+    const model = createDefaultHybridModel();
+    let store = createDualDecodeSessionStore(model, 'bf16');
+    expect(store.freeExplore).toBeNull();
+    expect(store.tour).toBeNull();
+
+    // Entry order A: Tour AR first -> freeExplore stays null
+    store = ensureTourArDecodeSession(store, model, 'fp8_selective');
+    expect(store.tour).not.toBeNull();
+    expect(store.freeExplore).toBeNull();
+    const tourResolved = resolveActiveDecodeSession(store, true, BEAT_7_2_IDX, model, 'fp8_selective');
+    store = tourResolved.store;
+    expect(tourResolved.isTour).toBe(true);
+    expect(store.freeExplore).toBeNull();
+
+    // Tour restart while freeExplore is still unvisited keeps both null
+    store = resetTourOnlyDecodeSession(store);
+    expect(store.tour).toBeNull();
+    expect(store.freeExplore).toBeNull();
+
+    // First free-explore AR visit creates freeExplore lazily once (4-token prefill)
+    const freeFirst = resolveActiveDecodeSession(store, false, 0, model, 'bf16');
+    store = freeFirst.store;
+    expect(freeFirst.isTour).toBe(false);
+    expect(store.freeExplore).not.toBeNull();
+    expect(getActiveDecodeStep(freeFirst.session).totalTokens).toBe(4);
+    const createdRef = store.freeExplore;
+
+    // Repeated resolutions reuse the exact same freeExplore session
+    const freeAgain = resolveActiveDecodeSession(store, false, 0, model, 'fp8_selective');
+    expect(freeAgain.store).toBe(store);
+    expect(freeAgain.session).toBe(createdRef);
+
+    // Step + fork free-explore, enter Tour AR, restart Tour -> freeExplore branch stays intact
+    let stepped = applyDecodeActionToActiveSession(store, false, 0, model, 'bf16', { type: 'step_greedy' });
+    store = stepped.store;
+    const digest = getActiveDecodeStep(stepped.session).provenance.nextStateDigest;
+    store = ensureTourArDecodeSession(store, model, 'fp8_selective');
+    store = resetTourOnlyDecodeSession(store);
+    expect(store.tour).toBeNull();
+    expect(store.freeExplore).not.toBeNull();
+    expect(getActiveDecodeStep(store.freeExplore!).provenance.nextStateDigest).toBe(digest);
+  });
 });

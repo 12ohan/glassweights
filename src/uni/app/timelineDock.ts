@@ -404,6 +404,14 @@ export function createUniTimelineDock(
     stepFwdBtn.disabled = (state.tourActive || state.readOnly) || !state.canStepForward;
     executeBtn.disabled = !state.canExecuteStep || (state.tourActive || state.readOnly);
     forkBtn.disabled = !state.canFork;
+    const forkReason =
+      state.tourActive || state.readOnly
+        ? 'Fork unavailable while tour or read-only mode is active'
+        : !state.canFork
+          ? 'Cannot fork a completed record — scrub to an earlier step'
+          : 'Fork branch at cursor';
+    forkBtn.title = forkReason;
+    forkBtn.setAttribute('aria-label', forkReason);
     playBtn.disabled = (state.tourActive || state.readOnly) || state.totalRecordsInBranch <= 1;
     playBtn.textContent = state.isPlaying ? '⏸ Pause' : '▶ Play';
     playBtn.setAttribute('aria-pressed', state.isPlaying ? 'true' : 'false');
@@ -439,8 +447,11 @@ export function createUniTimelineDock(
     hfBtn.disabled = (state.tourActive || state.readOnly);
     prunedBtn.classList.toggle('is-active', !isHf);
     prunedBtn.setAttribute('aria-pressed', !isHf ? 'true' : 'false');
-    prunedBtn.disabled = state.tourActive || state.readOnly ||
-      (state.taskMode !== 'text_to_image' && state.taskMode !== 'image_edit');
+    const uOnlyTask = state.taskMode !== 'text_to_image' && state.taskMode !== 'image_edit';
+    prunedBtn.disabled = state.tourActive || state.readOnly || uOnlyTask;
+    prunedBtn.title = uOnlyTask
+      ? 'U-only tasks execute all 34 understanding layers (HF-Faithful); Elastic-Pruned applies only to T2I and Edit'
+      : 'Elastic-Pruned 18L U prefill';
 
     const usedMiB = (state.memoryAudit.totalRetainedBytes / (1024 * 1024)).toFixed(2);
     const maxMiB = (state.memoryAudit.maxAllowedBytes / (1024 * 1024)).toFixed(2);

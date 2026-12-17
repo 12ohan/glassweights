@@ -245,6 +245,19 @@ export function createUniPixelCanvasPanel(container: HTMLElement): UniRgbPreview
   const strip = document.createElement('div');
   strip.className = 'uni-pixel-strip';
   strip.dataset.testid = 'uni-pixel-strip';
+  strip.tabIndex = 0;
+  strip.setAttribute('role', 'region');
+  strip.setAttribute('aria-label', 'RGB image previews (use left and right arrows to scroll)');
+  strip.addEventListener('keydown', (ev) => {
+    if (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft') {
+      const card = strip.querySelector<HTMLElement>('.uni-pixel-card');
+      const step = card ? card.offsetWidth + 8 : Math.max(120, strip.clientWidth);
+      if (strip.scrollWidth > strip.clientWidth) {
+        ev.preventDefault();
+        strip.scrollBy({ left: ev.key === 'ArrowRight' ? step : -step, behavior: 'auto' });
+      }
+    }
+  });
   container.appendChild(strip);
 
   let disposed = false;

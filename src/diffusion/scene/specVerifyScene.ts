@@ -452,9 +452,11 @@ export function buildDiffusionSpecVerifyScene(
 
   const slabs: GlassSlab[] = [];
   const contacts: [number, number, number, number][] = [];
+  const activeStep = clampInt(focus.activeStepperStep, 0, DIFFUSION_SPEC_STEPPER_STEPS.length - 1);
+  const stepDef = DIFFUSION_SPEC_STEPPER_STEPS[activeStep]!;
   const selected = focus.hoveredPartId ?? focus.selectedPartId;
   const emphasis = (part: string, step: number) =>
-    selected === part ? 1 : focus.activeStepperStep === step ? 0.93 : 0.73;
+    selected === part ? 1 : activeStep === step ? 0.93 : 0.73;
   const lines = new LineBufferBuilder();
   const sheets = new SheetBufferBuilder();
   const flow = new FlowRibbonBuilder();
@@ -1178,21 +1180,59 @@ export function buildDiffusionSpecVerifyScene(
   } else if (spec.hasActiveCycle) {
     const corrIdx = spec.matchedDraftCount;
     const corrTok = spec.verifyArTokens[corrIdx] ?? 0;
-    activeFormula = {
-      tensorLabel: 'Linear Self-Speculation Verification',
-      coordLabel: `cacheLen=${spec.cacheLenBeforeVerify} · B=${spec.blockLength} · matched=${spec.matchedDraftCount}/${spec.blockLength - 1}`,
-      headBadge: spec.loraEnabled ? 'LoRA ON (Draft)' : 'LoRA OFF',
-      value: kept,
-      isMasked: false,
-      valueText: `committed = ${kept} tok(s)`,
-      equation: !hasCorrection
-        ? `Raw accepted=${spec.acceptedCount}; kept=${kept} (seed included); stop at ${kept > 1 ? 'ar['+(kept-2)+']' : 'seed'}`
-        : `accepted = matched(${spec.matchedDraftCount}) + 1 = ${spec.acceptedCount} · emit ar[${corrIdx}] = ${tokenText(model.vocab, corrTok)}`,
-      subEquation:
-        spec.cropProvenance !== null
-          ? `D19 crop: browser=${spec.cropProvenance.browserPostEosCropLen} · upstream=${spec.cropProvenance.upstreamPreEosCropLen} · croppedSuffix=${spec.croppedSuffixSlabs.length} slab(s)`
-          : `Cropped suffix slabs: ${spec.croppedSuffixSlabs.length}`,
-    };
+    const headBadge = spec.loraEnabled ? 'LoRA ON (Draft)' : 'LoRA OFF';
+    const matchEq = !hasCorrection
+      ? `Raw accepted=${spec.acceptedCount}; kept=${kept} (seed included); stop at ${kept > 1 ? 'ar['+(kept-2)+']' : 'seed'}`
+      : `accepted = matched(${spec.matchedDraftCount}) + 1 = ${spec.acceptedCount} · emit ar[${corrIdx}] = ${tokenText(model.vocab, corrTok)}`;
+    const cropSub =
+      spec.cropProvenance !== null
+        ? `D19 crop: browser=${spec.cropProvenance.browserPostEosCropLen} · upstream=${spec.cropProvenance.upstreamPreEosCropLen} · croppedSuffix=${spec.croppedSuffixSlabs.length} slab(s)`
+        : `Cropped suffix slabs: ${spec.croppedSuffixSlabs.length}`;
+    if (activeStep === 0) {
+      activeFormula = {
+        tensorLabel: 'Linear Self-Speculation · Draft (use_cache=False)',
+        coordLabel: `cacheLen=${spec.cacheLenBeforeVerify} · B=${spec.blockLength} · draft=[${Array.from(spec.draftedBlockTokens).map((t) => tokenText(model.vocab, t)).join(', ')}]`,
+        headBadge,
+        value: spec.blockLength,
+        isMasked: false,
+        valueText: `B = ${spec.blockLength} draft slots`,
+        equation: `Bidirectional draft fills ${spec.blockLength} slots (${spec.loraEnabled ? 'o_proj LoRA ON, scale=4.0' : 'LoRA OFF'}) without mutating prefix KV`,
+        subEquation: `${stepDef.summary} · ${matchEq}`,
+      };
+    } else if (activeStep === 1) {
+      activeFormula = {
+        tensorLabel: 'Linear Self-Speculation · Causal Verify (LoRA OFF)',
+        coordLabel: `cacheLen=${spec.cacheLenBeforeVerify} → ${spec.cacheLenBeforeVerify + spec.blockLength} pre-crop · B=${spec.blockLength}`,
+        headBadge,
+        value: spec.blockLength,
+        isMasked: false,
+        valueText: `verify = ${spec.blockLength} rows`,
+        equation: `Causal verify (LoRA OFF) predicts ar=[${Array.from(spec.verifyArTokens).map((t) => tokenText(model.vocab, t)).join(', ')}] from shifted rows`,
+        subEquation: `${stepDef.summary} · ${matchEq}`,
+      };
+    } else if (activeStep === 2) {
+      activeFormula = {
+        tensorLabel: 'Linear Self-Speculation · Match / Scissor Cut',
+        coordLabel: `cacheLen=${spec.cacheLenBeforeVerify} · B=${spec.blockLength} · matched=${spec.matchedDraftCount}/${spec.blockLength - 1}`,
+        headBadge,
+        value: kept,
+        isMasked: false,
+        valueText: `committed = ${kept} tok(s)`,
+        equation: matchEq,
+        subEquation: cropSub,
+      };
+    } else {
+      activeFormula = {
+        tensorLabel: 'Linear Self-Speculation · KV Rollback Crop',
+        coordLabel: `KV ${spec.cacheLenBeforeVerify} → ${postCropLen}/${capacity} · cropped=${spec.croppedSuffixSlabs.length}`,
+        headBadge,
+        value: postCropLen,
+        isMasked: false,
+        valueText: `KV = ${postCropLen}/${capacity}`,
+        equation: `KV rollback retains ${postCropLen} committed slots and crops ${spec.croppedSuffixSlabs.length} rejected suffix slab(s)`,
+        subEquation: cropSub,
+      };
+    }
   } else {
     activeFormula = {
       tensorLabel: 'KV Lifecycle Boundary',
@@ -1264,7 +1304,7 @@ export function buildDiffusionSpecVerifyScene(
   return {
     viewMode: 'spec_verify',
     title: 'Speculative Verification & 0..31 KV Lifecycle Strip',
-    subtitle: `${spec.statusBanner} · matched=${spec.matchedDraftCount}, accepted=${spec.acceptedCount}, cropped=${spec.croppedSuffixSlabs.length}`,
+    subtitle: `Step ${activeStep + 1}/4 (${stepDef.shortLabel}) · ${spec.statusBanner} · matched=${spec.matchedDraftCount}, accepted=${spec.acceptedCount}, cropped=${spec.croppedSuffixSlabs.length}`,
     layerIndex: null,
     glass: { slabs, floor: { y: 0, radius: 23, spacing: 0.85, contacts } },
     solidData: new Float32Array(0),

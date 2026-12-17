@@ -1212,12 +1212,17 @@ function buildGroundingBoxesFromContext(
   const vocabSize = ctx.bundle.core.config.vocabSize;
   const isLoc = (id: number) => id >= UNI_MINI_LOC_START_ID && id <= UNI_MINI_LOC_END_ID;
   let stripped = 0;
+  let pendingCount = 0;
+  let invalidCount = 0;
   layout?.tags.forEach((tag, b) => {
     const offsets = Array.from(layout.indices.slice(4 * b, 4 * b + 4));
     const ids = offsets.map(offset => tokens[offset]!);
     stripped += ids.filter(isLoc).length;
     if (!ids.every(isLoc)) {
-      const state = ids.some(id => !isLoc(id) && id !== UNI_MINI_MASK_TOKEN_ID) ? 'invalid' : 'pending';
+      const isInvalid = ids.some(id => !isLoc(id) && id !== UNI_MINI_MASK_TOKEN_ID);
+      if (isInvalid) invalidCount += 1;
+      else pendingCount += 1;
+      const state = isInvalid ? 'invalid' : 'pending';
       labels.push(`${tag} · ${state} <LOC_*>: ${ids.map(id => UNI_MINI_VOCAB[id] ?? id).join(' ')}`);
       return;
     }
@@ -1241,7 +1246,7 @@ function buildGroundingBoxesFromContext(
       guardIntervenedCount: layout.guarded ? raw.filter(id => !isLoc(id)).length : 0,
     }));
   });
-  return { boxes, labels, stripped };
+  return { boxes, labels, stripped, pendingCount, invalidCount };
 }
 
 function buildUnderstandingOutputScene(
@@ -1267,11 +1272,14 @@ function buildUnderstandingOutputScene(
 
   // The display is windowed; semantic decoding must never use the window.
   const layout = ctx.session.getGroundingLayout(branch.branchId);
-  const slotTokens = record.textState?.tokenIds ?? layout?.initial ?? new Int32Array(4).fill(UNI_MINI_MASK_TOKEN_ID);
+  const isGroundingPrefill = isGrounding && record.kind === 'prefill' && layout !== null;
+  const slotTokens = isGroundingPrefill
+    ? layout.initial
+    : (record.textState?.tokenIds ?? layout?.initial ?? new Int32Array(4).fill(UNI_MINI_MASK_TOKEN_ID));
   const blockRows = Math.min(16, slotTokens.length);
   const shiftedLogits = new Float32Array(slotTokens.length * vocabSize);
   shiftedLogits.set(prevLogits.subarray(0, vocabSize));
-  if (record.textState) {
+  if (record.textState && !isGroundingPrefill) {
     const required = (slotTokens.length - 1) * vocabSize;
     if (fwdLogits.length < required) throw new Error('Missing shifted logits for block');
     shiftedLogits.set(fwdLogits.subarray(0, required), vocabSize);
@@ -1697,7 +1705,7 @@ function buildUnderstandingOutputScene(
           ? `Object Grounding <LOC_0..16> (${sourceImage.width}×${sourceImage.height})`
           : `Visual input (${sourceImage.width}×${sourceImage.height})`,
         caption: isGrounding
-          ? `U27 · ${groundingBoxes.length} complete · ${decoded.labels.length} pending/invalid · skip_special_tokens=True would strip ${decoded.stripped} LOC IDs · ${layout?.guarded ? 'mini LOC guard' : 'unguarded'}`
+          ? `U27 · ${groundingBoxes.length} complete · ${decoded.pendingCount} pending${decoded.invalidCount > 0 ? ` · ${decoded.invalidCount} invalid` : ''} · skip_special_tokens=True would strip ${decoded.stripped} LOC IDs · ${layout?.guarded ? 'mini LOC guard' : 'unguarded'}`
           : 'Source image · understanding only, no grounding run',
         groundingSlotLabels: decoded.labels,
         width: sourceImage.width,
@@ -1748,7 +1756,7 @@ function buildUnderstandingOutputScene(
     ...ctx.provenanceBadges,
     Object.freeze({ label: UNI_SCENE_VISUAL_HONESTY_BADGE, tone: 'muted' as const }),
     Object.freeze({
-      label: `FLARE Block-Diffusion: B=${slotTokens.length} · display 1–${blockRows}${record.textState ? '' : ' · prefill only, prediction pending'} · shift_logits=true (diffusion_head)`,
+      label: `FLARE Block-Diffusion: B=${slotTokens.length} · display 1–${blockRows}${record.kind === 'prefill' ? ' · prefill only, prediction pending' : ''} · shift_logits=true (diffusion_head)`,
       tone: 'u_indigo' as const,
     }),
   ];

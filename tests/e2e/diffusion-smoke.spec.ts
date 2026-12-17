@@ -38,6 +38,7 @@ async function getDiffusionDebug(page: Page): Promise<DiffusionSpatialDebugHandl
       loraActiveOnDraft: d.loraActiveOnDraft,
       rafActive: d.rafActive,
       tourActive: d.tourActive,
+      tourInitialized: d.tourInitialized,
       tourBeatIndex: d.tourBeatIndex,
       tourTotalBeats: d.tourTotalBeats,
       inspectorTab: d.inspectorTab,
@@ -685,11 +686,19 @@ test('SwiGLU visible-count boundaries and ten live reveal inputs', async ({ page
 
   await id('canvas').evaluate(c => {
     const gl = (c as HTMLCanvasElement).getContext('webgl2')!;
-    const counts = { buffers: 0, bytes: 0, textures: 0, timelineMutations: 0 };
-    Object.assign(window, { counts });
+    const ext = gl.getExtension('WEBGL_lose_context')!;
+    const counts = { buffers: 0, bufferData: 0, bufferSubData: 0, bytes: 0, textures: 0, timelineMutations: 0 };
+    Object.assign(window, { counts, loseTestContext: () => ext.loseContext(), restoreTestContext: () => ext.restoreContext() });
     gl.bufferData = new Proxy(gl.bufferData, { apply(target, receiver, args) {
       counts.buffers++;
+      counts.bufferData++;
       counts.bytes += args[1]?.byteLength ?? 0;
+      return Reflect.apply(target, receiver, args);
+    }});
+    gl.bufferSubData = new Proxy(gl.bufferSubData, { apply(target, receiver, args) {
+      counts.buffers++;
+      counts.bufferSubData++;
+      counts.bytes += args[2]?.byteLength ?? 0;
       return Reflect.apply(target, receiver, args);
     }});
     gl.texImage2D = new Proxy(gl.texImage2D, { apply(target, receiver, args) {
@@ -701,10 +710,40 @@ test('SwiGLU visible-count boundaries and ten live reveal inputs', async ({ page
         { subtree: true, childList: true, attributes: true });
   });
   for (let i = 0; i < 10; i++) await set(i * 10);
-  const counts = await page.evaluate(() => (window as unknown as Window & {counts: Record<string, number>}).counts);
+  const readCounts = () => page.evaluate(() => ({ ...(window as unknown as Window & { counts: Record<string, number> }).counts }));
+  const counts = await readCounts();
   console.log('10 reveal inputs', counts);
+  // Reveal-only inputs update ONLY revealVbo via bufferSubData (10 uploads, 1,760 B, 0 bufferData, 0 textures, 0 timeline mutations)
+  expect(counts.buffers).toBe(10);
+  expect(counts.bufferSubData).toBe(10);
+  expect(counts.bufferData).toBe(0);
+  expect(counts.bytes).toBe(1760);
   expect(counts.textures).toBe(0);
   expect(counts.timelineMutations).toBe(0);
+
+  // Verify a true layer change still uploads full geometry + fresh layer atlas
+  await id('layer-select').selectOption('1');
+  await waitForDiffusionSettled(page);
+  const afterLayer = await readCounts();
+  expect(afterLayer.bufferData).toBeGreaterThan(3);
+  expect(afterLayer.textures).toBeGreaterThanOrEqual(1);
+
+  // Verify reveal drag still uses reveal-only path, then context-loss restore performs a full upload with pixel parity
+  await set(50);
+  const afterReveal = await readCounts();
+  expect(afterReveal.bufferSubData).toBe(afterLayer.bufferSubData + 1);
+  expect(afterReveal.bufferData).toBe(afterLayer.bufferData);
+  const beforeLoss = await id('canvas').screenshot();
+  await page.evaluate(() => (window as unknown as Window & { loseTestContext(): void }).loseTestContext());
+  const notice = page.locator('.df-webgl-fallback');
+  await expect(notice).toBeVisible();
+  await page.evaluate(() => (window as unknown as Window & { restoreTestContext(): void }).restoreTestContext());
+  await expect(notice).toBeHidden();
+  await waitForDiffusionSettled(page);
+  const afterRestore = await readCounts();
+  expect(afterRestore.bufferData).toBeGreaterThan(afterReveal.bufferData + 3);
+  expect(afterRestore.textures).toBeGreaterThan(afterReveal.textures);
+  expect((await id('canvas').screenshot()).equals(beforeLoss)).toBe(true);
   expect((await getDiffusionDebug(page)).glErrorCount).toBe(0);
   guards.assertClean();
 });
@@ -738,3 +777,173 @@ test('Bidir header clears numeric cells; architecture separates VLM EOS and theo
   expect((await getDiffusionDebug(page)).glErrorCount).toBe(0);
   guards.assertClean();
 });
+
+test('Guided Tour construction is deferred until first intentional entry (#63)', async ({ page }) => {
+  const guards = attachRuntimeGuards(page);
+  await page.goto(ROOT_BASE_URL + '/diffusion/', { waitUntil: 'networkidle' });
+  await waitForDiffusionSettled(page);
+
+  const before = await getDiffusionDebug(page);
+  expect(before.tourActive).toBe(false);
+  expect(before.tourInitialized).toBe(false);
+  expect(before.tourTotalBeats).toBe(26);
+
+  // Free-explore navigation must not eagerly initialize the shadow tour session
+  await page.getByTestId('diffusion-step-btn').click();
+  await page.getByTestId('diffusion-view-gqa_rope').click();
+  await waitForDiffusionSettled(page);
+  const preTour = await getDiffusionDebug(page);
+  expect(preTour.tourInitialized).toBe(false);
+
+  // First intentional tour entry lazily builds all 26 beats and restores free-explore on exit
+  await page.getByTestId('diffusion-tour-toggle').click();
+  await waitForDiffusionSettled(page);
+  const inTour = await getDiffusionDebug(page);
+  expect(inTour.tourActive).toBe(true);
+  expect(inTour.tourInitialized).toBe(true);
+  expect(inTour.tourBeatIndex).toBe(0);
+  expect(inTour.tourTotalBeats).toBe(26);
+
+  await page.getByTestId('diffusion-tour-act-4').click();
+  await waitForDiffusionSettled(page);
+  expect((await getDiffusionDebug(page)).tourBeatIndex).toBeGreaterThan(15);
+
+  await page.getByTestId('diffusion-tour-exit').click();
+  await waitForDiffusionSettled(page);
+  const restored = await getDiffusionDebug(page);
+  expect(restored.tourActive).toBe(false);
+  expect(restored.tourInitialized).toBe(true);
+  expect(restored.viewMode).toBe(preTour.viewMode);
+  expect(restored.activeRecordId).toBe(preTour.activeRecordId);
+  expect(restored.glErrorCount).toBe(0);
+  guards.assertClean();
+});
+
+test('Operation steppers visibly update scenes/formulas and preserve keyboard focus (#47)', async ({ page }) => {
+  const guards = attachRuntimeGuards(page);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto(ROOT_BASE_URL + '/diffusion/', { waitUntil: 'networkidle' });
+  await waitForDiffusionSettled(page);
+  const id = (s: string) => page.getByTestId('diffusion-' + s);
+
+  // Mask Explorer hides redundant stepper bar (uses real 5-tab mask switcher)
+  await id('view-mask_explorer').click();
+  await waitForDiffusionSettled(page);
+  await expect(id('stepper-bar').locator('button:visible')).toHaveCount(0);
+
+  // Embedding, Output Head, and Spec & KV steppers must visibly change scene, formula, and subtitle,
+  // and keep focus on the activated button when triggered with Enter
+  await id('mode-linear_spec_lora').click();
+  await id('step-btn').click();
+  await waitForDiffusionSettled(page);
+
+  for (const view of ['embedding', 'output', 'spec_verify'] as const) {
+    await id(`view-${view}`).click();
+    await waitForDiffusionSettled(page);
+    const btns = id('stepper-bar').locator('button:visible');
+    const count = await btns.count();
+    expect(count, `${view} stepper button count`).toBeGreaterThanOrEqual(3);
+
+    const s0 = await id('canvas').screenshot();
+    const f0 = await id('formula-dock').textContent();
+    const t0 = await page.locator('.df-view-caption').textContent();
+
+    await btns.last().focus();
+    await page.keyboard.press('Enter');
+    await waitForDiffusionSettled(page);
+
+    const focusedInBar = await page.evaluate(() => {
+      const ae = document.activeElement;
+      return Boolean(ae && ae.tagName === 'BUTTON' && ae.closest('[data-testid="diffusion-stepper-bar"]'));
+    });
+    expect(focusedInBar, `${view} Enter must preserve button focus inside stepper bar`).toBe(true);
+
+    const s1 = await id('canvas').screenshot();
+    const f1 = await id('formula-dock').textContent();
+    const t1 = await page.locator('.df-view-caption').textContent();
+    expect(s1.equals(s0), `${view} canvas must change between first and last step`).toBe(false);
+    expect(f1, `${view} formula must change between first and last step`).not.toBe(f0);
+    expect(t1, `${view} caption must change between first and last step`).not.toBe(t0);
+  }
+
+  expect((await getDiffusionDebug(page)).glErrorCount).toBe(0);
+  guards.assertClean();
+});
+
+for (const [width, height] of [[667, 375], [320, 568]] as const) {
+  test(`Short phone ${width}x${height}: timeline, formula dock, GQA planes & scrubber are hit-testable and keyboard-reachable (#45)`, async ({ browser }) => {
+    const context = await browser.newContext({ viewport: { width, height }, isMobile: true, hasTouch: true });
+    const page = await context.newPage();
+    const guards = attachRuntimeGuards(page);
+    try {
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      await page.goto(ROOT_BASE_URL + '/diffusion/', { waitUntil: 'networkidle' });
+      await waitForDiffusionSettled(page);
+
+      const assertHitTestable = async (selector: string, label: string) => {
+        const loc = page.locator(selector).first();
+        await loc.scrollIntoViewIfNeeded();
+        await waitFrames(page, 2);
+        const res = await loc.evaluate((el) => {
+          const b = el.getBoundingClientRect();
+          const cx = b.left + b.width / 2;
+          const cy = b.top + b.height / 2;
+          const top = document.elementFromPoint(cx, cy);
+          return {
+            w: b.width,
+            h: b.height,
+            inVp: b.top >= -1 && b.bottom <= window.innerHeight + 1 && b.left >= -1 && b.right <= window.innerWidth + 1,
+            hitSelf: Boolean(top && (el === top || el.contains(top) || top.contains(el))),
+          };
+        });
+        expect(res.w, `${label} width`).toBeGreaterThan(0);
+        expect(res.h, `${label} height`).toBeGreaterThan(0);
+        expect(res.inVp, `${label} in viewport at ${width}x${height}`).toBe(true);
+        expect(res.hitSelf, `${label} hit-testable via elementFromPoint at ${width}x${height}`).toBe(true);
+      };
+
+      const overflowMacro = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      expect(overflowMacro, `Macro horizontal overflow at ${width}x${height}`).toBeLessThanOrEqual(1);
+      const macroStage = (await page.locator('.df-stage').boundingBox())!;
+      expect(macroStage.height, `Macro stage height at ${width}x${height}`).toBeGreaterThanOrEqual(140);
+      await assertHitTestable('[data-testid="diffusion-timeline-dock"] .df-timeline-node', 'Macro timeline node');
+      await assertHitTestable('[data-testid="diffusion-formula-dock"]', 'Macro formula dock');
+
+      // Switch to GQA and open RoPE Phasor
+      await page.getByTestId('diffusion-view-gqa_rope').scrollIntoViewIfNeeded();
+      await page.getByTestId('diffusion-view-gqa_rope').click();
+      await waitForDiffusionSettled(page);
+      const toggle = page.getByTestId('diffusion-rope-phasor-toggle');
+      if ((await toggle.getAttribute('aria-expanded')) !== 'true') {
+        await toggle.scrollIntoViewIfNeeded();
+        await toggle.click();
+        await waitFrames(page, 2);
+      }
+
+      const overflowGqa = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      expect(overflowGqa, `GQA horizontal overflow at ${width}x${height}`).toBeLessThanOrEqual(1);
+      const gqaStage = (await page.locator('.df-stage').boundingBox())!;
+      expect(gqaStage.height, `GQA stage height at ${width}x${height}`).toBeGreaterThanOrEqual(140);
+
+      // Verify GQA plane buttons, scrubber, timeline, and formula dock are hit-testable & interactive
+      await assertHitTestable('[data-testid="diffusion-rope-plane-2"]', 'GQA plane-2 button');
+      await page.getByTestId('diffusion-rope-plane-2').focus();
+      await page.keyboard.press('Enter');
+      await expect(page.getByTestId('diffusion-rope-plane-2')).toHaveAttribute('aria-pressed', 'true');
+
+      await assertHitTestable('[data-testid="diffusion-rope-pos-scrubber"]', 'GQA RoPE scrubber');
+      const scrubber = page.getByTestId('diffusion-rope-pos-scrubber');
+      await scrubber.focus();
+      await scrubber.press('End');
+      await expect(scrubber).toHaveValue('31');
+
+      await assertHitTestable('[data-testid="diffusion-timeline-dock"] .df-timeline-node', 'GQA timeline node');
+      await assertHitTestable('[data-testid="diffusion-formula-dock"]', 'GQA formula dock');
+
+      expect((await getDiffusionDebug(page)).glErrorCount).toBe(0);
+      guards.assertClean();
+    } finally {
+      await context.close();
+    }
+  });
+}

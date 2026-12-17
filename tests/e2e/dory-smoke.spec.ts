@@ -979,3 +979,115 @@ test('B9: only physical changes upload RG32F; hover, head, burst reveal, reset a
   expect((await getDoryDebug(page)).glErrorCount).toBe(0);
   guards.assertClean();
 });
+
+test('Issues #51, #75, #43 (Bookends): collapsed inspector keyboard isolation, focus rescue, and GGUF Q5_K_M labeling with 0 redundant uploads', async ({ page }) => {
+  const guards = attachRuntimeGuards(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto(ROOT_BASE_URL + '/dory/', { waitUntil: 'networkidle' });
+
+  await page.getByTestId('dory-view-tab-bookends').click();
+  await waitForDorySettled(page);
+
+  // #75 + #43: Cycle all four Bookends format chips -> 0 redundant RG32F uploads + truthful GGUF v3 labeling
+  const uploadsBeforeFormats = (await getDoryDebug(page)).atlasUploadCount;
+  for (const fmt of ['bf16', 'mxfp8', 'nvfp4', 'q5_k_m', 'bf16'] as const) {
+    await page.getByTestId('dory-bookends-ckpt-' + fmt).click();
+    await waitForDorySettled(page);
+    expect((await getDoryDebug(page)).atlasUploadCount).toBe(uploadsBeforeFormats);
+    const subtitle = (await page.locator('.dory-stage-subtitle').textContent()) ?? '';
+    const stageText = await page.getByTestId('dory-viewport-host').innerText();
+    if (fmt === 'q5_k_m') {
+      expect(subtitle).toContain('Pinned GGUF v3 Container');
+      expect(subtitle).not.toMatch(/0 B Diff|safetensors/i);
+      expect(stageText).toContain('GGUF v3');
+      expect(stageText).not.toContain('0 B Diff');
+    } else {
+      expect(subtitle).toContain('0 B Diff Safetensors');
+      expect(stageText).toContain('0 B Diff');
+    }
+  }
+
+  // #51: Hide Inspector -> inert + excluded from Tab & Shift+Tab order
+  const drawer = page.getByTestId('dory-inspector-drawer');
+  const toggleBtn = page.getByTestId('dory-inspector-toggle-btn');
+  const resetBtn = page.getByTestId('dory-dock-reset-session');
+  await toggleBtn.click();
+  await waitForDorySettled(page);
+  await expect(drawer).toBeHidden();
+  expect(await drawer.evaluate((el: HTMLElement) => el.inert)).toBe(true);
+
+  await resetBtn.focus();
+  for (let i = 0; i < 8; i += 1) {
+    await page.keyboard.press('Tab');
+    const inDrawer = await drawer.evaluate((el: HTMLElement) => el.contains(document.activeElement));
+    expect(inDrawer, `Tab #${i + 1} must not enter collapsed inspector`).toBe(false);
+  }
+  await resetBtn.focus();
+  for (let i = 0; i < 8; i += 1) {
+    await page.keyboard.press('Shift+Tab');
+    const inDrawer = await drawer.evaluate((el: HTMLElement) => el.contains(document.activeElement));
+    expect(inDrawer, `Shift+Tab #${i + 1} must not enter collapsed inspector`).toBe(false);
+  }
+
+  // Reopen Inspector, focus a control inside it, and collapse via 'i' shortcut -> focus moves to visible toggleBtn
+  await toggleBtn.click();
+  await waitForDorySettled(page);
+  await expect(drawer).toBeVisible();
+  expect(await drawer.evaluate((el: HTMLElement) => el.inert)).toBe(false);
+  const q5Btn = page.getByTestId('dory-bookends-ckpt-q5_k_m');
+  await q5Btn.focus();
+  expect(await drawer.evaluate((el: HTMLElement) => el.contains(document.activeElement))).toBe(true);
+  await page.keyboard.press('i');
+  await waitForDorySettled(page);
+  await expect(drawer).toBeHidden();
+  expect(await toggleBtn.evaluate((el: HTMLElement) => document.activeElement === el)).toBe(true);
+
+  expect((await getDoryDebug(page)).glErrorCount).toBe(0);
+  guards.assertClean();
+});
+
+test('Issues #50 & #49 (Self-Spec): final_slot_deep_decode at 32/32 shows only Deep only offset and accurate catch-up label, and Loop-4 layer labels', async ({ page }) => {
+  const guards = attachRuntimeGuards(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto(ROOT_BASE_URL + '/dory/', { waitUntil: 'networkidle' });
+
+  await page.getByTestId('dory-dock-prompt-select').selectOption('short_probe_6');
+  await waitForDorySettled(page);
+  await page.getByTestId('dory-dock-mode-self_spec').click();
+  await waitForDorySettled(page);
+  await page.getByTestId('dory-view-tab-self_spec').click();
+  await waitForDorySettled(page);
+
+  // #49: Inspector attention plate controls explicitly name Loop-4 for recurrent P16/P22 and Deep Coda for P56
+  const controlsSlot = page.getByTestId('dory-inspector-controls-slot');
+  await expect(controlsSlot.getByRole('button', { name: 'P16 Loop-4 SWA', exact: true })).toBeVisible();
+  await expect(controlsSlot.getByRole('button', { name: 'P22 Loop-4 Full', exact: true })).toBeVisible();
+  await expect(controlsSlot.getByRole('button', { name: 'P56 Deep Coda SWA', exact: true })).toBeVisible();
+  await expect(controlsSlot.getByRole('button', { name: /Loop-1/ })).toHaveCount(0);
+
+  // #50: Step greedy Short 6 Self-Spec to 32/32 -> final_slot_deep_decode
+  const stepBtn = page.getByTestId('dory-dock-execute-step');
+  for (let i = 0; i < 10; i += 1) {
+    const snap = await getDoryDebug(page);
+    if (snap.committedLen >= 32) break;
+    await stepBtn.click();
+    await waitForDorySettled(page);
+  }
+  expect((await getDoryDebug(page)).committedLen).toBe(32);
+
+  const diagSlot = page.getByTestId('dory-selfspec-diagnostics');
+  await expect(diagSlot).toContainText('final_slot_deep_decode');
+  await expect(diagSlot).toContainText('accepted 0/0');
+  await expect(diagSlot).toContainText('0/1 positions reused');
+  await expect(diagSlot).toContainText('1-token write (final-slot deep decode)');
+  await expect(diagSlot).not.toContainText('full accept');
+
+  // Only the present offset ('Deep only') is rendered; 'Bonus' is absent
+  await expect(controlsSlot.getByRole('button', { name: 'Deep only', exact: true })).toBeVisible();
+  await expect(controlsSlot.getByRole('button', { name: 'Bonus', exact: true })).toHaveCount(0);
+
+  expect((await getDoryDebug(page)).glErrorCount).toBe(0);
+  guards.assertClean();
+});

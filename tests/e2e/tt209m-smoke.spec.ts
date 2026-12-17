@@ -505,6 +505,30 @@ test.describe('Small TwoTower 209M (4+2 Arms) · Chromium WebGL2 E2E Suite', () 
     await waitForTt209mSettled(page);
     expect(await getTt209mDebug(page)).toMatchObject({ viewId: 'splicing', activeArmId: 'case_b' });
     await armPicker.selectOption('arm3_dilution');
+    await waitForTt209mSettled(page);
+    // [#57] All three Splicing callouts remain visible and non-overlapping at 390x844
+    const splicing390Labels = await page.evaluate(() => {
+      const stage = document.querySelector('[data-testid="tt209m-3d-stage"]')!.getBoundingClientRect();
+      const pills = [...document.querySelectorAll<HTMLElement>('.tt209m-landmark-pill')]
+        .filter(el => !el.hidden && (el.textContent?.trim().length ?? 0) > 0)
+        .map(el => ({ text: el.textContent!.trim(), r: el.getBoundingClientRect() }));
+      let overlaps = 0;
+      let outside = 0;
+      for (let i = 0; i < pills.length; i++) {
+        const a = pills[i]!.r;
+        if (a.left < stage.left - 1 || a.right > stage.right + 1 || a.top < stage.top - 1 || a.bottom > stage.bottom + 1) {
+          outside += 1;
+        }
+        for (let j = i + 1; j < pills.length; j++) {
+          const b = pills[j]!.r;
+          if (a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top) overlaps += 1;
+        }
+      }
+      return { count: pills.length, overlaps, outside, texts: pills.map(p => p.text) };
+    });
+    expect(splicing390Labels.count).toBe(3);
+    expect(splicing390Labels.overlaps).toBe(0);
+    expect(splicing390Labels.outside).toBe(0);
 
     // Capture all 7 views at 1440x900
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -607,11 +631,18 @@ test('TT209M exact values are available by hover and keyboard with reduced motio
   await page.keyboard.press('Escape');
   await expect(tip).toBeHidden();
   await page.getByTestId('tt209m-view-tab-scoreboard').click();
-  const samples = page.getByTestId('tt209m-training-curves-svg').locator('[data-metric]');
+  const curvesSvg = page.getByTestId('tt209m-training-curves-svg');
+  await expect(curvesSvg).toContainText('500M');
+  await expect(curvesSvg).toContainText('650M');
+  const samples = curvesSvg.locator('[data-metric]');
   await expect(samples).toHaveCount(64);
   await samples.first().hover();
   await expect(tip).toContainText('13.851');
+  await expect(tip).not.toContainText('7.016');
+  await samples.nth(48).hover();
+  await expect(tip).toContainText('500.07M');
   await expect(tip).toContainText('7.016');
+  await expect(tip).not.toContainText('Case B');
 });
 
 test('Rollback keeps the same framing after a delayed trace or a tour from a chart', async ({ page }) => {
@@ -811,12 +842,27 @@ for (const base of [ROOT_BASE_URL + '/', PAGES_BASE_URL]) {
     };
     const id = (name: string) => page.getByTestId('tt209m-' + name);
     await expect(id('ctrl-div-init')).toBeDisabled();
+    // [#40] Shared frozen Tower A summary (4.19%) stays unchanged across Arm 3 and Case B
+    await expect(id('telemetry-card')).toContainText('4.19%');
     await id('arm-btn-case_b').click();
+    await expect(id('telemetry-card')).toContainText('4.19%');
     const ref = await list();
     await id('ctrl-div-init').click();
     const changed = await list();
     expect(changed).toHaveLength(ref.length + 1);
     expect(changed.at(-1)).not.toBe(ref.at(-1));
+    // [#68] Splicing E1b companion visibility toggle must not re-upload identical RG32F bytes
+    await id('view-tab-splicing').click();
+    const splBase = await list();
+    await id('ctrl-e1b-toggle').click();
+    expect(await list()).toEqual(splBase);
+    await expect(id('telemetry-card')).toContainText('E1b 4×256');
+    await id('ctrl-e1b-toggle').click();
+    expect(await list()).toEqual(splBase);
+    await id('ctrl-cond-reordered').click();
+    const splReord = await list();
+    expect(splReord).toHaveLength(splBase.length + 1);
+    expect(splReord.at(-1)).not.toBe(splBase.at(-1));
     await id('view-tab-mbe_rollback').click();
     const tiled = await list();
     for (const action of ['ctrl-rb-naive', 'ctrl-rb-exact', 'ctrl-mbe-livesim']) {
@@ -860,13 +906,36 @@ for (const base of [ROOT_BASE_URL + '/', PAGES_BASE_URL]) {
     });
     await waitForTt209mSettled(page);
     expect(await landmarks()).toEqual(initial);
+    // [#69] Startup on Macro with drawer closed allocates zero T3 mini logit buffers
+    expect((await getTt209mDebug(page)).memoryTotalBytes).toBe(0);
+    // First intentional entry into Mini Sim T3 materializes deterministic b0 (960 B)
+    await page.getByTestId('tt209m-drawer-toggle').click();
+    await page.getByTestId('tt209m-drawer-tab-sim').click();
+    await expect(page.getByTestId('tt209m-mini-results')).toContainText('3a5b6a4d3e3c5b8e');
+    await page.getByTestId('tt209m-drawer-close').click();
+    await waitForTt209mSettled(page);
+    const beforeTour = await landmarks();
     const { memoryTotalBytes } = await getTt209mDebug(page);
+    expect(memoryTotalBytes).toBe(960);
     await page.getByTestId('tt209m-tour-toggle').click();
     expect((await getTt209mDebug(page)).memoryTotalBytes).toBe(2 * memoryTotalBytes);
     await page.getByTestId('tt209m-tour-exit').click();
     await waitForTt209mSettled(page);
     expect((await getTt209mDebug(page)).memoryTotalBytes).toBe(memoryTotalBytes);
-    expect(await landmarks()).toEqual(initial);
+    expect(await landmarks()).toEqual(beforeTour);
+    // [#62] Live mini MBE rollback branch restores cleanly on immediate tour exit
+    await page.getByTestId('tt209m-view-tab-mbe_rollback').click();
+    await waitForTt209mSettled(page);
+    await page.getByTestId('tt209m-ctrl-mbe-livesim').click();
+    await waitForTt209mSettled(page);
+    const tel = page.getByTestId('tt209m-telemetry-card');
+    await expect(tel).toContainText('T3');
+    await expect(tel).toContainText('1.192093e-7');
+    await page.getByTestId('tt209m-tour-toggle').click();
+    await page.getByTestId('tt209m-tour-exit').click();
+    await waitForTt209mSettled(page);
+    await expect(tel).toContainText('T3');
+    await expect(tel).toContainText('1.192093e-7');
     guards.assertClean();
   });
 }

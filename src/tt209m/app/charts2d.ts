@@ -488,7 +488,7 @@ export function buildSamplersViewHtml(
         <span class="tt209m-badge tt209m-badge-t3">T3 LIVE MINI SAMPLER</span>
         <span>${escapeHtml(liveMiniSampler.armId)}${
           activeArm !== expectedCoreArm ? ` (core mini regime for ${escapeHtml(activeArm)})` : ''
-        } · ${escapeHtml(liveMiniSampler.samplerKind)}: tokens [${liveMiniSampler.tokens.join(', ')}], NFE=${liveMiniSampler.nfe}${liveMiniSampler.samplerKind === 'edlm_k8' ? ' batch-equivalent (32 denoises + 1 scoring batch; 8 serial Tower A calls)' : ''}, ESS=${formatSafeFixed(liveMiniSampler.ess, 3)}</span>
+        } · ${escapeHtml(liveMiniSampler.samplerKind)}: tokens [${liveMiniSampler.tokens.join(', ')}], NFE=${liveMiniSampler.nfe}${liveMiniSampler.samplerKind === 'edlm_k8' ? ` batch-equivalent (${liveMiniSampler.denoiseCalls ?? 32} denoises + 1 scoring batch; ${liveMiniSampler.towerACalls ?? 8} serial Tower A calls)` : ''}, ESS=${formatSafeFixed(liveMiniSampler.ess, 3)}</span>
       </div>`
     : `<div class="tt209m-mini-callout is-idle" data-testid="tt209m-mini-sampler-callout">
         <span class="tt209m-badge tt209m-badge-t3">T3 MINI READY</span>
@@ -631,45 +631,100 @@ export function buildScoreboardViewHtml(
     })
     .join('');
 
+  let maxTokM = 500;
+  for (const id of armIds) {
+    const curve = spec.stageDScoreboard.trainingCurves[id];
+    if (!curve) continue;
+    for (const tok of curve.denTokensM) {
+      if (tok > maxTokM) maxTokM = tok;
+    }
+  }
+  const xMaxM = maxTokM > 500 ? Math.max(660, Math.ceil(maxTokM / 10) * 10) : 500;
+  const xForTok = (tokM: number): number =>
+    plotLeft + (Math.max(0, Math.min(xMaxM, tokM)) / xMaxM) * (plotRight - plotLeft);
+  const xTicksM = xMaxM > 500 ? [0, 250, 500, 650] : [0, 250, 500];
+  const xGridSvg = xTicksM
+    .map((tokM) => {
+      const x = xForTok(tokM);
+      const anchor = tokM === 0 ? 'start' : tokM === xMaxM ? 'end' : 'middle';
+      const rule = tokM > 0
+        ? `<line x1="${x.toFixed(1)}" y1="${plotTop}" x2="${x.toFixed(1)}" y2="${plotBottom}" stroke="${tokM === 500 && xMaxM > 500 ? '#94A3B8' : '#F1F5F9'}" stroke-width="1"${tokM === 500 && xMaxM > 500 ? ' stroke-dasharray="3 3"' : ''} />`
+        : '';
+      return `${rule}<text x="${x.toFixed(1)}" y="${tcH - 8}" text-anchor="${anchor}" font-size="9" fill="#64748B">${tokM}M</text>`;
+    })
+    .join('');
+
   const polylines: string[] = [];
   const legendItems: string[] = [];
   armIds.forEach((id, idx) => {
     const curve = spec.stageDScoreboard.trainingCurves[id];
     if (!curve) return;
     const pts = curve.loss.map((loss, i) => {
-      const x = plotLeft + (i / Math.max(1, curve.loss.length - 1)) * (plotRight - plotLeft);
+      const tokM = curve.denTokensM[i] ?? 0;
+      const x = xForTok(tokM);
       const clampedLoss = Math.max(yMin, Math.min(yMax, loss));
       const y = plotBottom - ((clampedLoss - yMin) / (yMax - yMin)) * (plotBottom - plotTop);
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     });
     const col = curveColors[id] ?? '#3861BD';
     polylines.push(
-      `<polyline fill="none" stroke="${col}" stroke-width="${id === state.activeArmId ? 2.4 : 1.4}" opacity="${id === state.activeArmId ? '1' : '0.72'}" points="${pts.join(' ')}" />`,
+      `<polyline data-arm-id="${escapeHtml(id)}" fill="none" stroke="${col}" stroke-width="${id === state.activeArmId ? 2.4 : 1.4}" opacity="${id === state.activeArmId ? '1' : '0.72'}" points="${pts.join(' ')}" />`,
     );
     legendItems.push(
       `<text x="${plotLeft + (idx % 3) * 166}" y="${14 + Math.floor(idx / 3) * 14}" font-size="9.5" font-weight="700" fill="${col}">■ ${escapeHtml(armMeta[id].shortLabel)}</text>`,
     );
   });
 
-  // These runs have different token budgets. Each x coordinate compares the
-  // same logged sample index, with per-arm steps and token counts on inspection.
-  const samples = spec.stageDScoreboard.trainingCurves[state.activeArmId].loss.map((_, i) => [
-    `Sample ${i + 1} · Step / tokens / loss`,
-    ...armIds.map(id => {
+  // 64 equal denoiser-token bins across [0, xMaxM]. Each bin only reports arms
+  // that actually recorded samples inside that token window (never inferring early MBE or post-475M Case B).
+  const nTokenBins = 64;
+  const binSpanM = xMaxM / nTokenBins;
+  const binWidthPx = (plotRight - plotLeft) / nTokenBins;
+  const tokenBandsSvg = Array.from({ length: nTokenBins }, (_, b) => {
+    const binLo = b * binSpanM;
+    const binHi = (b + 1) * binSpanM;
+    const lines = [`Denoiser tokens ${binLo.toFixed(0)}–${binHi.toFixed(0)}M · Step / tokens / loss`];
+    for (const id of armIds) {
       const curve = spec.stageDScoreboard.trainingCurves[id];
-      return `${armMeta[id].shortLabel} · ${curve.steps[i]} / ${curve.denTokensM[i]}M / ${curve.loss[i]}`;
-    }),
-  ]);
-  const curvesSvg = `<svg data-testid="tt209m-training-curves-svg" viewBox="0 0 ${tcW} ${tcH}" width="100%" height="222" role="group" aria-label="Stage 1 64-Point Training Loss Curves">
+      if (!curve || curve.denTokensM.length === 0) continue;
+      const firstTok = curve.denTokensM[0]!;
+      const lastTok = curve.denTokensM[curve.denTokensM.length - 1]!;
+      if (binHi < firstTok || binLo > lastTok) continue;
+      let chosen = -1;
+      for (let i = 0; i < curve.denTokensM.length; i++) {
+        const tok = curve.denTokensM[i]!;
+        if (tok >= binLo && (tok < binHi || (b === nTokenBins - 1 && tok <= binHi))) {
+          chosen = i;
+          break;
+        }
+      }
+      if (chosen < 0) {
+        const center = (binLo + binHi) * 0.5;
+        let bestDist = Infinity;
+        for (let i = 0; i < curve.denTokensM.length; i++) {
+          const d = Math.abs(curve.denTokensM[i]! - center);
+          if (d < bestDist) {
+            bestDist = d;
+            chosen = i;
+          }
+        }
+      }
+      if (chosen >= 0) {
+        lines.push(`${armMeta[id].shortLabel} · ${curve.steps[chosen]} / ${curve.denTokensM[chosen]}M / ${curve.loss[chosen]}`);
+      }
+    }
+    const bx = plotLeft + b * binWidthPx;
+    return `<rect ${metric(b, ...lines)} x="${bx.toFixed(1)}" y="${plotTop}" width="${binWidthPx.toFixed(2)}" height="${plotBottom - plotTop}" fill="transparent" />`;
+  }).join('');
+  const curvesSvg = `<svg data-testid="tt209m-training-curves-svg" viewBox="0 0 ${tcW} ${tcH}" width="100%" height="222" role="group" aria-label="Stage 1 64-Point Training Loss Curves by Denoiser Tokens">
     ${legendItems.join('')}
     ${gridSvg}
+    ${xGridSvg}
     <line x1="${plotLeft}" y1="${plotTop}" x2="${plotLeft}" y2="${plotBottom}" stroke="#CBD5E1" stroke-width="1.2" />
     <line x1="${plotLeft}" y1="${plotBottom}" x2="${plotRight}" y2="${plotBottom}" stroke="#CBD5E1" stroke-width="1.2" />
     ${polylines.join('')}
-    ${sampleBands(plotLeft, plotRight, plotTop, plotBottom, samples)}
-    <text x="${plotLeft}" y="${tcH - 8}" font-size="9" fill="#64748B">Sample 1</text>
-    <text x="${((plotLeft + plotRight) * 0.5).toFixed(1)}" y="${tcH - 8}" text-anchor="middle" font-size="9" fill="#64748B">Logged samples</text>
-    <text x="${plotRight}" y="${tcH - 8}" text-anchor="end" font-size="9" fill="#64748B">Sample ${samples.length}</text>
+    ${tokenBandsSvg}
+    <text x="${plotRight}" y="${plotTop - 4}" text-anchor="end" font-size="8.5" fill="#64748B">Denoiser tokens (M)</text>
   </svg>`;
 
   // EXPLORATORY WSD 1B-3B SVG & rows
@@ -774,7 +829,7 @@ export function buildScoreboardViewHtml(
         <div class="tt209m-card-head">
           <div>
             <h3>Stage 1 Training Loss Trajectories (64-pt Downsampled)</h3>
-            <p class="tt209m-card-sub">Cached HF training JSONL trajectories across all visible arms</p>
+            <p class="tt209m-card-sub">Recorded denoiser token counts (Case B ends 475M; B=32 MBE continues 500M–650M)</p>
           </div>
           <span class="tt209m-badge tt209m-badge-t4">T4 CURVES</span>
         </div>

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildRepairViewHtml,
   buildSamplersViewHtml,
+  buildScoreboardViewHtml,
   collectCharts2DTextAudit,
 } from '../src/tt209m/app/charts2d';
 import {
@@ -331,4 +332,77 @@ it('keeps a missing individual decoder distinct from a failed chunk or a measure
   expect(cards).toContain('Missing replay');
   expect(cards.match(/Replay PASS/g)).toHaveLength(2);
   expect(cards).not.toMatch(/\+ T4 replay|Replay unavailable/);
+});
+
+
+it('plots training loss curves at actual denoiser token counts without inferring early MBE samples (#24)', () => {
+  const s = createTt209mSession({ showBonusArms: true });
+  const spec = s.getSpec();
+  const { html } = buildScoreboardViewHtml(spec, s.getState());
+  const svg = html.match(/<svg[^>]*data-testid="tt209m-training-curves-svg"[\s\S]*?<\/svg>/)?.[0] ?? '';
+  expect(svg).toContain('0M');
+  expect(svg).toContain('250M');
+  expect(svg).toContain('500M');
+  expect(svg).toContain('650M');
+  const parsePolylineX = (armId: string): number[] => {
+    const m = svg.match(new RegExp('<polyline[^>]*data-arm-id="' + armId + '"[^>]*points="([^"]+)"'));
+    expect(m, 'missing polyline for ' + armId).toBeTruthy();
+    return m![1]!.trim().split(/\s+/).map(pt => Number(pt.split(',')[0]));
+  };
+  const caseBX = parsePolylineX('case_b');
+  const dilX = parsePolylineX('arm3_dilution');
+  const mbeX = parsePolylineX('arm3_b32_mbe');
+  expect(caseBX).toHaveLength(64);
+  expect(dilX).toHaveLength(64);
+  expect(mbeX).toHaveLength(64);
+  const tickX = (label: string): number => {
+    const m = svg.match(new RegExp('<text[^>]*x="([0-9.]+)"[^>]*>' + label + '<\/text>'));
+    expect(m, 'missing tick ' + label).toBeTruthy();
+    return Number(m![1]);
+  };
+  const x0 = tickX('0M');
+  const x500 = tickX('500M');
+  const x650 = tickX('650M');
+  const expectedX = (tokM: number) => x0 + (tokM / 500) * (x500 - x0);
+  // Case B stops at 475M, strictly before 500M
+  expect(caseBX[0]).toBeCloseTo(expectedX(0.07), 0);
+  expect(caseBX.at(-1)!).toBeCloseTo(expectedX(475), 0);
+  expect(caseBX.at(-1)!).toBeLessThan(x500 - 10);
+  // Base Dilution ends near 500M (499.97M)
+  expect(dilX[0]).toBeCloseTo(expectedX(0.07), 0);
+  expect(dilX.at(-1)!).toBeCloseTo(expectedX(499.97), 0);
+  // B=32 MBE continuation starts just beyond 500M (500.07M) and ends just beyond 650M (650.01M)
+  expect(mbeX[0]!).toBeGreaterThanOrEqual(x500);
+  expect(mbeX[0]!).toBeCloseTo(expectedX(500.07), 0);
+  expect(mbeX.at(-1)!).toBeGreaterThanOrEqual(x650);
+  expect(mbeX.at(-1)!).toBeCloseTo(expectedX(650.01), 0);
+  // Early hover bands (< 500M) must not infer B=32 MBE samples; post-475M bands must not invent Case B
+  const bands = Array.from(svg.matchAll(/<rect[^>]*data-metric[^>]*aria-label="([^"]+)"/g), m => m[1]!);
+  expect(bands).toHaveLength(64);
+  expect(bands[0]).toContain('13.851');
+  expect(bands[0]).not.toContain('B=32 MBE');
+  expect(bands[0]).not.toContain('7.016');
+  const mbeStartBand = bands.find(b => b.includes('500.07M'));
+  expect(mbeStartBand).toBeTruthy();
+  expect(mbeStartBand).toContain('7.016');
+  expect(mbeStartBand).not.toContain('Case B');
+  // Core-only mode rescales cleanly to 0M..500M with Case B still ending at 475M
+  const coreSvg = buildScoreboardViewHtml(spec, { ...s.getState(), showBonusArms: false }).html
+    .match(/<svg[^>]*data-testid="tt209m-training-curves-svg"[\s\S]*?<\/svg>/)?.[0] ?? '';
+  expect(coreSvg).toContain('500M');
+  expect(coreSvg).not.toContain('650M');
+  const coreCaseBEnd = Number(coreSvg.match(/<polyline[^>]*data-arm-id="case_b"[^>]*points="([^"]+)"/)![1]!.trim().split(/\s+/).at(-1)!.split(',')[0]);
+  const coreDilEnd = Number(coreSvg.match(/<polyline[^>]*data-arm-id="arm3_dilution"[^>]*points="([^"]+)"/)![1]!.trim().split(/\s+/).at(-1)!.split(',')[0]);
+  expect(coreCaseBEnd).toBeLessThan(coreDilEnd - 10);
+});
+
+it('discloses EDLM batch-equivalent NFE alongside actual serial Tower A calls (#41)', () => {
+  const s = createTt209mSession({ activeArmId: 'arm1_rope', samplerKind: 'edlm_k8' });
+  const run = s.runMiniSampler('edlm_k8', 'arm1_rope');
+  expect(run.nfe).toBe(33);
+  expect(run.denoiseCalls).toBe(32);
+  expect(run.towerACalls).toBe(8);
+  const txt = buildSamplersViewHtml(s.getSpec(), s.getState(), null, run).auditText;
+  expect(txt).toContain('NFE=33 batch-equivalent');
+  expect(txt).toContain('8 serial Tower A calls');
 });

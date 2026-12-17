@@ -979,6 +979,111 @@ function gridFromSheet4x4(
 // MAIN PAIRED 35/65 MAMBA SCENE BUILDER
 // ============================================================================
 
+interface CachedMambaAtlasEntry {
+  readonly primarySim: MambaSimResult | null;
+  readonly secondaryContextSim: MambaSimResult | null;
+  readonly contextBoundaryState: MambaLayerBoundaryState | null;
+  readonly sourceBoundaryDigest: string;
+  readonly recordId: string;
+  readonly ctxExecId: string;
+  readonly denExecId: string;
+  readonly bayId: number;
+  readonly towerFocus: TwoTowerPairedFocus;
+  readonly activeHead: number;
+  readonly localPos: number;
+  readonly mambaAtlas: TwoTowerMambaValueAtlas | null;
+  readonly fallbackSlices: ReturnType<typeof packBoundary> | undefined;
+  readonly fallbackBoundaryAtlas: Rg32fValueAtlas | null;
+}
+
+const MAX_CACHED_MAMBA_ATLASES = 4;
+const recentMambaAtlases: CachedMambaAtlasEntry[] = [];
+
+function resolveCachedMambaAtlas(params: {
+  readonly primarySim: MambaSimResult | null;
+  readonly decomposition: MambaPositionDecomposition | null;
+  readonly secondaryContextSim: MambaSimResult | null;
+  readonly contextBoundaryState: MambaLayerBoundaryState | null;
+  readonly sourceBoundaryDigest: string;
+  readonly recordId: string;
+  readonly ctxExecId: string;
+  readonly denExecId: string;
+  readonly bayId: number;
+  readonly towerFocus: TwoTowerPairedFocus;
+  readonly activeHead: number;
+  readonly localPos: number;
+}): {
+  readonly mambaAtlas: TwoTowerMambaValueAtlas | null;
+  readonly fallbackSlices: ReturnType<typeof packBoundary> | undefined;
+  readonly fallbackBoundaryAtlas: Rg32fValueAtlas | null;
+} {
+  const effectiveLocalPos = params.primarySim !== null ? params.localPos : -1;
+  for (let i = 0; i < recentMambaAtlases.length; i++) {
+    const e = recentMambaAtlases[i];
+    if (
+      e.primarySim === params.primarySim &&
+      e.secondaryContextSim === params.secondaryContextSim &&
+      e.contextBoundaryState === params.contextBoundaryState &&
+      e.sourceBoundaryDigest === params.sourceBoundaryDigest &&
+      e.recordId === params.recordId &&
+      e.ctxExecId === params.ctxExecId &&
+      e.denExecId === params.denExecId &&
+      e.bayId === params.bayId &&
+      e.towerFocus === params.towerFocus &&
+      e.activeHead === params.activeHead &&
+      e.localPos === effectiveLocalPos
+    ) {
+      if (i > 0) {
+        recentMambaAtlases.splice(i, 1);
+        recentMambaAtlases.unshift(e);
+      }
+      return e;
+    }
+  }
+
+  let mambaAtlas: TwoTowerMambaValueAtlas | null = null;
+  let fallbackSlices: ReturnType<typeof packBoundary> | undefined;
+  let fallbackBoundaryAtlas: Rg32fValueAtlas | null = null;
+  if (params.primarySim !== null && params.decomposition !== null) {
+    mambaAtlas = buildTwoTowerMambaValueAtlas({
+      primarySim: params.primarySim,
+      decomposition: params.decomposition,
+      contextBoundaryState: params.contextBoundaryState,
+      secondaryContextSim: params.secondaryContextSim,
+    });
+  } else if (params.contextBoundaryState) {
+    const writer = createRg32fAtlas(TWOTOWER_MAMBA_ATLAS_WIDTH, TWOTOWER_MAMBA_ATLAS_HEIGHT);
+    fallbackSlices = packBoundary(writer, params.contextBoundaryState, params.activeHead);
+    fallbackBoundaryAtlas = {
+      width: TWOTOWER_MAMBA_ATLAS_WIDTH,
+      height: TWOTOWER_MAMBA_ATLAS_HEIGHT,
+      data: writer.data,
+    };
+  }
+
+  const entry: CachedMambaAtlasEntry = {
+    primarySim: params.primarySim,
+    secondaryContextSim: params.secondaryContextSim,
+    contextBoundaryState: params.contextBoundaryState,
+    sourceBoundaryDigest: params.sourceBoundaryDigest,
+    recordId: params.recordId,
+    ctxExecId: params.ctxExecId,
+    denExecId: params.denExecId,
+    bayId: params.bayId,
+    towerFocus: params.towerFocus,
+    activeHead: params.activeHead,
+    localPos: effectiveLocalPos,
+    mambaAtlas,
+    fallbackSlices,
+    fallbackBoundaryAtlas,
+  };
+  recentMambaAtlases.unshift(entry);
+  if (recentMambaAtlases.length > MAX_CACHED_MAMBA_ATLASES) {
+    recentMambaAtlases.pop();
+  }
+  return entry;
+}
+
 export function buildTwoTowerPairedMambaScene(
   session: TwoTowerSession,
   options?: BuildPairedMambaOptions,
@@ -1027,7 +1132,11 @@ export function buildTwoTowerPairedMambaScene(
       ? `Historical Rec #${dl.sourceRecordIndex} (b${dl.sourceBlockId ?? '-'} r${dl.sourceRefinementIndex ?? '-'}, ${dl.pass.passExecutionId}, P_cond=${seedPrefixLen})`
       : null;
 
-  const requestedCell = options?.hoveredCell ?? options?.selectedCell ?? null;
+  const rawRequestedCell = options?.hoveredCell ?? options?.selectedCell ?? null;
+  const requestedCell =
+    towerFocus === 'context_solo' && rawRequestedCell?.tower === 'denoiser'
+      ? null
+      : rawRequestedCell;
   let activeTower: 'context' | 'denoiser' =
     requestedCell?.tower ??
     (towerFocus === 'context_solo'
@@ -1035,10 +1144,10 @@ export function buildTwoTowerPairedMambaScene(
       : denoiserSim !== null
         ? 'denoiser'
         : 'context');
-  if (activeTower === 'denoiser' && denoiserSim === null && contextSim !== null) {
+  if (towerFocus === 'context_solo' || (activeTower === 'denoiser' && denoiserSim === null && contextSim !== null)) {
     activeTower = 'context';
   }
-  if (!requestedCell && activeTower === 'context' && contextSim === null && denoiserSim !== null) {
+  if (!requestedCell && towerFocus !== 'context_solo' && activeTower === 'context' && contextSim === null && denoiserSim !== null) {
     activeTower = 'denoiser';
   }
 
@@ -1067,27 +1176,27 @@ export function buildTwoTowerPairedMambaScene(
       ? extractMambaFullBlockPositionState(primarySim, activeHead, localPos, { bayId })
       : null;
 
-  // Build dedicated 256×128 live RG32F Mamba atlas
-  let mambaAtlas: TwoTowerMambaValueAtlas | null = null;
-  let fallbackSlices: ReturnType<typeof packBoundary> | undefined;
-  let fallbackBoundaryAtlas: Rg32fValueAtlas | null = null;
-  if (primarySim !== null && decomposition !== null) {
-    mambaAtlas = buildTwoTowerMambaValueAtlas({
-      primarySim,
-      decomposition,
-      contextBoundaryState,
-      secondaryContextSim: denoiserSim !== null ? contextSim : null,
-    });
-  } else if (contextBoundaryState) {
-    // Pruned Context-only fail-safe: pack ONLY persistent convState & ssmState
-    const writer = createRg32fAtlas(TWOTOWER_MAMBA_ATLAS_WIDTH, TWOTOWER_MAMBA_ATLAS_HEIGHT);
-    fallbackSlices = packBoundary(writer, contextBoundaryState, activeHead);
-    fallbackBoundaryAtlas = {
-      width: TWOTOWER_MAMBA_ATLAS_WIDTH,
-      height: TWOTOWER_MAMBA_ATLAS_HEIGHT,
-      data: writer.data,
-    };
-  }
+  const ctxExecId =
+    ctxLookup.segment?.stepExecutionId ?? view.contextSnapshot.ctxState.stateDigest;
+  const denExecId =
+    view.denoiserLookup.pass?.passExecutionId ?? view.identity.recordId;
+  const denExecIdForAtlas = towerFocus === 'context_solo' ? 'ctx-only' : denExecId;
+
+  // Reuse bounded recent 256×128 live RG32F Mamba atlas on stepper-only rebuilds
+  const { mambaAtlas, fallbackSlices, fallbackBoundaryAtlas } = resolveCachedMambaAtlas({
+    primarySim,
+    decomposition,
+    secondaryContextSim: denoiserSim !== null ? contextSim : null,
+    contextBoundaryState,
+    sourceBoundaryDigest,
+    recordId: view.identity.recordId,
+    ctxExecId,
+    denExecId: denExecIdForAtlas,
+    bayId,
+    towerFocus,
+    activeHead,
+    localPos,
+  });
 
   const boundarySlices = mambaAtlas ?? fallbackSlices;
   // Context state sheets represent the displayed seed, independently of the last segment.
@@ -1187,10 +1296,7 @@ export function buildTwoTowerPairedMambaScene(
   const BASE_Y = 0.04;
   const PEDESTAL_Y = 1.08;
 
-  const ctxExecId =
-    ctxLookup.segment?.stepExecutionId ?? view.contextSnapshot.ctxState.stateDigest;
-  const denExecId =
-    view.denoiserLookup.pass?.passExecutionId ?? view.identity.recordId;
+
 
   const showContextWing = towerFocus !== 'denoiser_solo';
   const showDenoiserWing = towerFocus !== 'context_solo';
@@ -2449,7 +2555,7 @@ export function buildTwoTowerPairedMambaScene(
       tone: isAfterFirstBidirectionalGqa ? 'gold' : 'denoiser',
     },
     {
-      label: `Seed ${seedLabel} (${sourceBoundaryDigest.slice(0, 8)}, P_cond=${seedPrefixLen}) · r=${dl.sourceRefinementIndex ?? 'ctx'}`,
+      label: `Seed ${seedLabel} (${sourceBoundaryDigest.slice(0, 8)}, P_cond=${seedPrefixLen}) · r=${towerFocus === 'context_solo' ? 'ctx' : (dl.sourceRefinementIndex ?? 'ctx')}`,
       tone: historicalBoundaryMismatch ? 'warn' : 'muted',
       origin: 'persistent_cache',
     },
@@ -2491,7 +2597,7 @@ export function buildTwoTowerPairedMambaScene(
     blockLength: primaryTokens,
     contextTokens: contextSim?.tokens ?? 0,
     absoluteTokenPosition: activeSelection.absoluteTokenPosition ?? -1,
-    refinementIndex: dl.sourceRefinementIndex,
+    refinementIndex: towerFocus === 'context_solo' ? null : dl.sourceRefinementIndex,
     sourceBoundaryDigest,
     contextSnapshotDigest: view.contextSnapshot.snapshotDigest,
     currentContextPrefixLen,
@@ -2532,7 +2638,7 @@ export function buildTwoTowerPairedMambaScene(
 
   const packed = b.pack();
   const valueAtlas: Rg32fValueAtlas | undefined = mambaAtlas ?? fallbackBoundaryAtlas ?? undefined;
-  const atlasKey = `tt-mamba:${view.identity.recordId}:${ctxExecId}:${denExecId}:b${bayId}:f${towerFocus}:h${activeHead}:p${localPos}`;
+  const atlasKey = `tt-mamba:${view.identity.recordId}:${ctxExecId}:${denExecIdForAtlas}:b${bayId}:f${towerFocus}:h${activeHead}:p${localPos}`;
 
   // Strict partial-accumulation non-exposure (mirrors pairedGqaCutaway.ts & twoTowerMoeCutaway.ts):
   // NEVER leak the completed final cell value into `activeFormula` while `focusedAccumulation.active`
