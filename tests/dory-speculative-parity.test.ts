@@ -1153,3 +1153,39 @@ describe('Dory1.0-4B Contract A §6.2 Self-Speculation — 6-Layer Parity & Gate
     ).toThrow(RangeError);
   });
 });
+
+it('B2: rejects unsupported slices, filters finite ties and preserves a dyadic shift exactly', () => {
+  for (const bad of [[-Infinity], [0, NaN], [0, Infinity]])
+    expect(() => logitsToSamplingProbsFloat64(bad)).toThrow();
+  for (const temperature of [Number.MIN_VALUE, 1e-310, 1e-307, .05, 1]) {
+    for (const topP of [.5, .50001]) {
+      expect([...logitsToSamplingProbsFloat64([26, 26, 26, -Infinity], 0, 4, { temperature, topK: 2, topP })])
+        .toEqual(topP === .5 ? [1, 0, 0, 0] : [.5, .5, 0, 0]);
+    }
+  }
+  const dist = (shift: number) => logitsToSamplingProbsFloat64(
+    [1.25, -.5, 2.375, .125, -1.75, .875].map(x => x + shift), 0, 6, { temperature: .7 });
+  expect(dist(-7.5)).toEqual(dist(5));
+  expect(sampleSpecSingleStep(dist(-7.5), dist(5), undefined, {
+    draftUniform: .9138101003528925, acceptUniform: 1 - Number.EPSILON, residualUniform: .5,
+  }).decision.accepted).toBe(true);
+});
+
+it('B3: failing after residual sampling leaves the original ring and schedule untouched', () => {
+  const f = fixture.layer5ContractAExecution;
+  const { pendingToken, kvCache } = prefillDorySelfSpec({
+    params, promptTokens: f.prompt8, initialSampleUniform: f.stochasticMultiCycle.initialSampleUniform,
+    sampling: { temperature: 1 },
+  });
+  const saved = structuredClone(kvCache);
+  const input = { params, pendingToken, kvCache, sampling: { temperature: 1 },
+    explicitVariates: toTsExplicitVariates(f.stochasticMultiCycle.cycles[0].explicitVariates) };
+  let reads = 0;
+  const hostile = { ...params, get modelWeightId(): string {
+    if (++reads === 193) throw new Error('final trace'); // after all 192 sublayer coordinates
+    return params.modelWeightId;
+  } };
+  expect(() => runDorySelfSpecCycle({ ...input, params: hostile, captureTrace: true })).toThrow('final trace');
+  expect(kvCache).toEqual(saved);
+  expect(runDorySelfSpecCycle(input).outcome).toBe('partial_accept_reject');
+});

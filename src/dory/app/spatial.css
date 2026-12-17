@@ -911,7 +911,15 @@ input {
 }
 
 /* Floating Contextual Cell Formula Popover */
+.dory-ov-popover, .dory-ov-popover * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
 .dory-ov-popover {
+  box-sizing: border-box;
+  overflow: auto;
   position: absolute;
   top: 0;
   left: 0;
@@ -2353,3 +2361,32 @@ input {
 .dory-sphere-legend .is-chord { color: #a45604; }
 .dory-sphere-legend .is-result { color: #5842ae; }
 .dory-sphere-legend .is-excess { color: #bd3815; }
+
+/* Budget against the actual stage after dock and drawer layout, not screen width. */
+.dory-viewport-host { container: dory-stage / size; }
+.dory-dock-host { max-height: 32dvh; overflow: auto; }
+.dory-charts-host { min-height: 0; overflow: auto; }
+.dory-tour-hud > * { flex-shrink: 0; }
+.dory-tour-footer, .dory-tour-header {
+  position: sticky;
+  z-index: 2;
+  background: var(--dory-bg-card);
+}
+.dory-tour-header { top: -9px; }
+.dory-tour-footer { bottom: -9px; }
+@container dory-stage (height < 400px) or (width < 980px) {
+  .dory-stage-title-card { max-height: 36cqh; }
+  .dory-stage-hud.is-tour-active { display: none; }
+  .dory-tour-hud, .dory-tour-hud.has-top-banner {
+    top: 5px;
+    bottom: auto;
+    right: 8px;
+    left: auto;
+    width: min(402px, calc(100% - 16px));
+    max-height: calc(100% - 10px);
+    overscroll-behavior: contain;
+  }
+  .dory-stage-hud-row { flex-wrap: nowrap; }
+  .dory-stage-title-card:not([open]) .dory-stage-title { display: none; }
+  .dory-stage-title-card:not([open]) .dory-compact-title { display: inline; }
+}

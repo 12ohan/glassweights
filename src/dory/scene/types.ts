@@ -729,6 +729,7 @@ export interface DorySpecPositionBarDescriptor {
   readonly proposedTokenText: string | null;
   readonly isBonusSlot: boolean;
   readonly reusedPreludeAndLoop1: boolean;
+  readonly targetTokenId: number;
   readonly proposalProb: number | null;
   readonly targetProb: number | null;
   readonly uniformVariate: number | null;
@@ -759,6 +760,7 @@ export interface DorySelfSpecViewMetadata {
   /** Total persistent KV payload bytes across all `104` banks (`266,240 B` = `260 KiB`). */
   readonly totalKvPayloadBytes: number;
   /** True when View 6 synthesized an isolated read-only preview cycle from a standard session. */
+  readonly previewDisclosure: string | null;
   readonly isSynthesizedPreview: boolean;
   readonly selectedVerifyOffset: number;
   readonly selectedAttentionLayerIdx: number;
@@ -821,6 +823,7 @@ export interface DoryBookendsViewMetadata {
   readonly logitScaleRange: readonly [number, number];
   readonly argMaxTokenId: number;
   readonly argMaxTokenText: string;
+  readonly suppliedNextTokenId: number | null;
   readonly sampledTokenId: number | null;
   readonly sampledTokenText: string | null;
   /** Strictly read-only TBPTL depth-1 invariants (Audit §12.1 View 7). */
@@ -880,12 +883,16 @@ export interface DorySpatialScene {
   readonly callouts: readonly DorySceneCallout[];
   readonly overlayAnchors: readonly DoryOverlayAnchor[];
   readonly landmarks: readonly LandmarkAnchor[];
-  readonly kvDepthTicks: readonly KvDepthTickAnchor[];
+  readonly kvDepthTicks: readonly (KvDepthTickAnchor & {
+    readonly axisRole?: 'loop' | 'key' | 'absolute' | 'swaWindow' | 'capacity';
+  })[];
   readonly calipers: readonly DimensionCaliper[];
   /** Focused sheets eligible for zoom-adaptive `<= 64`-node on-cell numeric overlays (`DORY6`). */
   readonly activeCellGrids: readonly ActiveSheetCellGrid[];
   /** Active hovered/selected cell popover spec (`DORY6` `spatialOverlay.ts`). */
   readonly activeCellPopover: CellPopoverSpec | null;
+  /** Captures the current plate operands, not a session or GPU upload closure. */
+  readonly resolvePopover?: (cell: DoryPickIdentity) => CellPopoverSpec | null;
   /** Optional view-specific analytical metadata payloads consumed by insets & Gate 3/4/5 tests. */
   readonly macroMetadata?: DoryMacroViewMetadata | null;
   readonly hypersphereMetadata?: DoryHypersphereViewMetadata | null;

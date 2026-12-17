@@ -348,3 +348,16 @@ describe('Dory1.0-4B 6-Way MPA Navigation, Switcher & Release Metadata Contract'
     }
   });
 });
+
+import { validateDoryFocusPatch } from '../src/dory/app/spatialApp';
+
+it('B5: rejects invalid layer roles, spec keys and row patches before publication', () => {
+  for (const value of [99, -1, 1.5, NaN, Infinity]) {
+    for (const key of ['selectedPhysicalLayerIdx', 'selectedQHead', 'selectedQueryRow', 'selectedVerifyOffset'])
+      expect(() => validateDoryFocusPatch({ [key]: value })).toThrow(RangeError);
+  }
+  for (const bad of [{ swigluLayerIdx: 16 }, { gqaLayerIdx: 17 }, { kvCompareLayerIdx: 7 },
+    { selfSpecAttentionLayerIdx: 20 }]) expect(() => validateDoryFocusPatch(bad)).toThrow();
+  expect(() => validateDoryFocusPatch({ gqaLayerIdx: 70, swigluLayerIdx: 71,
+    selectedQueryRow: 31, selectedQHead: 7, selectedVerifyOffset: 4 })).not.toThrow();
+});

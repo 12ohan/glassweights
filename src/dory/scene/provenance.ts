@@ -852,8 +852,10 @@ export function pickHitToDoryCell(
         ? hit.hitRow
         : null;
 
-  const absTokenPos =
-    hit.absoluteTokenOffset !== undefined ? hit.absoluteTokenOffset : null;
+  const timeRow = hit.partId === 'bookend_embed_tokens' || hit.partId === 'bookend_coda_hidden';
+  const absTokenPos = hit.absoluteTokenOffset !== undefined
+    ? hit.absoluteTokenOffset + (timeRow ? hit.hitRow ?? 0 : 0)
+    : null;
 
   return Object.freeze({
     viewMode,

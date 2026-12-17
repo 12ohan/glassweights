@@ -61,6 +61,7 @@ import {
   handleIndexedTablistKeydown,
   isEditableShortcutTarget,
   isReducedMotionPreferred,
+  restoreFocusIfConnected,
   shouldDeferActivationKey,
   syncRovingTabindex,
 } from '../../shared/a11y';
@@ -257,6 +258,18 @@ export function createIdleRafScheduler(
 }
 
 /**
+ * Audit keys intentionally include semantic choices (record, head, etc.).
+ * GPU residency instead follows the exact texture bytes and shape. Its
+ * generation boundary is createAtlasUploadTracker.reset() on loss/retry.
+ */
+export function doryAtlasResidencyKey(scene: DorySpatialScene): string | null {
+  const atlas = scene.valueAtlas;
+  if (!atlas) return null;
+  const digest = computeDoryAtlasContentKey(scene.viewMode, atlas).split(':').at(-1)!;
+  return `RG32F:${atlas.width}x${atlas.height}:${digest}`;
+}
+
+/**
  * Pure dual-hash content-addressed `RG32F` GPU texture upload deduplicator:
  * increments `uploadCount` and returns `true` ONLY when `atlasKey !== null` and
  * `atlasKey !== lastAtlasKey`. Revisiting an identical dual-hash `atlasKey` or
@@ -273,13 +286,14 @@ export function createAtlasUploadTracker(): DoryAtlasUploadTracker {
     getUploadCount(): number {
       return uploadCount;
     },
-    shouldUpload(atlasKey: string | null): boolean {
+    shouldUpload(atlasKey: string | null, upload?: () => void): boolean {
       if (atlasKey === null) {
         return false;
       }
       if (atlasKey === lastAtlasKey) {
         return false;
       }
+      upload?.();
       lastAtlasKey = atlasKey;
       uploadCount += 1;
       return true;
@@ -789,6 +803,38 @@ interface GlPassesBundle {
   readonly sheets: SheetsPass;
 }
 
+export function validateDoryFocusPatch(patch: Partial<DorySpatialFocusState>): void {
+  function index(value: number | null | undefined, max: number, parity?: number, min = 0) {
+    if (value == null) return;
+    if (!Number.isInteger(value) || value < min || value > max ||
+        (parity !== undefined && value % 2 !== parity)) throw new RangeError('Invalid Dory focus index');
+  }
+  index(patch.selectedPhysicalLayerIdx, 71);
+  index(patch.gqaLayerIdx, 71, 0);
+  index(patch.kvCompareLayerIdx, 71, 0);
+  index(patch.swigluLayerIdx, 71, 1);
+  index(patch.selectedQHead, 7);
+  index(patch.selectedRotaryPlane, 3);
+  index(patch.selectedTokenOffset, 31);
+  index(patch.selectedQueryRow, 31);
+  index(patch.selectedKeyCol, 31);
+  index(patch.selectedLoopIteration, 8, undefined, 1);
+  index(patch.counterfactualLoop, 8, undefined, 1);
+  index(patch.swigluChannel, 23);
+  index(patch.swigluOutputDim, 7);
+  index(patch.selectedVocabTokenId, 63);
+  index(patch.selectedVerifyOffset, 4);
+  if (patch.selfSpecAttentionLayerIdx !== undefined &&
+      ![16, 22, 56].includes(patch.selfSpecAttentionLayerIdx)) throw new RangeError('Unknown verifier layer');
+  if (patch.selectedCheckpointFormat !== undefined &&
+      !['bf16', 'mxfp8', 'nvfp4', 'q5_k_m'].includes(patch.selectedCheckpointFormat)) {
+    throw new RangeError('Unknown checkpoint format');
+  }
+  if (patch.swigluAccumReveal !== undefined && !Number.isFinite(patch.swigluAccumReveal)) {
+    throw new RangeError('Invalid swigluAccumReveal');
+  }
+}
+
 interface CameraFlyState {
   readonly from: CameraPose;
   readonly to: CameraPose;
@@ -836,12 +882,12 @@ export function createDorySpatialApp(
       sampling: DORY_DEFAULT_GREEDY_SAMPLING,
     },
   });
-  // Advance 1 initial deterministic step so timeline scrubbing & step-back are immediately active
-  try {
-    freeSession.step();
-  } catch {
-    // Keep prefill state cleanly if prompt already fills capacity
+  function advanceUnlessHalted(): void {
+    const r = freeSession.getActiveRecord();
+    if (r && !r.haltReason && r.committedLen < params.config.maxPositionEmbeddings) freeSession.step();
   }
+  // Advance 1 initial deterministic step so timeline scrubbing & step-back are immediately active
+  advanceUnlessHalted();
 
   // Strictly isolated 4-Act / 14-beat Guided Tour wired to the full 7-view dispatcher (`types.ts:547`)
   const tour = createDoryGuidedTour({
@@ -857,9 +903,9 @@ export function createDorySpatialApp(
   let allowExtrapolationDepths = initKLoops > 4;
   let sampling: DorySamplingConfig = DORY_DEFAULT_GREEDY_SAMPLING;
   let inspectorTab: DoryInspectorTabId = 'inspect';
-  const narrowScreen = window.matchMedia('(width < 900px)');
-  let inspectorCollapsed = narrowScreen.matches;
-  let chartsPanelCollapsed = narrowScreen.matches;
+  const narrowScreen = window.matchMedia?.('(width < 900px)');
+  let inspectorCollapsed = (narrowScreen?.matches ?? false);
+  let chartsPanelCollapsed = (narrowScreen?.matches ?? false);
   let shortcutsModalOpen = false;
   let ledgerFilterMode: 'all' | 'browser_guard' | DoryDiscrepancyFilterCategory = 'all';
   let ledgerQuery = '';
@@ -1088,6 +1134,10 @@ export function createDorySpatialApp(
   sphereDetail.addEventListener('click', () => flyToCurrentScenePreset(true, !sphereFocused));
   let sphereFocused = false;
   let restoreSphereFocus = false;
+  let savedUi: {
+    ledgerQuery: string; ledgerFilterMode: 'all' | 'browser_guard' | DoryDiscrepancyFilterCategory; chartsPanelCollapsed: boolean;
+    selectedCell: DoryPickIdentity | null; selectedPartId: string | null; focusTarget: HTMLElement | null;
+  } | null = null;
   const sphereLegend = el('div', 'dory-sphere-legend');
   const sphereData = el('strong');
   sphereLegend.append(sphereData, el('span', 'is-chord', 'Chord a → b'),
@@ -1306,37 +1356,80 @@ export function createDorySpatialApp(
 
   let glBundle: GlPassesBundle | null = null;
 
-  function drainGlErrors(): void {
-    if (!glBundle || glBundle.device.isLost) return;
-    const gl = glBundle.device.gl;
-    for (let guard = 0; guard < 16; guard += 1) {
-      const err = gl.getError();
-      if (err === gl.NO_ERROR) break;
-      glErrorCount += 1;
+  // Only publish a complete, resident generation. Never recycle lost names,
+  // including lazy glass/floor when the loss happens in a different view.
+  let generation = 0;
+  function checkGl(device: RenderDevice): void {
+    const before = glErrorCount;
+    for (let n = 0; n < 16 && device.isReady; n++) {
+      if (device.gl.getError() === device.gl.NO_ERROR) break;
+      glErrorCount++;
     }
+    if (!device.isReady || before !== glErrorCount) throw new Error('WebGL2 device or upload failed');
+  }
+
+  function disposeBundle(glBundle: GlPassesBundle): void {
+    glBundle.solids.dispose();
+    glBundle.lines.dispose();
+    glBundle.ribbons.dispose();
+    glBundle.glass?.dispose();
+    glBundle.floor?.dispose();
+    glBundle.flatFlow.dispose();
+    glBundle.sheets.dispose();
+    glBundle.device.dispose();
+  }
+
+  function invalidateGpu(): void {
+    generation++;
+    glBundle = null;
+    sceneDirtyForGl = true;
+    atlasTracker.reset();
+  }
+
+  function showRetry(err: unknown): void {
+    invalidateGpu();
+    glFallback.hidden = false;
+    glFallback.textContent = 'WebGL2 unavailable. Charts and readouts remain interactive. ' +
+      (err instanceof Error ? err.message : '');
+    const retry = el('button', 'dory-chip-btn', 'Retry WebGL2');
+    retry.addEventListener('click', () => { initWebGl(); scheduler.requestFrame(); });
+    glFallback.append(retry);
   }
 
   function initWebGl(): void {
+    if (disposed || glBundle) return;
+    invalidateGpu();
+    const epoch = generation;
+    const resources: { dispose(): void }[] = [];
+    function own<T extends { dispose(): void }>(pass: T): T {
+      resources.push(pass);
+      return pass;
+    }
+    let candidate: GlPassesBundle | undefined;
+    let device: RenderDevice | undefined;
     try {
-      const device = new RenderDevice(canvas);
+      device = own(new RenderDevice(canvas));
       const gl = device.gl;
-      glBundle = {
+      candidate = {
         device,
-        solids: new SolidsPass(gl),
-        lines: new LinesPass(gl),
-        ribbons: new RibbonsPass(gl),
-        flatFlow: new FlatFlowRibbonsPass(gl),
-        sheets: new SheetsPass(gl),
+        solids: own(new SolidsPass(gl)),
+        lines: own(new LinesPass(gl)),
+        ribbons: own(new RibbonsPass(gl)),
+        flatFlow: own(new FlatFlowRibbonsPass(gl)),
+        sheets: own(new SheetsPass(gl)),
       };
+      uploadSceneToGpuIfNeeded(candidate);
+      if (generation !== epoch || device.isLost) return;
+      glBundle = candidate;
       glFallback.hidden = true;
-      drainGlErrors();
     } catch (err) {
-      glBundle = null;
-      glFallback.hidden = false;
-      glFallback.textContent =
-        err instanceof Error
-          ? `WebGL2 renderer unavailable (${err.message}). 2D analytical <svg> charts, 4-Act Guided Tour, and readouts remain interactive.`
-          : 'WebGL2 renderer unavailable.';
+      if (generation !== epoch) return;
+      if (device?.isReady) {
+        candidate?.glass?.dispose();
+        candidate?.floor?.dispose();
+        for (const resource of resources.reverse()) resource.dispose();
+      }
+      showRetry(err);
     }
   }
 
@@ -1344,39 +1437,16 @@ export function createDorySpatialApp(
 
   const onContextLost = (ev: Event): void => {
     ev.preventDefault();
-    if (glBundle) {
-      glBundle.device.markLost(true);
-    }
+    glBundle?.device.markLost(true);
+    invalidateGpu();
     stopPlayback();
-    activeFly = null;
-    scheduler.setContinuousReason('camera_fly', false);
+    cancelFlight();
     glFallback.hidden = false;
     glFallback.textContent = 'WebGL2 context lost — waiting for GPU restoration…';
   };
 
   const onContextRestored = (): void => {
-    if (!glBundle) {
-      initWebGl();
-    } else {
-      glBundle.device.markLost(false);
-      try {
-        glBundle.solids.init();
-        glBundle.lines.init();
-        glBundle.ribbons.init();
-        glBundle.flatFlow.init();
-        glBundle.sheets.init();
-        atlasTracker.reset();
-        sceneDirtyForGl = true;
-        glFallback.hidden = true;
-        drainGlErrors();
-      } catch (err) {
-        glFallback.hidden = false;
-        glFallback.textContent =
-          err instanceof Error
-            ? `WebGL2 restore failed: ${err.message}`
-            : 'WebGL2 restore failed.';
-      }
-    }
+    initWebGl();
     scheduler.requestFrame();
   };
 
@@ -1387,29 +1457,28 @@ export function createDorySpatialApp(
   // VIEWPORT METRICS, CAMERA FITTING, GPU UPLOAD DEDUP & 5-PASS RENDER
   // --------------------------------------------------------------------------
 
-  function readViewportMetrics(): ViewportMetrics {
+  function readViewportMetrics(): ViewportMetrics | null {
     const rect = viewportHost.getBoundingClientRect();
-    const w = Math.max(320, rect.width || viewportHost.clientWidth || 960);
-    const h = Math.max(240, rect.height || viewportHost.clientHeight || 600);
+    const { width: w, height: h } = rect;
+    if (viewportHost.isConnected === false || !(w > 0 && h > 0)) return null;
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
     return makeViewportMetrics(rect.left, rect.top, w, h, dpr, 0, 0);
   }
 
-  function computePresetPose(scene: DorySpatialScene): CameraPose {
-    const metrics = readViewportMetrics();
+  function computePresetPose(scene: DorySpatialScene, metrics: ViewportMetrics): CameraPose {
     const isTour = tour.isActive();
     const camOverride = isTour ? tour.getState().currentBeat.cameraOverride : null;
-    const topInsetPx = isTour ? 116 : 56;
+    const topInsetPx = Math.min(isTour ? 116 : 56, metrics.hostHeight * .22);
     if (sphereFocused && scene.hypersphereMetadata && !isTour) {
       return fitOpBoundsCamera(scene.hypersphereMetadata.sphereBounds, metrics, {
-        azimuthDeg: -12, elevationDeg: 12, topInsetPx: 64, bottomInsetPx: 78, fillFraction: 1,
+        azimuthDeg: -12, elevationDeg: 12, topInsetPx: Math.min(64, metrics.hostHeight * .2), bottomInsetPx: Math.min(78, metrics.hostHeight * .22), fillFraction: 1,
       });
     }
     return fitOpBoundsCamera(scene.cameraPreset.fitBounds, metrics, {
       azimuthDeg: camOverride?.azimuthDeg ?? scene.cameraPreset.azimuthDeg,
       elevationDeg: camOverride?.elevationDeg ?? scene.cameraPreset.elevationDeg,
       topInsetPx,
-      bottomInsetPx: 38,
+      bottomInsetPx: Math.min(38, metrics.hostHeight * .15),
       fillFraction: scene.hypersphereMetadata ? 0.91 : 0.82,
     });
   }
@@ -1420,14 +1489,20 @@ export function createDorySpatialApp(
     sphereDetail.textContent = sphereFocused ? 'Full view' : 'Focus sphere';
   }
 
+  function cancelFlight(): void {
+    activeFly = null;
+    scheduler.setContinuousReason('camera_fly', false);
+  }
+
   function flyToCurrentScenePreset(animate: boolean, detail = false): void {
     setSphereFocus(detail && !!currentScene.hypersphereMetadata && !tour.isActive());
-    const targetPose = computePresetPose(currentScene);
+    cancelFlight();
+    const metrics = readViewportMetrics();
+    if (!metrics) { cameraPose = null; cameraSnapshot = null; return; }
+    const targetPose = computePresetPose(currentScene, metrics);
     reducedMotion = isReducedMotionPreferred();
     if (!animate || reducedMotion || !cameraPose) {
       cameraPose = targetPose;
-      activeFly = null;
-      scheduler.setContinuousReason('camera_fly', false);
       renderFrameNow();
       return;
     }
@@ -1440,16 +1515,8 @@ export function createDorySpatialApp(
     scheduler.setContinuousReason('camera_fly', true);
   }
 
-  function resolveEffectiveAtlasKey(scene: DorySpatialScene): string | null {
-    if (!scene.valueAtlas) return null;
-    if (scene.atlasKey !== null && scene.atlasKey.length > 0) {
-      return scene.atlasKey;
-    }
-    return computeDoryAtlasContentKey(scene.viewMode, scene.valueAtlas);
-  }
-
-  function uploadSceneToGpuIfNeeded(): void {
-    if (!glBundle || glBundle.device.isLost || !sceneDirtyForGl) return;
+  function uploadSceneToGpuIfNeeded(glBundle: GlPassesBundle): void {
+    if (!sceneDirtyForGl) return;
     const scene = currentScene;
 
     if (scene.glass?.length) {
@@ -1468,17 +1535,16 @@ export function createDorySpatialApp(
       scene.sheetRevealData,
     );
 
-    const effectiveKey = resolveEffectiveAtlasKey(scene);
-    if (scene.valueAtlas && atlasTracker.shouldUpload(effectiveKey)) {
-      glBundle.sheets.uploadValueAtlas(
-        scene.valueAtlas.width,
-        scene.valueAtlas.height,
-        scene.valueAtlas.data,
-      );
+    const effectiveKey = doryAtlasResidencyKey(scene);
+    const atlas = scene.valueAtlas;
+    if (atlas) {
+      atlasTracker.shouldUpload(effectiveKey, () => {
+        glBundle.sheets.uploadValueAtlas(atlas.width, atlas.height, atlas.data);
+        checkGl(glBundle.device);
+      });
     }
-
+    checkGl(glBundle.device);
     sceneDirtyForGl = false;
-    drainGlErrors();
   }
 
   function computeOverlayAvoidRects(metrics: ViewportMetrics): DoryOverlayRect[] {
@@ -1510,36 +1576,43 @@ export function createDorySpatialApp(
   function renderFrameNow(): void {
     if (disposed) return;
     const metrics = readViewportMetrics();
+    if (!metrics) { cameraSnapshot = null; return; }
     if (!cameraPose) {
-      cameraPose = computePresetPose(currentScene);
+      cameraPose = computePresetPose(currentScene, metrics);
     }
 
     const snapshot = buildCameraSnapshot(cameraPose, currentScene.fitBounds, metrics);
     cameraSnapshot = snapshot;
 
-    if (glBundle && !glBundle.device.isLost) {
-      uploadSceneToGpuIfNeeded();
-      const fb = glBundle.device.ensureSize(metrics);
-      glBundle.device.beginFrame(fb);
-      if (currentScene.hypersphereMetadata) {
-        glBundle.floor?.draw(snapshot, currentScene.hypersphereMetadata.sphereFloor);
+    if (glBundle && glBundle.device.isReady) {
+      try {
+        uploadSceneToGpuIfNeeded(glBundle);
+        const fb = glBundle.device.ensureSize(metrics);
+        glBundle.device.beginFrame(fb);
+        if (currentScene.hypersphereMetadata) {
+          glBundle.floor?.draw(snapshot, currentScene.hypersphereMetadata.sphereFloor);
+        }
+        if (!sphereFocused) {
+          glBundle.solids.draw(snapshot.viewProj);
+          glBundle.sheets.draw(snapshot.viewProj);
+          glBundle.lines.draw(snapshot.viewProj, fb.vpWidth, fb.vpHeight, metrics.dpr, snapshot.eye);
+          glBundle.ribbons.draw(snapshot.viewProj);
+          glBundle.flatFlow.draw(snapshot.viewProj, -1);
+        }
+        if (currentScene.glass?.length) glBundle.glass?.draw(snapshot);
+        glBundle.device.endFrame(fb);
+        checkGl(glBundle.device);
+      } catch (err) {
+        if (glBundle.device.isReady) disposeBundle(glBundle);
+        showRetry(err);
       }
-      if (!sphereFocused) {
-        glBundle.solids.draw(snapshot.viewProj);
-        glBundle.sheets.draw(snapshot.viewProj);
-        glBundle.lines.draw(snapshot.viewProj, fb.vpWidth, fb.vpHeight, metrics.dpr, snapshot.eye);
-        glBundle.ribbons.draw(snapshot.viewProj);
-        glBundle.flatFlow.draw(snapshot.viewProj, -1);
-      }
-      if (currentScene.glass?.length) glBundle.glass?.draw(snapshot);
-      glBundle.device.endFrame(fb);
-      drainGlErrors();
     }
 
     overlay.update({
       scene: sphereFocused ? {
         ...currentScene, landmarks: [], overlayAnchors: [], activeCellGrids: [], calipers: [],
-        activeCellPopover: null, pickBoxes: [],
+        activeCellPopover: null,
+        pickBoxes: currentScene.pickBoxes.filter(box => box.partId?.startsWith('span_')),
       } : currentScene,
       snapshot,
       hoveredCell,
@@ -1556,8 +1629,14 @@ export function createDorySpatialApp(
   // IDLE-RAF SCHEDULER (`rafActive === false` AT REST)
   // --------------------------------------------------------------------------
 
+  let revealPending = false;
   const scheduler = createIdleRafScheduler({
     onFrame: (_nowMs, dtMs) => {
+      // Slider input updates focus synchronously. Consume the newest value
+      // once per frame, keeping full instance + reveal uploads together.
+      if (revealPending && viewMode === 'swiglu' && !tour.isActive()) {
+        rebuildSceneAndRefresh({ preserveViewControlsDom: true, inFrame: true });
+      }
       if (activeFly) {
         activeFly.elapsedMs += Math.max(dtMs, 16);
         const t = Math.min(1, activeFly.elapsedMs / activeFly.durationMs);
@@ -1616,6 +1695,9 @@ export function createDorySpatialApp(
       chartsPanel.clear();
       chartsInsetHost.hidden = true;
     } else {
+      // getBBox() returns zero under a hidden ancestor. Reveal the host before
+      // mounting and measuring, including the first chart after Macro/SwiGLU.
+      chartsInsetHost.hidden = false;
       const renderedKinds: readonly DorySvgChartKind[] = chartsPanel.renderForScene(
         currentScene,
         currentReadouts,
@@ -1694,11 +1776,15 @@ export function createDorySpatialApp(
 
   function rebuildSceneAndRefresh(opts?: {
     readonly refitCamera?: boolean;
+    readonly restorePose?: boolean;
+    readonly inFrame?: boolean;
     readonly animateCamera?: boolean;
     readonly syncRender?: boolean;
     readonly preserveViewControlsDom?: boolean;
   }): void {
+    revealPending = false;
     const activeSess = getActiveSession();
+    const oldBounds = currentScene.fitBounds;
     if (tour.isActive()) {
       const tourState = tour.getState();
       viewMode = tourState.currentBeat.viewMode;
@@ -1708,6 +1794,18 @@ export function createDorySpatialApp(
       currentScene = tour.buildBeatScene(tourState.beatIndex);
     } else {
       const activeRec = activeSess.getActiveRecord();
+      if (
+        !opts?.restorePose &&
+        (currentScene.viewMode !== viewMode || currentScene.recordId !== activeRec?.recordId ||
+          currentScene.branchId !== activeRec?.branchId ||
+          (currentScene.gqaRopeMetadata && currentScene.gqaRopeMetadata.selectedQHead !== focus.selectedQHead))
+      ) {
+        hoveredCell = null;
+        selectedCell = null;
+        selectedPartId = null;
+      } else if (opts?.restorePose) {
+        hoveredCell = null;
+      }
       const activeK = activeRec?.kLoops ?? DORY_MINI_CONFIG.defaultRecurrentLoops;
       const clampedLoop = Math.max(1, Math.min(activeK, focus.selectedLoopIteration));
       const clampedCfLoop = Math.max(1, Math.min(activeK, focus.counterfactualLoop));
@@ -1723,6 +1821,13 @@ export function createDorySpatialApp(
       focus = nextFocus;
       bakedPopoverCell = hoveredCell;
       currentScene = buildDorySpatialScene(activeSess, viewMode, focus);
+      if (
+        selectedPartId !== null &&
+        !currentScene.pickBoxes.some((b) => b.partId === selectedPartId)
+      ) {
+        selectedPartId = null;
+        selectedCell = null;
+      }
     }
 
     sceneDirtyForGl = true;
@@ -1734,11 +1839,13 @@ export function createDorySpatialApp(
       preserveViewControlsDom: opts?.preserveViewControlsDom === true,
     });
 
-    if (opts?.refitCamera) {
-      flyToCurrentScenePreset(opts.animateCamera === true);
+    const extentChanged = viewMode === 'macro' && focus.macroDisplayMode === 'unrolled' &&
+      JSON.stringify(oldBounds) !== JSON.stringify(currentScene.fitBounds);
+    if (opts?.refitCamera || (extentChanged && !opts?.restorePose)) {
+      flyToCurrentScenePreset(opts?.animateCamera === true);
     } else if (opts?.syncRender) {
       renderFrameNow();
-    } else {
+    } else if (!opts?.inFrame) {
       scheduler.requestFrame();
     }
   }
@@ -1768,6 +1875,7 @@ export function createDorySpatialApp(
     syncRender = false,
   ): void {
     if (tour.isActive()) return;
+    validateDoryFocusPatch(patch);
     focus = {
       ...focus,
       ...patch,
@@ -1822,19 +1930,17 @@ export function createDorySpatialApp(
       activeKvMode === 'last_loop' &&
       nextExecMode === 'standard' &&
       curBranch !== null &&
-      curBranch.promptTokens.length === preset.tokens.length;
+      (promptPresetId === 'custom' || (curBranch.promptTokens.length === preset.tokens.length &&
+        preset.tokens.every((t, i) => t === curBranch.promptTokens[i])));
 
     const newRec = freeSession.switchDepthOrPolicy({
       kLoops: nextK,
       executionMode: nextExecMode,
       sampling,
-      ...(usePartition ? { prefillChunkSizes: preset.defaultChunkPartition } : {}),
+      ...(usePartition ? { prefillChunkSizes: promptPresetId === 'custom'
+        ? curBranch.prefillChunkSizes : preset.defaultChunkPartition } : {}),
     });
-    try {
-      freeSession.step();
-    } catch {
-      // Keep prefill cleanly if halted
-    }
+    advanceUnlessHalted();
 
     const extraNote =
       curBranch?.config.executionMode === 'self_spec' && nextExecMode === 'standard'
@@ -1853,7 +1959,7 @@ export function createDorySpatialApp(
     selectedPartId = null;
     announce(dr18ForkNotice);
     rebuildSceneAndRefresh({
-      refitCamera: viewMode === 'macro' || forceRebuildIfUnchanged,
+      refitCamera: forceRebuildIfUnchanged,
       animateCamera: !syncRender,
       syncRender,
     });
@@ -1897,19 +2003,17 @@ export function createDorySpatialApp(
       mode === 'last_loop' &&
       nextExecMode === 'standard' &&
       curBranch !== null &&
-      curBranch.promptTokens.length === preset.tokens.length;
+      (promptPresetId === 'custom' || (curBranch.promptTokens.length === preset.tokens.length &&
+        preset.tokens.every((t, i) => t === curBranch.promptTokens[i])));
 
     const newRec = freeSession.switchDepthOrPolicy({
       kvCacheMode: mode,
       executionMode: nextExecMode,
       sampling,
-      ...(usePartition ? { prefillChunkSizes: preset.defaultChunkPartition } : {}),
+      ...(usePartition ? { prefillChunkSizes: promptPresetId === 'custom'
+        ? curBranch.prefillChunkSizes : preset.defaultChunkPartition } : {}),
     });
-    try {
-      freeSession.step();
-    } catch {
-      // Keep prefill cleanly if halted
-    }
+    advanceUnlessHalted();
 
     const extraNote =
       curBranch?.config.executionMode === 'self_spec' && mode === 'last_loop'
@@ -1966,11 +2070,7 @@ export function createDorySpatialApp(
             executionMode: 'standard',
             sampling,
           });
-    try {
-      freeSession.step();
-    } catch {
-      // Keep prefill cleanly if halted
-    }
+    advanceUnlessHalted();
 
     dr18ForkNotice =
       mode === 'self_spec'
@@ -1992,7 +2092,6 @@ export function createDorySpatialApp(
   function selectPromptPresetInternal(nextPresetId: DoryPromptPresetId, syncRender = false): void {
     if (tour.isActive()) return;
     stopPlayback();
-    promptPresetId = nextPresetId;
     const preset = getDoryPromptPreset(nextPresetId);
     const curBranch = freeSession.getActiveBranch();
     const k = curBranch?.config.kLoops ?? DORY_MINI_CONFIG.defaultRecurrentLoops;
@@ -2009,12 +2108,9 @@ export function createDorySpatialApp(
         ? { prefillChunkSizes: preset.defaultChunkPartition }
         : {}),
     });
-    try {
-      freeSession.step();
-    } catch {
-      // Keep prefill cleanly if halted
-    }
+    advanceUnlessHalted();
 
+    promptPresetId = nextPresetId;
     dr18ForkNotice =
       `Prompt preset '${preset.shortLabel}' (${preset.tokens.length} tok) started branch ${newRec.branchId}.`;
     hoveredCell = null;
@@ -2088,28 +2184,25 @@ export function createDorySpatialApp(
     // `debug.stepSession()` on an already-halted record never creates an unstepped fork.
     if (
       curRec.haltReason !== null ||
-      curRec.committedLen >= params.config.maxPositionEmbeddings ||
-      curRec.pendingToken === null
+      curRec.committedLen >= params.config.maxPositionEmbeddings
     ) {
       refreshDock();
       return;
     }
 
-    // If user adjusted sampling temperature since branch creation, fork cleanly with updated sampling
-    if (!sameSampling(curBranch.config.sampling, sampling)) {
-      const forked = freeSession.forkBranch(curRec.recordId, {
-        sampling,
-      });
-      dr18ForkNotice =
-        `Sampling T=${sampling.temperature.toFixed(2)} forked non-aliased branch ${forked.branchId}.`;
-    }
-
-    try {
-      freeSession.step();
-    } catch {
-      // Branch already halted (eos / capacity_exhausted)
+    const changed = !sameSampling(curBranch.config.sampling, sampling);
+    const options = changed ? { forkSampling: sampling } : {};
+    const reason = freeSession.stepBlockReason(options);
+    if (reason) {
+      dr18ForkNotice = reason;
+      announce(reason);
       refreshDock();
       return;
+    }
+    const next = freeSession.step(options);
+    if (changed) {
+      dr18ForkNotice =
+        `Sampling T=${sampling.temperature.toFixed(2)} forked non-aliased branch ${next.branchId}.`;
     }
     rebuildSceneAndRefresh({
       refitCamera: false,
@@ -2140,6 +2233,7 @@ export function createDorySpatialApp(
     if (!target) return;
     freeSession.setActiveBranch(branchId);
     sampling = target.config.sampling;
+    promptPresetId = buildDoryTimelineDockState(freeSession, { tourActive: true }).promptPresetId;
     if (target.config.kLoops > 4) {
       allowExtrapolationDepths = true;
     }
@@ -2162,20 +2256,16 @@ export function createDorySpatialApp(
     const kvMode = curBranch?.config.kvCacheMode ?? DORY_MINI_CONFIG.defaultKvCacheMode;
     const execMode = curBranch?.config.executionMode ?? 'standard';
     freeSession.reset({
-      promptTokens: preset.tokens,
+      promptTokens: curBranch?.promptTokens ?? preset.tokens,
       kLoops: execMode === 'self_spec' ? DORY_SPEC_VERIFY_LOOPS : k,
       kvCacheMode: execMode === 'self_spec' ? 'per_loop' : kvMode,
       executionMode: execMode,
       sampling,
       ...(execMode === 'standard' && kvMode === 'last_loop'
-        ? { prefillChunkSizes: preset.defaultChunkPartition }
+        ? { prefillChunkSizes: curBranch?.prefillChunkSizes ?? preset.defaultChunkPartition }
         : {}),
     });
-    try {
-      freeSession.step();
-    } catch {
-      // Keep prefill cleanly
-    }
+    advanceUnlessHalted();
     dr18ForkNotice = null;
     hoveredCell = null;
     selectedCell = null;
@@ -2304,6 +2394,12 @@ export function createDorySpatialApp(
 
   function startTourInternal(beatIndex = 0, syncRender = false): void {
     stopPlayback();
+    if (tour.isActive()) { goToTourBeatInternal(beatIndex, syncRender); return; }
+    cancelFlight();
+    savedUi = {
+      ledgerQuery, ledgerFilterMode, chartsPanelCollapsed, selectedCell, selectedPartId,
+      focusTarget: document.activeElement as HTMLElement | null,
+    };
     restoreSphereFocus = sphereFocused;
     const restore: DoryFreeExploreRestoreState = {
       viewMode,
@@ -2367,6 +2463,7 @@ export function createDorySpatialApp(
       typeof document !== 'undefined' &&
       document.activeElement !== null &&
       tourHud.contains(document.activeElement);
+    cancelFlight();
     const restored = tour.exit();
     tourHud.hidden = true;
     tourHud.classList.remove('has-top-banner');
@@ -2388,6 +2485,14 @@ export function createDorySpatialApp(
       } else if (restored.activeBranchId && freeSession.getBranch(restored.activeBranchId)) {
         freeSession.setActiveBranch(restored.activeBranchId);
       }
+      if (savedUi) {
+        ({ ledgerQuery, ledgerFilterMode, chartsPanelCollapsed } = savedUi);
+        if (restored.activeRecordId === freeSession.getActiveRecord()?.recordId) {
+          ({ selectedCell, selectedPartId } = savedUi);
+        }
+        if (focusWasInTour && savedUi.focusTarget) restoreFocusIfConnected(savedUi.focusTarget);
+        savedUi = null;
+      }
       if (restored.inspectorTab) {
         inspectorTab = restored.inspectorTab;
         syncInspectorTabs();
@@ -2405,6 +2510,7 @@ export function createDorySpatialApp(
       announce('Exited Guided Tour and restored Free-Explore session.');
       rebuildSceneAndRefresh({
         refitCamera: !restored?.cameraPose,
+        restorePose: true,
         animateCamera: !syncRender,
         syncRender,
       });
@@ -2944,7 +3050,8 @@ export function createDorySpatialApp(
         if (!Number.isFinite(val)) return;
         focus = { ...focus, swigluAccumReveal: Math.max(0, Math.min(1, val)) };
         syncRev();
-        rebuildSceneAndRefresh({ preserveViewControlsDom: true });
+        revealPending = true;
+        scheduler.requestFrame();
       });
       syncFns.push(syncRev);
       revRow.append(revLbl, revSlider);
@@ -3018,11 +3125,13 @@ export function createDorySpatialApp(
       const offsetRow = el('div', 'dory-control-row');
       const offsetLbl = el('div', 'dory-control-label');
       const offsetVal = el('span', 'dory-control-value');
-      offsetLbl.append(el('span', undefined, 'Verify Position Offset (0..4)'), offsetVal);
+      offsetLbl.append(el('span', undefined, 'Verify Position Offset'), offsetVal);
       const oChips = el('div', 'dory-chip-group');
       const oBtns: { readonly off: number; readonly btn: HTMLButtonElement }[] = [];
-      for (let j = 0; j < 5; j += 1) {
-        const b = el('button', 'dory-chip-btn dory-chip-btn--oxide', j < 4 ? `d_${j + 1}` : 'Bonus');
+      for (const bar of currentScene?.selfSpecMetadata?.positionBars ?? []) {
+        const j = bar.verifyOffset;
+        const label = bar.isBonusSlot ? 'Bonus' : bar.proposalProb === null ? 'Deep only' : `d_${j + 1}`;
+        const b = el('button', 'dory-chip-btn dory-chip-btn--oxide', label);
         b.type = 'button';
         b.disabled = tourLocked;
         b.addEventListener('click', () => {
@@ -3034,9 +3143,10 @@ export function createDorySpatialApp(
         oChips.appendChild(b);
       }
       syncFns.push(() => {
-        offsetVal.textContent = `offset ${focus.selectedVerifyOffset}`;
+        const effective = currentScene?.selfSpecMetadata?.selectedVerifyOffset ?? 0;
+        offsetVal.textContent = `offset ${effective}`;
         for (const item of oBtns) {
-          item.btn.classList.toggle('is-active', focus.selectedVerifyOffset === item.off);
+          item.btn.classList.toggle('is-active', effective === item.off);
         }
       });
       offsetRow.append(offsetLbl, oChips);
@@ -3047,8 +3157,8 @@ export function createDorySpatialApp(
       const aChips = el('div', 'dory-chip-group');
       const aBtns: { readonly idx: number; readonly btn: HTMLButtonElement }[] = [];
       for (const p of [
-        { idx: 16, label: 'P16 Loop-1 SWA' },
-        { idx: 22, label: 'P22 Loop-1 Full' },
+        { idx: 16, label: 'P16 Loop-4 SWA' },
+        { idx: 22, label: 'P22 Loop-4 Full' },
         { idx: 56, label: 'P56 Deep Coda SWA' },
       ]) {
         const b = el('button', 'dory-chip-btn', p.label);
@@ -3280,9 +3390,9 @@ export function createDorySpatialApp(
           ['‖sₜ‖', 'State norm'],
           ['cos₋₁', 'cos(s,prev)'],
           ['‖Δs‖', 'Consecutive displacement'],
-          ['cosₓ', 'cos(s,x)'],
-          ['θ°', 'Angle in degrees'],
-          ['J_N', 'Stabilized Jacobian norm'],
+          ['cosₜ', 'Exit cosine: cos(sₜ, x)'],
+          ['θₜ₋₁°', 'Entry angle between sₜ₋₁ and x, in degrees'],
+          ['J_N', 'Stabilized entry Jacobian of N(sₜ₋₁ + x)'],
         ] as const) {
           const heading = el('th', undefined, label);
           heading.scope = 'col';
@@ -3413,7 +3523,7 @@ export function createDorySpatialApp(
       addKvRow(grid, 'cap_swa=16 Rollback', `${sp.rolledBackPositions} speculative positions rewound`);
       addKvRow(grid, 'Binary64 Rule', sp.divisionFreeBinary64Rule);
       if (sp.isSynthesizedPreview) {
-        addKvRow(grid, 'Source', 'Isolated read-only preview cycle (standard session untouched)');
+        addKvRow(grid, 'Source', sp.previewDisclosure!);
       }
       sec.appendChild(grid);
       container.appendChild(sec);
@@ -3519,7 +3629,7 @@ export function createDorySpatialApp(
     kHead.appendChild(kHr);
     const kBody = el('tbody');
     for (const row of r.productionKvScaling) {
-      const tr = el('tr', row.isSwaKnee ? 'is-highlight' : undefined);
+      const tr = el('tr', row.isSwaKnee ? 'is-knee' : undefined);
       tr.append(
         el('td', undefined, row.isSwaKnee ? `${row.seqLen} (W)` : String(row.seqLen)),
         el('td', undefined, row.lastLoopFormatted.iecLabel),
@@ -3701,7 +3811,9 @@ export function createDorySpatialApp(
 
       const sessionConfig = resolveActiveDorySessionConfig(getActiveSession());
       const activeK = sessionConfig.kLoops;
-      const nextControlsKey = `${viewMode}|${tour.isActive() ? '1' : '0'}|${activeK}|${sessionConfig.executionMode}`;
+      const verifyRoles = currentScene?.selfSpecMetadata?.positionBars.map(b =>
+        b.isBonusSlot ? 'B' : b.proposalProb === null ? 'P' : 'D').join('') ?? '';
+      const nextControlsKey = `${viewMode}|${tour.isActive() ? '1' : '0'}|${activeK}|${sessionConfig.executionMode}|${verifyRoles}`;
       if (mountedControlsKey === null || mountedControlsKey !== nextControlsKey) {
         viewControlsSlot.innerHTML = '';
         syncViewControlsInPlace = renderViewControlsSection(
@@ -3772,7 +3884,12 @@ export function createDorySpatialApp(
   let pointerMoved = false;
 
   function pickAtClientPoint(clientX: number, clientY: number): DoryPickIdentity | null {
-    if (!cameraSnapshot || currentScene.pickBoxes.length === 0) return null;
+    const metrics = readViewportMetrics();
+    if (!metrics || !cameraSnapshot || currentScene.pickBoxes.length === 0) return null;
+    const before = cameraSnapshot.metrics;
+    if (metrics.hostOriginX !== before.hostOriginX || metrics.hostOriginY !== before.hostOriginY ||
+        metrics.hostWidth !== before.hostWidth || metrics.hostHeight !== before.hostHeight ||
+        metrics.dpr !== before.dpr) renderFrameNow();
     const ray = clientPointToRay(clientX, clientY, cameraSnapshot);
     const boxes = sphereFocused ? currentScene.pickBoxes.filter(box => box.partId?.startsWith('span_')) : currentScene.pickBoxes;
     const hit = pickMacroBay(ray, boxes, []);
@@ -3781,8 +3898,7 @@ export function createDorySpatialApp(
 
   const onPointerDown = (ev: PointerEvent): void => {
     if (ev.button !== 0 && ev.button !== 2) return;
-    activeFly = null;
-    scheduler.setContinuousReason('camera_fly', false);
+    cancelFlight();
     dragMode = ev.button === 2 || ev.shiftKey ? 'pan' : 'orbit';
     dragStartX = ev.clientX;
     dragStartY = ev.clientY;
@@ -3865,8 +3981,7 @@ export function createDorySpatialApp(
 
   const zoom = (factor: number): void => {
     if (!cameraPose) return;
-    activeFly = null;
-    scheduler.setContinuousReason('camera_fly', false);
+    cancelFlight();
     cameraPose = zoomPerspectiveDistance(cameraPose, factor);
     scheduler.requestFrame();
   };
@@ -3974,21 +4089,27 @@ export function createDorySpatialApp(
   }
 
   const onBreakpointChange = (): void => {
-    applyInspectorCollapsedDom(narrowScreen.matches);
-    chartsPanelCollapsed = narrowScreen.matches;
+    applyInspectorCollapsedDom((narrowScreen?.matches ?? false));
+    chartsPanelCollapsed = (narrowScreen?.matches ?? false);
     refreshReadoutsAndCharts();
     scheduler.requestFrame();
   };
-  narrowScreen.addEventListener?.('change', onBreakpointChange);
+  narrowScreen?.addEventListener?.('change', onBreakpointChange);
 
-  let resizeObserver: ResizeObserver | null = null;
-  if (typeof ResizeObserver === 'function') {
-    resizeObserver = new ResizeObserver(() => {
-      if (sphereFocused) flyToCurrentScenePreset(false, true);
+  function refreshViewport(): void {
+    const m = readViewportMetrics();
+    if (!m) { cameraSnapshot = null; return; }
+    const previous = cameraSnapshot?.metrics;
+    if (!previous || previous.hostHeight !== m.hostHeight || previous.hostWidth !== m.hostWidth ||
+        previous.hostOriginX !== m.hostOriginX || previous.hostOriginY !== m.hostOriginY ||
+        previous.dpr !== m.dpr) {
+      if (activeFly) flyToCurrentScenePreset(false, sphereFocused);
       else scheduler.requestFrame();
-    });
-    resizeObserver.observe(viewportHost);
+    }
   }
+  const resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(refreshViewport) : null;
+  resizeObserver?.observe(viewportHost);
+  window.addEventListener('resize', refreshViewport);
 
   // --------------------------------------------------------------------------
   // `window.__dorySpatialDebug` E2E & DIAGNOSTIC HANDLE (`types.ts §6`)
@@ -4018,7 +4139,7 @@ export function createDorySpatialApp(
       kvBankCount: banks.totalBanks,
       rafActive: scheduler.isActive(),
       glErrorCount,
-      atlasKey: resolveEffectiveAtlasKey(currentScene),
+      atlasKey: currentScene.atlasKey,
       atlasUploadCount: atlasTracker.getUploadCount(),
       atlasByteLength: currentScene.valueAtlas?.data.byteLength ?? 0,
       overlayCellNumNodes: overlay.getStats().renderedCellNumNodes,
@@ -4261,7 +4382,6 @@ export function createDorySpatialApp(
   refreshReadoutsAndCharts();
   refreshDock();
   renderInspectorBody();
-  cameraPose = computePresetPose(currentScene);
   renderFrameNow();
 
   // --------------------------------------------------------------------------
@@ -4302,15 +4422,16 @@ export function createDorySpatialApp(
   function dispose(): void {
     if (disposed) return;
     disposed = true;
-    narrowScreen.removeEventListener?.('change', onBreakpointChange);
+    narrowScreen?.removeEventListener?.('change', onBreakpointChange);
     scheduler.dispose();
     shortcutsFocusTrap.deactivate();
     if (resizeObserver) {
       resizeObserver.disconnect();
-      resizeObserver = null;
+
     }
     if (typeof window !== 'undefined') {
       window.removeEventListener('keydown', onWindowKeydown);
+      window.removeEventListener('resize', refreshViewport);
       if (window.__dorySpatialDebug === debugHandle) {
         delete window.__dorySpatialDebug;
       }
@@ -4328,14 +4449,7 @@ export function createDorySpatialApp(
     modelSwitcher.destroy();
 
     if (glBundle) {
-      glBundle.solids.dispose();
-      glBundle.lines.dispose();
-      glBundle.ribbons.dispose();
-      glBundle.glass?.dispose();
-      glBundle.floor?.dispose();
-      glBundle.flatFlow.dispose();
-      glBundle.sheets.dispose();
-      glBundle.device.dispose();
+      if (glBundle.device.isReady) disposeBundle(glBundle);
       glBundle = null;
     }
 

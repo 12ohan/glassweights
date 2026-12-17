@@ -55,7 +55,6 @@ import {
   RIBBON_COLOR_PERIWINKLE,
   RIBBON_KIND_ARROW_POS_X,
   type DimensionCaliper,
-  type KvDepthTickAnchor,
   type LandmarkAnchor,
 } from '../../render/primitives';
 import {
@@ -285,6 +284,7 @@ interface ResolvedSpecCycleContext {
   readonly cycleResult: DorySelfSpecCycleResult;
   readonly postStepKvCache: DoryKvCache;
   readonly isSynthesizedPreview: boolean;
+  readonly previewDisclosure: string | null;
 }
 
 /**
@@ -306,6 +306,7 @@ function resolveOrSynthesizeSpecCycle(
         cycleResult: reconstructed.specCycleResult,
         postStepKvCache: reconstructed.postStepKvCache,
         isSynthesizedPreview: false,
+        previewDisclosure: null,
       };
     }
   }
@@ -364,6 +365,10 @@ function resolveOrSynthesizeSpecCycle(
     cycleResult,
     postStepKvCache: prefill.kvCache,
     isSynthesizedPreview: true,
+    previewDisclosure: `Isolated Read-Only Preview · prefix ${previewPromptLen}/${sourceSeq.length}` +
+      (prefill.pendingToken !== safePendingToken
+        ? ` · Counterfactual continuation: EOS #${prefill.pendingToken} replaced with #${safePendingToken}`
+        : ''),
   };
 }
 
@@ -457,16 +462,17 @@ function buildSelfSpecPopover(
     const offset = clampInt(Number.parseInt(posBarMatch[1]!, 10), 0, positionBars.length - 1);
     const bar = positionBars[offset]!;
     const isQ = posBarMatch[2] === 'q';
+    if (isQ && bar.proposalProb === null) return null;
     const qpSheet = sheetsByPartId.get('spec_qp_bars');
     const world = qpSheet
-      ? computeSheetCellWorldPos(qpSheet.grid, offset, isQ ? 0 : 1, 0.5)
+      ? computeSheetCellWorldPos(qpSheet.grid, offset, isQ ? 0 : qpSheet.gridRows - 1, 0.5)
       : Object.freeze([0, 0.7, 0] as const);
     return Object.freeze({
       world: Object.freeze([world[0], world[1] + 0.65, world[2]] as const),
       tensorLabel: isQ
         ? `Shallow Draft q[d_${offset + 1}] (k=1 · output_shallow)`
-        : `Deep Verify p[d_${offset + 1}] (k=4 · output_deep)`,
-      coordLabel: `offset=${offset} · absPos=${bar.absPos} · in="${bar.inputTokenText}" -> prop="${bar.proposedTokenText ?? 'bonus'}"`,
+        : `Deep Verify p[#${bar.targetTokenId}] (k=4 · output_deep)`,
+      coordLabel: `offset=${offset} · absPos=${bar.absPos} · in="${bar.inputTokenText}" → ${bar.proposedTokenText ?? 'target mode #' + bar.targetTokenId}`,
       badge: bar.rolledBack
         ? 'ROLLED BACK (DR19)'
         : bar.isBonusSlot
@@ -550,18 +556,19 @@ function buildSelfSpecPopover(
     });
   }
 
+  if (rec.partId === 'spec_qp_bars' && isMasked) return null;
   if (rec.partId === 'spec_prob_comparison') {
     const tokId = topCompTokenIds[col] ?? 0;
     const tokText = decodeDoryToken(tokId);
-    const isShallowRow = row === 0;
+    const isShallowRow = rec.gridRows === 2 && row === 0;
     return Object.freeze({
       world,
       tensorLabel: isShallowRow
         ? `Shallow Draft q (k=1 · output_shallow)`
         : `Deep Target p (k=4 · output_deep)`,
       coordLabel: `verify offset ${selectedVerifyOffset} · tok #${tokId} "${tokText}"`,
-      badge: DORY_DIVISION_FREE_BINARY64_RULE,
-      equation: `Compare standalone k=1 proposal q[${tokId}] vs k=4 verifier target p[${tokId}]`,
+      badge: rec.gridRows === 1 ? 'TARGET ONLY' : DORY_DIVISION_FREE_BINARY64_RULE,
+      equation: rec.gridRows === 1 ? `Verifier target p[${tokId}]; no proposal` : `Compare standalone k=1 proposal q[${tokId}] vs k=4 verifier target p[${tokId}]`,
       valueText: `prob = ${val.toFixed(4)}`,
     });
   }
@@ -609,7 +616,7 @@ export function buildDorySelfSpecScene(
   const config = params.config;
 
   // 1. Resolve live spec_cycle or synthesize isolated read-only preview cycle
-  const { cycleResult, postStepKvCache, isSynthesizedPreview } = resolveOrSynthesizeSpecCycle(
+  const { cycleResult, postStepKvCache, isSynthesizedPreview, previewDisclosure } = resolveOrSynthesizeSpecCycle(
     ctx,
     options,
   );
@@ -664,7 +671,10 @@ export function buildDorySelfSpecScene(
     const proposedTokenId = draft !== null ? draft.proposedTokenId : null;
     const proposedTokenText = proposedTokenId !== null ? decodeDoryToken(proposedTokenId) : null;
     const proposalProb = draft !== null ? draft.proposalProbs[draft.proposedTokenId]! : null;
-    const targetProb = draft !== null ? vp.targetProbs[draft.proposedTokenId]! : null;
+    // Without a proposal the bar shows the target's modal token, not a draw.
+    const targetTokenId = proposedTokenId ??
+      vp.targetProbs.reduce((best, p, idx, probs) => p > probs[best]! ? idx : best, 0);
+    const targetProb = vp.targetProbs[targetTokenId]!;
     const rolledBack = vp.absPos >= cycleResult.endCommittedLen;
 
     positionBars.push(
@@ -675,6 +685,7 @@ export function buildDorySelfSpecScene(
         inputTokenText: decodeDoryToken(vp.inputTokenId),
         proposedTokenId,
         proposedTokenText,
+        targetTokenId,
         isBonusSlot,
         reusedPreludeAndLoop1: vp.reusedPreludeAndLoop1,
         proposalProb,
@@ -782,13 +793,16 @@ export function buildDorySelfSpecScene(
 
   // Per-position [2 x verifiedPositions] shallow q vs deep p probability bar sheet
   const verifiedCount = Math.max(1, positionBars.length);
-  const qpBarsArr = new Float32Array(2 * verifiedCount);
+  const qpRows = cycleResult.draftSteps.length ? 2 : 1;
+  const qpBarsArr = new Float32Array(qpRows * verifiedCount);
+  const qpMask = new Uint8Array(qpBarsArr.length);
   for (let j = 0; j < verifiedCount; j += 1) {
     const bar = positionBars[j]!;
-    qpBarsArr[j] = bar.proposalProb ?? 0;
-    qpBarsArr[verifiedCount + j] = bar.targetProb ?? 0;
+    if (bar.proposalProb !== null) qpBarsArr[j] = bar.proposalProb;
+    else if (qpRows === 2) qpMask[j] = 1;
+    qpBarsArr[(qpRows - 1) * verifiedCount + j] = bar.targetProb!;
   }
-  const qpBarsSlice = atlasPacker.packMatrix('spec_qp_bars', qpBarsArr, 2, verifiedCount, {
+  const qpBarsSlice = atlasPacker.packMatrix('spec_qp_bars', qpBarsArr, qpRows, verifiedCount, {
     mode: 1,
     fixedScale: 1.0,
   });
@@ -800,26 +814,27 @@ export function buildDorySelfSpecScene(
       ? cycleResult.draftSteps[selectedVerifyOffset]!
       : null;
   const focusP = focusVp.targetProbs;
-  const focusQ = focusDraft !== null ? focusDraft.proposalProbs : focusP;
+  const focusQ = focusDraft !== null ? focusDraft.proposalProbs : null;
+  const comparisonRows = focusQ === null ? 1 : 2;
 
   const vocabOrder = Array.from({ length: config.vocabSize }, (_, v) => v);
   vocabOrder.sort((a, b) => {
-    const scoreA = Math.max(focusP[a]!, focusQ[a]!);
-    const scoreB = Math.max(focusP[b]!, focusQ[b]!);
+    const scoreA = Math.max(focusP[a]!, focusQ?.[a] ?? 0);
+    const scoreB = Math.max(focusP[b]!, focusQ?.[b] ?? 0);
     if (scoreB !== scoreA) return scoreB - scoreA;
     return a - b;
   });
   const topCompTokenIds = Object.freeze(vocabOrder.slice(0, TOP_PROB_DISPLAY_COUNT));
-  const probCompArr = new Float32Array(2 * topCompTokenIds.length);
+  const probCompArr = new Float32Array(comparisonRows * topCompTokenIds.length);
   for (let i = 0; i < topCompTokenIds.length; i += 1) {
     const tokId = topCompTokenIds[i]!;
-    probCompArr[i] = focusQ[tokId]!;
-    probCompArr[topCompTokenIds.length + i] = focusP[tokId]!;
+    if (focusQ) probCompArr[i] = focusQ[tokId]!;
+    probCompArr[(comparisonRows - 1) * topCompTokenIds.length + i] = focusP[tokId]!;
   }
   const probCompSlice = atlasPacker.packMatrix(
     'spec_prob_comparison',
     probCompArr,
-    2,
+    comparisonRows,
     topCompTokenIds.length,
     {
       mode: 1,
@@ -879,7 +894,7 @@ export function buildDorySelfSpecScene(
   const aabbs: AABB[] = [];
   const overlayAnchors: DoryOverlayAnchor[] = [];
   const landmarks: LandmarkAnchor[] = [];
-  const kvDepthTicks: KvDepthTickAnchor[] = [];
+  const kvDepthTicks: DorySpatialScene['kvDepthTicks'][number][] = [];
   const calipers: DimensionCaliper[] = [];
   const activeCellGrids: ActiveSheetCellGrid[] = [];
   const sheetsByPartId = new Map<string, PlacedSheetRecord>();
@@ -1240,7 +1255,7 @@ export function buildDorySelfSpecScene(
   const sheetQpBars = registerSheet({
     partId: 'spec_qp_bars',
     tensorKey: 'spec_qp_bars',
-    label: 'Per-Position Shallow q[d] vs Deep p[d]',
+    label: qpRows === 1 ? 'Deep target mode only' : 'Shallow q vs Deep p · target mode where no draft',
     cx: centerX,
     cy: 0.0,
     cz: posBarZ + 0.72,
@@ -1248,7 +1263,8 @@ export function buildDorySelfSpecScene(
     ey: sheetH,
     ez: 0.78,
     gridCols: verifiedCount,
-    gridRows: 2,
+    gridRows: qpRows,
+    masked: qpMask,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_ACTIVATION,
     highlight: SHEET_HL_PATHWAY,
@@ -1256,9 +1272,9 @@ export function buildDorySelfSpecScene(
     values: qpBarsArr,
     format: 'prob',
     colLabels: posColLabels,
-    rowLabels: Object.freeze(['q (k=1)', 'p (k=4)']),
+    rowLabels: Object.freeze(qpRows === 1 ? ['p (k=4)'] : ['q (k=1)', 'p (k=4)']),
     colDimLabel: `m=${verifiedCount}`,
-    rowDimLabel: 'q vs p',
+    rowDimLabel: qpRows === 1 ? 'target only' : 'q vs p',
     physicalLayerIdx: null,
     loopIteration: DORY_SPEC_VERIFY_LOOPS,
     cacheRole: 'spec_verify_deep',
@@ -1278,58 +1294,60 @@ export function buildDorySelfSpecScene(
     const barZ = posBarZ - 0.35;
     const barW = Math.min(0.28, slotPitchX * 0.34);
 
-    // Shallow q bar
-    solids.push({
-      cx: bx - barW * 0.62,
-      cy: qH * 0.5,
-      cz: barZ,
-      ex: barW,
-      ey: qH,
-      ez: 0.28,
-      cellFamily: bar.rolledBack ? CELL_NEUTRAL : CELL_MOE_AMBER,
-      bayId: 0,
-      cellScale: 0.14,
-      highlight: j === selectedVerifyOffset ? 1 : bar.reusedPreludeAndLoop1 ? 2 : 0,
-    });
-    lines.addBoxEdges(
-      bx - barW * 0.62,
-      qH * 0.5,
-      barZ,
-      barW,
-      qH,
-      0.28,
-      ownerCounter++,
-      j === selectedVerifyOffset ? 1.3 : 0.85,
-      bar.rolledBack ? LINE_STYLE_GUIDE : LINE_STYLE_BF16_GOLD,
-      0.85,
-    );
-    pickBoxes.push(
-      packPickBoxFromAabb(
+    if (bar.proposalProb !== null) {
+      // Shallow q bar
+      solids.push({
+        cx: bx - barW * 0.62,
+        cy: qH * 0.5,
+        cz: barZ,
+        ex: barW,
+        ey: qH,
+        ez: 0.28,
+        cellFamily: bar.rolledBack ? CELL_NEUTRAL : CELL_MOE_AMBER,
+        bayId: 0,
+        cellScale: 0.14,
+        highlight: j === selectedVerifyOffset ? 1 : bar.reusedPreludeAndLoop1 ? 2 : 0,
+      });
+      lines.addBoxEdges(
         bx - barW * 0.62,
         qH * 0.5,
         barZ,
-        barW + 0.04,
-        qH + 0.06,
-        0.34,
-        encodeDoryPickMetadata({
-          physicalLayerIdx: null,
-          loopIteration: 1,
-          partId: `spec_pos_bar_${j}_q`,
-          tensorKey: 'spec_proposal_q',
-          absTokenPos: bar.absPos,
-          specOffset: j,
-          kvPolicy: 'per_loop',
-          cacheRole: 'spec_draft',
-          modelWeightId: params.modelWeightId,
-          tapRole: 'spec',
-          extraTags: {
-            reused: bar.reusedPreludeAndLoop1,
-            accepted: bar.accepted ?? 'na',
-            rolledBack: bar.rolledBack,
-          },
-        }),
-      ),
-    );
+        barW,
+        qH,
+        0.28,
+        ownerCounter++,
+        j === selectedVerifyOffset ? 1.3 : 0.85,
+        bar.rolledBack ? LINE_STYLE_GUIDE : LINE_STYLE_BF16_GOLD,
+        0.85,
+      );
+      pickBoxes.push(
+        packPickBoxFromAabb(
+          bx - barW * 0.62,
+          qH * 0.5,
+          barZ,
+          barW + 0.04,
+          qH + 0.06,
+          0.34,
+          encodeDoryPickMetadata({
+            physicalLayerIdx: null,
+            loopIteration: 1,
+            partId: `spec_pos_bar_${j}_q`,
+            tensorKey: 'spec_proposal_q',
+            absTokenPos: bar.absPos,
+            specOffset: j,
+            kvPolicy: 'per_loop',
+            cacheRole: 'spec_draft',
+            modelWeightId: params.modelWeightId,
+            tapRole: 'spec',
+            extraTags: {
+              reused: bar.reusedPreludeAndLoop1,
+              accepted: bar.accepted ?? 'na',
+              rolledBack: bar.rolledBack,
+            },
+          }),
+        ),
+      );
+    }
 
     // Deep p bar
     const pFamily = bar.rolledBack
@@ -1409,7 +1427,7 @@ export function buildDorySelfSpecScene(
   const sheetProbComp = registerSheet({
     partId: 'spec_prob_comparison',
     tensorKey: 'spec_prob_comparison',
-    label: `Top-8 Probs at Offset ${selectedVerifyOffset} (q vs p)`,
+    label: `Top-8 Probs at Offset ${selectedVerifyOffset} (${focusQ ? 'q vs p' : 'target only'})`,
     cx: centerX,
     cy: 0.0,
     cz: 0.35,
@@ -1417,7 +1435,7 @@ export function buildDorySelfSpecScene(
     ey: sheetH,
     ez: 0.82,
     gridCols: topCompTokenIds.length,
-    gridRows: 2,
+    gridRows: comparisonRows,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_SOFTMAX,
     highlight: SHEET_HL_OPERAND_A,
@@ -1425,9 +1443,9 @@ export function buildDorySelfSpecScene(
     values: probCompArr,
     format: 'prob',
     colLabels: topCompLabels,
-    rowLabels: Object.freeze(['q (k=1)', 'p (k=4)']),
+    rowLabels: Object.freeze(focusQ ? ['q (k=1)', 'p (k=4)'] : ['p (k=4)']),
     colDimLabel: `top-${topCompTokenIds.length}`,
-    rowDimLabel: '2',
+    rowDimLabel: String(comparisonRows),
     physicalLayerIdx: null,
     loopIteration: DORY_SPEC_VERIFY_LOOPS,
     specOffset: selectedVerifyOffset,
@@ -1679,7 +1697,7 @@ export function buildDorySelfSpecScene(
         slot.absPos === Math.max(0, cycleResult.endCommittedLen - 1))
     ) {
       kvDepthTicks.push(
-        Object.freeze({ token: slot.absPos, world: Object.freeze([sx, 0.04, barZ - 0.36] as const) }),
+        Object.freeze({ axisRole: 'absolute', token: slot.absPos, world: Object.freeze([sx, 0.04, barZ - 0.36] as const) }),
       );
     }
   }
@@ -1777,8 +1795,8 @@ export function buildDorySelfSpecScene(
     }),
     Object.freeze({
       id: 'anchor_spec_qp_bars',
-      label: 'Division-Free Binary64 Rejection Bars',
-      sublabel: `${DORY_DIVISION_FREE_BINARY64_RULE} · acc=${cycleResult.acceptedDraftCount}/${cycleResult.draftCount}`,
+      label: qpRows === 1 ? 'Deep target only' : 'Division-Free Binary64 Rejection Bars',
+      sublabel: qpRows === 1 ? 'No draft proposal' : `${DORY_DIVISION_FREE_BINARY64_RULE} · acc=${cycleResult.acceptedDraftCount}/${cycleResult.draftCount}`,
       worldPos: localToWorldOnFrame(sheetQpBars.frame, 0, 0.78, 0.75),
       tone: 'spec_oxide',
       badge: cycleResult.outcome,
@@ -1786,7 +1804,7 @@ export function buildDorySelfSpecScene(
     Object.freeze({
       id: 'anchor_spec_prob_comp',
       label: `Top-8 Probs (Offset ${selectedVerifyOffset})`,
-      sublabel: 'Shallow q (k=1) vs Deep p (k=4)',
+      sublabel: focusQ ? 'Shallow q (k=1) vs Deep p (k=4)' : 'Deep p (k=4) only · no draft',
       worldPos: localToWorldOnFrame(sheetProbComp.frame, 0, 0.7, 0.75),
       tone: 'prelude_indigo',
     }),
@@ -1872,7 +1890,8 @@ export function buildDorySelfSpecScene(
   );
 
   const provenanceBadges: DoryProvenanceBadge[] = [
-    ...ctx.provenanceBadges.filter((b) => b.label !== DORY_SPEC_CONTRACT_A_BADGE),
+    ...ctx.provenanceBadges.filter((b) => b.label !== DORY_SPEC_CONTRACT_A_BADGE)
+      .map(b => isSynthesizedPreview ? { ...b, label: 'Source session: ' + b.label } : b),
     Object.freeze({
       label: DORY_SPEC_CONTRACT_A_BADGE,
       tone: 'spec_oxide',
@@ -1889,7 +1908,7 @@ export function buildDorySelfSpecScene(
     }),
     Object.freeze({
       label: isSynthesizedPreview
-        ? 'Isolated Read-Only Preview Cycle (Caller Session Untouched)'
+        ? previewDisclosure!
         : `Live Contract A Cycle (${ctx.record.recordId} · L=${cycleResult.startCommittedLen} -> ${cycleResult.endCommittedLen})`,
       tone: isSynthesizedPreview ? 'muted' : 'recurrent_teal',
     }),
@@ -1951,17 +1970,19 @@ export function buildDorySelfSpecScene(
     }),
   ];
 
-  const activeCellPopover = buildSelfSpecPopover(
-    options.hoveredCell,
-    sheetsByPartId,
-    verifyAttn,
-    positionBars,
-    residualTopTokens,
-    swaRingSlots,
-    topCompTokenIds,
-    cycleResult,
-    selectedVerifyOffset,
-  );
+  const resolvePopover = (cell: DoryPickIdentity): CellPopoverSpec | null =>
+    buildSelfSpecPopover(
+      cell,
+      sheetsByPartId,
+      verifyAttn,
+      positionBars,
+      residualTopTokens,
+      swaRingSlots,
+      topCompTokenIds,
+      cycleResult,
+      selectedVerifyOffset,
+    );
+  const activeCellPopover = options.hoveredCell ? resolvePopover(options.hoveredCell) : null;
 
   const stageBoundaryAabb = computeBoundsFromPoints(
     [
@@ -1989,6 +2010,7 @@ export function buildDorySelfSpecScene(
     shallowCodaExtraBytes,
     totalKvPayloadBytes,
     isSynthesizedPreview,
+    previewDisclosure,
     selectedVerifyOffset,
     selectedAttentionLayerIdx,
     shallowCodaCatchupExecuted: cycleResult.shallowCodaCatchupExecuted,
@@ -2046,6 +2068,7 @@ export function buildDorySelfSpecScene(
     calipers: Object.freeze(calipers),
     activeCellGrids: Object.freeze(activeCellGrids),
     activeCellPopover,
+    resolvePopover,
     selfSpecMetadata,
   });
 

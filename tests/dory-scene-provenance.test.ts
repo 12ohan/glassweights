@@ -648,3 +648,41 @@ describe('DORY3 Step 0 — Frozen Spatial Types & Provenance Guards (DR20, DR21,
     expect(DEFAULT_DORY_SPATIAL_FOCUS_STATE.selectedVocabTokenId).toBeNull();
   });
 });
+
+it('B6: distinguishes supplied, pending and generated continuations and resolves time rows relative to the trace', async () => {
+  const { buildDoryBookendsScene } = await import('../src/dory/scene/index');
+  const promptTokens = [1, 10, 4, 18, 9, 11, 12, 13];
+  const session = createDorySession({ initialBranch: {
+    promptTokens, prefillChunkSizes: [4, 4], sampling: { temperature: 0 },
+  } });
+  for (const [recordId, offset, next] of [['r0', 0, 10], ['r0', 3, 9], ['r1', 0, 11]] as const) {
+    const scene = buildDoryBookendsScene(session, { recordId, selectedTokenOffset: offset });
+    expect(scene.bookendsMetadata).toMatchObject({ sampledTokenId: null, suppliedNextTokenId: next });
+    for (const partId of ['bookend_embed_tokens', 'bookend_coda_hidden']) {
+      const box = scene.pickBoxes.find(b => b.partId === partId)!;
+      const id = pickHitToDoryCell({ ...box, hitRow: 3, hitCol: 0, t: 1, point: box.frame!.center, isFascia: false }, 'bookends');
+      expect(id).toMatchObject({ row: 3, tokenIndex: 3, absTokenPos: recordId === 'r0' ? 3 : 7 });
+    }
+  }
+  const rec = session.step();
+  expect(buildDoryBookendsScene(session, { recordId: 'r1', selectedTokenOffset: 3 }).bookendsMetadata)
+    .toMatchObject({ suppliedNextTokenId: null, sampledTokenId: rec.inputTokens[0] });
+  expect(buildDoryBookendsScene(session).bookendsMetadata)
+    .toMatchObject({ suppliedNextTokenId: null, sampledTokenId: rec.pendingToken });
+});
+
+it('B6: a copied step or explicit chunk supersedes the unused suffix of a partitioned prompt', async () => {
+  const { buildDoryBookendsScene } = await import('../src/dory/scene/index');
+  const session = createDorySession({ initialBranch: {
+    promptTokens: [1, 10, 4, 18, 40, 25, 26, 57, 29, 30, 31, 37],
+    prefillChunkSizes: [4, 8], sampling: { temperature: 0 },
+  } });
+  session.seekRecord('r0');
+  const step = session.step();
+  const next = (offset: number) => buildDoryBookendsScene(session, { selectedTokenOffset: offset }).bookendsMetadata!;
+  expect(next(0)).toMatchObject({ sampledTokenId: step.pendingToken, suppliedNextTokenId: null });
+  const chunk = session.appendChunk([11, 13, 8]);
+  expect(next(0)).toMatchObject({ sampledTokenId: null, suppliedNextTokenId: 13 });
+  expect(next(1)).toMatchObject({ sampledTokenId: null, suppliedNextTokenId: 8 });
+  expect(next(2)).toMatchObject({ sampledTokenId: chunk.pendingToken, suppliedNextTokenId: null });
+});

@@ -54,6 +54,7 @@ import {
   RIBBON_COLOR_AMBER,
   RIBBON_COLOR_EMERALD,
   RIBBON_KIND_ARROW_POS_X,
+  RIBBON_KIND_ARROW_POS_Z,
   type DimensionCaliper,
   type LandmarkAnchor,
   type Vec3,
@@ -1511,7 +1512,11 @@ export function buildDoryHypersphereScene(
   };
 
   // --- LEFT STAGE: 3D CHANNEL-WISE nGPT NLERP CUTAWAY ---
-  const leftFrameZSpan = Math.max(5.4, seqEz + 3.0);
+  const trajectoryZ = -1.11;
+  const pcaCenterX = 7.05;
+  const pcaRadius = 1.62;
+  const pcaCenterZ = Math.min(-4.5, trajectoryZ - trajEz / 2 - pcaRadius * 1.08 - 0.34);
+  const leftFrameZSpan = Math.max(5.4, seqEz + 3.0, -pcaCenterZ + pcaRadius + 0.4);
   lines.addBoxFrameXZ(-12.6, -leftFrameZSpan, 3.2, leftFrameZSpan, -0.06, 1.0, LINE_STYLE_GUIDE, 0.36);
 
   const zBranchOffset = Math.max(1.8, seqEz * 0.5 + 0.9);
@@ -1883,7 +1888,7 @@ export function buildDoryHypersphereScene(
     label: `8D Latent Trace {x, u_1..s_${ctx.kLoops}}`,
     cx: 6.7,
     cy: 0.0,
-    cz: -1.11,
+    cz: trajectoryZ,
     ex: dEx,
     ey: sheetH,
     ez: trajEz,
@@ -1959,16 +1964,13 @@ export function buildDoryHypersphereScene(
       ex: 0.44,
       ey: 0.06,
       ez: 0.44,
-      kind: RIBBON_KIND_ARROW_POS_X,
+      kind: RIBBON_KIND_ARROW_POS_Z,
       colorId: RIBBON_COLOR_AMBER,
       alpha: 0.34,
     });
   }
 
   // --- PEDESTAL (b): EXPLORATORY 2D PCA UNIT DISK (PROJECTED NORMS <= 1; ALL METRICS IN 8D) ---
-  const pcaCenterX = 7.05;
-  const pcaCenterZ = -4.5;
-  const pcaRadius = 1.62;
   const pcaPlaneY = 0.02;
 
   const drawUnitDiskWireframe = (
@@ -2124,8 +2126,14 @@ export function buildDoryHypersphereScene(
   // The scalar construction lies in span(a,b). The amber chord and its
   // coral extension are unnormalized. The surface samples use the actual
   // normalized linear interpolation curve from the paired 2D instrument.
-  const stroke = (points: Vec3[], radius: number, tint: Vec3, signal: number, arrow = false) =>
-    glass.push({ kind: 'tube', points, radius, tint, signal, opacity: 0.98, arrow });
+  const distance = (p: Vec3, q: Vec3) => Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+  const stroke = (path: Vec3[], radius: number, tint: Vec3, signal: number, arrow = false) => {
+    const points: Vec3[] = [];
+    for (const point of path) {
+      if (!points.length || distance(point, points[points.length - 1]!) > 1e-7) points.push(point);
+    }
+    if (points.length > 1) glass.push({ kind: 'tube', points, radius, tint, signal, opacity: 0.98, arrow });
+  };
   stroke([center, a], 0.032, GLASS.sapphire, 1);
   stroke([center, b], 0.032, GLASS.cyan, 1);
   stroke([a, b], 0.044, GLASS.amber, 1);
@@ -2147,7 +2155,13 @@ export function buildDoryHypersphereScene(
   // are collinear so they share the third axis in this orthogonal section.
   const blend = nlerp.blendedPreNorm.subarray(selectedTokenOffset * d, (selectedTokenOffset + 1) * d);
   const pre = world(...span.projectedBlendedPreNorm2d, span.outOfPlaneNorm * Math.hypot(...blend));
-  stroke([center, pre, output], 0.048, GLASS.violet, span.meanEffectiveAlpha);
+  // Channel-wise normalization preserves direction. Drawing past the normalized
+  // point and doubling back collapses the tube normal. Keep both exact markers.
+  const rPre = distance(center, pre);
+  const rOut = distance(center, output);
+  const collinear = distance(pre, output) - Math.abs(rPre - rOut) < 1e-6;
+  stroke(collinear ? [center, rPre >= rOut ? pre : output] : [center, pre, output],
+    0.048, GLASS.violet, span.meanEffectiveAlpha);
   stroke([projected, output], 0.026, GLASS.violet, span.outOfPlaneNorm);
   glass.push({ kind: 'sphere', center: pre, radius: 0.084, tint: GLASS.violet,
     signal: span.meanEffectiveAlpha, opacity: 1 });
@@ -2438,16 +2452,26 @@ export function buildDoryHypersphereScene(
   }
 
   // 9. Active Cell Popover & World Fit Bounds
-  const activeCellPopover = buildHoveredCellPopover(
-    options.hoveredCell,
-    sheetsByPartId,
-    spanningSubspace,
-    exploratoryPca,
-    counterfactualCoda,
-    tokenLabels,
-    counterfactualTokenIds,
-    finalLoopProbsT1,
-  );
+  const spanNodes = new Map<string, CellPopoverSpec>([
+    ['span_vec_a', { world: a, tensorLabel: 'NLERP · residual a', coordLabel: 'Normalized input',
+      equation: 'a = N(x)', valueText: `(${span.a2d.map(v => v.toFixed(4)).join(', ')})` }],
+    ['span_vec_b', { world: b, tensorLabel: 'NLERP · update b', coordLabel: 'Normalized mixer output',
+      equation: 'b = N(mixer(x))', valueText: `(${span.b2d.map(v => v.toFixed(4)).join(', ')})` }],
+    ['span_nlerp_out', { world: output, tensorLabel: 'NLERP · output', coordLabel: 'Channel-wise update',
+      equation: 'N(a + |α̂| ⊙ (b − a))', valueText: `off-plane norm ${span.outOfPlaneNorm.toFixed(4)}` }],
+  ]);
+  const resolvePopover = (cell: DoryPickIdentity): CellPopoverSpec | null =>
+    spanNodes.get(cell.partId ?? '') ?? buildHoveredCellPopover(
+      cell,
+      sheetsByPartId,
+      spanningSubspace,
+      exploratoryPca,
+      counterfactualCoda,
+      tokenLabels,
+      counterfactualTokenIds,
+      finalLoopProbsT1,
+    );
+  const activeCellPopover = options.hoveredCell ? resolvePopover(options.hoveredCell) : null;
 
   const stageBoundaryAabb = computeBoundsFromPoints(
     [
@@ -2532,6 +2556,7 @@ export function buildDoryHypersphereScene(
     calipers: Object.freeze(calipers),
     activeCellGrids: Object.freeze(activeCellGrids),
     activeCellPopover,
+    resolvePopover,
     hypersphereMetadata,
   });
 

@@ -409,7 +409,7 @@ function synthesizeFallbackPopover(
 
   const tensorLabel = hoveredCell.tensorKey ?? hoveredCell.partId ?? `Dory · ${hoveredCell.viewMode}`;
   const coordLabel =
-    coordParts.length > 0 ? coordParts.join(' · ') : (hoveredCell.semanticTag ?? hoveredCell.viewMode);
+    coordParts.length > 0 ? coordParts.join(' · ') : hoveredCell.viewMode;
   const badge =
     hoveredCell.kvPolicy !== null
       ? `${hoveredCell.kvPolicy}${hoveredCell.cacheRole ? ` · ${hoveredCell.cacheRole}` : ''}`
@@ -422,7 +422,7 @@ function synthesizeFallbackPopover(
     tensorLabel,
     coordLabel,
     ...(badge !== undefined ? { badge } : {}),
-    equation: hoveredCell.semanticTag ?? `View: ${scene.viewMode}`,
+    equation: `View: ${scene.viewMode}`,
     valueText: hoveredCell.sublayerKind ?? 'active',
   };
 }
@@ -453,7 +453,8 @@ export function resolveActiveDoryPopoverSpec(
   ) {
     return scene.activeCellPopover;
   }
-  return synthesizeFallbackPopover(scene, hoveredCell);
+  if (hoveredCell.viewMode !== scene.viewMode || !findPickBoxForHoveredCell(scene, hoveredCell)) return null;
+  return scene.resolvePopover?.(hoveredCell) ?? synthesizeFallbackPopover(scene, hoveredCell);
 }
 
 // ============================================================================
@@ -761,7 +762,7 @@ export class DorySpatialOverlay implements DorySpatialOverlayHandle {
     this.svg.setAttribute('viewBox', `0 0 ${hostWidth} ${hostHeight}`);
 
     const minY = Math.max(8, input.topInsetPx ?? 12);
-    const maxY = Math.max(minY + 48, hostHeight - Math.max(10, input.bottomInsetPx ?? 16));
+    const maxY = Math.max(minY, hostHeight - Math.max(10, input.bottomInsetPx ?? 16));
 
     const hudAvoidRects: DoryOverlayRect[] = [];
     const occupied: MutablePlacedRect[] = [];
@@ -1079,8 +1080,8 @@ export class DorySpatialOverlay implements DorySpatialOverlayHandle {
     if (scene.kvDepthTicks.length > 0 && pxPerWorldUnit >= 18) {
       // Give the boundaries first choice of space. They still have to clear
       // the HUD, other labels, and one another at every zoom level.
-      const priority = (token: number) => (token === 8 || token === 16 ? 1 : 0);
-      const ticks = [...scene.kvDepthTicks].sort((a, b) => priority(b.token) - priority(a.token));
+      const priority = (role?: string) => (role === 'swaWindow' || role === 'capacity' ? 1 : 0);
+      const ticks = [...scene.kvDepthTicks].sort((a, b) => priority(b.axisRole) - priority(a.axisRole));
       let kvTickCursor = 0;
       for (const tick of ticks) {
         if (kvTickCursor >= this.kvTickPool.length) break;
@@ -1088,9 +1089,9 @@ export class DorySpatialOverlay implements DorySpatialOverlayHandle {
         if (!pt.visible || pt.x < 8 || pt.x > hostWidth - 22 || pt.y < minY || pt.y > maxY) {
           continue;
         }
-        const isSwaWindow = tick.token === 8;
-        const isSwaCap = tick.token === 16;
-        const text = isSwaWindow ? 'W=8' : isSwaCap ? 'cap=16' : `${tick.token}`;
+        const isSwaWindow = tick.axisRole === 'swaWindow';
+        const isSwaCap = tick.axisRole === 'capacity';
+        const text = isSwaWindow ? `W=${tick.token}` : isSwaCap ? `cap=${tick.token}` : `${tick.token}`;
         const w = this.measureText(text, monoFont, 5.8) + 10;
         const h = 14;
         const lx = clamp(pt.x + 3, 8, Math.max(8, hostWidth - w - 8));
@@ -1224,10 +1225,15 @@ export class DorySpatialOverlay implements DorySpatialOverlayHandle {
       this.measureText(spec.valueText, valFont, 6.4) +
       48;
 
-    const maxCardW = Math.max(180, Math.min(Math.max(440, this.defaultPopoverWidthPx), hostWidth - 20));
+    const maxCardW = Math.max(1, Math.min(Math.max(440, this.defaultPopoverWidthPx), hostWidth - 20));
     const cardW = clamp(Math.max(headW, bodyW, 200), Math.min(180, maxCardW), maxCardW);
     const estH = 50 + (headW > cardW ? 18 : 0) + (bodyW > cardW ? 18 : 0);
-    const cardH = clamp(estH, 48, Math.max(88, this.defaultPopoverHeightPx));
+    const maxH = Math.max(1, maxY - minY);
+    this.cellPopover.style.width = Math.floor(cardW) + 'px';
+    this.cellPopover.style.maxHeight = maxH + 'px';
+    this.cellPopover.style.display = 'flex';
+    const measured = this.cellPopover.offsetHeight;
+    const cardH = Math.min(maxH, measured || clamp(estH, 48, Math.max(88, this.defaultPopoverHeightPx)));
 
     const avoidRects: OverlayRect[] = [...hudAvoidRects];
     let targetSheetRect: OverlayRect | null = null;
@@ -1467,11 +1473,15 @@ export class DorySpatialOverlay implements DorySpatialOverlayHandle {
         ? grid.activeValueTextOverride!
         : formatCellOverlayValue(rawValue, grid.format ?? 'signed', isMasked);
 
-      const w = this.measureText(text, cellNumFont, 5.6) + 6;
+      const w = Math.ceil(this.measureText(text, cellNumFont, 5.6)) + 10;
       const h = 13;
       const lx = pt.x - w * 0.5;
       const ly = pt.y - h * 0.5;
 
+      if (lx < 0 || lx + w > hostWidth || ly < minY || ly + h > maxY ||
+          overlapsAny(cellNumRects, lx - 1, ly - 1, lx + w + 1, ly + h + 1) ||
+          overlapsAny(hudAvoidRects, lx, ly, lx + w, ly + h) ||
+          (popoverRect && overlapsAny([popoverRect], lx, ly, lx + w, ly + h))) return false;
       const el = this.cellNumPool[cellNumCursor]!;
       cellNumCursor += 1;
       el.textContent = text;
@@ -1486,7 +1496,13 @@ export class DorySpatialOverlay implements DorySpatialOverlayHandle {
       return true;
     };
 
-    // Pass 1: active cell and active row/col across all visible grids
+    // Reserve exact active cells before any neighboring row or column.
+    for (const pg of prepared) {
+      const { activeCol: c, activeRow: r } = pg.grid;
+      if (pg.showNums && c !== undefined && r !== undefined &&
+          c >= 0 && r >= 0 && c < pg.grid.cols && r < pg.grid.rows) placeCellNum(pg, c, r);
+    }
+    // Pass 1: active row/col across all visible grids
     const remainingPerGrid: {
       readonly pg: PreparedGrid;
       readonly coords: readonly (readonly [number, number])[];
@@ -1509,6 +1525,7 @@ export class DorySpatialOverlay implements DorySpatialOverlayHandle {
       for (let j = 0; j < ordered.length; j += 1) {
         const coord = ordered[j]!;
         const [c, r] = coord;
+        if (c === pg.grid.activeCol && r === pg.grid.activeRow) continue;
         const isPriority =
           (hasActiveCol && c === pg.grid.activeCol) || (hasActiveRow && r === pg.grid.activeRow);
         if (isPriority) {

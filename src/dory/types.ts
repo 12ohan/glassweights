@@ -536,6 +536,9 @@ export interface DoryPhysicalLayerSpec {
 }
 
 export interface DoryCheckpointFormatSpec {
+  readonly container: 'safetensors' | 'gguf-v3';
+  /** First tensor byte; includes the length field or GGUF alignment. */
+  readonly dataOffsetBytes: number;
   readonly id: 'bf16' | 'mxfp8' | 'nvfp4' | 'q5_k_m';
   readonly label: string;
   readonly repoId: string;
@@ -912,6 +915,7 @@ export interface DoryDualRopeTables {
 // ============================================================================
 
 export interface DoryKvBank {
+  readonly writerLimit: number;
   readonly bankSlotId: number;
   readonly physicalLayerIdx: number;
   readonly pairedLayerIdx: number;
@@ -2141,7 +2145,15 @@ export interface DorySessionBranchConfig {
 }
 
 /** Immutable public view of a session branch (never exposes mutable `DoryKvCache` handles). */
+export class DoryCapacityError extends RangeError {
+  constructor(reason: string) {
+    super('Dory capacity: ' + reason);
+    this.name = 'DoryCapacityError';
+  }
+}
+
 export interface DorySessionBranchSnapshot {
+  readonly prefillChunkSizes: readonly number[];
   readonly branchId: string;
   readonly label: string;
   readonly parentBranchId: string | null;
@@ -2282,6 +2294,8 @@ export interface DorySessionCreateOptions {
 }
 
 export interface DorySessionStepOptions {
+  /** Atomically fork and consume a pending token under the new policy. */
+  readonly forkSampling?: DorySamplingConfig;
   /** Optional explicit branch ID to step from its tip; defaults to `activeBranchId` (copy-on-step if rewound). */
   readonly branchId?: string;
   /** Optional explicit uniform in `[0, 1)` for standard decode token sampling. */
@@ -2365,6 +2379,7 @@ export interface DorySession {
    * Throws `RangeError` if the target branch is already halted (`eos` / `capacity_exhausted`).
    */
   step(options?: DorySessionStepOptions): DorySessionRecord;
+  stepBlockReason(options?: DorySessionStepOptions): string | null;
   /**
    * Forks an immutable branch from `fromRecordId`:
    *   - Compatible `(kLoops, kvCacheMode, executionMode)`: clones the reconstructed KV cache at

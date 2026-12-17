@@ -433,8 +433,9 @@ export function softmaxFloat64(
   length: number = logits.length - offset,
   temperature = 1.0,
 ): Float64Array {
-  if (length <= 0) {
-    return new Float64Array(0);
+  if (!Number.isInteger(offset) || !Number.isInteger(length) || offset < 0 ||
+      length < 0 || offset + length > logits.length) {
+    throw new RangeError('Invalid softmax slice.');
   }
   if (!Number.isFinite(temperature) || temperature < 0) {
     throw new RangeError(
@@ -443,22 +444,16 @@ export function softmaxFloat64(
   }
 
   const probs = new Float64Array(length);
-  if (temperature === 0) {
-    probs[argmaxIndex(logits, offset, length)] = 1.0;
-    return probs;
-  }
-
-  const invTemp = 1 / temperature;
   let maxVal = -Infinity;
   for (let i = 0; i < length; i++) {
     const v = logits[offset + i];
-    const scaled = v === -Infinity ? -Infinity : v * invTemp;
-    if (scaled > maxVal) {
-      maxVal = scaled;
-    }
+    if (v === -Infinity) continue;
+    if (!Number.isFinite(v)) throw new RangeError('Invalid softmax logit.');
+    if (v > maxVal) maxVal = v;
   }
-
-  if (!Number.isFinite(maxVal)) {
+  if (maxVal === -Infinity) return probs; // masked helper rows, never sampling support
+  if (temperature === 0) {
+    probs[argmaxIndex(logits, offset, length)] = 1;
     return probs;
   }
 
@@ -469,7 +464,9 @@ export function softmaxFloat64(
       probs[i] = 0;
       continue;
     }
-    const e = Math.exp(v * invTemp - maxVal);
+    // Shift first: a valid subnormal T need not have a finite reciprocal.
+    const delta = v - maxVal;
+    const e = Math.exp(Number.isFinite(delta) ? delta / temperature : v / temperature - maxVal / temperature);
     probs[i] = e;
     sumExp += e;
   }

@@ -1479,3 +1479,32 @@ describe('Gate 3 Provenance Guards — DR20 Hard Throw, DR21 Raycast Picking, Un
     }
   });
 });
+
+it('B9: keeps the PCA axis clear of the trajectory and rejects folded or zero-length tube spans', () => {
+  for (const kLoops of [4, 6, 8] as const) {
+    const session = createDorySession({ initialBranch: { kLoops,
+      promptTokens: [1, 10, 4, 18, 40, 25, 26, 57, 29, 30, 31, 37] } });
+    session.step();
+    for (const loopIteration of [1, kLoops]) {
+      const scene = buildDoryHypersphereScene(session, {
+        physicalLayerIdx: 16, loopIteration, includeCounterfactualCoda: true, counterfactualLoop: 1,
+      });
+      const center = scene.callouts.find(c => c.id === 'callout_exploratory_pca')!.worldPos!;
+      const trace = scene.pickBoxes.find(b => b.partId === 'latent_trajectory_8d')!;
+      expect(center[2] + 1.62 * 1.08).toBeLessThan(trace.min[2]);
+      for (const tube of scene.glass!) {
+        if (tube.kind !== 'tube') continue;
+        const dirs = tube.points.slice(1).map((point, i) => {
+          const dir = point.map((x, axis) => x - tube.points[i]![axis]!);
+          const len = Math.hypot(...dir);
+          expect(len).toBeGreaterThan(1e-7);
+          return dir.map(x => x / len);
+        });
+        for (let i = 1; i < dirs.length; i++) {
+          expect(dirs[i]!.reduce((s, v, j) => s + v * dirs[i-1]![j]!, 0)).toBeGreaterThan(-.999999);
+        }
+      }
+      expect(Array.from(scene.ribbonData.filter((_, i) => i % 12 === 6))).toContain(5);
+    }
+  }
+});

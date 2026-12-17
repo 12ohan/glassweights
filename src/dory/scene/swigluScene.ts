@@ -374,7 +374,8 @@ function buildSwigluHoveredPopover(
         ? `ACCUM REVEAL ${metadata.revealedIntermediateCount}/${dFf}`
         : 'BIAS-FREE DOWN PROJECTION',
       equation: isAccum
-        ? `Σ_{c=0..${Math.max(0, metadata.revealedIntermediateCount - 1)}} M[${row},c] * W_down[${col},c]`
+        ? metadata.revealedIntermediateCount === 0 ? 'empty sum = 0'
+          : `Σ_{c=0..${metadata.revealedIntermediateCount - 1}} M[${row},c] * W_down[${col},c]`
         : `Σ_{c=0..23} M[${row},c] * W_down[${col},c]`,
       valueText: isAccum
         ? `Σ = ${fmtSigned(accumInfo.partialSum, 4)} (full ${fmtSigned(accumInfo.fullSum, 4)})`
@@ -1222,7 +1223,7 @@ export function buildDorySwigluScene(
   const sheetDownWeight = registerSheet({
     partId: 'swiglu_down_proj_weight',
     tensorKey: 'down_proj',
-    label: 'W_down [8, 24] (Row-Unit-Norm, Bias-Free)',
+    label: 'Mini W_down [8 output rows, 24 inputs] · unit rows, no bias',
     cx: 9.8,
     cy: 0,
     cz: 3.35,
@@ -1839,7 +1840,7 @@ export function buildDorySwigluScene(
       title: `Progressive down_proj Accum Reveal (${revealedIntermediateCount} / ${dFf} channels)`,
       body:
         `Fixed ascending D5 reduction (0..23) for pos ${selectedAbsTokenPos} "${selectedTokenText}", output channel d${selectedOutputDim}: ` +
-        `partial sum over [0..${Math.max(0, revealedIntermediateCount - 1)}] = ${fmtSigned(accumInfo.partialSum, 4)} ` +
+        `${revealedIntermediateCount ? 'partial sum over [0..' + (revealedIntermediateCount - 1) + ']' : 'empty sum'} = ${fmtSigned(accumInfo.partialSum, 4)} ` +
         `(full 24-channel dot product = ${fmtSigned(accumInfo.fullSum, 4)}).`,
       tone: isPartialAccum ? 'spec_oxide' : 'swa_cyan',
       worldPos: sheetAccumTerms.frame.center,
@@ -1860,15 +1861,17 @@ export function buildDorySwigluScene(
   ];
 
   // Active cell popover
-  const activeCellPopover = buildSwigluHoveredPopover(
-    options.hoveredCell,
-    sheetsByPartId,
-    mlpTrace,
-    layerWeights,
-    metadata,
-    tokenLabels,
-    accumInfo,
-  );
+  const resolvePopover = (cell: DoryPickIdentity): CellPopoverSpec | null =>
+    buildSwigluHoveredPopover(
+      cell,
+      sheetsByPartId,
+      mlpTrace,
+      layerWeights,
+      metadata,
+      tokenLabels,
+      accumInfo,
+    );
+  const activeCellPopover = options.hoveredCell ? resolvePopover(options.hoveredCell) : null;
 
   const stageBoundaryAabb = computeBoundsFromPoints(
     [
@@ -1933,6 +1936,7 @@ export function buildDorySwigluScene(
     calipers: Object.freeze(calipers),
     activeCellGrids: Object.freeze(activeCellGrids),
     activeCellPopover,
+    resolvePopover,
     swigluMetadata: metadata,
   });
 

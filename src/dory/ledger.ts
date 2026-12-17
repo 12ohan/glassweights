@@ -34,7 +34,7 @@ export const DORY_DISCREPANCY_LEDGER: readonly DoryDiscrepancyEntry[] = Object.f
     title: 'Paper TeX Numeric Omissions',
     summary:
       'Paper TeX uses symbolic d, d_ff, d_h only and omits numeric d=2560, d_ff=7168, d_h=256, V=131072, bias=false, and tie_word_embeddings=false.',
-    provenance: 'dory_architecture.tex (symbolic only) vs. BF16/config.json:L6-24,L121-122',
+    provenance: 'dory_architecture.tex (symbolic only) vs. BF16@ee517dd3/config.json:L6–25,31,36',
     primaryTag: 'VERIFIED-CANONICAL',
     evidenceAxes: Object.freeze({
       origin: 'hf_checkpoint',
@@ -52,9 +52,9 @@ export const DORY_DISCREPANCY_LEDGER: readonly DoryDiscrepancyEntry[] = Object.f
     category: 'spec_config',
     title: 'Upstream DoryConfig Class Default Mismatches',
     summary:
-      'DoryConfig() class defaults disagree with released config.json: vLLM defaults initializer_range=0.02, n_input=0, n_output=0, n_recurrent_loops=1, max_pos=8192, rope_theta=10000 (both); transformers defaults num_hidden_layers=36, max_pos=8192, rope_theta=10000 (both).',
+      'DoryConfig() class defaults disagree with released config.json: vLLM defaults initializer_range=0.02, n_input=0, n_output=0, n_recurrent_loops=1, max_pos=8192 and class theta=10000; its per-kind dict omits theta. Transformers defaults num_hidden_layers=36, max_pos=8192 and distinct 10K/10M theta values.',
     provenance:
-      'vllm/.../configs/dory.py:L55-76; transformers/.../configuration_dory.py:L52-77 vs. BF16/config.json',
+      'vLLM@897e8f279110cce342c9d792ebb5824ed8fcf178/vllm/transformers_utils/configs/dory.py:L13–62; Transformers@993449cfd305f9190bdb62b8f864088e55371762/src/transformers/models/dory/configuration_dory.py:L58–102 vs. BF16@ee517dd3/config.json',
     primaryTag: 'VERIFIED-CANONICAL',
     evidenceAxes: Object.freeze({
       origin: 'upstream_runtime',
@@ -296,9 +296,9 @@ export const DORY_DISCREPANCY_LEDGER: readonly DoryDiscrepancyEntry[] = Object.f
     category: 'runtime_precision',
     title: 'Paper "High Precision" Scales vs. On-Disk BF16 Storage',
     summary:
-      'Paper Section 5 states all learned vectors and scalars remain in high precision, while all 3 HF safetensors checkpoints store all 217 scale vectors as BF16 on disk (upcast to FP32 at runtime; stored as F32 in GGUF Q5_K_M).',
+      'Paper Section 5 states all learned vectors and scalars remain in high precision, while all 3 HF safetensors checkpoints store all 217 scale vectors as BF16 on disk. The GGUF Q5_K_M directory also lists all 217 as BF16. Runtime upcasting is separate.',
     provenance:
-      'quantization.tex:L11 vs. BF16/MXFP8/NVFP4 safetensors headers & conversion/dory.py:L13-19',
+      'quantization.tex:L11 vs. BF16/MXFP8/NVFP4 safetensors headers & GGUF@df53755c v3 tensor directory (type 30)',
     primaryTag: 'VERIFIED-CANONICAL',
     evidenceAxes: Object.freeze({
       origin: 'hf_checkpoint',

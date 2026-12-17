@@ -49,8 +49,9 @@ import {
   RIBBON_COLOR_CYAN,
   RIBBON_COLOR_PERIWINKLE,
   RIBBON_KIND_ARROW_POS_X,
+  RIBBON_KIND_ARROW_NEG_X,
+  RIBBON_KIND_ARROW_NEG_Z,
   type DimensionCaliper,
-  type KvDepthTickAnchor,
   type LandmarkAnchor,
 } from '../../render/primitives';
 import {
@@ -1149,7 +1150,7 @@ export function buildDoryKvCompareScene(
   const aabbs: AABB[] = [];
   const overlayAnchors: DoryOverlayAnchor[] = [];
   const landmarks: LandmarkAnchor[] = [];
-  const kvDepthTicks: KvDepthTickAnchor[] = [];
+  const kvDepthTicks: DorySpatialScene['kvDepthTicks'][number][] = [];
   const calipers: DimensionCaliper[] = [];
   const activeCellGrids: ActiveSheetCellGrid[] = [];
   const sheetsByPartId = new Map<string, PlacedSheetRecord>();
@@ -1986,7 +1987,7 @@ export function buildDoryKvCompareScene(
 
     // KV depth ticks at pos 0, SWA eviction knee W=8, and final position
     if (i === 0 || i === config.slidingWindow || i === promptLen - 1) {
-      kvDepthTicks.push(Object.freeze({ token: i, world: Object.freeze([bx, 0.04, barZ - 0.35] as const) }));
+      kvDepthTicks.push(Object.freeze({ axisRole: i === config.slidingWindow ? 'swaWindow' : 'absolute', token: i, world: Object.freeze([bx, 0.04, barZ - 0.35] as const) }));
     }
   }
 
@@ -2043,7 +2044,7 @@ export function buildDoryKvCompareScene(
     ex: 0.65,
     ey: 0.07,
     ez: 0.32,
-    kind: RIBBON_KIND_ARROW_POS_X,
+    kind: RIBBON_KIND_ARROW_NEG_X,
     colorId: RIBBON_COLOR_AMBER,
     alpha: 0.38,
   });
@@ -2054,7 +2055,7 @@ export function buildDoryKvCompareScene(
     ex: 0.42,
     ey: 0.06,
     ez: 0.42,
-    kind: RIBBON_KIND_ARROW_POS_X,
+    kind: RIBBON_KIND_ARROW_NEG_Z,
     colorId: RIBBON_COLOR_PERIWINKLE,
     alpha: 0.28,
   });
@@ -2279,16 +2280,18 @@ export function buildDoryKvCompareScene(
     }),
   ];
 
-  const activeCellPopover = buildKvComparePopover(
-    options.hoveredCell,
-    sheetsByPartId,
-    perLoopAttn,
-    lastLoopAttn,
-    swaRingInfo,
-    perPositionDivergence,
-    kLoops,
-    partitionMode,
-  );
+  const resolvePopover = (cell: DoryPickIdentity): CellPopoverSpec | null =>
+    buildKvComparePopover(
+      cell,
+      sheetsByPartId,
+      perLoopAttn,
+      lastLoopAttn,
+      swaRingInfo,
+      perPositionDivergence,
+      kLoops,
+      partitionMode,
+    );
+  const activeCellPopover = options.hoveredCell ? resolvePopover(options.hoveredCell) : null;
 
   const stageBoundaryAabb = computeBoundsFromPoints(
     [
@@ -2382,6 +2385,7 @@ export function buildDoryKvCompareScene(
     calipers: Object.freeze(calipers),
     activeCellGrids: Object.freeze(activeCellGrids),
     activeCellPopover,
+    resolvePopover,
     kvCompareMetadata,
   });
 

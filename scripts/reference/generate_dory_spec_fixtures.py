@@ -637,14 +637,17 @@ def logits_to_sampling_probs_f64(
     top_p: float = 1.0,
 ) -> list[float]:
     v_len = len(scaled_logits)
+    if (not math.isfinite(temperature) or temperature < 0 or
+            not any(math.isfinite(z) for z in scaled_logits) or
+            any(not math.isfinite(z) and z != -math.inf for z in scaled_logits)):
+        raise ValueError("Invalid temperature or sampling support")
     if temperature == 0.0:
         out = [0.0] * v_len
         out[argmax_f64(scaled_logits)] = 1.0
         return out
 
-    inv_t = 1.0 / float(temperature)
     max_z = max(scaled_logits)
-    exps = [math.exp((z - max_z) * inv_t) for z in scaled_logits]
+    exps = [math.exp((z - max_z) / temperature) for z in scaled_logits]
     s = math.fsum(exps)
     probs = [e / s for e in exps]
 
