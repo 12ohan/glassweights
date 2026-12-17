@@ -25,7 +25,8 @@ import {
   type TocSectionId,
   type ViewMode,
 } from '../model/state';
-import { fmtSigned, formatEpsLabel, GQA_STEPPER_STEPS } from '../math/gqaSim';
+import { fmtSigned } from '../shared/format';
+import { formatEpsLabel, GQA_STEPPER_STEPS } from '../math/gqaSim';
 import type { HybridExecutionResult } from '../math/hybridFlow';
 import {
   getActiveDecodeBranch,
@@ -59,7 +60,7 @@ import {
   type CutawaySceneGeometry,
 } from '../scene/cutaways';
 import { computeMoeSheetReveal } from '../scene/moeSpatial';
-import { describeSpineWaveStage } from '../scene/spine';
+import { describeSpineWaveStage, macroWeightPrecision } from '../scene/spine';
 import {
   beatsForChapter,
   getWalkthroughBeat,
@@ -318,7 +319,12 @@ interface SectionCopy {
   readonly inspectKind?: BayKind;
 }
 
-const WEIGHTS_SUMMARY_LINE = 'Weights: 31.6B (~63 GB, ~94% MoE) · 3.2B active';
+// Pinned safetensors headers, including correction biases and quantization
+// scales. These decimal payload sizes are independent of sequence state.
+const checkpointBytes = {
+  bf77c3174f68ad409e1c2aa60daeb46e32d1c606: 63_155_892_352,
+  '9bee19446c0dfd01f356e10979d225b2a6621944': 32_679_949_312,
+} as const;
 const SHARED_EXPERT_NOTE =
   'Shared expert width 3,712 (= 2 × 1,856 in NVIDIA paper, fused in checkpoint)';
 
@@ -1252,18 +1258,27 @@ export class MacroControls {
       this.lastReadoutKey = readoutKey;
       const mem = memoryFor(this.spec, state.tokens, state.precision);
       const fmt = formatMemoryReadout(mem);
+      const revision = state.precision === 'bf16'
+        ? 'bf77c3174f68ad409e1c2aa60daeb46e32d1c606' : '9bee19446c0dfd01f356e10979d225b2a6621944';
+      const bytes = checkpointBytes[revision];
+      const gate = macroWeightPrecision(this.spec.bays[1], state.precision).router.toUpperCase();
 
       this.els.memoryReadoutLines.innerHTML = '';
       const rows = [
         { text: fmt.mambaText, cls: 'readout-line readout-fixed' },
         { text: fmt.kvText, cls: 'readout-line readout-kv' },
         { text: fmt.referenceText, cls: 'readout-line readout-ref' },
-        { text: WEIGHTS_SUMMARY_LINE, cls: 'readout-line readout-weights' },
+        {
+          text: `Weights · ${state.precision === 'bf16' ? 'BF16' : 'FP8 Selective'} · ${(bytes / 1e9).toFixed(2)} GB`,
+          cls: 'readout-line readout-weights',
+          title: `Tensor payload ${bytes} B (${revision}) · pre-norm BF16 · gate ${gate} · excludes sequence state`,
+        },
       ];
       for (const r of rows) {
         const div = document.createElement('div');
         div.className = r.cls;
         div.textContent = r.text;
+        if (r.title) div.title = r.title;
         this.els.memoryReadoutLines.appendChild(div);
       }
     }
@@ -1998,7 +2013,7 @@ export class MacroControls {
             };
           })()
         : null;
-    const displayCopy = resolveBeatDisplayCopy(beat, liveDecodeSummary);
+    const displayCopy = resolveBeatDisplayCopy(beat, liveDecodeSummary, state.precision);
 
     const scrollBody = document.createElement('div');
     scrollBody.className = 'tour-scroll-body';
@@ -2012,7 +2027,7 @@ export class MacroControls {
 
     const badge = document.createElement('span');
     badge.className = 'ed-badge';
-    if (beat.precision === 'fp8_selective') badge.classList.add('ed-badge-gold');
+    if (state.precision === 'fp8_selective') badge.classList.add('ed-badge-gold');
     badge.textContent = displayCopy.badge;
 
     header.append(title, badge);
@@ -2347,7 +2362,7 @@ export class MacroControls {
     resetBtn.className = 'mtemp-btn ar-reset-btn';
     resetBtn.dataset.testid = 'ar-decode-reset';
     resetBtn.textContent = 'Reset';
-    resetBtn.title = 'Reset cached AR decode session back to 4-token prefill';
+    resetBtn.title = `Reset to ${session.initialPromptTokenIds.length}-token prefill`;
     resetBtn.addEventListener('click', () => this.cb.onDecodeReset());
 
     const snapInfo = document.createElement('span');
@@ -2674,7 +2689,7 @@ export class MacroControls {
             ? 'Compute: BF16 weights & activations'
             : computePrec === 'bf16'
               ? 'Compute: BF16 preserved (sensitive bay in FP8 Selective)'
-              : 'Compute: FP8 weights & activations (quantized)';
+              : 'FP8 projections · BF16 pre-norm';
 
         let storageLine: string;
         let narrative: string;
@@ -2696,7 +2711,8 @@ export class MacroControls {
         } else {
           storageLine = 'Memory: 0 B token history (stateless MoE layer)';
           narrative = `Bay ${formatBayId(bay.id)} routes each token through a 128-score sigmoid gate to activate six routed experts (width 1,856, non-gated ReLU²) in parallel alongside one always-active shared expert.`;
-          extraSpecs.push(SHARED_EXPERT_NOTE);
+          const gate = macroWeightPrecision(bay, precision).router;
+          extraSpecs.push(`Router gate weights: ${gate.toUpperCase()}`, SHARED_EXPERT_NOTE);
         }
 
         if (stream) {

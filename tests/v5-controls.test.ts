@@ -714,6 +714,36 @@ describe('V4/V5 MacroControls UI integration', () => {
     controls.dispose();
   });
 
+  it('uses checkpoint payload and prompt provenance independently of generated length', () => {
+    installMockDocument();
+    const { els, raw } = createMockControlsElements();
+    const controls = new MacroControls(NEMOTRON_SPEC, els, createSpyCallbacks());
+    const state = createInitialState(defaultPose, true);
+    const model = createDefaultHybridModel();
+    for (const size of [8, 4]) {
+      const session = stepDecodeSessionGreedy(createDecodeSession(model, { promptTokenIds: defaultTokenIdsForLength(size) }));
+      Object.assign(state, { tourActive: size === 8, tourBeat: 19, executionMode:'ar_decode', tokens:size+1 });
+      for (const [precision,gb,rev,bytes,gate,kv] of [
+        ['bf16', '63.16', 'bf77c317', '63155892352', 'BF16', 6],
+        ['fp8_selective', '32.68', '9bee1944', '32679949312', 'FP32', 3],
+      ] as const) {
+        state.precision = precision;
+        controls.sync(state, null, false, null, session);
+        const line = els.memoryReadoutLines.children[3] as HTMLElement;
+        expect(line.textContent).toContain(gb + ' GB');
+        expect(line.title).toContain(rev);
+        expect(line.title).toContain(bytes);
+        expect(line.title).toContain('gate ' + gate);
+        expect(els.memoryReadoutLines.textContent).toContain(`KV ${kv*(size+1)} KiB`);
+        expect(raw.editorialPanel.findOne(el => el.dataset.testid === 'ar-decode-reset')!.title).toContain(size + '-token');
+        if (size === 8) {
+          expect(raw.editorialPanel.textContent).toContain(`${9*kv} KiB at T=9`);
+          expect(raw.editorialPanel.findOne(el => el.classList.contains('ed-badge'))!.classList.contains('ed-badge-gold')).toBe(kv === 3);
+        }
+      }
+    }
+  });
+
   it('keeps tower cards on the active local AR stream through navigation and branching', () => {
     installMockDocument();
     const { els, raw } = createMockControlsElements();

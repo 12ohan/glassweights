@@ -207,7 +207,7 @@ export class MemoryScalingDrawer {
     this.probeSlider.setAttribute('aria-label', 'Context length from 1 to 1,048,576 tokens');
     this.on(this.probeSlider, 'input', () => {
       const norm = Number(this.probeSlider.value) / 1000;
-      this.cb.onProbeTokensChange(tokensFromLogPosition(norm));
+      if (Number.isFinite(norm)) this.cb.onProbeTokensChange(tokensFromLogPosition(norm));
     });
 
     const jumpRow = document.createElement('div');
@@ -275,7 +275,8 @@ export class MemoryScalingDrawer {
       this.previouslyFocused = active && typeof active.focus === 'function' ? active : null;
     }
 
-    const clampedTokens = Math.max(1, Math.min(MAX_SCALING_TOKENS, Math.round(probeTokens)));
+    const clampedTokens = Number.isFinite(probeTokens)
+      ? Math.max(1, Math.min(MAX_SCALING_TOKENS, Math.round(probeTokens))) : 1;
     const key = `${precision}:${clampedTokens}`;
     if (key !== this.lastKey) {
       this.lastKey = key;
@@ -851,7 +852,6 @@ export class MemoryScalingDrawer {
         label: '52-layer GQA ref',
         value: formatBytesAdaptive(m.referenceBytes),
         bytes: `${savingsText}`,
-        tone: ratio >= 1 ? 'green' : 'muted',
       },
     ];
 
