@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { makeViewportMetrics, type CameraSnapshot } from '../src/render/camera';
-import { RenderDevice } from '../src/render/device';
+import { PALETTE, RenderDevice } from '../src/render/device';
 import { GlassManifoldPass, GlassSlabPass, StudioFloorPass } from '../src/render/glassPasses';
 import { LinesPass } from '../src/render/lines';
 import { pickMacroBay, type PickBox } from '../src/render/pick';
 import { FlatFlowRibbonsPass, RibbonsPass } from '../src/render/ribbons';
 import { makeSheetFrame3D } from '../src/render/sheetFrame';
-import { SheetsPass } from '../src/render/sheets';
+import { SHEET_BASIS_FLOATS, SHEET_INSTANCE_FLOATS, SHEET_REVEAL_FLOATS, SheetsPass } from '../src/render/sheets';
 import { SolidsPass } from '../src/render/solids';
 
 type Handle = { kind: string; samples: number };
@@ -19,8 +19,13 @@ function mockGL(...faults: Fault[]) {
   const calls = new Map<string, number>();
   const blits: [number, number | null][] = [];
   const shaders: string[] = [];
+  const clearColors: number[][] = [];
+  const viewports: number[][] = [];
+  const scissors: number[][] = [];
+  const bufferUploads: { op: string; buffer: Handle | null; bytes: number }[] = [];
+  const enabledAttribs: number[] = [];
   let invalid = 0, lost = false, draws = 0;
-  let read: Handle | null, draw: Handle | null, storage: Handle;
+  let read: Handle | null, draw: Handle | null, storage: Handle, arrayBuf: Handle | null = null;
   const gl = new Proxy({}, {
     get(_, key: string) {
       if (key === key.toUpperCase()) return key;
@@ -44,6 +49,13 @@ function mockGL(...faults: Fault[]) {
           case 'getShaderParameter':
           case 'getProgramParameter': return true;
           case 'shaderSource': shaders.push(args[1]); break;
+          case 'clearColor': clearColors.push(args.slice(0, 4)); break;
+          case 'viewport': viewports.push(args.slice(0, 4)); break;
+          case 'scissor': scissors.push(args.slice(0, 4)); break;
+          case 'bindBuffer': if (args[0] === 'ARRAY_BUFFER') arrayBuf = args[1]; break;
+          case 'bufferData': bufferUploads.push({ op: key, buffer: arrayBuf, bytes: args[1]?.byteLength ?? 0 }); break;
+          case 'bufferSubData': bufferUploads.push({ op: key, buffer: arrayBuf, bytes: args[2]?.byteLength ?? 0 }); break;
+          case 'enableVertexAttribArray': enabledAttribs.push(args[0]); break;
           case 'isContextLost': return lost;
           case 'checkFramebufferStatus': return 'FRAMEBUFFER_COMPLETE';
           case 'bindFramebuffer':
@@ -66,7 +78,7 @@ function mockGL(...faults: Fault[]) {
   }) as WebGL2RenderingContext;
   const canvas = { getContext: () => gl, width: 0, height: 0 } as unknown as HTMLCanvasElement;
   return {
-    gl, canvas, calls, live, blits, shaders,
+    gl, canvas, calls, live, blits, shaders, clearColors, viewports, scissors, bufferUploads, enabledAttribs,
     lose() { lost = true; live.clear(); },
     restore() { lost = false; },
     get draws() { return draws; },
@@ -279,5 +291,110 @@ describe('Cell guides and hit alignment', () => {
         expect([hit?.hitRow, hit?.hitCol]).toEqual([cell, cell]);
       }
     }
+  });
+});
+
+
+describe('RenderDevice custom clearColor (#21) & SheetsPass reveal-only upload (#73)', () => {
+  it('clears once per frame with default studioWhite or optional custom clearColor while preserving inset scissor', () => {
+    const m = mockGL();
+    const device = new RenderDevice(m.canvas);
+    const inset = makeViewportMetrics(0, 0, 320, 240, 1, 24, 12);
+    const fb = device.ensureSize(inset);
+
+    device.beginFrame(fb);
+    expect(m.calls.get('clear')).toBe(1);
+    expect(m.clearColors.at(-1)).toEqual([...PALETTE.studioWhite, 1.0]);
+    expect(m.viewports.slice(-2)).toEqual([
+      [0, 0, fb.backingWidth, fb.backingHeight],
+      [fb.vpX, fb.vpY, fb.vpWidth, fb.vpHeight],
+    ]);
+    expect(m.scissors.at(-1)).toEqual([fb.vpX, fb.vpY, fb.vpWidth, fb.vpHeight]);
+    device.endFrame(fb);
+
+    const sigmaClear = [0.9686, 0.9725, 0.9804, 1.0] as const;
+    device.beginFrame(fb, sigmaClear);
+    expect(m.calls.get('clear')).toBe(2);
+    expect(m.clearColors.at(-1)).toEqual([...sigmaClear]);
+    expect(m.viewports.slice(-2)).toEqual([
+      [0, 0, fb.backingWidth, fb.backingHeight],
+      [fb.vpX, fb.vpY, fb.vpWidth, fb.vpHeight],
+    ]);
+    expect(m.scissors.at(-1)).toEqual([fb.vpX, fb.vpY, fb.vpWidth, fb.vpHeight]);
+    device.endFrame(fb);
+
+    device.dispose();
+    m.assertClean();
+  });
+
+  it('updates only revealVbo via uploadReveal and guards mismatch, missing init, and context loss', () => {
+    const m = mockGL();
+    const device = new RenderDevice(m.canvas);
+    const pass = new SheetsPass(m.gl);
+    const count = 2;
+    const inst = new Float32Array(count * SHEET_INSTANCE_FLOATS);
+    const basis = new Float32Array(count * SHEET_BASIS_FLOATS);
+    const revA = new Float32Array(count * SHEET_REVEAL_FLOATS);
+    const revB = new Float32Array(count * SHEET_REVEAL_FLOATS);
+    revB.set([1, 3, 2, 0.5, 1, 1, 0, 0.25]);
+
+    // Before first full upload: refuses safely with 0 uploads
+    m.bufferUploads.length = 0;
+    expect(pass.uploadReveal(revA)).toBe(false);
+    expect(m.bufferUploads).toHaveLength(0);
+
+    // Full upload with reveal buffer -> subsequent uploadReveal uses bufferSubData on revealVbo ONLY
+    pass.upload(inst, count, basis, revA);
+    const fullUploads = m.bufferUploads.slice();
+    expect(fullUploads).toHaveLength(3);
+    const [instBuf, basisBuf, revealBuf] = fullUploads.map(u => u.buffer);
+    expect(revealBuf).not.toBe(instBuf);
+    expect(revealBuf).not.toBe(basisBuf);
+
+    m.bufferUploads.length = 0;
+    expect(pass.uploadReveal(revB)).toBe(true);
+    expect(m.bufferUploads).toEqual([
+      { op: 'bufferSubData', buffer: revealBuf, bytes: revB.byteLength },
+    ]);
+
+    // Count mismatch (too short or too long) returns false with 0 uploads
+    m.bufferUploads.length = 0;
+    expect(pass.uploadReveal(new Float32Array((count - 1) * SHEET_REVEAL_FLOATS))).toBe(false);
+    expect(pass.uploadReveal(new Float32Array((count + 1) * SHEET_REVEAL_FLOATS))).toBe(false);
+    expect(m.bufferUploads).toHaveLength(0);
+
+    // Full upload WITHOUT reveal -> first uploadReveal allocates via bufferData & enables attrib 12, next uses bufferSubData
+    pass.upload(inst, count, basis);
+    m.bufferUploads.length = 0;
+    m.enabledAttribs.length = 0;
+    expect(pass.uploadReveal(revA)).toBe(true);
+    expect(m.bufferUploads).toEqual([
+      { op: 'bufferData', buffer: revealBuf, bytes: revA.byteLength },
+    ]);
+    expect(m.enabledAttribs).toContain(12);
+    m.bufferUploads.length = 0;
+    expect(pass.uploadReveal(revB)).toBe(true);
+    expect(m.bufferUploads).toEqual([
+      { op: 'bufferSubData', buffer: revealBuf, bytes: revB.byteLength },
+    ]);
+
+    // Context loss and re-init before full upload both guard safely
+    m.lose();
+    m.bufferUploads.length = 0;
+    expect(pass.uploadReveal(revB)).toBe(false);
+    expect(m.bufferUploads).toHaveLength(0);
+
+    device.markLost(true);
+    m.restore();
+    device.markLost(false);
+    pass.init();
+    m.bufferUploads.length = 0;
+    expect(pass.uploadReveal(revB)).toBe(false);
+    expect(m.bufferUploads).toHaveLength(0);
+
+    pass.dispose();
+    device.dispose();
+    expect(pass.uploadReveal(revB)).toBe(false);
+    m.assertClean();
   });
 });

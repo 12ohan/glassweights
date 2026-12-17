@@ -2160,9 +2160,7 @@ export function createSigmaSpatialApp(
     }
 
     const fb = device.ensureSize(metrics);
-    device.beginFrame(fb);
-    gl.clearColor(CLEAR_RGBA[0], CLEAR_RGBA[1], CLEAR_RGBA[2], CLEAR_RGBA[3]);
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    device.beginFrame(fb, CLEAR_RGBA);
 
     // Opaque surfaces write depth after the floor. The glass respects those writes.
     if (scene.floor) {

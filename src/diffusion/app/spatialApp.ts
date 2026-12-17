@@ -1361,13 +1361,8 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
       return;
     }
 
-    if (pendingUploadMode === 'reveal' && !scene.glass) {
-      sheetsPass.upload(
-        scene.sheetData ?? new Float32Array(0),
-        scene.sheetCount ?? 0,
-        scene.sheetBasisData,
-        scene.sheetRevealData,
-      );
+    if (pendingUploadMode === 'reveal' && !scene.glass && scene.sheetRevealData
+      && sheetsPass.uploadReveal(scene.sheetRevealData)) {
       pendingUploadMode = 'none';
       return;
     }

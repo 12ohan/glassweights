@@ -75,7 +75,7 @@ import {
 } from './accumulation';
 import type { AtlasSlice } from './atlasPacker';
 import type { CutawayPartInfo, CutawaySceneGeometry, MoECutawayStats } from './cutaways';
-import { buildMoeValueAtlas } from './moeAtlas';
+import { buildMoeValueAtlas, type MoeValueAtlas } from './moeAtlas';
 import {
   buildMoeActiveCellGrids,
   buildMoeActiveOpPartIds,
@@ -621,6 +621,8 @@ function buildMoePartCatalog(params: {
   return partCatalog;
 }
 
+let lastMoeAtlas: { sim: MoeSimResult; tok: number; exp: number; atlas: MoeValueAtlas } | null = null;
+
 export function buildMoECutaway(opts: BuildMoECutawayOptions): CutawaySceneGeometry {
   const bayId: 2 | 52 = opts.bayId === 52 ? 52 : 2;
   const clampedT = opts.simOverride
@@ -665,7 +667,10 @@ export function buildMoECutaway(opts: BuildMoECutawayOptions): CutawaySceneGeome
   const absFocusToken = focusToken + (sim.startTokenOffset ?? 0);
   const focusTokLabel = sim.tokenLabels[focusToken] ?? `t${absFocusToken}`;
 
-  const atlas = buildMoeValueAtlas(sim, focusToken, focusExpert);
+  const atlas =
+    lastMoeAtlas && lastMoeAtlas.sim === sim && lastMoeAtlas.tok === focusToken && lastMoeAtlas.exp === focusExpert
+      ? lastMoeAtlas.atlas
+      : (lastMoeAtlas = { sim, tok: focusToken, exp: focusExpert, atlas: buildMoeValueAtlas(sim, focusToken, focusExpert) }).atlas;
 
   // Compute live formula readout if a cell is hovered/selected/stepped
   const activeFormula: MoeCellFormula | null = effectiveActiveCell

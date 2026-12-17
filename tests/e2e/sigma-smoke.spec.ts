@@ -1127,3 +1127,92 @@ test('Sigma Issue #18 & #20: Fault Lab 3B->8B->3B/step invalidation & coalesced 
   expect(replayMetrics.glErrorCount).toBe(0);
   guards.assertClean();
 });
+
+test('15. Issue #21: Each 3D frame clears the WebGL framebuffer exactly once with Sigma background across all 4 views (desktop & mobile)', async ({
+  page,
+}) => {
+  const guards = attachRuntimeGuards(page);
+  await page.goto(`${ROOT_BASE_URL}/sigma/`, { waitUntil: 'networkidle' });
+  await waitForSigmaSettled(page);
+
+  const canvas = getAppCanvasLocator(page, 'sigma');
+  await canvas.evaluate((c) => {
+    const gl = (c as HTMLCanvasElement).getContext('webgl2')!;
+    const probe = {
+      lastColor: [0, 0, 0, 0] as number[],
+      inFrameClears: 0,
+      perFrameClears: [] as number[],
+      clearColors: [] as number[][],
+    };
+    Object.assign(window, { __sigmaClearProbe: probe });
+    gl.clearColor = new Proxy(gl.clearColor, {
+      apply(target, receiver, args) {
+        probe.lastColor = [Number(args[0]), Number(args[1]), Number(args[2]), Number(args[3])];
+        return Reflect.apply(target, receiver, args);
+      },
+    });
+    gl.clear = new Proxy(gl.clear, {
+      apply(target, receiver, args) {
+        if (probe.inFrameClears === 0) {
+          queueMicrotask(() => {
+            probe.perFrameClears.push(probe.inFrameClears);
+            probe.inFrameClears = 0;
+          });
+        }
+        probe.inFrameClears += 1;
+        probe.clearColors.push([...probe.lastColor]);
+        return Reflect.apply(target, receiver, args);
+      },
+    });
+  });
+
+  const viewOrder: readonly SigmaViewId[] = ['representation', 'steering', 'formation', 'macro'];
+  const viewports = [
+    { label: 'desktop', width: 1440, height: 900 },
+    { label: 'mobile', width: 320, height: 568 },
+  ] as const;
+
+  for (const vp of viewports) {
+    await page.setViewportSize({ width: vp.width, height: vp.height });
+    await waitFrames(page, 2);
+
+    for (const viewId of viewOrder) {
+      await page.evaluate(() => {
+        const p = (window as unknown as Window & {
+          __sigmaClearProbe: { perFrameClears: number[]; clearColors: number[][] };
+        }).__sigmaClearProbe;
+        p.perFrameClears.length = 0;
+        p.clearColors.length = 0;
+      });
+
+      await page.getByTestId(`sigma-view-tab-${viewId}`).click();
+      await waitForSigmaSettled(page);
+      await waitFrames(page, 2);
+
+      const sample = await page.evaluate(() => {
+        const p = (window as unknown as Window & {
+          __sigmaClearProbe: { perFrameClears: number[]; clearColors: number[][] };
+        }).__sigmaClearProbe;
+        return {
+          perFrameClears: [...p.perFrameClears],
+          clearColors: p.clearColors.map((c) => [...c]),
+        };
+      });
+
+      expect(sample.perFrameClears.length, `${vp.label}/${viewId}: at least 1 rendered frame`).toBeGreaterThanOrEqual(1);
+      for (const n of sample.perFrameClears) {
+        expect(n, `${vp.label}/${viewId}: exactly 1 gl.clear per 3D frame`).toBe(1);
+      }
+      for (const rgba of sample.clearColors) {
+        expect(rgba[0]).toBeCloseTo(0.9686, 4);
+        expect(rgba[1]).toBeCloseTo(0.9725, 4);
+        expect(rgba[2]).toBeCloseTo(0.9804, 4);
+        expect(rgba[3]).toBeCloseTo(1.0, 4);
+      }
+      await assertCanvasNonBlank(canvas, `${vp.label} 3D view ${viewId}`);
+      expect((await getSigmaDebug(page)).glErrorCount, `${vp.label}/${viewId} GL errors`).toBe(0);
+    }
+  }
+
+  guards.assertClean();
+});

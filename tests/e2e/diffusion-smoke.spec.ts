@@ -686,11 +686,19 @@ test('SwiGLU visible-count boundaries and ten live reveal inputs', async ({ page
 
   await id('canvas').evaluate(c => {
     const gl = (c as HTMLCanvasElement).getContext('webgl2')!;
-    const counts = { buffers: 0, bytes: 0, textures: 0, timelineMutations: 0 };
-    Object.assign(window, { counts });
+    const ext = gl.getExtension('WEBGL_lose_context')!;
+    const counts = { buffers: 0, bufferData: 0, bufferSubData: 0, bytes: 0, textures: 0, timelineMutations: 0 };
+    Object.assign(window, { counts, loseTestContext: () => ext.loseContext(), restoreTestContext: () => ext.restoreContext() });
     gl.bufferData = new Proxy(gl.bufferData, { apply(target, receiver, args) {
       counts.buffers++;
+      counts.bufferData++;
       counts.bytes += args[1]?.byteLength ?? 0;
+      return Reflect.apply(target, receiver, args);
+    }});
+    gl.bufferSubData = new Proxy(gl.bufferSubData, { apply(target, receiver, args) {
+      counts.buffers++;
+      counts.bufferSubData++;
+      counts.bytes += args[2]?.byteLength ?? 0;
       return Reflect.apply(target, receiver, args);
     }});
     gl.texImage2D = new Proxy(gl.texImage2D, { apply(target, receiver, args) {
@@ -702,20 +710,40 @@ test('SwiGLU visible-count boundaries and ten live reveal inputs', async ({ page
         { subtree: true, childList: true, attributes: true });
   });
   for (let i = 0; i < 10; i++) await set(i * 10);
-  const counts = await page.evaluate(() => (window as unknown as Window & {counts: Record<string, number>}).counts);
+  const readCounts = () => page.evaluate(() => ({ ...(window as unknown as Window & { counts: Record<string, number> }).counts }));
+  const counts = await readCounts();
   console.log('10 reveal inputs', counts);
-  // Reveal-only inputs skip solids/lines/ribbons/flow uploads (<=30 sheet bufferData calls, <=13,200 B vs 80 calls / 279,680 B)
-  expect(counts.buffers).toBeLessThanOrEqual(30);
-  expect(counts.bytes).toBeLessThanOrEqual(13200);
+  // Reveal-only inputs update ONLY revealVbo via bufferSubData (10 uploads, 1,760 B, 0 bufferData, 0 textures, 0 timeline mutations)
+  expect(counts.buffers).toBe(10);
+  expect(counts.bufferSubData).toBe(10);
+  expect(counts.bufferData).toBe(0);
+  expect(counts.bytes).toBe(1760);
   expect(counts.textures).toBe(0);
   expect(counts.timelineMutations).toBe(0);
 
   // Verify a true layer change still uploads full geometry + fresh layer atlas
   await id('layer-select').selectOption('1');
   await waitForDiffusionSettled(page);
-  const afterLayer = await page.evaluate(() => (window as unknown as Window & {counts: Record<string, number>}).counts);
-  expect(afterLayer.buffers).toBeGreaterThan(counts.buffers + 3);
+  const afterLayer = await readCounts();
+  expect(afterLayer.bufferData).toBeGreaterThan(3);
   expect(afterLayer.textures).toBeGreaterThanOrEqual(1);
+
+  // Verify reveal drag still uses reveal-only path, then context-loss restore performs a full upload with pixel parity
+  await set(50);
+  const afterReveal = await readCounts();
+  expect(afterReveal.bufferSubData).toBe(afterLayer.bufferSubData + 1);
+  expect(afterReveal.bufferData).toBe(afterLayer.bufferData);
+  const beforeLoss = await id('canvas').screenshot();
+  await page.evaluate(() => (window as unknown as Window & { loseTestContext(): void }).loseTestContext());
+  const notice = page.locator('.df-webgl-fallback');
+  await expect(notice).toBeVisible();
+  await page.evaluate(() => (window as unknown as Window & { restoreTestContext(): void }).restoreTestContext());
+  await expect(notice).toBeHidden();
+  await waitForDiffusionSettled(page);
+  const afterRestore = await readCounts();
+  expect(afterRestore.bufferData).toBeGreaterThan(afterReveal.bufferData + 3);
+  expect(afterRestore.textures).toBeGreaterThan(afterReveal.textures);
+  expect((await id('canvas').screenshot()).equals(beforeLoss)).toBe(true);
   expect((await getDiffusionDebug(page)).glErrorCount).toBe(0);
   guards.assertClean();
 });
