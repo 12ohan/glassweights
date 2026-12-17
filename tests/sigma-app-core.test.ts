@@ -66,6 +66,7 @@ import {
   collectCharts2DTextAudit,
   extractSteeringDisk2DContext,
   extractUnitPowerQuadrant2DContext,
+  renderView3SteeringDisk2D,
 } from '../src/sigma/app/charts2d';
 import { mountSigmaApp } from '../src/sigma/app/main';
 import { createSigmaResearchDrawer } from '../src/sigma/app/researchDrawer';
@@ -3236,5 +3237,477 @@ describe('Sigma polish regressions (View 6 Mode C->B fast path, standalone macro
     });
     const scene = buildSigmaMacroScene(proxy, { focusLayerIndex: 12 });
     expect(scene.coord.stepIndex).toBe(0);
+  });
+});
+
+
+// ============================================================================
+// 9. ISSUE #18 & #20 REGRESSION GUARDRAILS (FAULT LAB PROVENANCE/INVALIDATION
+//    & A-16 DISK DRAG RAF COALESCING / NO-OP / UNCHANGED A-37 PRESERVATION)
+// ============================================================================
+
+describe('Issue #18: Fault Lab provenance, invalidation (3B->8B->3B & same-branch forward), no silent rerun', () => {
+  it('clears Fault Lab comparison on 3B->8B->3B and same-branch Step Forward, labels provenance, and never mutates healthy branch', () => {
+    const h = createMockDomHarness();
+    h.stubGlobalDocument();
+    h.stubGlobalWindow();
+    try {
+      const host = h.makeNode('div');
+      const app = createSigmaSpatialApp(host as unknown as HTMLElement);
+      const debug = app.getDebugHandle();
+      const session = app.getSession();
+
+      // Open drawer to Fault Lab on default 3B branch and snapshot healthy branch
+      debug.openDrawer(true, 'fault_lab');
+      const branch3b = session.getActiveBranch();
+      const branch3bId = branch3b.branchId;
+      const before3b = JSON.stringify(branch3b);
+
+      const runBtn = h.findByTestId(host, 'sigma-fault-run-steered_feedback_leak')!;
+      runBtn.click();
+
+      const compPanel = h.findByTestId(host, 'sigma-fault-comparison-panel')!;
+      const invBadge = h.findByTestId(host, 'sigma-invariant-summary-badge')!;
+      expect(compPanel.hidden).toBe(false);
+      expect(invBadge.textContent).toContain('Fault Clone');
+      const compText = h.collectAllTextAndLabels(compPanel).join(' ');
+      expect(compText).toContain('3B');
+      expect(compText).toContain(branch3b.label);
+      expect(JSON.stringify(branch3b)).toBe(before3b);
+
+      // Close drawer, switch to 8B, reopen drawer: stale 3B comparison MUST be cleared
+      debug.openDrawer(false);
+      debug.setScale('8b');
+      const branch8b = session.getActiveBranch();
+      const before8b = JSON.stringify(branch8b);
+      debug.openDrawer(true, 'fault_lab');
+      expect(compPanel.hidden).toBe(true);
+      expect(invBadge.textContent).toContain('Healthy Branch');
+      expect(JSON.stringify(branch8b)).toBe(before8b);
+
+      // Switch back to 3B branch: MUST stay cleared (no resurrection, no silent rerun)
+      const spy = vi.spyOn(session, 'runFaultBreakerComparison');
+      h.findByTestId(host, 'sigma-branch-pill-0')!.click();
+      expect(session.getActiveBranch().branchId).toBe(branch3bId);
+      expect(compPanel.hidden).toBe(true);
+      expect(invBadge.textContent).toContain('Healthy Branch');
+      expect(spy).toHaveBeenCalledTimes(0);
+      expect(JSON.stringify(branch3b)).toBe(before3b);
+      spy.mockRestore();
+
+      // Rerun on 3B, then advance same branch via Step Forward -> MUST invalidate & never silently rerun
+      runBtn.click();
+      expect(compPanel.hidden).toBe(false);
+      const kvBeforeStep = session.getActiveBranch().kvCache.materializedLen;
+      const spy2 = vi.spyOn(session, 'runFaultBreakerComparison');
+      h.findByTestId(host, 'sigma-dock-step-forward')!.click();
+      expect(session.getActiveBranch().kvCache.materializedLen).toBeGreaterThan(kvBeforeStep);
+      expect(compPanel.hidden).toBe(true);
+      expect(invBadge.textContent).toContain('Healthy Branch');
+      expect(spy2).toHaveBeenCalledTimes(0);
+      spy2.mockRestore();
+
+      app.destroy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('standalone ResearchDrawer never silently reruns Fault Lab when source branch or revision changes', () => {
+    const h = createMockDomHarness();
+    h.stubGlobalDocument();
+    h.stubGlobalWindow();
+    try {
+      const session = createSigmaSession({ modelScale: '3b', mode: 'A' });
+      session.stepModeA({ numSteps: 2 });
+      const host = h.makeNode('div');
+      const drawer = createSigmaResearchDrawer(
+        host as unknown as HTMLElement,
+        {
+          onToggleOpen: () => {},
+          onSelectTab: () => {},
+          onFilterLedgerGroup: () => {},
+          onSelectLawfulProbe: () => {},
+          onRunFaultBreaker: () => {},
+          onClearFaultComparison: () => {},
+        },
+        { getSession: () => session },
+      );
+
+      const baseAppState = createDefaultSigmaAppState(session.activeBranchId);
+      drawer.update({
+        open: true,
+        activeTab: 'fault_lab',
+        ledgerGroupFilter: 'all',
+        activeLawfulProbe: 'precision_stratigraphy',
+        activeFaultId: null,
+        lastInvariantReport: session.getActiveBranch().lastInvariantReport ?? null,
+        polishUnlocked: false,
+        appState: baseAppState,
+        coord: session.getActiveBranch().lastCoord,
+      });
+
+      // User explicitly runs a fault breaker once on 3B
+      h.findByTestId(host, 'sigma-fault-run-steered_feedback_leak')!.click();
+      const compPanel = h.findByTestId(host, 'sigma-fault-comparison-panel')!;
+      expect(compPanel.hidden).toBe(false);
+
+      // Advance same branch revision and re-update drawer while host still passes old activeFaultId without activeFaultComparison
+      const spy = vi.spyOn(session, 'runFaultBreakerComparison');
+      session.stepModeA({ numSteps: 2 });
+      drawer.update({
+        open: true,
+        activeTab: 'fault_lab',
+        ledgerGroupFilter: 'all',
+        activeLawfulProbe: 'precision_stratigraphy',
+        activeFaultId: 'steered_feedback_leak',
+        lastInvariantReport: session.getActiveBranch().lastInvariantReport ?? null,
+        polishUnlocked: false,
+        appState: baseAppState,
+        coord: session.getActiveBranch().lastCoord,
+      });
+
+      expect(spy).toHaveBeenCalledTimes(0);
+      expect(compPanel.hidden).toBe(true);
+      expect(h.findByTestId(host, 'sigma-invariant-summary-badge')!.textContent).toContain('Healthy Branch');
+      spy.mockRestore();
+      drawer.destroy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe('Issue #20: A-16 disk drag RAF coalescing, clamped no-ops, and unchanged A-37 preservation', () => {
+  function attachWindowEventBus(winObj: Record<string, unknown>) {
+    const map = new Map<string, Set<(...args: unknown[]) => void>>();
+    winObj.addEventListener = (type: string, fn: (...args: unknown[]) => void) => {
+      let set = map.get(type);
+      if (!set) {
+        set = new Set();
+        map.set(type, set);
+      }
+      set.add(fn);
+    };
+    winObj.removeEventListener = (type: string, fn: (...args: unknown[]) => void) => {
+      map.get(type)?.delete(fn);
+    };
+    const dispatch = (type: string, payload: Record<string, unknown> = {}) => {
+      const set = map.get(type);
+      if (!set) return;
+      for (const fn of Array.from(set)) fn({ type, preventDefault: () => {}, ...payload });
+    };
+    return { dispatch, count: (type: string) => map.get(type)?.size ?? 0 };
+  }
+
+  it('renderView3SteeringDisk2D coalesces 20 pointermoves to 1 update per RAF, skips clamped no-ops, and flushes on release/cancel', () => {
+    const h = createMockDomHarness();
+    h.stubGlobalDocument();
+    const w = h.stubGlobalWindow();
+    const bus = attachWindowEventBus(w.winObj);
+    try {
+      const session = createSigmaSession({ modelScale: '3b', mode: 'A' });
+      session.stepModeA({ numSteps: 3, guidanceScale: 2.0 });
+      const scene = buildSigmaSpatialScene('steering', session, {
+        subtab: 'cfg',
+        w: 2.0,
+        tau: 0.7,
+        samplerKind: 'U2_ddim',
+      });
+      const diskCtx = extractSteeringDisk2DContext(scene)!;
+      const model = buildSteeringDisk2DModel(diskCtx);
+      expect(model.canInvert2D).toBe(true);
+
+      const markup0 = buildSteeringDisk2DMarkup(model);
+      const vb = markup0.match(/viewBox="0 0 ([\d.]+) ([\d.]+)"/)!;
+      const svgW = Number(vb[1]);
+      const svgH = Number(vb[2]);
+
+      const container = h.makeNode('div');
+      const pointFor = (targetW: number, targetTau: number) => {
+        const curHtml = container.innerHTML || markup0;
+        const curCx = Number(curHtml.match(/data-cx="([^"]+)"/)![1]);
+        const curCy = Number(curHtml.match(/data-cy="([^"]+)"/)![1]);
+        const curScale = Number(curHtml.match(/data-scale="([^"]+)"/)![1]);
+        const lu = (targetW - 1.0) / targetTau;
+        const lv = 1.0 / targetTau - 1.0;
+        const x2d = model.disk.eCond2D[0] + lu * model.disk.rayU2D[0] + lv * model.disk.rayV2D[0];
+        const y2d = model.disk.eCond2D[1] + lu * model.disk.rayU2D[1] + lv * model.disk.rayV2D[1];
+        return { clientX: curCx + x2d * curScale, clientY: curCy - y2d * curScale };
+      };
+
+      const mockSvg = h.makeNode('svg');
+      mockSvg.dataset.testid = 'sigma-a16-disk-svg';
+      mockSvg.clientWidth = svgW;
+      mockSvg.clientHeight = svgH;
+
+      let innerHtmlWrites = 0;
+      const origDesc = Object.getOwnPropertyDescriptor(container, 'innerHTML')!;
+      Object.defineProperty(container, 'innerHTML', {
+        get: () => origDesc.get!.call(container),
+        set: (v: string) => {
+          innerHtmlWrites += 1;
+          origDesc.set!.call(container, v);
+        },
+        configurable: true,
+      });
+      container.querySelector = (sel: string) =>
+        sel.includes('sigma-a16-disk-svg') ? mockSvg : null;
+
+      const dragSamples: Array<{ w: number; tau: number }> = [];
+      let dragEnds = 0;
+      const handle = renderView3SteeringDisk2D(
+        container as unknown as HTMLElement,
+        diskCtx,
+        {
+          onSteeringDrag: (nw, nt) => dragSamples.push({ w: nw, tau: nt }),
+          onSteeringDragEnd: () => {
+            dragEnds += 1;
+          },
+        } as Parameters<typeof renderView3SteeringDisk2D>[2],
+      );
+
+      // Reset after initial mount
+      innerHtmlWrites = 0;
+
+      // Start drag with pointerdown at w=1.5, tau=0.8
+      const p0 = pointFor(1.5, 0.8);
+      container.dispatchEvent('pointerdown', { target: mockSvg, ...p0 });
+      expect(dragSamples.length).toBe(1);
+      expect(innerHtmlWrites).toBe(1);
+      expect(bus.count('pointermove')).toBe(1);
+
+      // Fire 20 rapid pointermove samples within ONE animation frame
+      innerHtmlWrites = 0;
+      dragSamples.length = 0;
+      for (let i = 1; i <= 20; i += 1) {
+        const pt = pointFor(1.5 + i * 0.08, 0.8 - i * 0.015);
+        bus.dispatch('pointermove', pt);
+      }
+      // Must NOT synchronously rebuild 20 times before RAF
+      expect(innerHtmlWrites).toBe(0);
+      expect(dragSamples.length).toBe(0);
+
+      // Flush ONE RAF -> coalesces to the 20th sample ONLY
+      w.flushRaf();
+      expect(innerHtmlWrites).toBe(1);
+      expect(dragSamples.length).toBe(1);
+      expect(dragSamples[0]!.w).toBeCloseTo(1.5 + 20 * 0.08, 3);
+      expect(dragSamples[0]!.tau).toBeCloseTo(0.8 - 20 * 0.015, 3);
+
+      // Fire 10 clamped moves far beyond (wMax=4.0, tauMin=0.25) -> only the first updates, rest are clamped no-ops
+      innerHtmlWrites = 0;
+      dragSamples.length = 0;
+      for (let i = 0; i < 10; i += 1) {
+        const clampedPt = pointFor(25 + i * 5, 0.02);
+        bus.dispatch('pointermove', clampedPt);
+        w.flushRaf();
+      }
+      expect(innerHtmlWrites).toBe(1);
+      expect(dragSamples.length).toBe(1);
+      expect(dragSamples[0]!.w).toBeCloseTo(4.0, 5);
+      expect(dragSamples[0]!.tau).toBeCloseTo(0.25, 5);
+
+      // Queue one more valid pointermove and immediately pointerup without flushing RAF -> MUST flush final sample
+      innerHtmlWrites = 0;
+      dragSamples.length = 0;
+      const pFinal = pointFor(2.4, 0.65);
+      bus.dispatch('pointermove', pFinal);
+      expect(dragSamples.length).toBe(0);
+      bus.dispatch('pointerup', pFinal);
+      expect(dragSamples.length).toBe(1);
+      expect(dragSamples[0]!.w).toBeCloseTo(2.4, 3);
+      expect(dragSamples[0]!.tau).toBeCloseTo(0.65, 3);
+      expect(dragEnds).toBe(1);
+      expect(bus.count('pointermove')).toBe(0);
+
+      // Verify pointercancel also flushes pending sample and detaches listeners
+      dragSamples.length = 0;
+      container.dispatchEvent('pointerdown', { target: mockSvg, ...pointFor(1.8, 0.75) });
+      const pCancel = pointFor(2.9, 0.55);
+      bus.dispatch('pointermove', pCancel);
+      bus.dispatch('pointercancel', pCancel);
+      expect(dragSamples.at(-1)!.w).toBeCloseTo(2.9, 3);
+      expect(dragSamples.at(-1)!.tau).toBeCloseTo(0.55, 3);
+      expect(dragEnds).toBe(2);
+      expect(bus.count('pointermove')).toBe(0);
+
+      handle.destroy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('createSigmaSpatialApp coalesces Steering drag GL uploads/frames, preserves unchanged A-37 panel, and preserves keyboard sliders', () => {
+    let bufferUploads = 0;
+    let atlasUploads = 0;
+    const gl = new Proxy(
+      {},
+      {
+        get(_, key: string) {
+          if (key === key.toUpperCase()) return key;
+          return (..._args: unknown[]) => {
+            if (key === 'bufferData') bufferUploads += 1;
+            if (key === 'texImage2D' || key === 'texSubImage2D') atlasUploads += 1;
+            if (key.startsWith('create')) return { kind: key.slice(6) };
+            if (key === 'getError') return 'NO_ERROR';
+            if (key === 'getInternalformatParameter') return new Int32Array([4, 2]);
+            if (key === 'checkFramebufferStatus') return 'FRAMEBUFFER_COMPLETE';
+            if (key === 'getProgramParameter' || key === 'getShaderParameter') return true;
+            if (key === 'isContextLost') return false;
+            return undefined;
+          };
+        },
+      },
+    ) as unknown as WebGL2RenderingContext;
+
+    const h = createMockDomHarness(gl);
+    h.stubGlobalDocument();
+    const w = h.stubGlobalWindow();
+    const bus = attachWindowEventBus(w.winObj);
+    try {
+      const host = h.makeNode('div');
+      const app = createSigmaSpatialApp(host as unknown as HTMLElement, { initialView: 'steering' });
+      const debug = app.getDebugHandle();
+      w.flushRaf();
+
+      const diskHost = h.findByTestId(host, 'sigma-view3-a16-host')!;
+      const quadHost = h.findByTestId(host, 'sigma-view3-a37-host')!;
+
+      const initMarkup = diskHost.innerHTML;
+      const vb = initMarkup.match(/viewBox="0 0 ([\d.]+) ([\d.]+)"/)!;
+      const svgW = Number(vb[1]);
+      const svgH = Number(vb[2]);
+
+      const mockSvg = h.makeNode('svg');
+      mockSvg.dataset.testid = 'sigma-a16-disk-svg';
+      mockSvg.clientWidth = svgW;
+      mockSvg.clientHeight = svgH;
+      diskHost.querySelector = (sel: string) =>
+        sel.includes('sigma-a16-disk-svg') ? mockSvg : null;
+
+      let diskWrites = 0;
+      let quadWrites = 0;
+      const diskDesc = Object.getOwnPropertyDescriptor(diskHost, 'innerHTML')!;
+      Object.defineProperty(diskHost, 'innerHTML', {
+        get: () => diskDesc.get!.call(diskHost),
+        set: (v: string) => {
+          diskWrites += 1;
+          diskDesc.set!.call(diskHost, v);
+        },
+        configurable: true,
+      });
+      const quadDesc = Object.getOwnPropertyDescriptor(quadHost, 'innerHTML')!;
+      Object.defineProperty(quadHost, 'innerHTML', {
+        get: () => quadDesc.get!.call(quadHost),
+        set: (v: string) => {
+          quadWrites += 1;
+          quadDesc.set!.call(quadHost, v);
+        },
+        configurable: true,
+      });
+
+      const scene0 = debug.getActiveScene()!;
+      const diskCtx0 = extractSteeringDisk2DContext(scene0)!;
+      const model0 = buildSteeringDisk2DModel(diskCtx0);
+      const pointFor = (targetW: number, targetTau: number) => {
+        const curHtml = diskHost.innerHTML || initMarkup;
+        const curCx = Number(curHtml.match(/data-cx="([^"]+)"/)![1]);
+        const curCy = Number(curHtml.match(/data-cy="([^"]+)"/)![1]);
+        const curScale = Number(curHtml.match(/data-scale="([^"]+)"/)![1]);
+        const lu = (targetW - 1.0) / targetTau;
+        const lv = 1.0 / targetTau - 1.0;
+        const x2d = model0.disk.eCond2D[0] + lu * model0.disk.rayU2D[0] + lv * model0.disk.rayV2D[0];
+        const y2d = model0.disk.eCond2D[1] + lu * model0.disk.rayU2D[1] + lv * model0.disk.rayV2D[1];
+        return { clientX: curCx + x2d * curScale, clientY: curCy - y2d * curScale };
+      };
+
+      // Set tau=0.7 first via slider so ray-u drag stays strictly inside (w, tau) cone
+      const tauInput = h.findByTestId(host, 'sigma-ctrl-tau')!;
+      tauInput.value = '0.7';
+      tauInput.dispatchEvent('input', { target: tauInput });
+      w.flushRaf();
+      expect(debug.getState().steeringTau).toBeCloseTo(0.7, 5);
+
+      const atlasBeforeRay = debug.getSnapshot().atlasUploadCount;
+      bufferUploads = 0;
+      atlasUploads = 0;
+      diskWrites = 0;
+      quadWrites = 0;
+
+      // Start A-16 disk drag at (w=1.4, tau=0.7), then 20 rapid moves keeping tau=0.7 and varying w -> 3.4
+      diskHost.dispatchEvent('pointerdown', { target: mockSvg, ...pointFor(1.4, 0.7) });
+      for (let i = 1; i <= 20; i += 1) {
+        bus.dispatch('pointermove', pointFor(1.4 + i * 0.1, 0.7));
+      }
+      // Flush frames (1st RAF renders pointerdown & coalesces move #20 -> queues scene RAF; 2nd RAF renders move #20)
+      w.flushRaf();
+      w.flushRaf();
+      bus.dispatch('pointerup', pointFor(3.4, 0.7));
+      w.flushRaf();
+
+      // Dramatically coalesced: <= 2 atlas uploads & <= 2 disk writes (NOT 21!), and ZERO A-37 rebuilds since tau stayed 0.7!
+      expect(diskWrites).toBeLessThanOrEqual(2);
+      expect(quadWrites).toBe(0);
+      expect(debug.getSnapshot().atlasUploadCount - atlasBeforeRay).toBeLessThanOrEqual(2);
+      expect(atlasUploads).toBeLessThanOrEqual(4);
+      expect(bufferUploads).toBeLessThanOrEqual(24);
+      expect(debug.getState().steeringW).toBeCloseTo(3.4, 2);
+      expect(debug.getState().steeringTau).toBeCloseTo(0.7, 2);
+
+      // Diagonal drag (varying BOTH w and tau across 20 moves): A-37 updates at most once per coalesced frame (<= 2, NOT 22!)
+      const atlasBeforeDiag = debug.getSnapshot().atlasUploadCount;
+      bufferUploads = 0;
+      atlasUploads = 0;
+      diskWrites = 0;
+      quadWrites = 0;
+      diskHost.dispatchEvent('pointerdown', { target: mockSvg, ...pointFor(1.6, 0.8) });
+      for (let i = 1; i <= 20; i += 1) {
+        bus.dispatch('pointermove', pointFor(1.6 + i * 0.08, 0.8 - i * 0.015));
+      }
+      w.flushRaf();
+      w.flushRaf();
+      bus.dispatch('pointerup', pointFor(3.2, 0.5));
+      w.flushRaf();
+      expect(diskWrites).toBeLessThanOrEqual(2);
+      expect(quadWrites).toBeLessThanOrEqual(2);
+      expect(quadWrites).toBeGreaterThanOrEqual(1);
+      expect(debug.getSnapshot().atlasUploadCount - atlasBeforeDiag).toBeLessThanOrEqual(2);
+      expect(debug.getState().steeringW).toBeCloseTo(3.2, 2);
+      expect(debug.getState().steeringTau).toBeCloseTo(0.5, 2);
+      expect(debug.getActiveScene()?.viewData.kind).toBe('steering');
+      const activeVd = debug.getActiveScene()?.viewData;
+      if (activeVd?.kind === 'steering') {
+        expect(activeVd.guidanceScale).toBeCloseTo(3.2, 2);
+      }
+
+      // Keyboard slider w-only change preserves A-37 unchanged (0 A-37 writes)
+      quadWrites = 0;
+      const wInput = h.findByTestId(host, 'sigma-ctrl-w')!;
+      wInput.value = '2.2';
+      wInput.dispatchEvent('input', { target: wInput });
+      w.flushRaf();
+      expect(debug.getState().steeringW).toBeCloseTo(2.2, 5);
+      expect(quadWrites).toBe(0);
+
+      // Keyboard slider tau change updates A-37 ONCE; repeated same tau does 0 rebuilds
+      tauInput.value = '0.4';
+      tauInput.dispatchEvent('input', { target: tauInput });
+      w.flushRaf();
+      expect(debug.getState().steeringTau).toBeCloseTo(0.4, 5);
+      expect(quadWrites).toBe(1);
+
+      const atlasBeforeNoop = debug.getSnapshot().atlasUploadCount;
+      quadWrites = 0;
+      tauInput.value = '0.4';
+      tauInput.dispatchEvent('input', { target: tauInput });
+      w.flushRaf();
+      expect(quadWrites).toBe(0);
+      expect(debug.getSnapshot().atlasUploadCount).toBe(atlasBeforeNoop);
+
+      app.destroy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

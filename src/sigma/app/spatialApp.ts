@@ -834,8 +834,9 @@ export function createSigmaSpatialApp(
   let lockedRepresentationBasis: SigmaProjectionBasis3D | null = null;
   let representationSlotIndex: number | undefined = undefined;
   let steeringTimeGrid: SigmaTimeGridKind = 'G2_uniform_gamma';
-  let isDraggingSteeringDisk = false;
   let steeringLastInversion: SigmaSteeringInversionResult | null = null;
+  let pendingSteeringDragRebuild = false;
+  let lastView3QuadKey: string | null = null;
   let a45DragAmount = 0;
   let formationShowParadigmCompare = false;
 
@@ -1689,6 +1690,12 @@ export function createSigmaSpatialApp(
         }
       }
 
+      // Flush at most one coalesced View 3 A-16 disk drag scene rebuild per animation frame
+      if (pendingSteeringDragRebuild) {
+        pendingSteeringDragRebuild = false;
+        flushSteeringDragRebuild();
+      }
+
       render3DFrameNow();
       hasRendered3DFrame = true;
 
@@ -1774,6 +1781,7 @@ export function createSigmaSpatialApp(
         if (state.tourActive) return;
         drawerActiveFaultId = null;
         drawerFaultComparison = null;
+        faultOwner = null;
         syncDrawer();
       },
       onSelectExecutionPreset(_preset, policy) {
@@ -1972,6 +1980,8 @@ export function createSigmaSpatialApp(
   }
 
   function destroyView3SidePanels(): void {
+    pendingSteeringDragRebuild = false;
+    lastView3QuadKey = null;
     if (activeView3DiskHandle) {
       activeView3DiskHandle.destroy();
       activeView3DiskHandle = null;
@@ -1979,6 +1989,63 @@ export function createSigmaSpatialApp(
     if (activeView3QuadHandle) {
       activeView3QuadHandle.destroy();
       activeView3QuadHandle = null;
+    }
+  }
+
+  function buildView3QuadKey(
+    weightHash: string,
+    quadCtx: ReturnType<typeof extractUnitPowerQuadrant2DContext>,
+    grid: SigmaTimeGridKind,
+    tourActive: boolean,
+  ): string {
+    return [
+      weightHash,
+      quadCtx.modelScale ?? state.modelScale,
+      quadCtx.samplerKind,
+      grid,
+      quadCtx.steps ?? 8,
+      quadCtx.gammaBounds[0],
+      quadCtx.gammaBounds[1],
+      quadCtx.gammaT,
+      quadCtx.gammaS,
+      quadCtx.scoreTemp.toFixed(6),
+      quadCtx.latentDim ?? 16,
+      tourActive ? '1' : '0',
+    ].join('|');
+  }
+
+  function flushSteeringDragRebuild(): void {
+    if (destroyed || state.activeView !== 'steering') return;
+    const prevSelected = state.selectedPick;
+    lastHoverKey = '';
+    canvas.style.cursor = '';
+    currentScene3D = buildActive3DScene();
+    const nextSelected = redecodeSurvivingPick(prevSelected, currentScene3D);
+    if (state.hoverPick !== null || nextSelected !== state.selectedPick) {
+      state = Object.freeze({ ...state, hoverPick: null, selectedPick: nextSelected });
+    }
+    sceneDirtyForGl = true;
+    lastSortedEye = null;
+    renderView3PairedPanels(true);
+    ctrlSteeringW.syncValue(state.steeringW, formatSigmaFixed(state.steeringW, 2), state.tourActive);
+    ctrlSteeringTau.syncValue(state.steeringTau, formatSigmaFixed(state.steeringTau, 2), state.tourActive);
+    if (state.drawerOpen && state.drawerTab === 'polish') {
+      syncDrawer();
+    }
+  }
+
+  function finishSteeringDiskDrag(): void {
+    if (destroyed || state.activeView !== 'steering') {
+      pendingSteeringDragRebuild = false;
+      return;
+    }
+    if (pendingSteeringDragRebuild) {
+      pendingSteeringDragRebuild = false;
+      flushSteeringDragRebuild();
+      scheduler.requestFrame();
+    }
+    if (state.drawerOpen) {
+      syncDrawer();
     }
   }
 
@@ -2003,6 +2070,9 @@ export function createSigmaSpatialApp(
               steeringLastInversion = inv;
               setSteeringParamsInternal(nextW, nextTau, true);
             },
+            onSteeringDragEnd() {
+              finishSteeringDiskDrag();
+            },
             onBoundaryClampNotice(notice) {
               if (state.tourActive) return;
               if (notice === null) {
@@ -2014,21 +2084,39 @@ export function createSigmaSpatialApp(
       }
     }
 
-    const quadCtx = extractUnitPowerQuadrant2DContext(getActiveSession(), state, currentScene3D);
-    activeView3QuadHandle = renderView3UnitPowerQuadrant2D(
-      view3QuadHost,
-      { ...quadCtx, readOnly: state.tourActive, timeGridKind: steeringTimeGrid },
-      {
-        onSelectTimeGrid(grid) {
-          if (state.tourActive) return;
-          steeringTimeGrid = grid;
-        },
-        onSelectSampler(sampler) {
-          if (state.tourActive) return;
-          setSteeringSamplerInternal(sampler);
-        },
-      },
+    const activeSession = getActiveSession();
+    const activeBranch = activeSession.getActiveBranch();
+    const activeWeights = activeSession.getWeightsForScale(activeBranch.modelScale);
+    const quadCtx = extractUnitPowerQuadrant2DContext(activeSession, state, currentScene3D);
+    const nextQuadKey = buildView3QuadKey(
+      activeWeights.weightHash,
+      quadCtx,
+      steeringTimeGrid,
+      state.tourActive,
     );
+    if (activeView3QuadHandle === null || lastView3QuadKey !== nextQuadKey) {
+      lastView3QuadKey = nextQuadKey;
+      activeView3QuadHandle = renderView3UnitPowerQuadrant2D(
+        view3QuadHost,
+        { ...quadCtx, readOnly: state.tourActive, timeGridKind: steeringTimeGrid },
+        {
+          onSelectTimeGrid(grid) {
+            if (state.tourActive) return;
+            steeringTimeGrid = grid;
+            lastView3QuadKey = buildView3QuadKey(
+              activeWeights.weightHash,
+              quadCtx,
+              steeringTimeGrid,
+              state.tourActive,
+            );
+          },
+          onSelectSampler(sampler) {
+            if (state.tourActive) return;
+            setSteeringSamplerInternal(sampler);
+          },
+        },
+      );
+    }
   }
 
   function uploadAndDraw3DScene(snapshot: CameraSnapshot, metrics: ViewportMetrics): void {
@@ -2165,6 +2253,7 @@ export function createSigmaSpatialApp(
     precomputedScene?: SigmaSpatialScene | null,
   ): void {
     if (!isSigmaSpatial3DView(state.activeView)) return;
+    pendingSteeringDragRebuild = false;
     stage2dHost.hidden = true;
     stage3dRow.hidden = false;
 
@@ -3356,6 +3445,12 @@ export function createSigmaSpatialApp(
   ): SigmaSpatialDebugSnapshot {
     const safeW = clamp(w, 1.0, 4.0);
     const safeTau = clamp(tau, 0.25, 1.0);
+    const paramsChanged =
+      Math.abs(safeW - state.steeringW) > 1e-6 || Math.abs(safeTau - state.steeringTau) > 1e-6;
+    const clearedInversion = !skipDiskWhileDragging && steeringLastInversion !== null;
+    if (!paramsChanged && !clearedInversion) {
+      return getSnapshot();
+    }
     if (!skipDiskWhileDragging) {
       steeringLastInversion = null;
     }
@@ -3365,7 +3460,15 @@ export function createSigmaSpatialApp(
       steeringTau: safeTau,
     });
     if (state.activeView === 'steering') {
-      rebuild3DView(false, skipDiskWhileDragging);
+      if (skipDiskWhileDragging) {
+        ctrlSteeringW.syncValue(safeW, formatSigmaFixed(safeW, 2), state.tourActive);
+        ctrlSteeringTau.syncValue(safeTau, formatSigmaFixed(safeTau, 2), state.tourActive);
+        pendingSteeringDragRebuild = true;
+        scheduler.requestFrame();
+      } else {
+        pendingSteeringDragRebuild = false;
+        rebuild3DView(false, false);
+      }
     } else {
       syncHeaderControlsInPlace();
     }
@@ -4310,18 +4413,7 @@ export function createSigmaSpatialApp(
     return getSnapshot();
   }
 
-  // View 3 `A-16` disk drag tracking (prevents mid-drag teardown of SVG drag listeners!)
-  const onView3DiskPointerDown = (): void => {
-    isDraggingSteeringDisk = true;
-  };
-  const onWindowPointerUpForDisk = (): void => {
-    if (!isDraggingSteeringDisk) return;
-    isDraggingSteeringDisk = false;
-    if (state.activeView === 'steering' && currentScene3D) {
-      renderView3PairedPanels(false);
-    }
-  };
-  view3DiskHost.addEventListener('pointerdown', onView3DiskPointerDown);
+  // View 3 `A-16` disk drag lifecycle is finalized via `onSteeringDragEnd` after final sample flush.
 
   // Header & stage strip button events
   const onDrawerToggleClick = (): void => {
@@ -4631,8 +4723,6 @@ export function createSigmaSpatialApp(
   if (typeof window !== 'undefined') {
     window.addEventListener('resize', onWindowResize);
     window.addEventListener('keydown', onWindowKeydown);
-    window.addEventListener('pointerup', onWindowPointerUpForDisk);
-    window.addEventListener('pointercancel', onWindowPointerUpForDisk);
   }
 
   // --------------------------------------------------------------------------
@@ -4769,7 +4859,7 @@ export function createSigmaSpatialApp(
       tourActRemovers[i]!();
     }
     viewTablist.removeEventListener('keydown', onViewTablistKeydown);
-    view3DiskHost.removeEventListener('pointerdown', onView3DiskPointerDown);
+    pendingSteeringDragRebuild = false;
     drawerToggleBtn.removeEventListener('click', onDrawerToggleClick);
     tourBtn.removeEventListener('click', onTourBtnClick);
     resetCamBtn.removeEventListener('click', onResetCamClick);
@@ -4794,8 +4884,6 @@ export function createSigmaSpatialApp(
     if (typeof window !== 'undefined') {
       window.removeEventListener('resize', onWindowResize);
       window.removeEventListener('keydown', onWindowKeydown);
-      window.removeEventListener('pointerup', onWindowPointerUpForDisk);
-      window.removeEventListener('pointercancel', onWindowPointerUpForDisk);
       if (window.__sigmaSpatialDebug === debugHandle) {
         delete window.__sigmaSpatialDebug;
       }

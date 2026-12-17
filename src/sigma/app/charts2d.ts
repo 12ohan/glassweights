@@ -972,6 +972,7 @@ export interface SigmaSteeringDisk2DCallbacks {
     tau: number,
     inversion: SigmaSteeringInversionResult,
   ) => void;
+  readonly onSteeringDragEnd?: () => void;
   readonly onBoundaryClampNotice?: (notice: string | null) => void;
 }
 
@@ -4673,9 +4674,32 @@ export function renderView3SteeringDisk2D(
   container.innerHTML = markup;
 
   let dragging = false;
+  let isDisposed = false;
+  let dragRafId: number | null = null;
+  let pendingClientPoint: { x: number; y: number } | null = null;
+  let lastCommittedValid = ctx.lastInversion ? ctx.lastInversion.valid : true;
+  let lastCommittedReason: string | null = ctx.lastInversion?.reason ?? null;
+  let lastCommittedClampMsg: string | null = ctx.lastInversion?.valid
+    ? ctx.lastInversion.clampedWBoundary
+      ? 'Clamped on ray v (w = 1.00)'
+      : ctx.lastInversion.clampedTauBoundary
+        ? 'Clamped on ray u (tau = 1.00)'
+        : ctx.lastInversion.clampedToUiBounds
+          ? 'Clamped to bounded UI slider box'
+          : null
+    : null;
+
+  const cancelPendingDragFrame = (): void => {
+    if (dragRafId !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(dragRafId);
+      }
+      dragRafId = null;
+    }
+  };
 
   const invertAtClientPoint = (clientX: number, clientY: number): void => {
-    if (ctx.readOnly || !currentModel.canInvert2D) return;
+    if (isDisposed || ctx.readOnly || !currentModel.canInvert2D) return;
     const svg = container.querySelector<SVGSVGElement>('[data-testid="sigma-a16-disk-svg"]');
     if (!svg) return;
     const rect = svg.getBoundingClientRect();
@@ -4689,6 +4713,12 @@ export function renderView3SteeringDisk2D(
 
     const inv = invertSteeringPoint2D(currentModel.disk, [x2D, y2D], currentModel.wMax, currentModel.tauMin);
     if (!inv.valid) {
+      if (!lastCommittedValid && lastCommittedReason === inv.reason) {
+        return;
+      }
+      lastCommittedValid = false;
+      lastCommittedReason = inv.reason;
+      lastCommittedClampMsg = null;
       callbacks.onBoundaryClampNotice?.(inv.reason);
       currentModel = buildSteeringDisk2DModel({
         ...ctx,
@@ -4702,13 +4732,29 @@ export function renderView3SteeringDisk2D(
       return;
     }
 
-    const clampMsg = inv.clampedWBoundary
-      ? 'Clamped on ray v (w = 1.00)'
-      : inv.clampedTauBoundary
-        ? 'Clamped on ray u (tau = 1.00)'
-        : inv.clampedToUiBounds
-          ? 'Clamped to bounded UI slider box'
-          : null;
+    const clampMsg =
+      inv.clampedWBoundary && inv.clampedTauBoundary
+        ? 'Clamped to apex (w = 1.00, tau = 1.00)'
+        : inv.clampedWBoundary
+          ? 'Clamped on ray v (w = 1.00)'
+          : inv.clampedTauBoundary
+            ? 'Clamped on ray u (tau = 1.00)'
+            : inv.clampedToUiBounds
+              ? 'Clamped to bounded UI slider box'
+              : null;
+
+    if (
+      lastCommittedValid &&
+      Math.abs(inv.guidanceScale - currentModel.w) <= 1e-6 &&
+      Math.abs(inv.scoreTemp - currentModel.tau) <= 1e-6 &&
+      clampMsg === lastCommittedClampMsg
+    ) {
+      return;
+    }
+
+    lastCommittedValid = true;
+    lastCommittedReason = null;
+    lastCommittedClampMsg = clampMsg;
     currentModel = buildSteeringDisk2DModel({
       ...ctx,
       guidanceScale: inv.guidanceScale,
@@ -4722,13 +4768,36 @@ export function renderView3SteeringDisk2D(
     callbacks.onSteeringDrag?.(inv.guidanceScale, inv.scoreTemp, inv);
   };
 
-  const onWindowPointerMove = (ev: PointerEvent): void => {
-    if (!dragging) return;
-    invertAtClientPoint(ev.clientX, ev.clientY);
+  const flushPendingDragSample = (): void => {
+    cancelPendingDragFrame();
+    if (pendingClientPoint === null) return;
+    const pt = pendingClientPoint;
+    pendingClientPoint = null;
+    invertAtClientPoint(pt.x, pt.y);
   };
 
-  const onWindowPointerUp = (): void => {
-    dragging = false;
+  const onWindowPointerMove = (ev: PointerEvent): void => {
+    if (!dragging || isDisposed) return;
+    pendingClientPoint = { x: ev.clientX, y: ev.clientY };
+    if (typeof requestAnimationFrame !== 'function') {
+      flushPendingDragSample();
+      return;
+    }
+    if (dragRafId === null) {
+      dragRafId = requestAnimationFrame(() => {
+        dragRafId = null;
+        if (!dragging || isDisposed || pendingClientPoint === null) {
+          pendingClientPoint = null;
+          return;
+        }
+        const pt = pendingClientPoint;
+        pendingClientPoint = null;
+        invertAtClientPoint(pt.x, pt.y);
+      });
+    }
+  };
+
+  const detachDragListeners = (): void => {
     if (typeof window !== 'undefined') {
       window.removeEventListener('pointermove', onWindowPointerMove);
       window.removeEventListener('pointerup', onWindowPointerUp);
@@ -4736,12 +4805,24 @@ export function renderView3SteeringDisk2D(
     }
   };
 
+  const onWindowPointerUp = (): void => {
+    if (!dragging) return;
+    flushPendingDragSample();
+    dragging = false;
+    detachDragListeners();
+    if (!isDisposed) {
+      callbacks.onSteeringDragEnd?.();
+    }
+  };
+
   const onPointerDown = (ev: PointerEvent): void => {
-    if (ctx.readOnly || !currentModel.canInvert2D) return;
+    if (isDisposed || ctx.readOnly || !currentModel.canInvert2D) return;
     const target = ev.target as Element | null;
     if (!target?.closest('[data-testid="sigma-a16-disk-svg"]')) return;
     ev.preventDefault();
     dragging = true;
+    pendingClientPoint = null;
+    cancelPendingDragFrame();
     invertAtClientPoint(ev.clientX, ev.clientY);
     if (typeof window !== 'undefined') {
       window.addEventListener('pointermove', onWindowPointerMove);
@@ -4752,7 +4833,11 @@ export function renderView3SteeringDisk2D(
 
   container.addEventListener('pointerdown', onPointerDown);
   const destroy = (): void => {
-    onWindowPointerUp();
+    isDisposed = true;
+    dragging = false;
+    pendingClientPoint = null;
+    cancelPendingDragFrame();
+    detachDragListeners();
     container.removeEventListener('pointerdown', onPointerDown);
   };
   registerContainerCleanup(container, destroy);
