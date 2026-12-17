@@ -1932,12 +1932,16 @@ export function buildDorySelfSpecScene(
       id: 'callout_spec_reuse_and_coda',
       title: 'Prelude + Loop-1 Reuse & Dual-Coda Catch-Up Rule',
       body:
-        `Batched k=4 verification reused Prelude + Loop-1 KV and (x, s_1) activations for ${cycleResult.reusedActivationPositions}/${cycleResult.verifiedPositions} positions ` +
-        `(running fresh 1-token Prelude + Loop-1 only for the bonus slot when non-EOS). ` +
-        `Outcome '${cycleResult.outcome}' accepted ${cycleResult.acceptedDraftCount}/${cycleResult.draftCount} drafts -> ` +
-        (cycleResult.shallowCodaCatchupExecuted
-          ? `1-token Shallow Coda catch-up ran on cached s_1 so all 104 banks commit at L'=${cycleResult.endCommittedLen}.`
-          : `0 extra Shallow Coda work needed because output_shallow already staged [L..L+a]; all 104 banks commit at L'=${cycleResult.endCommittedLen}.`),
+        cycleResult.outcome === 'final_slot_deep_decode'
+          ? `Final-slot deep decode at L=${cycleResult.startCommittedLen} -> ${cycleResult.endCommittedLen} ` +
+            `(0 drafts proposed; ${cycleResult.reusedActivationPositions}/${cycleResult.verifiedPositions} positions reused) -> ` +
+            `1-token Shallow Coda catch-up ran on cached s_1 so all 104 banks commit at L'=${cycleResult.endCommittedLen}.`
+          : `Batched k=4 verification reused Prelude + Loop-1 KV and (x, s_1) activations for ${cycleResult.reusedActivationPositions}/${cycleResult.verifiedPositions} positions ` +
+            `(running fresh 1-token Prelude + Loop-1 only for the bonus slot when non-EOS). ` +
+            `Outcome '${cycleResult.outcome}' accepted ${cycleResult.acceptedDraftCount}/${cycleResult.draftCount} drafts -> ` +
+            (cycleResult.shallowCodaCatchupExecuted
+              ? `1-token Shallow Coda catch-up ran on cached s_1 so all 104 banks commit at L'=${cycleResult.endCommittedLen}.`
+              : `0 extra Shallow Coda work needed because output_shallow already staged [L..L+a]; all 104 banks commit at L'=${cycleResult.endCommittedLen}.`),
       tone: 'swa_cyan',
       worldPos: Object.freeze([bankColX.loop1, 0.4, bankOriginZ + 9 * bankRowPitchZ] as const),
       badge: `REUSED ${cycleResult.reusedActivationPositions} POS`,
@@ -1947,11 +1951,13 @@ export function buildDorySelfSpecScene(
       title: 'Division-Free Binary64 Rejection Sampling & Residual Correction',
       body:
         `Acceptance evaluates '${DORY_DIVISION_FREE_BINARY64_RULE}' strictly in IEEE-754 binary64 with zero 1e-38 denominator clamping and zero 1e-12 fallback. ` +
-        (cycleResult.residualDistribution !== null
-          ? `Rejected at offset ${cycleResult.acceptedDraftCount}: exact residual mass Z=${cycleResult.residualDistribution.massZ.toFixed(5)} yielded correction token "${decodeDoryToken(cycleResult.correctionOrBonusToken ?? 0)}".`
-          : cycleResult.correctionOrBonusToken !== null
-            ? `Emitted bonus/correction token "${decodeDoryToken(cycleResult.correctionOrBonusToken)}" with exact target marginal preservation.`
-            : `Terminated cleanly on accepted draft EOS without sampling a bonus token.`),
+        (cycleResult.outcome === 'final_slot_deep_decode'
+          ? `Final-slot deep decode emitted "${decodeDoryToken(cycleResult.correctionOrBonusToken ?? 0)}" directly from the k=4 verifier with no draft proposal.`
+          : cycleResult.residualDistribution !== null
+            ? `Rejected at offset ${cycleResult.acceptedDraftCount}: exact residual mass Z=${cycleResult.residualDistribution.massZ.toFixed(5)} yielded correction token "${decodeDoryToken(cycleResult.correctionOrBonusToken ?? 0)}".`
+            : cycleResult.correctionOrBonusToken !== null
+              ? `Emitted bonus/correction token "${decodeDoryToken(cycleResult.correctionOrBonusToken)}" with exact target marginal preservation.`
+              : `Terminated cleanly on accepted draft EOS without sampling a bonus token.`),
       tone: 'nlerp_emerald',
       worldPos: sheetQpBars.frame.center,
       badge: 'BINARY64 EXACT',

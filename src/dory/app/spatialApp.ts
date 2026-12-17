@@ -122,6 +122,7 @@ import {
   type DoryKvCacheMode,
   type DorySamplingConfig,
   type DorySession,
+  type DorySpecOutcomeKind,
   type DorySupportedLoopCount,
 } from '../types';
 import { createDoryChartsPanel } from './charts';
@@ -262,6 +263,28 @@ export function createIdleRafScheduler(
  * GPU residency instead follows the exact texture bytes and shape. Its
  * generation boundary is createAtlasUploadTracker.reset() on loss/retry.
  */
+/**
+ * Formats the View 6 Shallow Coda catch-up diagnostic strictly according to the cycle
+ * outcome, distinguishing draftless `final_slot_deep_decode` and `full_accept_eos` from
+ * `full_accept_bonus` and rejection transitions (#50).
+ */
+export function formatDoryShallowCatchupLabel(
+  outcome: DorySpecOutcomeKind,
+  executed: boolean,
+): string {
+  if (outcome === 'final_slot_deep_decode') {
+    return executed
+      ? '1-token write (final-slot deep decode)'
+      : '0 extra work (final-slot deep decode)';
+  }
+  if (outcome === 'full_accept_eos') {
+    return executed
+      ? '1-token write (accepted draft EOS)'
+      : '0 extra work (accepted draft EOS)';
+  }
+  return executed ? '1-token write (full accept)' : '0 extra work (rejection)';
+}
+
 export function doryAtlasResidencyKey(scene: DorySpatialScene): string | null {
   const atlas = scene.valueAtlas;
   if (!atlas) return null;
@@ -1691,6 +1714,10 @@ export function createDorySpatialApp(
       discrepancyFilter: buildCurrentDiscrepancyFilter(),
     });
 
+    const chartsFocusInside =
+      typeof document !== 'undefined' &&
+      document.activeElement !== null &&
+      chartsInsetHost.contains(document.activeElement);
     if (chartsPanelCollapsed) {
       chartsPanel.clear();
       chartsInsetHost.hidden = true;
@@ -1704,9 +1731,16 @@ export function createDorySpatialApp(
       );
       chartsInsetHost.hidden = renderedKinds.length === 0;
     }
+    chartsInsetHost.inert = chartsInsetHost.hidden;
     chartsToggleBtn.disabled = viewMode === 'macro' || viewMode === 'swiglu';
     chartsToggleBtn.textContent = chartsInsetHost.hidden ? 'Show Charts' : 'Hide Charts';
     chartsToggleBtn.setAttribute('aria-expanded', String(!chartsInsetHost.hidden));
+    if (chartsInsetHost.hidden && chartsFocusInside) {
+      const fallbackTarget = !chartsToggleBtn.disabled ? chartsToggleBtn : inspectorToggleBtn;
+      if (typeof fallbackTarget.focus === 'function') {
+        fallbackTarget.focus();
+      }
+    }
   }
 
   function refreshStageHud(): void {
@@ -2545,11 +2579,19 @@ export function createDorySpatialApp(
   }
 
   function applyInspectorCollapsedDom(collapsed: boolean): void {
+    const focusInside =
+      collapsed &&
+      typeof document !== 'undefined' &&
+      document.activeElement !== null &&
+      inspectorDrawer.contains(document.activeElement);
     inspectorCollapsed = collapsed;
     inspectorDrawer.inert = inspectorCollapsed;
     inspectorDrawer.classList.toggle('is-collapsed', inspectorCollapsed);
     inspectorToggleBtn.textContent = inspectorCollapsed ? 'Show Inspector' : 'Hide Inspector';
     inspectorToggleBtn.setAttribute('aria-expanded', inspectorCollapsed ? 'false' : 'true');
+    if (focusInside && typeof inspectorToggleBtn.focus === 'function') {
+      inspectorToggleBtn.focus();
+    }
   }
 
   function setInspectorCollapsedInternal(collapsed: boolean, syncRender = false): void {
@@ -3519,7 +3561,7 @@ export function createDorySpatialApp(
       addKvRow(grid, 'Shallow Coda Delta', `+${formatKiB(sp.shallowCodaExtraBytes)} (total ${formatKiB(sp.totalKvPayloadBytes)})`);
       addKvRow(grid, 'Cycle Outcome', `${c.outcome} · accepted ${c.acceptedDraftCount}/${c.draftCount}`);
       addKvRow(grid, 'Prelude+L1 Reuse', `${c.reusedActivationPositions}/${c.verifiedPositions} positions reused`);
-      addKvRow(grid, 'Shallow Catch-Up', sp.shallowCodaCatchupExecuted ? '1-token write (full accept)' : '0 extra work (rejection)');
+      addKvRow(grid, 'Shallow Catch-Up', formatDoryShallowCatchupLabel(c.outcome, sp.shallowCodaCatchupExecuted));
       addKvRow(grid, 'cap_swa=16 Rollback', `${sp.rolledBackPositions} speculative positions rewound`);
       addKvRow(grid, 'Binary64 Rule', sp.divisionFreeBinary64Rule);
       if (sp.isSynthesizedPreview) {

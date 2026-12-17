@@ -686,3 +686,54 @@ it('B6: a copied step or explicit chunk supersedes the unused suffix of a partit
   expect(next(1)).toMatchObject({ sampledTokenId: null, suppliedNextTokenId: 8 });
   expect(next(2)).toMatchObject({ sampledTokenId: chunk.pendingToken, suppliedNextTokenId: null });
 });
+
+it('Issue #67: reports startPos + hitRow for Bookends token-row sheets and null absTokenPos for vocab/weight sheets', async () => {
+  const { buildDoryBookendsScene } = await import('../src/dory/scene/index');
+  const promptTokens = [1, 10, 4, 18, 9, 11, 12, 13, 25, 26, 29, 30];
+  const session = createDorySession({
+    initialBranch: {
+      promptTokens,
+      prefillChunkSizes: [4, 8],
+      sampling: { temperature: 0 },
+    },
+  });
+
+  // Check both startPos=0 (r0, 4 tokens) and nonzero startPos=4 (r1, 8 tokens) with non-default prior selectedTokenOffset
+  for (const [recordId, startPos, priorOffset, rowsToCheck] of [
+    ['r0', 0, 3, [0, 3]],
+    ['r1', 4, 7, [0, 3]],
+  ] as const) {
+    const scene = buildDoryBookendsScene(session, { recordId, selectedTokenOffset: priorOffset });
+
+    // Token-row sheets MUST report absTokenPos = startPos + hitRow regardless of prior selection
+    for (const partId of ['bookend_embed_tokens', 'bookend_coda_hidden'] as const) {
+      const box = scene.pickBoxes.find(b => b.partId === partId)!;
+      for (const hitRow of rowsToCheck) {
+        const picked = pickHitToDoryCell(
+          { ...box, hitRow, hitCol: 3, t: 1, point: box.frame!.center, isFascia: false },
+          'bookends',
+        )!;
+        expect(picked.row, `${recordId} ${partId} row ${hitRow}`).toBe(hitRow);
+        expect(picked.tokenIndex, `${recordId} ${partId} tokenIndex`).toBe(hitRow);
+        expect(picked.absTokenPos, `${recordId} ${partId} absTokenPos`).toBe(startPos + hitRow);
+      }
+    }
+
+    // Vocabulary / weight sheets MUST NOT imply a sequence position (absTokenPos === null)
+    for (const partId of [
+      'bookend_embed_weight',
+      'bookend_lm_head_weight',
+      'bookend_lm_head_active_row',
+      'bookend_logit_scale_raw',
+      'bookend_logit_scale_eff',
+    ] as const) {
+      const box = scene.pickBoxes.find(b => b.partId === partId)!;
+      expect(box, `missing pickBox ${partId}`).toBeDefined();
+      const picked = pickHitToDoryCell(
+        { ...box, hitRow: 0, hitCol: 3, t: 1, point: box.frame!.center, isFascia: false },
+        'bookends',
+      )!;
+      expect(picked.absTokenPos, `${recordId} ${partId} must not imply sequence position`).toBeNull();
+    }
+  }
+});

@@ -2816,3 +2816,130 @@ describe('Dory polish regressions (View 6 SVG tag band + bank legend, non-finite
     expect(() => validateDoryFocusPatch({ swigluAccumReveal: Infinity })).toThrow(RangeError);
   });
 });
+
+describe('Issues #43 (Bookends), #50 (catch-up labels), #51 (inspector collapse focus), #60 (128-record cap)', () => {
+  it('Issue #50: formatDoryShallowCatchupLabel distinguishes final_slot_deep_decode, full_accept_bonus, full_accept_eos, and rejections', async () => {
+    const mod = await import('../src/dory/app/spatialApp') as Record<string, unknown>;
+    const formatDoryShallowCatchupLabel = mod.formatDoryShallowCatchupLabel as (
+      outcome: string,
+      executed: boolean,
+    ) => string;
+    expect(typeof formatDoryShallowCatchupLabel).toBe('function');
+    expect(formatDoryShallowCatchupLabel('final_slot_deep_decode', true)).toContain('final-slot deep decode');
+    expect(formatDoryShallowCatchupLabel('final_slot_deep_decode', true)).not.toContain('full accept');
+    expect(formatDoryShallowCatchupLabel('full_accept_bonus', true)).toBe('1-token write (full accept)');
+    expect(formatDoryShallowCatchupLabel('full_accept_eos', false)).toContain('EOS');
+    expect(formatDoryShallowCatchupLabel('full_accept_eos', false)).not.toContain('rejection');
+    expect(formatDoryShallowCatchupLabel('partial_accept_reject', false)).toBe('0 extra work (rejection)');
+    expect(formatDoryShallowCatchupLabel('zero_accept_reject', false)).toBe('0 extra work (rejection)');
+  });
+
+  it('Issue #51: collapsing Inspector while focus is inside sets inert and moves focus to visible toggle button', () => {
+    const harness = createMockDomHarness();
+    harness.stubGlobalDocument();
+    harness.stubGlobalWindow();
+    try {
+      const host = harness.makeNode('div');
+      const app = createDorySpatialApp({
+        host: host as unknown as HTMLElement,
+        initialViewMode: 'bookends',
+        initialKLoops: 2,
+        attachDebugHandle: true,
+      });
+      const drawer = harness.findByTestId(host, 'dory-inspector-drawer')!;
+      const toggleBtn = harness.findByTestId(host, 'dory-inspector-toggle-btn')!;
+      const inspectTab = harness.findByTestId(host, 'dory-inspector-tab-inspect')!;
+      expect((drawer as unknown as { inert: boolean }).inert).toBe(false);
+
+      // Wire mock focus tracking so focus() updates document.activeElement
+      const docRef = document as unknown as { activeElement: unknown };
+      const origToggleFocus = toggleBtn.focus;
+      toggleBtn.focus = () => {
+        docRef.activeElement = toggleBtn;
+        origToggleFocus.call(toggleBtn);
+      };
+      docRef.activeElement = inspectTab;
+      expect(document.activeElement).toBe(inspectTab as unknown as Element);
+
+      app.debug.setInspectorCollapsed(true);
+      expect((drawer as unknown as { inert: boolean }).inert).toBe(true);
+      expect(drawer.classList.contains('is-collapsed')).toBe(true);
+      expect(document.activeElement).toBe(toggleBtn as unknown as Element);
+
+      // Reopen and verify inert clears
+      app.debug.setInspectorCollapsed(false);
+      expect((drawer as unknown as { inert: boolean }).inert).toBe(false);
+      expect(drawer.classList.contains('is-collapsed')).toBe(false);
+      app.dispose();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('Issue #43: Bookends format changes keep identical doryAtlasResidencyKey while changing semantic atlasKey', async () => {
+    const { doryAtlasResidencyKey } = await import('../src/dory/app/spatialApp');
+    const s = createSampleSession({ kLoops: 2, steps: 1 });
+    const formats = ['bf16', 'mxfp8', 'nvfp4', 'q5_k_m', 'bf16'] as const;
+    const scenes = formats.map(selectedCheckpointFormat =>
+      buildDorySpatialScene(s, 'bookends', {
+        ...DEFAULT_DORY_SPATIAL_FOCUS_STATE,
+        selectedCheckpointFormat,
+      }),
+    );
+    const baseKey = doryAtlasResidencyKey(scenes[0]!);
+    expect(baseKey).not.toBeNull();
+    for (let i = 1; i < scenes.length; i += 1) {
+      expect(doryAtlasResidencyKey(scenes[i]!)).toBe(baseKey);
+      expect(scenes[i]!.valueAtlas!.data).toEqual(scenes[0]!.valueAtlas!.data);
+    }
+    expect(scenes[0]!.atlasKey).not.toBe(scenes[1]!.atlasKey);
+    expect(scenes[1]!.atlasKey).not.toBe(scenes[3]!.atlasKey);
+  });
+
+  it('Issue #60: Step stays enabled at default 128-record cap when eligible old records can be evicted, while preserving heads and true halts', () => {
+    const short6 = DORY_PROMPT_PRESETS.find(pr => pr.id === 'short_probe_6')!;
+    const s = createDorySession({
+      initialBranch: {
+        promptTokens: short6.tokens,
+        kLoops: 1,
+        kvCacheMode: 'per_loop',
+        sampling: { temperature: 0 },
+      },
+    });
+    for (let b = 0; b < 7; b += 1) {
+      if (b > 0) {
+        s.startBranch({ promptTokens: short6.tokens, kLoops: 1, sampling: { temperature: 0 } });
+      }
+      for (let step = 0; step < 15; step += 1) {
+        if (s.getActiveBranch()!.haltReason !== null) break;
+        s.step();
+      }
+    }
+    s.startBranch({ promptTokens: short6.tokens, kLoops: 1, sampling: { temperature: 0 } });
+    while (s.measureMemory().recordCount < 128 && s.getActiveBranch()!.committedLen < 31) {
+      s.step();
+    }
+    const beforeMem = s.measureMemory();
+    const beforeBranch = s.getActiveBranch()!;
+    expect(beforeMem.recordCount).toBe(128);
+    expect(beforeBranch.committedLen).toBeLessThan(32);
+    expect(beforeBranch.haltReason).toBeNull();
+    expect(beforeBranch.pendingToken).not.toBeNull();
+
+    const dockBefore = buildDoryTimelineDockState(s);
+    expect(dockBefore.canExecuteStep).toBe(true);
+    expect(dockBefore.stepBlockReason).toBeNull();
+
+    const nextRec = s.step();
+    expect(nextRec.committedLen).toBe(beforeBranch.committedLen + 1);
+    expect(s.measureMemory().recordCount).toBe(128);
+    for (const b of s.listBranches()) {
+      expect(s.getRecord(b.headRecordId)).not.toBeNull();
+    }
+
+    while (s.getActiveBranch()!.committedLen < 32 && s.getActiveBranch()!.haltReason === null) {
+      s.step();
+    }
+    expect(buildDoryTimelineDockState(s).canExecuteStep).toBe(false);
+  });
+});

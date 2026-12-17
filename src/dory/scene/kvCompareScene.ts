@@ -303,6 +303,234 @@ function executeIsolatedPartitionedRun(
   };
 }
 
+interface CachedKvComparison {
+  readonly perLoopActive: PartitionRunOutput;
+  readonly lastLoopActive: PartitionRunOutput;
+  readonly theorem1SingleShotMaxAbsDiff: number;
+  readonly theorem3ChunkedVsPerLoopMaxAbsDiff: number;
+  readonly theorem3ChunkedVsOneByOneMaxAbsDiff: number;
+  readonly activePartitionVsPerLoopMaxAbsDiff: number;
+  readonly chunkBoundaryPositions: readonly number[];
+  readonly perPositionDivergence: readonly DoryKvPositionDivergencePoint[];
+  readonly divMatrix: Float32Array;
+}
+
+const MAX_KV_COMPARE_CACHE_ENTRIES = 6;
+const kvCompareCacheByParams = new WeakMap<DoryModelParameters, Map<string, CachedKvComparison>>();
+
+function getOrComputeKvComparison(
+  params: DoryModelParameters,
+  ropeTables: DoryDualRopeTables,
+  comparisonTokens: readonly number[],
+  kLoops: number,
+  partitionMode: DoryKvComparePartitionMode,
+  singleShotSchedule: readonly number[],
+  chunkedSchedule: readonly number[],
+  oneByOneSchedule: readonly number[],
+  activePartition: readonly number[],
+): CachedKvComparison {
+  const config = params.config;
+  const vocabSize = config.vocabSize;
+  const promptLen = comparisonTokens.length;
+
+  let byKey = kvCompareCacheByParams.get(params);
+  if (byKey === undefined) {
+    byKey = new Map<string, CachedKvComparison>();
+    kvCompareCacheByParams.set(params, byKey);
+  }
+
+  const cacheKey =
+    `${params.modelWeightId}|k=${kLoops}|W=${config.slidingWindow}|S=${config.maxPositionEmbeddings}|` +
+    `mode=${partitionMode}|part=${activePartition.join(',')}|chunk=${chunkedSchedule.join(',')}|` +
+    `tok=${comparisonTokens.join(',')}`;
+
+  const cached = byKey.get(cacheKey);
+  if (cached !== undefined) {
+    // Refresh LRU order
+    byKey.delete(cacheKey);
+    byKey.set(cacheKey, cached);
+    return cached;
+  }
+
+  // 1. Isolated dual-policy forward executions (ZERO mutation to caller `DorySession` — D6/DR18)
+  const perLoopSingleShot = executeIsolatedPartitionedRun(
+    comparisonTokens,
+    singleShotSchedule,
+    'per_loop',
+    kLoops,
+    params,
+    ropeTables,
+    partitionMode === 'single_shot',
+    'kv_compare_per_loop_single',
+  );
+  const captureLastLoopSingleShotTrace =
+    partitionMode === 'single_shot' ||
+    (partitionMode === 'chunked' && chunkedSchedule.length === 1) ||
+    (partitionMode === 'one_by_one' && promptLen === 1);
+
+  const lastLoopSingleShot = executeIsolatedPartitionedRun(
+    comparisonTokens,
+    singleShotSchedule,
+    'last_loop',
+    kLoops,
+    params,
+    ropeTables,
+    captureLastLoopSingleShotTrace,
+    'kv_compare_last_loop_single',
+  );
+
+  const lastLoopChunked =
+    chunkedSchedule.length === 1
+      ? lastLoopSingleShot
+      : executeIsolatedPartitionedRun(
+          comparisonTokens,
+          chunkedSchedule,
+          'last_loop',
+          kLoops,
+          params,
+          ropeTables,
+          partitionMode === 'chunked',
+          'kv_compare_last_loop_chunked',
+        );
+
+  const lastLoopOneByOne =
+    promptLen === 1
+      ? lastLoopSingleShot
+      : executeIsolatedPartitionedRun(
+          comparisonTokens,
+          oneByOneSchedule,
+          'last_loop',
+          kLoops,
+          params,
+          ropeTables,
+          partitionMode === 'one_by_one',
+          'kv_compare_last_loop_1by1',
+        );
+
+  // Align per_loop final-chunk trace with activePartition so side-by-side causal plates match 1:1
+  const perLoopActive =
+    partitionMode === 'single_shot'
+      ? perLoopSingleShot
+      : executeIsolatedPartitionedRun(
+          comparisonTokens,
+          activePartition,
+          'per_loop',
+          kLoops,
+          params,
+          ropeTables,
+          true,
+          `kv_compare_per_loop_${partitionMode}`,
+        );
+
+  const lastLoopActive =
+    partitionMode === 'single_shot'
+      ? lastLoopSingleShot
+      : partitionMode === 'one_by_one'
+        ? lastLoopOneByOne
+        : lastLoopChunked;
+
+  // 2. Compute exact Theorem 1, Theorem 2, Theorem 3 & per-position divergence metrics
+  const theorem1SingleShotMaxAbsDiff = computeMaxAbsDiffAll(
+    lastLoopSingleShot.logits,
+    perLoopSingleShot.logits,
+  );
+  const theorem3ChunkedVsPerLoopMaxAbsDiff = computeMaxAbsDiffAll(
+    lastLoopChunked.logits,
+    perLoopSingleShot.logits,
+  );
+  const theorem3ChunkedVsOneByOneMaxAbsDiff = computeMaxAbsDiffAll(
+    lastLoopChunked.logits,
+    lastLoopOneByOne.logits,
+  );
+  const activePartitionVsPerLoopMaxAbsDiff = computeMaxAbsDiffAll(
+    lastLoopActive.logits,
+    perLoopSingleShot.logits,
+  );
+
+  // Map each absPos -> chunkIndex in activePartition
+  const chunkIndexByPos = new Int32Array(promptLen);
+  const chunkBoundaryPositions: number[] = [];
+  {
+    let posCursor = 0;
+    for (let c = 0; c < activePartition.length; c += 1) {
+      if (c > 0) {
+        chunkBoundaryPositions.push(posCursor);
+      }
+      const len = activePartition[c]!;
+      for (let j = 0; j < len; j += 1) {
+        chunkIndexByPos[posCursor + j] = c;
+      }
+      posCursor += len;
+    }
+  }
+
+  const perPositionDivergence: DoryKvPositionDivergencePoint[] = [];
+  const divMatrix = new Float32Array(3 * promptLen);
+  for (let i = 0; i < promptLen; i += 1) {
+    const dSingle = computePositionMaxAbsDiff(
+      lastLoopSingleShot.logits,
+      perLoopSingleShot.logits,
+      i,
+      vocabSize,
+    );
+    const dChunked = computePositionMaxAbsDiff(
+      lastLoopChunked.logits,
+      perLoopSingleShot.logits,
+      i,
+      vocabSize,
+    );
+    const dOneByOne = computePositionMaxAbsDiff(
+      lastLoopOneByOne.logits,
+      perLoopSingleShot.logits,
+      i,
+      vocabSize,
+    );
+    divMatrix[i] = dSingle;
+    divMatrix[promptLen + i] = dChunked;
+    divMatrix[2 * promptLen + i] = dOneByOne;
+
+    const activeDiff =
+      partitionMode === 'single_shot'
+        ? dSingle
+        : partitionMode === 'one_by_one'
+          ? dOneByOne
+          : dChunked;
+
+    const tokId = comparisonTokens[i]!;
+    perPositionDivergence.push(
+      Object.freeze({
+        absPos: i,
+        tokenId: tokId,
+        tokenText: decodeDoryToken(tokId),
+        chunkIndex: chunkIndexByPos[i]!,
+        maxAbsLogitDiff: activeDiff,
+        beyondSwaWindow: i >= config.slidingWindow,
+      }),
+    );
+  }
+
+  const entry: CachedKvComparison = Object.freeze({
+    perLoopActive,
+    lastLoopActive,
+    theorem1SingleShotMaxAbsDiff,
+    theorem3ChunkedVsPerLoopMaxAbsDiff,
+    theorem3ChunkedVsOneByOneMaxAbsDiff,
+    activePartitionVsPerLoopMaxAbsDiff,
+    chunkBoundaryPositions: Object.freeze(chunkBoundaryPositions),
+    perPositionDivergence: Object.freeze(perPositionDivergence),
+    divMatrix,
+  });
+
+  byKey.set(cacheKey, entry);
+  if (byKey.size > MAX_KV_COMPARE_CACHE_ENTRIES) {
+    const oldestKey = byKey.keys().next().value;
+    if (oldestKey !== undefined) {
+      byKey.delete(oldestKey);
+    }
+  }
+  return entry;
+}
+
 function computeMaxAbsDiffAll(a: Float32Array, b: Float32Array): number {
   const n = Math.min(a.length, b.length);
   let maxDiff = 0;
@@ -721,7 +949,6 @@ export function buildDoryKvCompareScene(
   const ctx = ensureDorySessionContext(sessionOrCtx, options.recordId);
   const { params, ropeTables } = ctx;
   const config = params.config;
-  const vocabSize = config.vocabSize;
 
   const kLoops =
     options.kLoopsOverride !== undefined
@@ -759,82 +986,30 @@ export function buildDoryKvCompareScene(
       ? clampInt(options.loopIteration ?? 1, 1, kLoops)
       : 0;
 
-  // 1. Isolated dual-policy forward executions (ZERO mutation to caller `DorySession` — D6/DR18)
-  const perLoopSingleShot = executeIsolatedPartitionedRun(
-    comparisonTokens,
-    singleShotSchedule,
-    'per_loop',
-    kLoops,
+  // 1 & 2. Reuse cached immutable comparison when only inspected layer/loop changes (#61)
+  const comparison = getOrComputeKvComparison(
     params,
     ropeTables,
-    partitionMode === 'single_shot',
-    'kv_compare_per_loop_single',
-  );
-  const captureLastLoopSingleShotTrace =
-    partitionMode === 'single_shot' ||
-    (partitionMode === 'chunked' && chunkedSchedule.length === 1) ||
-    (partitionMode === 'one_by_one' && promptLen === 1);
-
-  const lastLoopSingleShot = executeIsolatedPartitionedRun(
     comparisonTokens,
-    singleShotSchedule,
-    'last_loop',
     kLoops,
-    params,
-    ropeTables,
-    captureLastLoopSingleShotTrace,
-    'kv_compare_last_loop_single',
+    partitionMode,
+    singleShotSchedule,
+    chunkedSchedule,
+    oneByOneSchedule,
+    activePartition,
   );
-
-  const lastLoopChunked =
-    chunkedSchedule.length === 1
-      ? lastLoopSingleShot
-      : executeIsolatedPartitionedRun(
-          comparisonTokens,
-          chunkedSchedule,
-          'last_loop',
-          kLoops,
-          params,
-          ropeTables,
-          partitionMode === 'chunked',
-          'kv_compare_last_loop_chunked',
-        );
-
-  const lastLoopOneByOne =
-    promptLen === 1
-      ? lastLoopSingleShot
-      : executeIsolatedPartitionedRun(
-          comparisonTokens,
-          oneByOneSchedule,
-          'last_loop',
-          kLoops,
-          params,
-          ropeTables,
-          partitionMode === 'one_by_one',
-          'kv_compare_last_loop_1by1',
-        );
-
-  // Align per_loop final-chunk trace with activePartition so side-by-side causal plates match 1:1
-  const perLoopActive =
-    partitionMode === 'single_shot'
-      ? perLoopSingleShot
-      : executeIsolatedPartitionedRun(
-          comparisonTokens,
-          activePartition,
-          'per_loop',
-          kLoops,
-          params,
-          ropeTables,
-          true,
-          `kv_compare_per_loop_${partitionMode}`,
-        );
-
-  const lastLoopActive =
-    partitionMode === 'single_shot'
-      ? lastLoopSingleShot
-      : partitionMode === 'one_by_one'
-        ? lastLoopOneByOne
-        : lastLoopChunked;
+  const {
+    perLoopActive,
+    lastLoopActive,
+    theorem1SingleShotMaxAbsDiff,
+    theorem3ChunkedVsPerLoopMaxAbsDiff,
+    theorem3ChunkedVsOneByOneMaxAbsDiff,
+    activePartitionVsPerLoopMaxAbsDiff,
+    chunkBoundaryPositions,
+    perPositionDivergence,
+    divMatrix,
+  } = comparison;
+  const theorem2K1Equivalence = kLoops === 1;
 
   const perLoopTrace = perLoopActive.lastChunkTrace!;
   const lastLoopTrace = lastLoopActive.lastChunkTrace!;
@@ -850,87 +1025,6 @@ export function buildDoryKvCompareScene(
     selectedLoopIteration,
     kLoops,
   );
-
-  // 2. Compute exact Theorem 1, Theorem 2, Theorem 3 & per-position divergence metrics
-  const theorem2K1Equivalence = kLoops === 1;
-  const theorem1SingleShotMaxAbsDiff = computeMaxAbsDiffAll(
-    lastLoopSingleShot.logits,
-    perLoopSingleShot.logits,
-  );
-  const theorem3ChunkedVsPerLoopMaxAbsDiff = computeMaxAbsDiffAll(
-    lastLoopChunked.logits,
-    perLoopSingleShot.logits,
-  );
-  const theorem3ChunkedVsOneByOneMaxAbsDiff = computeMaxAbsDiffAll(
-    lastLoopChunked.logits,
-    lastLoopOneByOne.logits,
-  );
-  const activePartitionVsPerLoopMaxAbsDiff = computeMaxAbsDiffAll(
-    lastLoopActive.logits,
-    perLoopSingleShot.logits,
-  );
-
-  // Map each absPos -> chunkIndex in activePartition
-  const chunkIndexByPos = new Int32Array(promptLen);
-  const chunkBoundaryPositions: number[] = [];
-  {
-    let posCursor = 0;
-    for (let c = 0; c < activePartition.length; c += 1) {
-      if (c > 0) {
-        chunkBoundaryPositions.push(posCursor);
-      }
-      const len = activePartition[c]!;
-      for (let j = 0; j < len; j += 1) {
-        chunkIndexByPos[posCursor + j] = c;
-      }
-      posCursor += len;
-    }
-  }
-
-  const perPositionDivergence: DoryKvPositionDivergencePoint[] = [];
-  const divMatrix = new Float32Array(3 * promptLen);
-  for (let i = 0; i < promptLen; i += 1) {
-    const dSingle = computePositionMaxAbsDiff(
-      lastLoopSingleShot.logits,
-      perLoopSingleShot.logits,
-      i,
-      vocabSize,
-    );
-    const dChunked = computePositionMaxAbsDiff(
-      lastLoopChunked.logits,
-      perLoopSingleShot.logits,
-      i,
-      vocabSize,
-    );
-    const dOneByOne = computePositionMaxAbsDiff(
-      lastLoopOneByOne.logits,
-      perLoopSingleShot.logits,
-      i,
-      vocabSize,
-    );
-    divMatrix[i] = dSingle;
-    divMatrix[promptLen + i] = dChunked;
-    divMatrix[2 * promptLen + i] = dOneByOne;
-
-    const activeDiff =
-      partitionMode === 'single_shot'
-        ? dSingle
-        : partitionMode === 'one_by_one'
-          ? dOneByOne
-          : dChunked;
-
-    const tokId = comparisonTokens[i]!;
-    perPositionDivergence.push(
-      Object.freeze({
-        absPos: i,
-        tokenId: tokId,
-        tokenText: decodeDoryToken(tokId),
-        chunkIndex: chunkIndexByPos[i]!,
-        maxAbsLogitDiff: activeDiff,
-        beyondSwaWindow: i >= config.slidingWindow,
-      }),
-    );
-  }
 
   // 3. Exact bank counts, miniature payload bytes & production 1 -> 256K scaling curves
   const perLoopBankSummary = computeKvBankCounts(kLoops, 'per_loop', false);

@@ -372,7 +372,7 @@ function buildBookendsHoveredPopover(
     return Object.freeze({
       world: Object.freeze([center[0], center[1] + 0.35, center[2]] as const),
       tensorLabel: `${row.label} · ${row.repoId}`,
-      coordLabel: `SHA ${row.shortSha} · ${row.license} · ${row.zeroDiffVerified ? '0 B DIFF VERIFIED' : 'PINNED HF LFS'}`,
+      coordLabel: `SHA ${row.shortSha} · ${row.license} · ${row.safetensorsContainerExact === true ? '0 B DIFF VERIFIED' : 'PINNED GGUF v3 CONTAINER'}`,
       badge: 'READ-ONLY METADATA · ZERO FAKE QUANT TOGGLES',
       equation:
         row.safetensorsContainerExact === true
@@ -481,10 +481,14 @@ function buildBookendsHoveredPopover(
     const effS = effLogitScale[tokId] ?? 0;
     const zScaled = scaledLogitsRow[tokId] ?? 0;
     const prob = probsRowF32[tokId] ?? 0;
+    const isLogitScaleParam =
+      rec.partId === 'bookend_logit_scale_raw' || rec.partId === 'bookend_logit_scale_eff';
     return Object.freeze({
       world,
       tensorLabel: `${rec.label} — tok #${tokId} "${tokText}"`,
-      coordLabel: `pos ${metadata.selectedTokenPos} · Family 5 (1 / 0.0177 = ${metadata.logitScaleMultiplier.toFixed(2)})`,
+      coordLabel: isLogitScaleParam
+        ? `tok #${tokId} "${tokText}" · Family 5 (1 / 0.0177 = ${metadata.logitScaleMultiplier.toFixed(2)})`
+        : `pos ${metadata.selectedTokenPos} · Family 5 (1 / 0.0177 = ${metadata.logitScaleMultiplier.toFixed(2)})`,
       badge:
         rec.partId === 'bookend_softmax_probs'
           ? 'STAGE 4 · BINARY64 SOFTMAX'
@@ -919,6 +923,12 @@ export function buildDoryBookendsScene(
     });
 
     const timeRows = spec.partId === 'bookend_embed_tokens' || spec.partId === 'bookend_coda_hidden';
+    const weightOrVocabSheet =
+      spec.partId === 'bookend_embed_weight' ||
+      spec.partId === 'bookend_lm_head_weight' ||
+      spec.partId === 'bookend_lm_head_active_row' ||
+      spec.partId === 'bookend_logit_scale_raw' ||
+      spec.partId === 'bookend_logit_scale_eff';
     const meta = encodeDoryPickMetadata({
       physicalLayerIdx: null,
       bayId: 0,
@@ -926,8 +936,10 @@ export function buildDoryBookendsScene(
       loopIteration: 0,
       partId: spec.partId,
       tensorKey: spec.tensorKey,
-      ...(timeRows ? {} : { tokenIndex: selectedTokenOffset }),
-      absTokenPos: timeRows ? trace.startPos : selectedTokenPos,
+      ...(timeRows || weightOrVocabSheet ? {} : { tokenIndex: selectedTokenOffset }),
+      ...(weightOrVocabSheet
+        ? {}
+        : { absTokenPos: timeRows ? trace.startPos : selectedTokenPos }),
       gridCols: spec.gridCols,
       gridRows: spec.gridRows,
       modelWeightId: ctx.params.modelWeightId,
@@ -1918,10 +1930,16 @@ export function buildDoryBookendsScene(
     Object.freeze({
       id: 'anchor_bookend_checkpoints',
       label: `4-Checkpoint Production Footprints (${selectedCkptRow.label})`,
-      sublabel: `${selectedCkptRow.totalFormatted.dualLabel} · 0 B diff safetensors · Zero fake quant toggles`,
+      sublabel:
+        selectedCkptRow.safetensorsContainerExact === true
+          ? `${selectedCkptRow.totalFormatted.dualLabel} · 0 B diff safetensors · Zero fake quant toggles`
+          : `${selectedCkptRow.totalFormatted.dualLabel} · Pinned GGUF v3 container · Zero fake quant toggles`,
       worldPos: Object.freeze([12.0, maxBarHeight + 0.45, ckptZ] as const),
       tone: 'readonly',
-      badge: '0 B DIFF · READ-ONLY',
+      badge:
+        selectedCkptRow.safetensorsContainerExact === true
+          ? '0 B DIFF · READ-ONLY'
+          : 'GGUF v3 CONTAINER · READ-ONLY',
     }),
     Object.freeze({
       id: 'anchor_bookend_tbptl',
@@ -1954,7 +1972,10 @@ export function buildDoryBookendsScene(
     }),
     Object.freeze({
       id: 'lm_bookends_checkpoints',
-      label: '4-Format Production Checkpoints (0 B Diff)',
+      label:
+        selectedCkptRow.safetensorsContainerExact === true
+          ? '4-Format Production Checkpoints (0 B Diff)'
+          : '4-Format Production Checkpoints (GGUF v3)',
       sublabel: 'BF16 / MXFP8-PTQ / NVFP4-QAD / Q5_K_M-QAD · Read-Only (No Fake Quant Toggles)',
       world: Object.freeze([12.0, 1.05, -5.9] as const),
       partId: `bookend_ckpt_${selectedCheckpointFormat}`,
@@ -2107,7 +2128,7 @@ export function buildDoryBookendsScene(
     title: VIEW_DESCRIPTOR.label,
     subtitle:
       `Untied Bookends (pos ${selectedTokenPos} "${selectedTokenText}" -> argmax "${argMaxTokenText}") · ` +
-      `FP32 logit_scale/0.0177 · 0 B Diff 4-Format Readouts (${selectedCkptRow.label}) · ${DORY_TBPTL_READONLY_BADGE}`,
+      `FP32 logit_scale/0.0177 · ${selectedCkptRow.safetensorsContainerExact === true ? '0 B Diff Safetensors' : 'Pinned GGUF v3 Container'} (${selectedCkptRow.label}) · ${DORY_TBPTL_READONLY_BADGE}`,
     modelWeightId: ctx.params.modelWeightId,
     branchId: ctx.branch.branchId,
     recordId: ctx.record.recordId,
