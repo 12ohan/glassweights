@@ -518,6 +518,7 @@ export function createSigmaSpatialOverlay(
     landmarksLayer.appendChild(pillRoot);
 
     const leaderLine = makeSvgEl('line');
+    leaderLine.setAttribute('data-sigma-landmark-leader', '');
     leaderLine.setAttribute('stroke-opacity', '0.56');
     leaderLine.setAttribute('stroke-width', '1.15');
     leaderLine.style.display = 'none';
@@ -1339,7 +1340,7 @@ export function createSigmaSpatialOverlay(
     const eqStr = pick.popover
       ? `${pick.popover.equation} ${pick.popover.valueText}`.trim()
       : '';
-    const popKey = `${pick.partId ?? ''}|${pick.role}|${pick.title}|${pick.summary}|${pick.badge ?? ''}|${isPinned}|${eqStr}|${pick.metrics.length}`;
+    const popKey = `${pick.partId ?? ''}|${pick.role}|${pick.title}|${pick.summary}|${pick.badge ?? pick.popover?.badge ?? ''}|${isPinned}|${eqStr}|${JSON.stringify(pick.metrics)}`;
 
     if (popKey !== lastPopoverKey) {
       lastPopoverKey = popKey;

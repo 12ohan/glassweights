@@ -56,6 +56,7 @@ import {
   createExecutionCoord,
   decodeSigmaToken,
   SIGMA_DEFAULT_POLICY_PAPER_OPTIMAL,
+  resolveSigmaDmdSampling,
   SIGMA_MINI_VOCAB,
 } from './spec';
 import {
@@ -413,7 +414,7 @@ export interface SigmaModeAPrimeWindowOptions {
   /** Override DMD variant (`'paper_alg3_M'` vs. `'hf_generate_M_plus_1'`; defaults to `policy.dmdVariant`). */
   readonly dmdVariant?: SigmaDmdVariant;
   /** Number of distillation phases `M >= 1` (canonically `2 | 4 | 8 | 16`). */
-  readonly numPhases: number;
+  readonly numPhases?: number;
   /** Checkpoint self-conditioning flag `I_fb in {0, 1}` (defaults to `policy.dmdSelfCondFlag`). */
   readonly dmdSelfCondFlag?: 0 | 1;
   readonly gammaBounds?: readonly [number, number];
@@ -874,6 +875,22 @@ export function appendKvCacheSlab(
         `Source KV buffer too small at layer ${l + 1}: expected >= ${srcEnd}, got K=${kSrc.length}, V=${vSrc.length}.`,
       );
     }
+    if (!(kSrc instanceof Float32Array) || !(vSrc instanceof Float32Array)) {
+      throw new TypeError('KV rows must be Float32Array');
+    }
+    for (let i = srcStart; i < srcEnd; i++) {
+      if (!Number.isFinite(kSrc[i]) || !Number.isFinite(vSrc[i])) throw new RangeError('Non-finite KV row');
+    }
+  }
+  for (const ids of [options?.tokenIds, options?.positionIds]) {
+    if (ids === undefined) continue;
+    for (let i = 0; i < n; i++) {
+      if (!Number.isInteger(ids[i]) || ids[i] < 0) throw new RangeError('Invalid KV token or position IDs');
+    }
+  }
+  for (let l = 0; l < slab.numLayers; l++) {
+    const kSrc = kLayers[l]!;
+    const vSrc = vLayers[l]!;
     slab.keys[l].set(kSrc.subarray(srcStart, srcEnd), dstStart);
     slab.values[l].set(vSrc.subarray(srcStart, srcEnd), dstStart);
   }
@@ -2160,6 +2177,10 @@ export function runModeBStep(
   if (!Number.isInteger(tokenId) || tokenId < 0 || tokenId >= V) {
     throw new RangeError(`Invalid Mode B tokenId ${String(tokenId)}: expected integer in [0, ${V - 1}].`);
   }
+  const target = options?.targetTokenId;
+  if (target !== undefined && (!Number.isInteger(target) || target < 0 || target >= V)) {
+    throw new RangeError('Invalid targetTokenId.');
+  }
   const pos = kvCache.materializedLen;
   if (pos >= kvCache.capacity) {
     throw new RangeError(`Mode B KV cache full: materializedLen (${pos}) >= capacity (${kvCache.capacity}).`);
@@ -2227,11 +2248,6 @@ export function runModeBStep(
   const entropy = Math.max(0.0, logZ - expectedCenteredLogit);
 
   const scoredTokenId = options?.targetTokenId ?? nextTokenId;
-  if (!Number.isInteger(scoredTokenId) || scoredTokenId < 0 || scoredTokenId >= V) {
-    throw new RangeError(
-      `Invalid targetTokenId ${String(scoredTokenId)}: expected integer in [0, ${V - 1}].`,
-    );
-  }
   const nllCausal = Math.max(0.0, maxLogit + logZ - logits[scoredTokenId]);
   const stepIndex = options?.stepIndex ?? pos;
 
@@ -2957,6 +2973,38 @@ function steerBlockFp64(
  *   - Full per-step trajectory trace + post-hoc `0.9` stabilization (`arxiv.tex:3439`).
  */
 export function runModeAWindow(opts: SigmaModeAWindowOptions): SigmaModeATraceResult {
+  return stagedWindow(opts, computeModeAWindow);
+}
+
+/** Complete fallible forward work before copying into the caller's original slab. */
+export function publishSigmaKv(dst: SigmaKvCacheSlab, src: SigmaKvCacheSlab): void {
+  for (let layer = 0; layer < dst.numLayers; layer++) {
+    dst.keys[layer].set(src.keys[layer]);
+    dst.values[layer].set(src.values[layer]);
+  }
+  dst.tokenIds.set(src.tokenIds);
+  dst.positionIds.set(src.positionIds);
+  dst.materializedLen = src.materializedLen;
+  dst.committedLen = src.committedLen;
+}
+
+function stagedWindow<T extends SigmaModeAWindowOptions | SigmaModeAPrimeWindowOptions>(
+  opts: T, compute: (input: T) => SigmaModeATraceResult,
+): SigmaModeATraceResult {
+  const kvCache = cloneKvCacheSlab(opts.kvCache);
+  const result = compute({ ...opts, kvCache });
+  if (!opts.commitAfterWindow) {
+    const start = kvCache.materializedLen;
+    const end = start + result.committedCount;
+    if (end > kvCache.capacity) throw new RangeError('Deferred window exceeds logical capacity');
+    kvCache.committedLen = end;
+    kvCache.tokenIds.set(result.committedTokenIds, start);
+  }
+  publishSigmaKv(opts.kvCache, kvCache);
+  return result;
+}
+
+function computeModeAWindow(opts: SigmaModeAWindowOptions): SigmaModeATraceResult {
   const { weights, kvCache } = opts;
   validateKvCacheCompat(kvCache, weights);
 
@@ -2967,9 +3015,9 @@ export function runModeAWindow(opts: SigmaModeAWindowOptions): SigmaModeATraceRe
   const nL = cfg.numHiddenLayers;
 
   const policy = opts.policy ?? SIGMA_DEFAULT_POLICY_PAPER_OPTIMAL;
-  const sampler: 'U1_ddpm' | 'U2_ddim' = opts.sampler ?? 'U2_ddim';
+  const sampler: 'U1_ddpm' | 'U2_ddim' = opts.sampler ?? (policy.hfRevision === 'december' ? 'U1_ddpm' : 'U2_ddim');
   const timeGridKind: SigmaTimeGridKind =
-    opts.timeGrid ?? (sampler === 'U1_ddpm' ? 'G3_edm_sigma' : 'G2_uniform_gamma');
+    opts.timeGrid ?? (sampler === 'U1_ddpm' && policy.hfRevision !== 'december' ? 'G3_edm_sigma' : 'G2_uniform_gamma');
   const edmRho = opts.edmRho ?? SIGMA_DEFAULT_EDM_RHO;
   const gammaBounds = opts.gammaBounds ?? weights.gammaBounds;
   const numSteps = assertPositiveInt(opts.numSteps, 'numSteps');
@@ -2983,7 +3031,7 @@ export function runModeAWindow(opts: SigmaModeAWindowOptions): SigmaModeATraceRe
     'remainingTokens',
   );
   const guidanceScale = opts.guidanceScale ?? 1.0;
-  const scoreTemp = opts.scoreTemp ?? 1.0;
+  const scoreTemp = opts.scoreTemp ?? (policy.hfRevision === 'december' ? 0.75 : 1.0);
   if (!Number.isFinite(guidanceScale)) {
     throw new RangeError(`Invalid guidanceScale ${String(guidanceScale)}: expected finite number.`);
   }
@@ -2993,7 +3041,8 @@ export function runModeAWindow(opts: SigmaModeAWindowOptions): SigmaModeATraceRe
 
   const useSelfCond = opts.useSelfCond ?? true;
   const windowIndex = assertNonNegativeInt(opts.windowIndex ?? 0, 'windowIndex');
-  const uncondPosOffset = assertNonNegativeInt(opts.uncondPositionOffset ?? 0, 'uncondPositionOffset');
+  const uncondPosOffset = assertNonNegativeInt(opts.uncondPositionOffset ??
+    (policy.hfRevision === 'december' ? kvCache.materializedLen + (opts.pendingCleanTokenIds?.length ?? 0) : 0), 'uncondPositionOffset');
   const topKCount = assertPositiveInt(opts.topK ?? 8, 'topK');
 
   const prng: SigmaPrng =
@@ -3332,7 +3381,11 @@ export function runModeAWindow(opts: SigmaModeAWindowOptions): SigmaModeATraceRe
  *   - `hf_generate_M_plus_1`: initializes unit-variance `randn`, runs `M + 1` passes to `gamma_0`,
  *   - `dmdSelfCondFlag in {0, 1}` (`1` for multi-step `distill-*-nfe{2,4,8,16}`, `0` for `distill-spec-*`).
  */
-export function runModeAPrimeWindow(
+export function runModeAPrimeWindow(opts: SigmaModeAPrimeWindowOptions): SigmaModeATraceResult {
+  return stagedWindow(opts, computeModeAPrimeWindow);
+}
+
+function computeModeAPrimeWindow(
   opts: SigmaModeAPrimeWindowOptions,
 ): SigmaModeATraceResult {
   const { weights, kvCache } = opts;
@@ -3346,10 +3399,11 @@ export function runModeAPrimeWindow(
 
   const policy = opts.policy ?? SIGMA_DEFAULT_POLICY_PAPER_OPTIMAL;
   const dmdVariant: SigmaDmdVariant = opts.dmdVariant ?? policy.dmdVariant;
-  const numPhases = assertPositiveInt(opts.numPhases, 'numPhases');
+  const sampling = resolveSigmaDmdSampling(weights.scale, policy, weights.gammaBounds, opts.numPhases, opts.gammaBounds);
+  const numPhases = assertPositiveInt(sampling.phases, 'numPhases');
   const dmdSelfCondFlag: 0 | 1 = opts.dmdSelfCondFlag ?? policy.dmdSelfCondFlag;
   const useSelfCond = dmdSelfCondFlag === 1;
-  const gammaBounds = opts.gammaBounds ?? weights.gammaBounds;
+  const gammaBounds = sampling.bounds;
   const lPrime = assertPositiveInt(opts.blockSize ?? cfg.blockSize, 'blockSize');
   const commitStride = assertPositiveInt(opts.commitStride ?? lPrime, 'commitStride');
   if (commitStride > lPrime) {
@@ -3369,7 +3423,8 @@ export function runModeAPrimeWindow(
   }
 
   const windowIndex = assertNonNegativeInt(opts.windowIndex ?? 0, 'windowIndex');
-  const uncondPosOffset = assertNonNegativeInt(opts.uncondPositionOffset ?? 0, 'uncondPositionOffset');
+  const uncondPosOffset = assertNonNegativeInt(opts.uncondPositionOffset ??
+    (policy.hfRevision === 'december' ? kvCache.materializedLen + (opts.pendingCleanTokenIds?.length ?? 0) : 0), 'uncondPositionOffset');
   const topKCount = assertPositiveInt(opts.topK ?? 8, 'topK');
 
   const prng: SigmaPrng =

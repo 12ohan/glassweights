@@ -24,7 +24,7 @@
  *          + live post-step 6-invariant `assertSpecInvariants()` wire-audit strip.
  *       4. `Training` (permanently badged `READ-ONLY · NO GRADIENTS`): `A-69` 5-stage freeze &
  *          Draft-Modifier-only Mode B AR lock matrix + `A-71` `[1..min(a+1, L')]` acceptance
- *          supervision spotlight (`tau_LK = 3`, top-200 union, `eta = 0.5`, `128`-token KL).
+ *          supervision spotlight (`tau_LK = 3`, top-200 each, exponential TV mixing, `128`-token KL).
  *   - Zero literal `Infinity`, `∞`, `NaN`, or `undefined` in any rendered DOM text, SVG, or ARIA label.
  *
  * 100% clean-room original TypeScript — zero runtime deps, zero sibling imports.
@@ -86,6 +86,7 @@ import {
   buildSigmaA17RowContracts,
   SIGMA_DEFAULT_POLICY_PAPER_OPTIMAL,
   SIGMA_POLICY_HF_SHIPPED,
+  SIGMA_POLICY_HF_DECEMBER,
   SIGMA_PRECISION_STRATIGRAPHY,
   SIGMA_SCHEDULE_PRESETS,
 } from '../spec';
@@ -139,7 +140,7 @@ export interface SigmaResearchDrawerCallbacksEx
   readonly onSelectSchedulePreset?: (presetId: SigmaSchedulePresetId) => void;
   /** Optional `C-2` Paper-Optimal vs. Shipped HF quick preset toggle callback. */
   readonly onSelectExecutionPreset?: (
-    preset: 'paper_optimal' | 'hf_shipped',
+    preset: 'paper_optimal' | 'hf_shipped' | 'hf_december',
     policy: SigmaExecutionPolicy,
   ) => void;
 }
@@ -246,6 +247,7 @@ function makeSvgEl<K extends keyof SVGElementTagNameMap>(tag: K): SVGElementTagN
 
 function policiesEqual(a: SigmaExecutionPolicy, b: SigmaExecutionPolicy): boolean {
   return (
+    a.hfRevision === b.hfRevision &&
     a.usePackedM3 === b.usePackedM3 &&
     a.useFusedM4 === b.useFusedM4 &&
     a.pruneLayerNL === b.pruneLayerNL &&
@@ -254,13 +256,15 @@ function policiesEqual(a: SigmaExecutionPolicy, b: SigmaExecutionPolicy): boolea
     a.modeCDrafter === b.modeCDrafter &&
     a.dmdVariant === b.dmdVariant &&
     Boolean(a.disableOutputPrior) === Boolean(b.disableOutputPrior) &&
-    a.dmdSelfCondFlag === b.dmdSelfCondFlag
+    a.dmdSelfCondFlag === b.dmdSelfCondFlag &&
+    a.nativeNfe === b.nativeNfe
   );
 }
 
-function detectExecutionPreset(policy: SigmaExecutionPolicy): 'paper_optimal' | 'hf_shipped' | 'custom' {
+function detectExecutionPreset(policy: SigmaExecutionPolicy): 'paper_optimal' | 'hf_shipped' | 'hf_december' | 'custom' {
   if (policiesEqual(policy, SIGMA_DEFAULT_POLICY_PAPER_OPTIMAL)) return 'paper_optimal';
   if (policiesEqual(policy, SIGMA_POLICY_HF_SHIPPED)) return 'hf_shipped';
+  if (policiesEqual(policy, SIGMA_POLICY_HF_DECEMBER)) return 'hf_december';
   return 'custom';
 }
 
@@ -520,6 +524,8 @@ export function createSigmaResearchDrawer(
   let cachedA68Result: SigmaA68PackingProbeResult | null = null;
   let a71AcceptedCount = 4;
   let isDraggingA71 = false;
+  let localFaultSource: object | undefined;
+  let localFaultRevision: number | undefined;
   let localFaultComparison: SigmaFaultComparisonResult | null = null;
   let fallbackSession: SigmaSession | null = null;
 
@@ -555,10 +561,17 @@ export function createSigmaResearchDrawer(
   const btnPolicyPaper = makeEl('button', 'sigma-drawer-seg-btn', 'Paper-Optimal (C-2)');
   btnPolicyPaper.type = 'button';
   btnPolicyPaper.dataset.testid = 'sigma-drawer-policy-paper';
-  const btnPolicyHf = makeEl('button', 'sigma-drawer-seg-btn', 'Shipped HF (modeling.py)');
+  const btnPolicyHf = makeEl('button', 'sigma-drawer-seg-btn', 'November HF (eager)');
   btnPolicyHf.type = 'button';
   btnPolicyHf.dataset.testid = 'sigma-drawer-policy-hf';
-  c2BtnRow.append(btnPolicyPaper, btnPolicyHf);
+  const dec = makeEl('button', 'sigma-drawer-seg-btn', 'December HF (lazy)');
+  dec.type = 'button';
+  dec.dataset.testid = 'sigma-drawer-policy-december';
+  dec.addEventListener('click', () => {
+    if (!destroyed && !lastState?.appState.tourActive)
+      callbacks.onSelectExecutionPreset?.('hf_december', SIGMA_POLICY_HF_DECEMBER);
+  });
+  c2BtnRow.append(btnPolicyPaper, btnPolicyHf, dec);
   const c2StatusEl = makeEl('div', 'sigma-c2-diff-grid');
   c2Card.append(c2Header, c2BtnRow, c2StatusEl);
 
@@ -647,7 +660,9 @@ export function createSigmaResearchDrawer(
     btnPolicyPaper.disabled = tourActive;
     btnPolicyPaper.classList.toggle('is-active', activePreset === 'paper_optimal');
     btnPolicyPaper.setAttribute('aria-pressed', activePreset === 'paper_optimal' ? 'true' : 'false');
-    btnPolicyHf.disabled = tourActive;
+    btnPolicyHf.disabled = dec.disabled = tourActive;
+    dec.classList.toggle('is-active', activePreset === 'hf_december');
+    dec.setAttribute('aria-pressed', String(activePreset === 'hf_december'));
     btnPolicyHf.classList.toggle('is-active', activePreset === 'hf_shipped');
     btnPolicyHf.setAttribute('aria-pressed', activePreset === 'hf_shipped' ? 'true' : 'false');
 
@@ -659,7 +674,7 @@ export function createSigmaResearchDrawer(
       { k: 'MAP Bypass', v: policy.terminalMapBypass ? 'Shutter ON' : 'HF eager p@E', isPaper: policy.terminalMapBypass },
       { k: 'Mode C', v: policy.modeCSchedule === 'III-A' ? 'III-A (k_pend=1)' : policy.modeCSchedule === 'III-B' ? 'III-B (k_pend=1)' : 'HF eager (k=0)', isPaper: policy.modeCSchedule !== 'hf_eager' },
       { k: 'Drafter', v: policy.modeCDrafter === 'paper_lora' ? 'Paper Q,V LoRA' : 'HF Zero-LoRA', isPaper: policy.modeCDrafter === 'paper_lora' },
-      { k: 'U3 DMD', v: policy.dmdVariant === 'paper_alg3_M' ? 'Paper Alg.3 (M)' : 'HF (M+1)', isPaper: policy.dmdVariant === 'paper_alg3_M' },
+      { k: 'U3 DMD', v: policy.dmdVariant === 'paper_alg3_M' ? 'Paper Alg.3 (M)' : policy.hfRevision === 'december' ? 'Dec NFE ' + policy.nativeNfe + ' + MAP, [-3,6]' : 'Nov HF (M+1)', isPaper: policy.dmdVariant === 'paper_alg3_M' },
     ];
     for (let i = 0; i < rows.length; i += 1) {
       const r = rows[i]!;
@@ -1349,7 +1364,7 @@ export function createSigmaResearchDrawer(
     const card = makeEl('div', 'sigma-drawer-card sigma-probe-card');
     card.dataset.testid = 'sigma-probe-a68';
 
-    card.appendChild(makeEl('h3', 'sigma-probe-title', 'A-68 High-d_e Constellation Packing Probe'));
+    card.appendChild(makeEl('h3', 'sigma-probe-title', 'A-68 Packing: single-frequency surrogate per scale (1/√β), not paper quadrature'));
 
     // Controls: d_e in {4, 8, 16} + Reg in {zero_reg, susreg, ms_susreg}
     const ctrlRow = makeEl('div', 'sigma-a68-controls');
@@ -1538,6 +1553,8 @@ export function createSigmaResearchDrawer(
     runBtn.addEventListener('click', () => {
       if (destroyed || lastState?.appState.tourActive || lastState?.appState.modeDRunning) return;
       const sess = resolveSession();
+      localFaultSource = sess.getActiveBranch();
+      localFaultRevision = sess.getActiveBranch().revision;
       localFaultComparison = sess.runFaultBreakerComparison(spec.id);
       renderFaultComparison(localFaultComparison);
       renderInvariantStrip(localFaultComparison.invariantReport, 'Fault Clone');
@@ -1776,8 +1793,8 @@ export function createSigmaResearchDrawer(
   const a71Meta: readonly [string, string][] = [
     ['Window', SIGMA_A71_ACCEPTANCE_SUPERVISION_CARD.supervisionWindowFormula],
     ['tau_LK', String(SIGMA_A71_ACCEPTANCE_SUPERVISION_CARD.tauLK)],
-    ['Vocab Union', `top-${SIGMA_A71_ACCEPTANCE_SUPERVISION_CARD.topKUnionSize}`],
-    ['Hybrid eta', formatSigmaFixed(SIGMA_A71_ACCEPTANCE_SUPERVISION_CARD.etaHybrid, 1)],
+    ['Per distribution', `top-${SIGMA_A71_ACCEPTANCE_SUPERVISION_CARD.topKPerDistribution}`],
+    ['TV exponent scale', formatSigmaFixed(SIGMA_A71_ACCEPTANCE_SUPERVISION_CARD.tvStopGradientScale, 1)],
     ['Retention KL', `${SIGMA_A71_ACCEPTANCE_SUPERVISION_CARD.retentionKlTotalTokens} tok (${SIGMA_A71_ACCEPTANCE_SUPERVISION_CARD.retentionKlContextTokens} ctx + ${SIGMA_A71_ACCEPTANCE_SUPERVISION_CARD.retentionKlDraftTokens} draft)`],
     ['Citation', SIGMA_A71_ACCEPTANCE_SUPERVISION_CARD.citation],
   ];
@@ -1916,7 +1933,7 @@ export function createSigmaResearchDrawer(
   function syncTourLockedDrawerControls(state: SigmaResearchDrawerStateEx): void {
     const tourActive = state.appState.tourActive;
     btnPolicyPaper.disabled = tourActive;
-    btnPolicyHf.disabled = tourActive;
+    btnPolicyHf.disabled = dec.disabled = tourActive;
     const disableFaultRuns = state.appState.modeDRunning || tourActive;
     for (const btn of faultRunBtns.values()) {
       btn.disabled = disableFaultRuns;
@@ -1960,6 +1977,12 @@ export function createSigmaResearchDrawer(
       const disableFaultRuns = state.appState.modeDRunning || tourActive;
       for (const btn of faultRunBtns.values()) {
         btn.disabled = disableFaultRuns;
+      }
+      const source = resolveSession().getActiveBranch();
+      if (localFaultSource !== source || localFaultRevision !== source.revision) {
+        localFaultComparison = null;
+        localFaultSource = source;
+        localFaultRevision = source.revision;
       }
       const comp = tourActive
         ? null

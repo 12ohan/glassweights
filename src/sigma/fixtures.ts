@@ -2564,7 +2564,10 @@ export function runA68PackingProbe(options: SigmaA68PackingOptions): SigmaA68Pac
         sinMean *= invV;
 
         const diffCos = cosMean - phiTarget;
-        uniformityLoss += scaleWeight * invM * (diffCos * diffCos + sinMean * sinMean);
+        // Miniature single-frequency surrogate (not paper quadrature). Apply
+        // the same 1/sqrt(beta) factor to the scalar as to its derivative.
+        const contribution = scaleWeight * invM * (diffCos * diffCos + sinMean * sinMean);
+        uniformityLoss += contribution / Math.sqrt(beta);
 
         if (computeGrad) {
           // Exact analytical gradient of ((cosMean - phiTarget)^2 + sinMean^2) w.r.t. e_v,

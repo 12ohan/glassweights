@@ -728,8 +728,8 @@ describe('SIGMA2 ArchReadouts: Production 3B/8B Formulas, A-67 Rooflines, A-69/A
     const m3Fp64Z = computeProdSpecMetrics('3b', 2, 8);
     expect(m3Fp64Z.zBytes).toBe(8);
     expect(m3Fp64Z.kvToLatentByteRatio).toBe((3328 * 2) / 8);
-    expect(m3Default.hbmPackedCfgNote.gb200PackedCfgOverheadPct).toBe(1.8);
-    expect(m3Default.hbmPackedCfgNote.h100PackedCfgOverheadPct).toBe(4.2);
+    expect(m3Default.hbmPackedCfgNote.h100TransformerOverheadPct).toBe(1.8);
+    expect(m3Default.hbmPackedCfgNote.h100PerNfeOverheadPct).toBe(4.2);
     expect(() => computeProdSpecMetrics('3b', 3 as SigmaKvHistBytes)).toThrow(RangeError);
 
     // Exact crossovers
@@ -835,8 +835,14 @@ describe('SIGMA2 ArchReadouts: Production 3B/8B Formulas, A-67 Rooflines, A-69/A
     expect(SIGMA_A71_ACCEPTANCE_SUPERVISION_CARD.hasGradients).toBe(false);
     expect(SIGMA_A71_ACCEPTANCE_SUPERVISION_CARD.hasOptimizerState).toBe(false);
     expect(SIGMA_A71_ACCEPTANCE_SUPERVISION_CARD.tauLK).toBe(3);
-    expect(SIGMA_A71_ACCEPTANCE_SUPERVISION_CARD.topKUnionSize).toBe(200);
-    expect(SIGMA_A71_ACCEPTANCE_SUPERVISION_CARD.etaHybrid).toBe(0.5);
+    expect(SIGMA_A71_ACCEPTANCE_SUPERVISION_CARD.topKPerDistribution).toBe(200);
+    expect(SIGMA_A71_ACCEPTANCE_SUPERVISION_CARD.tvStopGradientScale).toBe(0.5);
+    expect(SIGMA_A71_ACCEPTANCE_SUPERVISION_CARD.lkHybridLossFormula).toMatch(/exp.*sg.*TV/);
+    expect(SIGMA_A71_ACCEPTANCE_SUPERVISION_CARD.lkHybridLossFormula).not.toContain('L_logit');
+    for (const stage of [byId.sft, byId.phased_dmd, byId.acceptance_training]) {
+      expect(stage.frozenParams.join(' ')).toMatch(/E.*schedule.*endpoints/);
+      if (stage !== byId.sft) expect(stage.frozenParams.join(' ')).toContain('ar_head');
+    }
     expect(SIGMA_A71_ACCEPTANCE_SUPERVISION_CARD.retentionKlTotalTokens).toBe(128);
     expect(SIGMA_A71_ACCEPTANCE_SUPERVISION_CARD.retentionKlDraftTokens).toBe(32);
     expect(SIGMA_A71_ACCEPTANCE_SUPERVISION_CARD.retentionKlContextTokens).toBe(96);
@@ -1319,7 +1325,7 @@ describe('SIGMA2 SigmaSession: Memory Ceiling (<= 12.00 MiB), CoW Immutability &
     });
     expect(deferred.invariantReport.allPassed).toBe(true);
     expect(branch.kvCache.materializedLen).toBe(0);
-    expect(branch.kvCache.committedLen).toBe(0);
+    expect(branch.kvCache.committedLen).toBe(branch.committedTokens.length);
     expect(branch.committedTokens.length).toBeGreaterThan(0);
     expect(branch.pendingCleanTokenIds.length).toBe(branch.committedTokens.length);
 
@@ -1776,4 +1782,171 @@ describe('SIGMA2 Clean User-Facing UI String Check (Zero Infinity / ∞ / NaN / 
       }
     }
   });
+});
+
+describe('Atomic session publication', () => {
+  const promptTokenIds = [10,11,12,13];
+  const snapshot = (s: ReturnType<typeof createSigmaSession>) => JSON.stringify(s.getActiveBranch());
+  for (const modelScale of ['3b','8b'] as const) {
+    it(modelScale + ' admits exact logical capacity, rejects ownership injection and retries once', () => {
+      const s = createSigmaSession({ promptTokenIds, modelScale, kvCapacity: 13 });
+      s.stepModeA({ numSteps: 1, deferCommitToNextM4: true });
+      const before = snapshot(s);
+      expect(() => s.stepModeB({ targetTokenId: -1 })).toThrow();
+      expect(snapshot(s)).toBe(before);
+      for (const bad of [
+        () => s.stepModeA({ initialZ: new Float64Array(1) }),
+        () => s.stepModeAPrime({ stepNoises: [new Float64Array(1)] }),
+        () => s.stepModeA({ pendingCleanTokenIds: [] } as never),
+        () => s.stepModeC({ pendingBonusTokenId: null } as never),
+        () => s.stepModeA({ deferCommitToNextM4: true }),
+      ]) {
+        expect(bad).toThrow();
+        expect(snapshot(s)).toBe(before);
+      }
+      expect(s.stepModeB().branch.kvCache.materializedLen).toBe(13);
+      const long = createSigmaSession({ modelScale, kvCapacity: 256, promptTokenIds: Array(129).fill(12) });
+      expect(long.getActiveBranch().lastInvariantReport?.allPassed).toBe(true);
+    });
+    it(modelScale + ' reconstructs current continuation and owns B/C history', () => {
+      const s = createSigmaSession({ modelScale, promptTokenIds });
+      const b = s.getActiveBranch();
+      s.stepModeB();
+      s.stepModeC({ schedule: 'hf_eager' });
+      const next = () => SigmaBarrel.runModeBSequence(b.committedTokens, 1, s.getActiveWeights()).generatedTokenIds[0];
+      let expected = next();
+      expect(s.stepModeB().step.inputTokenId).toBe(expected);
+      s.stepModeA({ numSteps: 1 });
+      expected = next();
+      expect(s.stepModeB().step.inputTokenId).toBe(expected);
+      const child = s.forkBranch(b.branchId,'child');
+      expect(child.lastModeBTrace!.steps[0]).not.toHaveProperty('kvCache');
+      expect(child.lastModeCRound).not.toHaveProperty('kvCache');
+    });
+    for (const schedule of ['III-A','III-B','hf_eager'] as const) {
+      it(modelScale + ' ' + schedule + ' admits only actual acceptance and cancels without leaking rows', () => {
+        const small = createSigmaSession({ modelScale, kvCapacity: 5, promptTokenIds });
+        small.stepModeC({ schedule });
+        const full = snapshot(small);
+        expect(() => small.stepModeC({ schedule })).toThrow();
+        expect(snapshot(small)).toBe(full);
+        const s = createSigmaSession({ modelScale, promptTokenIds });
+        s.stepModeC();
+        const before = snapshot(s);
+        for (const after of [0, 7, 12]) {
+          let calls = 0;
+          const cancel = { requestGenId: 7, isCancelled: () => calls++ >= after };
+          expect(() => s.stepModeC({ schedule, chunkSize: 1, cancellation: cancel })).toThrow();
+          expect(snapshot(s)).toBe(before);
+        }
+      });
+    }
+  }
+  it('preserves healthy map, replay ownership and the primary at replacement boundaries', () => {
+    const s = createSigmaSession({ promptTokenIds });
+    const z = Float64Array.from({length:128},(_,i)=>Math.sin(i));
+    s.stepModeA({ initialZ:z, numSteps:2 });
+    s.stepModeC({ cancellation: s.createCancellationToken() });
+    const tokens = [...s.getActiveBranch().committedTokens];
+    z.fill(-2);
+    expect(s.requestConfigSwitch({mode:'C'},'deterministic_replay').committedTokens).toEqual(tokens);
+    const id = 'branch_0__fault_steered_feedback_leak';
+    const child = s.forkBranch('branch_0','child',{branchId:id});
+    s.forkBranch('branch_0','other');
+    const list = s.listBranches();
+    expect(() => s.forkBranch('branch_0','invalid',{branchId:'branch_0',replaceOldestDerived:true})).toThrow();
+    expect(s.listBranches()).toEqual(list);
+    expect(() => s.evictBranch('branch_0')).toThrow();
+    expect(() => runFaultBreakerComparison(s,'steered_feedback_leak',{persistFaultBranch:true})).toThrow();
+    expect(s.getBranch(id)).toBe(child);
+  });
+  it('retains no ancestors across 36 replacements and refuses oversized storage before publish', () => {
+    for (const modelScale of ['3b','8b'] as const) {
+      const s = createSigmaSession({ modelScale, promptTokenIds });
+      for (let i=0;i<36;i++) {
+        s.stepModeB();
+        s.forkBranch(s.activeBranchId,'next',{replaceOldestDerived:true, activate:true});
+        expect(SigmaBarrel.auditSigmaSessionMemory(s, new Uint8Array(1024*1024)).within12MiBCeiling).toBe(true);
+      }
+      const b = s.getActiveBranch();
+      expect(() => s.stepModeA({numSteps:512})).toThrow(/budget|ceiling/);
+      expect(s.getActiveBranch()).toBe(b);
+      expect(b.lastModeATrace).toBeUndefined();
+    }
+  }, 30000);
+});
+
+describe('Mode D logical prefix ownership', () => {
+  const score = {candidateTokenIds:[64,67,70], kDiff:4, kRec:2, seed:111};
+  for (const mode of ['A','A_prime','C'] as const) {
+    it(mode + ' deferred scoring includes the complete sequence and preserves pending work', async () => {
+      const init = { promptTokenIds:mode === 'C' ? [10,11,12,13] : [] };
+      const deferred = createSigmaSession(init);
+      const immediate = createSigmaSession(init);
+      for (const s of [immediate, deferred]) {
+        const deferCommitToNextM4 = s === deferred;
+        if (mode === 'A') s.stepModeA({numSteps:1, deferCommitToNextM4});
+        if (mode === 'A_prime') s.stepModeAPrime({deferCommitToNextM4});
+        if (mode === 'C') s.stepModeC({schedule:deferCommitToNextM4 ? 'III-A':'hf_eager'});
+      }
+      const b = deferred.getActiveBranch();
+      const before = b.kvCache.materializedLen;
+      const full = immediate.runModeDSyncOnBranch(score).result;
+      const sync = deferred.runModeDSyncOnBranch(score).result;
+      const coop = (await deferred.runModeDCooperativeOnBranch({...score,yieldTurn:async()=>{}})).result;
+      expect(sync.promptLen).toBe(b.committedTokens.length);
+      expect(sync.nelbo).toBe(full.nelbo);
+      expect(coop.causalNll).toBe(full.causalNll);
+      expect(b.mode).toBe('D');
+      expect(b.kvCache.materializedLen).toBe(before);
+    });
+  }
+  it('cancels on advancement or identity reuse and refuses conflicting prompt sources', async () => {
+    for (const reuse of [false,true]) {
+      const s = createSigmaSession({promptTokenIds:[7,8]});
+      const b = s.forkBranch('branch_0','child',{activate:true});
+      expect(() => s.runModeDSyncOnBranch({...score,promptIds:[7,9]} as never)).toThrow();
+      expect(() => SigmaBarrel.runModeDSync({...score,weights:s.getActiveWeights(),
+        promptIds:[7,9],kvCache:b.kvCache})).toThrow();
+      let changed = false;
+      const res = await s.runModeDCooperativeOnBranch({...score, sliceBudgetMs:0, yieldTurn:async()=>{},
+        onProgress:()=> {
+          if (changed) return;
+          changed=true;
+          if (reuse) {
+            s.evictBranch(b.branchId);
+            s.forkBranch('branch_0','replacement',{branchId:b.branchId,activate:true});
+          } else s.stepModeB();
+        }});
+      expect(changed).toBe(true);
+      expect(res.cancelled).toBe(true);
+      expect(b.lastModeDResult).toBeUndefined();
+    }
+  });
+  it('ranks identical candidates on one snapshot while the source grows', async () => {
+    const s = createSigmaSession({ promptTokenIds:[7,8] });
+    const live = s.getActiveBranch().kvCache;
+    const weights = s.getActiveWeights();
+    const c = {tokenIds:[6,8],text:'ab',charLength:2};
+    const rank = await SigmaBarrel.rankModeDCandidatesCooperative([c,c],
+      {...score, kvCache:live,weights,sliceBudgetMs:0,yieldTurn:async()=>{}},()=>{
+        if(live.materializedLen===2) SigmaBarrel.runModeBStep(14,live,weights);
+      });
+    expect(rank.candidates[0].result.promptLen).toBe(2);
+    expect(rank.candidates[0].result.nelbo).toBe(rank.candidates[1].result.nelbo);
+  });
+});
+
+it('requires verifiable KV and copied Mode D identities, not just compatible dimensions', () => {
+  const session = createSigmaSession({ promptTokenIds: [11, 22] });
+  const weights = session.getActiveWeights();
+  const kv = session.getActiveBranch().kvCache;
+  const opts = { candidateTokenIds: [32, 33], weights, kDiff: 2, kRec: 1 };
+  for (const weightHash of ['', 'different']) {
+    expect(() => SigmaBarrel.runModeDSync({ ...opts, kvCache: { ...kv, weightHash } })).toThrow(/weight/i);
+  }
+  const result = SigmaBarrel.runModeDSync({ ...opts, kvCache: kv });
+  expect(Object.isFrozen(result.drawInputs.promptTokenIds)).toBe(true);
+  expect(Object.isFrozen(result.drawInputs.candidateTokenIds)).toBe(true);
+  expect(result.drawInputs.candidateTokenIds).toEqual(opts.candidateTokenIds);
 });

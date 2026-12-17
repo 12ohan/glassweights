@@ -451,7 +451,7 @@ export interface SigmaClockBranchSummary {
   readonly mode: SigmaMode;
   readonly committedLen: number;
   readonly kvMaterializedLen: number;
-  readonly kPend: 0 | 1;
+  readonly kPend: number;
   readonly windowIndex: number;
   readonly stepIndex: number;
   readonly isFaultBranch: boolean;
@@ -473,7 +473,7 @@ export interface SigmaTimelineDockState {
   readonly gamma: number;
   readonly committedLen: number;
   readonly kvMaterializedLen: number;
-  readonly kPend: 0 | 1;
+  readonly kPend: number;
   readonly maxVizContextLen: number;
   readonly modelScale: SigmaModelScale;
   readonly mode: SigmaMode;

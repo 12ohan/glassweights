@@ -655,3 +655,282 @@ test.describe('NVIDIA Nemotron-Labs-Sigma (3B / 8B) · Chromium WebGL2 E2E Suite
     guards.assertClean();
   });
 });
+
+type SigmaDebug = import('../../src/sigma/app/spatialApp').SigmaSpatialDebugHandleEx;
+
+async function loadSigmaProbe(page: Page) {
+  await page.goto(ROOT_BASE_URL + '/sigma/', {waitUntil:'networkidle'});
+  await waitForSigmaSettled(page);
+}
+
+async function recordCanvas(page: Page, name: string) {
+  const canvas = getAppCanvasLocator(page, 'sigma');
+  const stats = await canvas.evaluate((el:HTMLCanvasElement) => {
+    const gl=el.getContext('webgl2')!;
+    const info=gl.getExtension('WEBGL_debug_renderer_info');
+    const rect=el.parentElement!.getBoundingClientRect();
+    const d=window.__sigmaSpatialDebug as SigmaDebug;
+    const pts=d.getActiveScene()!.landmarks.map(l=>d.projectPoint(l.world)!);
+    const leaders=[...document.querySelectorAll<SVGLineElement>('.sigma-leader-svg line[data-sigma-landmark-leader]')].filter(l=>l.style.display!=='none');
+    const errors=leaders.map(l=>Math.min(...pts.map(p=>Math.hypot(
+      p.x-rect.left-l.x1.baseVal.value,p.y-rect.top-l.y1.baseVal.value))));
+    return {css:[rect.width,rect.height],backing:[el.width,el.height],dpr:devicePixelRatio,
+      renderer:info && gl.getParameter(info.UNMASKED_RENDERER_WEBGL),
+      lost:gl.isContextLost(),error:gl.getError(),leaders:errors.length,maxError:Math.max(0,...errors)};
+  });
+  console.log(name,JSON.stringify(stats));
+  expect(stats.error).toBe(0);
+  expect(stats.lost).toBe(false);
+  if (stats.css[1]>320) expect(stats.leaders).toBeGreaterThan(0);
+  expect(stats.maxError).toBeLessThan(.2);
+  for(const i of [0,1]) expect(Math.abs(stats.css[i]*stats.dpr-stats.backing[i])).toBeLessThanOrEqual(1);
+  if (process.env.SIGMA_EVIDENCE) await page.screenshot({path:process.env.SIGMA_EVIDENCE+'/'+name+'.png'});
+}
+
+for (const deviceScaleFactor of [1,2]) {
+  test.describe('Sigma projected cells DPR '+deviceScaleFactor,()=>{
+    test.use({deviceScaleFactor});
+    test('short stage, full stage, every U row, auxiliary, KV, ablation and all three sampler keys', async({page})=>{
+      test.setTimeout(120_000);
+      await loadSigmaProbe(page);
+      for (const [width,height] of [[1440,900],[1280,330]]) {
+        await page.setViewportSize({width,height});
+        await page.evaluate(()=>window.__sigmaSpatialDebug!.setView('macro'));
+        await waitForSigmaSettled(page);
+        const tag=width+'x'+height+'-dpr'+deviceScaleFactor;
+        await recordCanvas(page,'macro-'+tag);
+        // CSS coordinates remain fractional for subpixel miniature tensors. Send
+        // pointer events to the mounted canvas, not directly to a decoder.
+        const evidence=await page.evaluate(()=>{
+          const d=window.__sigmaSpatialDebug as SigmaDebug;
+          const scene=d.getActiveScene()!;
+          const el=document.querySelector<HTMLCanvasElement>('[data-testid="sigma-webgl-canvas"]')!;
+          const hits:string[]=[];
+          const failures:string[]=[];
+          const check=(part:string,region:string,row:number,cols:number[])=>{
+            const b=scene.pickBoxes.find(p=>p.partId===part)!;
+            const f=b.frame!;
+            const reg=scene.atlasAudit.regions.find(r=>r.id===region)!;
+            for(const col of cols) {
+              const u=(col+.5)/b.gridCols!-.5,v=(row+.5)/b.gridRows!-.5;
+              const pt=f.center.map((c,i)=>c+f.axisU[i]*u*f.extent[0]+f.axisV[i]*v*f.extent[2]+f.axisN[i]*.5*f.extent[1]);
+              const p=d.projectPoint([pt[0],pt[1],pt[2]])!;
+              const opts={clientX:p.x,clientY:p.y,pointerId:7,pointerType:'mouse',bubbles:true};
+              el.dispatchEvent(new PointerEvent('pointermove',opts));
+              const h=d.getState().hoverPick;
+              if (!p.visible || h?.partId!==part || h.row!==row || h.col!==col) continue;
+              const idx=((reg.y0+row)*scene.atlasAudit.width+reg.x0+col)*2;
+              const grid=h.cellGrid!, cell=row*grid.cols+col;
+              const masked=!!grid.masked?.[cell];
+              if (grid.values[cell]!==scene.atlas.data[idx] ||
+                  (reg.isMaskedSheet && masked !== (scene.atlas.data[idx+1]===1)) ||
+                  masked!==!!h.popover?.valueText.includes('MASKED')) {
+                failures.push([part,row,col,masked,grid.values[cell],scene.atlas.data[idx],scene.atlas.data[idx+1]].join(':'));
+              }
+              hits.push([part,row,col,masked].join(':'));
+              if(part==='macro_layer_n_minus_1') {
+                el.dispatchEvent(new PointerEvent('pointerdown',opts));
+                el.dispatchEvent(new PointerEvent('pointerup',opts));
+              }
+              return;
+            }
+            failures.push('no hit '+part+' r'+row);
+          };
+          for(let row=0;row<8;row++) check('macro_u_quarantine_lane','macro_u_lane',row,[12,8,20,4]);
+          for(let row=0;row<4;row++) check('macro_aux_strip','macro_aux_strip',row,[0,11,5]);
+          check('macro_kv_slab','macro_kv_slab',12,[1,0,2]);
+          check('macro_kv_slab','macro_kv_slab',12,[15,14]);
+          check('macro_layer_n_minus_1','macro_penult_act',4,[12,18,5]);
+          const vd=d.getActiveScene()!.viewData;
+          return {hits,failures,ablation:vd.kind==='macro'?vd.ablation.ablatedLayerIndex:null};
+        });
+        console.log('Cells',tag,JSON.stringify(evidence));
+        expect(evidence.failures).toEqual([]);
+        expect(evidence.ablation).toBe(width===1440 ? 25 : null);
+        await page.evaluate(()=>window.__sigmaSpatialDebug!.setView('steering'));
+        await waitForSigmaSettled(page);
+        await recordCanvas(page,'steering-'+tag);
+        for (const i of [0,1,2]) {
+          const p=await page.evaluate(i=>(window.__sigmaSpatialDebug as SigmaDebug).projectPoint([6.55+(i-1)*.78,.22,.27])!,i);
+          await page.mouse.click(p.x,p.y);
+          const hit=await page.evaluate(()=>(window.__sigmaSpatialDebug as SigmaDebug).getState().selectedPick?.partId);
+          expect(hit).toBe('steering_track_u'+(i+1));
+        }
+        expect((await getSigmaDebug(page)).glErrorCount).toBe(0);
+      }
+    });
+  });
+}
+
+test('Sigma repeated WebGL2 restoration in Geometry and Steering including restore in 2D', async({page})=>{
+  test.setTimeout(120_000);
+  await loadSigmaProbe(page);
+  const canvas=getAppCanvasLocator(page,'sigma');
+  for (const view of ['representation','steering'] as const) {
+    await page.evaluate(view=>{
+      const d=window.__sigmaSpatialDebug!;
+      if(view==='representation') d.setRepresentationStage('geometry');
+      else d.setView(view);
+    },view);
+    await waitForSigmaSettled(page);
+    await recordCanvas(page,view+'-1440x900-ready');
+    const baseline=await canvas.screenshot();
+    for (const background of [false,true]) {
+      const before=await getSigmaDebug(page);
+      await canvas.evaluate((el:HTMLCanvasElement,background)=>new Promise<void>((resolve,reject)=>{
+        const gl=el.getContext('webgl2')!;
+        const ext=gl.getExtension('WEBGL_lose_context');
+        if(!ext) return reject(Error('WEBGL_lose_context required'));
+        el.addEventListener('webglcontextlost',()=>{
+          if(background) window.__sigmaSpatialDebug!.setView('masks');
+          setTimeout(()=>ext.restoreContext(),100);
+        },{once:true});
+        el.addEventListener('webglcontextrestored',()=>resolve(),{once:true});
+        ext.loseContext();
+      }),background);
+      if(background) await page.evaluate(view=>window.__sigmaSpatialDebug!.setView(view),view);
+      await waitForSigmaSettled(page);
+      await waitFrames(page,2);
+      const after=await getSigmaDebug(page);
+      expect(after.atlasUploadCount).toBeGreaterThan(before.atlasUploadCount);
+      expect(after.atlasKey).toBe(before.atlasKey);
+      expect(after.glErrorCount).toBe(0);
+      await expect(page.getByTestId('sigma-webgl-fallback')).toBeHidden();
+      await assertCanvasNonBlank(canvas,'restored '+view);
+      const restored=await canvas.screenshot();
+      console.log('restored',view,background,after.atlasUploadCount,restored.length,restored.equals(baseline));
+      expect(restored.equals(baseline)).toBe(true);
+    }
+  }
+  await page.setViewportSize({width:1280,height:330});
+  await page.evaluate(()=>window.__sigmaSpatialDebug!.setRepresentationStage('geometry'));
+  await waitForSigmaSettled(page);
+  await recordCanvas(page,'representation-1280x330-ready');
+});
+
+test('Sigma keyboard focus, frontier navigation and read-only tour controls', async({page})=>{
+  await loadSigmaProbe(page);
+  const readBranch=()=>page.evaluate(()=>{
+    const b=(window.__sigmaSpatialDebug as SigmaDebug).getSession().getActiveBranch();
+    return {rev:b.revision,window:b.windowIndex,ids:b.committedTokens,len:b.kvCache.materializedLen};
+  });
+  const forward=page.getByTestId('sigma-dock-step-forward');
+  const prev=page.getByTestId('sigma-dock-step-back');
+  const before=await readBranch();
+  await prev.press('Enter');
+  await forward.press('Enter');
+  expect(await readBranch()).toEqual(before);
+  await forward.press('Enter');
+  const after=await readBranch();
+  expect(after.window).toBe(before.window+1);
+  const windows=page.getByTestId('sigma-clock-window-slider');
+  await windows.press('ArrowLeft');
+  await windows.press('ArrowRight');
+  expect(await readBranch()).toEqual(after);
+  await page.getByTestId('sigma-view-tab-spec_kv').click();
+  const cut=page.locator('[data-scissor="2"]');
+  await cut.press('Enter');
+  await expect(cut).toBeFocused();
+  await page.locator('[data-action="run-modec-round"]').press('Enter');
+  expect((await getSigmaDebug(page)).mode).toBe('C');
+  await page.evaluate(()=>window.__sigmaSpatialDebug!.startTour(16));
+  await expect(cut).toBeDisabled();
+  await page.evaluate(()=>{const d=window.__sigmaSpatialDebug!;d.goToTourBeat(17);d.goToTourBeat(18);});
+  await expect(page.locator('[data-action="select-candidate"]').first()).toBeDisabled();
+  await expect(page.getByTestId('sigma-view-moded')).toContainText('L_diff (K=16)');
+  await page.evaluate(()=>window.__sigmaSpatialDebug!.goToTourBeat(19));
+  await expect(page.locator('[data-metric="flops"]')).toHaveClass(/is-active/);
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('sigma-tour-banner')).toBeHidden();
+  await page.setViewportSize({width:1280,height:330});
+  const trigger=page.getByTestId('model-switcher-trigger');
+  await trigger.press('ArrowDown');
+  await page.keyboard.press('End');
+  const menu=page.getByTestId('model-switcher-menu');
+  await expect(menu.locator('a').last()).toBeFocused();
+  await expect(menu.locator('a').last()).toBeInViewport();
+  await page.keyboard.press('Escape');
+  await expect(trigger).toBeFocused();
+  expect((await getSigmaDebug(page)).glErrorCount).toBe(0);
+});
+
+test('Sigma cancels a live tour camera flight before restoring free explore and refitting on resize', async({page})=>{
+  await loadSigmaProbe(page);
+  const camera=()=>page.evaluate(()=>(window.__sigmaSpatialDebug as SigmaDebug).getCamera());
+  const saved=await camera();
+  await page.evaluate(()=>{
+    const d=window.__sigmaSpatialDebug!;
+    d.startTour(0); d.goToTourBeat(1); d.exitTour();
+  });
+  await waitForSigmaSettled(page);
+  await waitFrames(page,5);
+  expect(await camera()).toEqual(saved);
+  await page.evaluate(()=>window.__sigmaSpatialDebug!.startTour(1));
+  await page.setViewportSize({width:1280,height:330});
+  await waitFrames(page,2);
+  const short=await camera();
+  await waitForSigmaSettled(page);
+  expect(await camera()).toEqual(short);
+  await page.keyboard.press('Escape');
+  await waitForSigmaSettled(page);
+  expect((await getSigmaDebug(page)).rafActive).toBe(false);
+});
+
+test('Sigma scores deferred tokens, retains ranked results on return from A-60, rejects stale work and tears down', async({page})=>{
+  test.setTimeout(180_000);
+  const guards=attachRuntimeGuards(page);
+  await loadSigmaProbe(page);
+  await page.evaluate(()=>{
+    const d=window.__sigmaSpatialDebug as SigmaDebug;
+    d.getSession().stepModeA({numSteps:2,deferCommitToNextM4:true});
+    d.setView('mode_d');
+  });
+  await expect(page.getByTestId('sigma-moded-shuffle-btn')).toBeDisabled();
+  await expect(page.locator('[data-action="drilldown-sphere"]').first()).toBeDisabled();
+  const data=await page.evaluate(async()=>{
+    const d=window.__sigmaSpatialDebug as SigmaDebug;
+    const b=d.getSession().getActiveBranch();
+    const start=b.kvCache.materializedLen;
+    const out=await d.runModeDAsync({lCand:8,kappaFb:1,sliceBudgetMs:8});
+    const r=out.result as import('../../src/sigma/modeD').SigmaModeDResultEx;
+    return {start,ids:b.committedTokens,scored:Array.from(r.drawInputs.promptTokenIds!),end:b.kvCache.materializedLen};
+  });
+  expect(data.ids.length).toBeGreaterThan(data.start);
+  expect(data.scored).toEqual(data.ids);
+  expect(data.end).toBe(data.start);
+  const rank=page.getByTestId('sigma-moded-rank-btn');
+  await rank.click();
+  await expect(page.locator('[data-sigma-draw]')).toHaveCount(3,{timeout:120_000});
+  const rows=page.locator('tr').filter({has:page.locator('[data-action="drilldown-sphere"]')});
+  const text=await rows.allTextContents();
+  await rows.first().locator('[data-sigma-draw]').fill('4');
+  await rows.first().locator('[data-sigma-slot]').fill('3');
+  await rows.first().locator('button[data-action="drilldown-sphere"]').press('Enter');
+  await waitForSigmaSettled(page);
+  const coord=await page.evaluate(()=>window.__sigmaSpatialDebug!.getActiveScene()?.coord);
+  expect([coord?.mode,coord?.stepIndex,coord?.slotIndex]).toEqual(['D',3,2]);
+  await page.getByTestId('sigma-view-tab-mode_d').click();
+  expect(await rows.allTextContents()).toEqual(text);
+  const cancelled=await page.evaluate(async()=>{
+    const d=window.__sigmaSpatialDebug as SigmaDebug;
+    const pending=d.runModeDAsync({sliceBudgetMs:0});
+    d.getSession().stepModeA({numSteps:2});
+    return (await pending).cancelled;
+  });
+  expect(cancelled).toBe(true);
+  for(let i=0;i<2;i++) {
+    if(i) await loadSigmaProbe(page);
+    const disposed=await page.evaluate(async()=>{
+      const d=window.__sigmaSpatialDebug as SigmaDebug;
+      d.setView('mode_d');
+      const pending=d.runModeDAsync({sliceBudgetMs:0});
+      window.dispatchEvent(new Event('beforeunload'));
+      const result=await pending;
+      await new Promise(requestAnimationFrame);
+      return {gone:!window.__sigmaSpatialDebug,raf:d.rafActive,cancelled:result.cancelled,
+        reattached:!!document.querySelector('[data-testid="sigma-view-moded"]')};
+    });
+    expect(disposed).toEqual({gone:true,raf:false,cancelled:true,reattached:false});
+  }
+  guards.assertClean();
+});

@@ -1274,6 +1274,7 @@ describe('SIGMA2 Independent PyTorch 2.15.0 Reference Parity (All 15 §13.1 Cate
         const rh = ref.history[s];
         expect(h.maxUnitNormError).toBeLessThanOrEqual(1e-6);
         expect(h.maxTangentOrthogonalityError).toBeLessThanOrEqual(1e-12);
+        expect(h.totalLoss).toBeCloseTo(h.uniformityLoss + h.repulsionLoss, 14);
         assertScalarParity(h.totalLoss, rh.totalLoss, FP64_ABS_TOL, FP64_REL_TOL, `cat14.${regKind}[${s}].loss`);
         assertScalarParity(h.uniformityLoss, rh.uniformityLoss, FP64_ABS_TOL, FP64_REL_TOL, `cat14.${regKind}[${s}].unif`);
         assertScalarParity(h.repulsionLoss, rh.repulsionLoss, FP64_ABS_TOL, FP64_REL_TOL, `cat14.${regKind}[${s}].rep`);
@@ -1419,4 +1420,31 @@ describe('SIGMA2 Independent PyTorch 2.15.0 Reference Parity (All 15 §13.1 Cate
     const _policyCheck: SigmaExecutionPolicy = SIGMA_DEFAULT_POLICY_PAPER_OPTIMAL;
     expect(_policyCheck.usePackedM3).toBe(true);
   });
+});
+
+it('differentiates the A-68 single-frequency surrogate independently on a tangent', async () => {
+  const { createSigmaPrng, deriveSigmaSeed } = await import('../src/sigma/prng');
+  const cfg = { de: 4 as const, vocabCount: 5, regKind: 'ms_susreg' as const,
+    steps: 1, lr: 0.01, seed: 77, numSlices: 1, repulsionRadius: 0.001 };
+  const r = runA68PackingProbe(cfg);
+  const rng = createSigmaPrng(deriveSigmaSeed(cfg.seed, 'A68_SLICES', 4, 1));
+  const dir = Array.from({ length: 4 }, () => rng.nextGaussian());
+  const norm = Math.hypot(...dir);
+  const x = r.initialPoints;
+  const v = [x[1], -x[0], 0, 0];
+  // 2 J1(w) / w in d=4 at w=2,8; independent constants.
+  function loss(t: number) {
+    return [2, 8].reduce((s, w, b) => {
+      const angles = Array.from({ length: 5 }, (_, i) => w / norm * dir.reduce((a, u, k) =>
+        a + u * (x[i*4+k] + (i === 0 ? t * v[k] : 0)), 0));
+      const c = angles.reduce((a,z) => a + Math.cos(z),0)/5 - [0.5767248077568734,0.05865908671347866][b];
+      const h = angles.reduce((a,z) => a + Math.sin(z),0)/5;
+      return s + (c*c+h*h)/w;
+    }, 0);
+  }
+  expect(r.history[0].uniformityLoss).toBeCloseTo(loss(0), 12);
+  const y = r.finalPoints;
+  const dot = v.reduce((s,_,k) => s+y[k]*x[k],0);
+  const deriv = -v.reduce((s,u,k) => s+y[k]*u,0) / (dot*cfg.lr*cfg.vocabCount);
+  expect(deriv).toBeCloseTo((loss(1e-6)-loss(-1e-6))/2e-6, 8);
 });

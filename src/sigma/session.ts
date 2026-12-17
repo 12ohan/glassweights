@@ -47,6 +47,9 @@ import {
   type SigmaModeCDrafterMode,
   type SigmaModeCRoundOptions,
   type SigmaModeCRoundResultEx,
+  type SigmaModeCRoundSnapshot,
+  reconstructLastMaterializedLogits,
+  snapshotModeC,
   type SigmaModeCSchedule,
 } from './modeC';
 import {
@@ -232,7 +235,8 @@ export interface SigmaBranchState {
   lastCoord: SigmaExecutionCoord;
   lastModeATrace?: SigmaModeATraceResult;
   lastModeBTrace?: SigmaModeBTrace;
-  lastModeCRound?: SigmaModeCRoundResultEx;
+  lastModeCRound?: SigmaModeCRoundSnapshot;
+  revision?: number;
   lastModeDResult?: SigmaModeDResultEx;
   lastInvariantReport?: SigmaInvariantAuditReport;
   readonly replayLog: SigmaBranchReplayAction[];
@@ -292,7 +296,7 @@ export interface SigmaConfigSwitchOptions {
 }
 
 export interface SigmaSessionModeAOptions
-  extends Omit<SigmaModeAWindowOptions, 'weights' | 'kvCache' | 'policy' | 'numSteps'> {
+  extends Omit<SigmaModeAWindowOptions, 'weights' | 'kvCache' | 'policy' | 'pendingCleanTokenIds' | 'numSteps'> {
   readonly branchId?: string;
   readonly numSteps?: number;
   readonly policy?: Partial<SigmaExecutionPolicy>;
@@ -301,7 +305,7 @@ export interface SigmaSessionModeAOptions
 }
 
 export interface SigmaSessionModeAPrimeOptions
-  extends Omit<SigmaModeAPrimeWindowOptions, 'weights' | 'kvCache' | 'policy' | 'numPhases'> {
+  extends Omit<SigmaModeAPrimeWindowOptions, 'weights' | 'kvCache' | 'policy' | 'pendingCleanTokenIds' | 'numPhases'> {
   readonly branchId?: string;
   readonly numPhases?: number;
   readonly policy?: Partial<SigmaExecutionPolicy>;
@@ -315,13 +319,13 @@ export interface SigmaSessionModeBOptions extends SigmaModeBStepOptions {
 }
 
 export interface SigmaSessionModeCOptions
-  extends Omit<SigmaModeCRoundOptions, 'weights' | 'kvCache' | 'policy'> {
+  extends Omit<SigmaModeCRoundOptions, 'weights' | 'kvCache' | 'policy' | 'prefixLastLogits' | 'pendingBonusTokenId'> {
   readonly branchId?: string;
   readonly policy?: Partial<SigmaExecutionPolicy>;
 }
 
 export interface SigmaSessionModeDOptions
-  extends Omit<SigmaModeDRunOptions, 'weights' | 'kvCache' | 'policy'> {
+  extends Omit<SigmaModeDRunOptions, 'weights' | 'kvCache' | 'promptIds' | 'promptTokenIds' | 'policy'> {
   readonly branchId?: string;
   readonly policy?: Partial<SigmaExecutionPolicy>;
 }
@@ -609,6 +613,8 @@ function mergePolicy(
     return Object.freeze({ ...base });
   }
   return Object.freeze({
+    hfRevision: patch.hfRevision === undefined ? base.hfRevision : patch.hfRevision,
+    nativeNfe: patch.nativeNfe ?? (patch.hfRevision === undefined ? base.nativeNfe : undefined),
     usePackedM3: patch.usePackedM3 ?? base.usePackedM3,
     useFusedM4: patch.useFusedM4 ?? base.useFusedM4,
     pruneLayerNL: patch.pruneLayerNL ?? base.pruneLayerNL,
@@ -707,28 +713,46 @@ function cloneTailRail(rail: readonly SigmaKvTailRailEntry[]): SigmaKvTailRailEn
 }
 
 function cloneReplayLog(log: readonly SigmaBranchReplayAction[]): SigmaBranchReplayAction[] {
-  const out: SigmaBranchReplayAction[] = new Array<SigmaBranchReplayAction>(log.length);
-  for (let i = 0; i < log.length; i++) {
-    const item = log[i];
-    if (item.kind === 'modeD') {
-      out[i] = {
-        kind: 'modeD',
-        opts: {
-          ...item.opts,
-          candidateTokenIds: Int32Array.from(item.opts.candidateTokenIds),
-        },
-      };
-    } else if (item.kind === 'modeA') {
-      out[i] = { kind: 'modeA', opts: { ...item.opts } };
-    } else if (item.kind === 'modeAPrime') {
-      out[i] = { kind: 'modeAPrime', opts: { ...item.opts } };
-    } else if (item.kind === 'modeB') {
-      out[i] = { kind: 'modeB', opts: { ...item.opts } };
-    } else {
-      out[i] = { kind: 'modeC', opts: { ...item.opts } };
-    }
+  return structuredClone([...log]);
+}
+
+// Strip execution handles before copying options. Never hold a caller-owned
+// backing store or scheduler callback in the replay log.
+function replayValues<T extends object>(opts: T): T {
+  const copy = { ...opts };
+  for (const key of ['branchId', 'requestGenId', 'cancellation', 'onProgress', 'yieldTurn',
+    'now', 'prng', 'weights', 'kvCache']) Reflect.deleteProperty(copy, key);
+  return structuredClone(copy);
+}
+
+// A user-supplied PRNG can have a live Box-Muller spare. Its folded hash is
+// not a serializable state. Capture the actual Gaussian draws instead.
+function captureNoise(prng?: SigmaModeAWindowOptions['prng']) {
+  const generated: Float64Array[] = [];
+  return {
+    generated,
+    prng: prng && { ...prng, fillGaussianF64(out: Float64Array, std?: number) {
+      const data = prng.fillGaussianF64(out, std);
+      generated.push(data.slice());
+      return data;
+    } },
+  };
+}
+
+function replayWindow<T extends SigmaSessionModeAOptions | SigmaSessionModeAPrimeOptions>(
+  opts: T, trace: SigmaModeATraceResult, draws: Float64Array[],
+) {
+  if (!opts.prng) return replayValues(opts);
+  const initialZ = opts.initialZ ?? draws.shift();
+  const stepNoises = trace.sampler === 'U2_ddim' ? undefined
+    : trace.steps.map((_, i) => opts.stepNoises?.[i] ?? draws.shift()!);
+  return replayValues({ ...opts, initialZ, stepNoises });
+}
+
+function validateOwnedOptions(opts?: object): void {
+  for (const key of ['pendingCleanTokenIds', 'pendingBonusTokenId', 'prefixLastLogits']) {
+    if (opts && key in opts) throw new TypeError(key + ' is owned by the branch');
   }
-  return out;
 }
 
 function buildBranchCoord(
@@ -751,8 +775,8 @@ function buildBranchCoord(
     readonly slotIndex: number;
   }>,
 ): SigmaExecutionCoord {
-  const committedLen = Math.max(branch.kvCache.committedLen, branch.kvCache.materializedLen);
-  const kvMaterializedLen = Math.min(branch.kvCache.materializedLen, committedLen);
+  const committedLen = branch.kvCache.committedLen;
+  const kvMaterializedLen = branch.kvCache.materializedLen;
   return createExecutionCoord({
     modelScale: branch.modelScale,
     weightHash: weights.weightHash,
@@ -823,10 +847,10 @@ function cloneBranchStateIsolated(
       branchId: newBranchId,
       weightHash: opts.weights.weightHash,
     }),
-    lastModeATrace: source.lastModeATrace,
-    lastModeBTrace: source.lastModeBTrace,
-    lastModeCRound: source.lastModeCRound,
-    lastModeDResult: source.lastModeDResult,
+    lastModeATrace: structuredClone(source.lastModeATrace),
+    lastModeBTrace: structuredClone(source.lastModeBTrace),
+    lastModeCRound: structuredClone(source.lastModeCRound),
+    lastModeDResult: structuredClone(source.lastModeDResult),
     lastInvariantReport: source.lastInvariantReport,
     replayLog: cloneReplayLog(source.replayLog),
   };
@@ -924,7 +948,7 @@ function checkKvImmutabilityAndBounds(
   faultContext?: SigmaInvariantFaultContext,
 ): SigmaInvariantCheckResult {
   const slab = branch.kvCache;
-  const maxViz = weights.config.maxVizContextLen;
+  const maxViz = slab.capacity; // The visualization horizon is not an execution bound.
   const reasons: string[] = [];
   let maxViolation = 0.0;
 
@@ -973,13 +997,23 @@ function checkKvImmutabilityAndBounds(
   const expectedPending =
     (branch.pendingBonusTokenId !== null ? 1 : 0) + branch.pendingCleanTokenIds.length;
   const expectedMaterialized = branch.committedTokens.length - expectedPending;
+  const pending = branch.pendingBonusTokenId === null
+    ? branch.pendingCleanTokenIds : [branch.pendingBonusTokenId];
+  if (pending.length !== expectedPending || slab.committedLen !== branch.committedTokens.length ||
+      slab.committedLen > slab.capacity || slab.materializedLen !== expectedMaterialized ||
+      branch.committedTokens.some((id, i) => !Number.isInteger(id) || id < 0 || id >= weights.config.vocabSize ||
+        slab.tokenIds[i] !== id || (i < expectedMaterialized
+          ? slab.positionIds[i] !== i : pending[i - expectedMaterialized] !== id))) {
+    reasons.push('Committed sequence, pending suffix, KV tokens or positions disagree');
+    maxViolation = Math.max(maxViolation, 1);
+  }
   if (slab.materializedLen > branch.committedTokens.length) {
     const leaked = slab.materializedLen - branch.committedTokens.length;
     reasons.push(
       `Persistent KV slab has ${leaked} unowned slots beyond committed clean Stream-1 tokens (Stream-2 writeback leak)`,
     );
     maxViolation = Math.max(maxViolation, leaked);
-  } else if (expectedPending <= 1 && slab.materializedLen > expectedMaterialized) {
+  } else if (slab.materializedLen > expectedMaterialized) {
     const overRetained = slab.materializedLen - expectedMaterialized;
     reasons.push(
       `KV slab over-retained +${overRetained} slot(s) beyond expected clean materialized length ${expectedMaterialized}`,
@@ -1737,6 +1771,11 @@ function prepareIsolatedFaultPair(
   const neededHeadroom = weights.config.blockSize + 6;
   const maxAllowedStart = Math.max(minPrefix, oracleBranch.kvCache.capacity - neededHeadroom);
 
+  if (oracleBranch.pendingCleanTokenIds.length > 0) {
+    const prompt = sourceBranch.committedTokens.slice(0, maxAllowedStart);
+    prefillBranchInPlace(oracleBranch, prompt, weights, true);
+    prefillBranchInPlace(faultBranch, prompt, weights, true);
+  }
   if (oracleBranch.kvCache.materializedLen === 0) {
     prefillBranchInPlace(oracleBranch, DEFAULT_FAULT_LAB_PROMPT, weights, true);
     prefillBranchInPlace(faultBranch, DEFAULT_FAULT_LAB_PROMPT, weights, true);
@@ -2394,7 +2433,7 @@ function runModeCKvOverRetainFault(
     roundIndex: 1,
     draftNoiseZ1: sharedNoiseZ1,
   });
-  oracleBranch.lastModeCRound = oracleRound;
+  oracleBranch.lastModeCRound = snapshotModeC(oracleRound);
   oracleBranch.pendingBonusTokenId = oracleRound.bonusTokenId;
   for (let i = 0; i < oracleRound.scissor.emittedTokenIds.length; i++) {
     oracleBranch.committedTokens.push(oracleRound.scissor.emittedTokenIds[i]);
@@ -2414,7 +2453,7 @@ function runModeCKvOverRetainFault(
     roundIndex: 1,
     draftNoiseZ1: sharedNoiseZ1,
   });
-  faultBranch.lastModeCRound = faultRound;
+  faultBranch.lastModeCRound = snapshotModeC(faultRound);
   faultBranch.pendingBonusTokenId = faultRound.bonusTokenId;
   for (let i = 0; i < faultRound.scissor.emittedTokenIds.length; i++) {
     faultBranch.committedTokens.push(faultRound.scissor.emittedTokenIds[i]);
@@ -2875,6 +2914,7 @@ export function runFaultBreakerComparison(
 
   const oracleInvariantReport = assertSpecInvariants(oracleBranch, weights);
   const invariantReport = assertSpecInvariants(faultBranch, weights, outcome.faultContext);
+  if (!oracleInvariantReport.allPassed) throw new Error('Invalid healthy fault oracle: ' + oracleInvariantReport.failedIds.join(','));
   oracleBranch.lastInvariantReport = oracleInvariantReport;
   faultBranch.lastInvariantReport = invariantReport;
 
@@ -2910,6 +2950,15 @@ export function runFaultBreakerComparison(
  * Mid-Session Immutability Guards, all 5 execution modes (`A`, `A_prime`, `B`, `C`, `D`),
  * Crimson Fault Lab boundary comparisons, wire-invariant auditing, and exact `<= 12 MiB` RAM auditing.
  */
+export function snapshotSigmaPrefix(branch: SigmaBranchState, weights: SigmaWeights) {
+  if (branch.isFaultBranch || !checkKvImmutabilityAndBounds(branch, weights).passed ||
+      branch.kvCache.weightHash !== weights.weightHash)
+    throw new RangeError('A healthy matching prefix is required');
+  // Re-encode in detached scorer storage so deferred and eager commits have
+  // identical numerical treatment and do not touch the continuation state.
+  return { weights, promptTokenIds: Int32Array.from(branch.committedTokens), policy: { ...branch.policy } };
+}
+
 export class SigmaSession {
   readonly weights: SigmaCoResidentWeights;
   readonly branches: Map<string, SigmaBranchState>;
@@ -2920,6 +2969,53 @@ export class SigmaSession {
   private _nextCreatedOrder = 1;
   private readonly _requestGate: SigmaRequestGenGate;
   private readonly _kvCapacity: number;
+  private staging = false;
+
+  /** Work against a private map (including allocation counters and request gate).
+   * Immutable completed histories can be shared during staging; forks own copies. */
+  private stage(target?: SigmaBranchState, cleanFault = false): SigmaSession {
+    const branches = new Map(this.branches);
+    if (target) {
+      if (target.isFaultBranch && !cleanFault) throw new RangeError('Fault branches require clean reset');
+      const b: SigmaBranchState = {
+        ...target, lastModeDResult: undefined, kvCache: cloneKvCacheSlab(target.kvCache), committedTokens: [...target.committedTokens],
+        pendingCleanTokenIds: [...target.pendingCleanTokenIds], kvTailRail: [...target.kvTailRail],
+        replayLog: [...target.replayLog], promptTokenIds: [...target.promptTokenIds],
+        isFaultBranch: false, activeFaultId: null, revision: (target.revision ?? 0) + 1,
+      };
+      branches.set(b.branchId, b);
+    }
+    return Object.assign(Object.create(SigmaSession.prototype), this, {
+      branches, staging: true, _requestGate: createRequestGenGate(this.currentRequestGenId()),
+    });
+  }
+
+  private publish(staged: SigmaSession, target?: SigmaBranchState): void {
+    for (const b of staged.branches.values()) {
+      if (b.isFaultBranch || this.branches.get(b.branchId) === b) continue;
+      if (!['3b','8b'].includes(b.modelScale) || !['A','A_prime','B','C','D'].includes(b.mode) ||
+          !['III-A','III-B','hf_eager'].includes(b.policy.modeCSchedule) ||
+          !['hf_zero_lora','paper_lora'].includes(b.policy.modeCDrafter)) throw new RangeError('Invalid branch configuration');
+      if (!checkKvImmutabilityAndBounds(b, staged.getWeightsForScale(b.modelScale)).passed)
+        throw new RangeError('Inconsistent KV publication');
+    }
+    // Reserve the maximum permitted RG32F atlas even when inspecting 2D.
+    if (auditSigmaSessionMemory(staged).totalBytes + 524_288 > SIGMA_SESSION_RAM_CEILING_BYTES) {
+      throw new RangeError('Sigma retained buffer budget exceeded');
+    }
+    if (target && (this.branches.get(target.branchId) !== target ||
+        (target.revision ?? 0) + 1 !== staged.branches.get(target.branchId)?.revision))
+      throw new Error('Stale Sigma branch publication');
+    if (target && !target.isFaultBranch) {
+      Object.assign(target, staged.branches.get(target.branchId));
+      staged.branches.set(target.branchId, target);
+    }
+    this.branches.clear();
+    for (const [id, b] of staged.branches) this.branches.set(id,b);
+    this._activeBranchId = staged._activeBranchId;
+    this._nextBranchSeq = staged._nextBranchSeq;
+    this._nextCreatedOrder = staged._nextCreatedOrder;
+  }
 
   constructor(opts?: SigmaSessionOptions) {
     this.weights = opts?.weights ?? getDefaultCoResidentSigmaWeights();
@@ -3036,6 +3132,7 @@ export class SigmaSession {
     if (!branch) {
       throw new RangeError(`Cannot activate unknown branch "${branchId}".`);
     }
+    if (branchId !== this._activeBranchId) this.cancelActiveRequests();
     this._activeBranchId = branchId;
     return branch;
   }
@@ -3131,6 +3228,7 @@ export class SigmaSession {
     if (!this.branches.has(branchId)) {
       return false;
     }
+    if (branchId === this.primaryBranchId) throw new RangeError('Cannot evict the primary branch');
     if (this.branches.size <= 1) {
       throw new RangeError('Cannot evict the final remaining branch in SigmaSession.');
     }
@@ -3160,6 +3258,13 @@ export class SigmaSession {
     overrides?: SigmaForkBranchOverrides,
   ): SigmaBranchState {
     const source = this.resolveBranchOrThrow(sourceBranchId);
+    if (source.isFaultBranch) throw new RangeError('Cannot fork a fault branch');
+    if (!this.staging) {
+      const staged = this.stage();
+      const result = staged.forkBranch(sourceBranchId, newLabel, overrides);
+      this.publish(staged);
+      return result;
+    }
 
     if (this.branches.size >= MAX_SIGMA_BRANCHES) {
       if (overrides?.replaceOldestDerived === true) {
@@ -3221,10 +3326,10 @@ export class SigmaSession {
           targetWeights,
           { gamma: source.lastCoord.gamma, streamBranch: source.lastCoord.streamBranch },
         ),
-        lastModeATrace: source.lastModeATrace,
-        lastModeBTrace: source.lastModeBTrace,
-        lastModeCRound: source.lastModeCRound,
-        lastModeDResult: source.lastModeDResult,
+        lastModeATrace: structuredClone(source.lastModeATrace),
+        lastModeBTrace: structuredClone(source.lastModeBTrace),
+        lastModeCRound: structuredClone(source.lastModeCRound),
+        lastModeDResult: structuredClone(source.lastModeDResult),
         replayLog: cloneReplayLog(source.replayLog),
       };
     } else {
@@ -3288,6 +3393,14 @@ export class SigmaSession {
 
   /** Internal helper for optional Crimson Fault Lab attachment respecting `<= 3` branch cap. */
   _attachFaultBranchInternal(faultBranch: SigmaBranchState): void {
+    if (!this.staging) {
+      if (this.branches.get(faultBranch.branchId)?.isFaultBranch === false)
+        throw new RangeError('Fault ID collides with healthy branch');
+      const staged = this.stage();
+      staged._attachFaultBranchInternal(faultBranch);
+      this.publish(staged);
+      return;
+    }
     let replacedActiveFault = false;
     // Replace any existing fault branch first.
     for (const [id, b] of Array.from(this.branches.entries())) {
@@ -3330,6 +3443,12 @@ export class SigmaSession {
   ): SigmaBranchState {
     const branch = this.resolveBranchOrThrow(opts?.branchId);
     const weights = this.getWeightsForScale(branch.modelScale);
+    if (!this.staging) {
+      const staged = this.stage(branch);
+      staged.prefillPrompt(promptTokenIds, opts);
+      this.publish(staged, branch);
+      return branch;
+    }
     const validTokens = validateTokenArray(
       promptTokenIds,
       weights.config.vocabSize,
@@ -3361,6 +3480,14 @@ export class SigmaSession {
     options?: SigmaConfigSwitchOptions,
   ): SigmaBranchState {
     const branch = this.resolveBranchOrThrow(options?.branchId);
+    if (!this.staging) {
+      const target = resolution === 'cow_fork' ? undefined : branch;
+      const staged = this.stage(target, resolution === 'clean_reset');
+      const result = staged.requestConfigSwitch(change, resolution, options);
+      this.publish(staged, target);
+      this.cancelActiveRequests();
+      return this.resolveBranchOrThrow(result.branchId);
+    }
     const hasAnyChangeKey =
       change.modelScale !== undefined ||
       change.mode !== undefined ||
@@ -3521,6 +3648,7 @@ export class SigmaSession {
     if (!modeChanged) {
       for (let i = 0; i < savedReplayLog.length; i++) {
         const action = savedReplayLog[i];
+        validateOwnedOptions(action.opts);
         switch (action.kind) {
           case 'modeA': {
             const { policy: _dropPolicy, ...rest } = action.opts;
@@ -3734,6 +3862,13 @@ export class SigmaSession {
    */
   stepModeA(opts?: SigmaSessionModeAOptions): SigmaSessionModeAStepOutput {
     const branch = this.resolveBranchOrThrow(opts?.branchId);
+    validateOwnedOptions(opts);
+    if (!this.staging) {
+      const staged = this.stage(branch);
+      const result = staged.stepModeA(opts);
+      this.publish(staged, branch);
+      return Object.freeze({ ...result, branch });
+    }
     const weights = this.getWeightsForScale(branch.modelScale);
     const effectivePolicy = mergePolicy(branch.policy, opts?.policy);
     this.flushPendingBonusToKv(branch, weights, effectivePolicy);
@@ -3744,32 +3879,32 @@ export class SigmaSession {
         ? opts.commitAfterWindow
         : opts?.deferCommitToNextM4 !== true;
 
-    const pendingClean =
-      opts?.pendingCleanTokenIds !== undefined
-        ? opts.pendingCleanTokenIds
-        : branch.pendingCleanTokenIds.length > 0
-          ? branch.pendingCleanTokenIds
-          : undefined;
+    const pendingClean = branch.pendingCleanTokenIds.length ? branch.pendingCleanTokenIds : undefined;
     const pendingLen = pendingClean ? pendingClean.length : 0;
     const availAfterPending = branch.kvCache.capacity - (branch.kvCache.materializedLen + pendingLen);
-    if (commitAfterWindow && availAfterPending <= 0) {
+    if (availAfterPending <= 0) {
       throw new RangeError(
         `Mode A cannot commit tokens: KV cache at capacity (${branch.kvCache.materializedLen} / ${branch.kvCache.capacity}).`,
       );
     }
 
     const requestedRemaining = opts?.remainingTokens ?? commitStride;
-    const remainingTokens = commitAfterWindow
+    const remainingTokens = commitAfterWindow && opts?.remainingTokens === undefined
       ? Math.min(requestedRemaining, availAfterPending)
       : requestedRemaining;
 
-    const sampler = opts?.sampler ?? 'U2_ddim';
+    const sampler = opts?.sampler ?? (effectivePolicy.hfRevision === 'december' ? 'U1_ddpm' : 'U2_ddim');
     const seed =
       opts?.seed ??
       deriveSigmaSeed(branch.crnSeed, 'modeA', branch.windowIndex, weights.scale);
 
+    // A lower bound using only per-step probabilities rules out oversized traces before allocating them.
+    if ((opts?.numSteps ?? 4) * blockSize * weights.config.vocabSize * 4 + auditSigmaSessionMemory(this).weightsBytes + 524_288 > SIGMA_SESSION_RAM_CEILING_BYTES)
+      throw new RangeError('Trace exceeds retained buffer budget');
+    const noise = captureNoise(opts?.prng);
     const trace = runModeAWindow({
       ...opts,
+      prng: noise.prng,
       weights,
       kvCache: branch.kvCache,
       policy: effectivePolicy,
@@ -3786,7 +3921,7 @@ export class SigmaSession {
     });
 
     const { branchId: _omitId, ...recordedOpts } = opts ?? {};
-    branch.replayLog.push({ kind: 'modeA', opts: { ...recordedOpts } });
+    branch.replayLog.push({ kind: 'modeA', opts: replayWindow(recordedOpts, trace, noise.generated) });
 
     const invariantReport = this.finalizeModeAOrAPrimeWindow(
       branch,
@@ -3805,6 +3940,13 @@ export class SigmaSession {
    */
   stepModeAPrime(opts?: SigmaSessionModeAPrimeOptions): SigmaSessionModeAStepOutput {
     const branch = this.resolveBranchOrThrow(opts?.branchId);
+    validateOwnedOptions(opts);
+    if (!this.staging) {
+      const staged = this.stage(branch);
+      const result = staged.stepModeAPrime(opts);
+      this.publish(staged, branch);
+      return Object.freeze({ ...result, branch });
+    }
     const weights = this.getWeightsForScale(branch.modelScale);
     const effectivePolicy = mergePolicy(branch.policy, opts?.policy);
     this.flushPendingBonusToKv(branch, weights, effectivePolicy);
@@ -3815,32 +3957,29 @@ export class SigmaSession {
         ? opts.commitAfterWindow
         : opts?.deferCommitToNextM4 !== true;
 
-    const pendingClean =
-      opts?.pendingCleanTokenIds !== undefined
-        ? opts.pendingCleanTokenIds
-        : branch.pendingCleanTokenIds.length > 0
-          ? branch.pendingCleanTokenIds
-          : undefined;
+    const pendingClean = branch.pendingCleanTokenIds.length ? branch.pendingCleanTokenIds : undefined;
     const pendingLen = pendingClean ? pendingClean.length : 0;
     const availAfterPending = branch.kvCache.capacity - (branch.kvCache.materializedLen + pendingLen);
-    if (commitAfterWindow && availAfterPending <= 0) {
+    if (availAfterPending <= 0) {
       throw new RangeError(
         `Mode A' cannot commit tokens: KV cache at capacity (${branch.kvCache.materializedLen} / ${branch.kvCache.capacity}).`,
       );
     }
 
     const requestedRemaining = opts?.remainingTokens ?? commitStride;
-    const remainingTokens = commitAfterWindow
+    const remainingTokens = commitAfterWindow && opts?.remainingTokens === undefined
       ? Math.min(requestedRemaining, availAfterPending)
       : requestedRemaining;
 
-    const numPhases = opts?.numPhases ?? 2;
+    const numPhases = opts?.numPhases ?? effectivePolicy.nativeNfe ?? 2;
     const seed =
       opts?.seed ??
       deriveSigmaSeed(branch.crnSeed, 'modeA', branch.windowIndex, weights.scale);
 
+    const noise = captureNoise(opts?.prng);
     const trace = runModeAPrimeWindow({
       ...opts,
+      prng: noise.prng,
       weights,
       kvCache: branch.kvCache,
       policy: effectivePolicy,
@@ -3856,7 +3995,7 @@ export class SigmaSession {
     });
 
     const { branchId: _omitId, ...recordedOpts } = opts ?? {};
-    branch.replayLog.push({ kind: 'modeAPrime', opts: { ...recordedOpts } });
+    branch.replayLog.push({ kind: 'modeAPrime', opts: replayWindow(recordedOpts, trace, noise.generated) });
 
     const invariantReport = this.finalizeModeAOrAPrimeWindow(
       branch,
@@ -3875,6 +4014,13 @@ export class SigmaSession {
    */
   stepModeB(opts?: SigmaSessionModeBOptions): SigmaSessionModeBStepOutput {
     const branch = this.resolveBranchOrThrow(opts?.branchId);
+    validateOwnedOptions(opts);
+    if (!this.staging) {
+      const staged = this.stage(branch);
+      const result = staged.stepModeB(opts);
+      this.publish(staged, branch);
+      return Object.freeze({ ...result, branch });
+    }
     const weights = this.getWeightsForScale(branch.modelScale);
     this.flushPendingModeACleanToKv(branch, weights, branch.policy);
 
@@ -3903,12 +4049,12 @@ export class SigmaSession {
     } else if (branch.pendingBonusTokenId !== null) {
       inputTokenId = branch.pendingBonusTokenId;
       consumedPendingBonus = true;
-    } else if (branch.lastModeBTrace && branch.lastModeBTrace.steps.length > 0) {
-      inputTokenId = branch.lastModeBTrace.steps[branch.lastModeBTrace.steps.length - 1].nextTokenId;
     } else if (branch.prefixLastLogits !== null) {
       inputTokenId = argmaxLogitsRow(branch.prefixLastLogits);
     } else {
-      inputTokenId = weights.config.bosTokenId;
+      inputTokenId = branch.kvCache.materializedLen === 0 ? weights.config.bosTokenId
+        : argmaxLogitsRow(reconstructLastMaterializedLogits(branch.kvCache, weights,
+            { weights, kvCache: branch.kvCache }, false));
     }
 
     const stepRes = runModeBStep(inputTokenId, branch.kvCache, weights, branch.policy, {
@@ -3974,7 +4120,12 @@ export class SigmaSession {
     branch.stepIndex += 1;
 
     const prevSteps: readonly SigmaModeBStepSnapshot[] = branch.lastModeBTrace?.steps ?? [];
-    const allSteps: SigmaModeBStepSnapshot[] = [...prevSteps, stepRes];
+    const { stepIndex, coord, inputTokenId: input, positionId, logits, probs, nextTokenId,
+      nextTokenProb, nllNats, allowedPairs } = stepRes;
+    const allSteps: SigmaModeBStepSnapshot[] = [...prevSteps, {
+      stepIndex, coord, inputTokenId: input, positionId, logits: logits.slice(), probs: probs.slice(),
+      nextTokenId, nextTokenProb, nllNats, allowedPairs,
+    }];
     // Cap accumulated trace steps at capacity (<= T_max_viz) to prevent unbounded RAM growth.
     if (allSteps.length > branch.kvCache.capacity) {
       allSteps.splice(0, allSteps.length - branch.kvCache.capacity);
@@ -4001,7 +4152,7 @@ export class SigmaSession {
     branch.lastCoord = stepRes.coord;
 
     const { branchId: _omitId, ...recordedOpts } = opts ?? {};
-    branch.replayLog.push({ kind: 'modeB', opts: { ...recordedOpts } });
+    branch.replayLog.push({ kind: 'modeB', opts: replayValues(recordedOpts) });
 
     const invariantReport = assertSpecInvariants(branch, weights);
     branch.lastInvariantReport = invariantReport;
@@ -4016,6 +4167,13 @@ export class SigmaSession {
    */
   stepModeC(opts?: SigmaSessionModeCOptions): SigmaSessionModeCStepOutput {
     const branch = this.resolveBranchOrThrow(opts?.branchId);
+    validateOwnedOptions(opts);
+    if (!this.staging) {
+      const staged = this.stage(branch);
+      const result = staged.stepModeC(opts);
+      this.publish(staged, branch);
+      return Object.freeze({ ...result, branch });
+    }
     const weights = this.getWeightsForScale(branch.modelScale);
     const effectivePolicy = mergePolicy(branch.policy, opts?.policy);
     this.flushPendingModeACleanToKv(branch, weights, effectivePolicy);
@@ -4025,24 +4183,19 @@ export class SigmaSession {
       opts?.seed ??
       deriveSigmaSeed(branch.crnSeed, 'modeC', roundIndex, weights.scale);
 
-    const hadIncomingPending =
-      (opts?.pendingBonusTokenId !== undefined
-        ? opts.pendingBonusTokenId
-        : branch.pendingBonusTokenId) !== null;
+    const hadIncomingPending = branch.pendingBonusTokenId !== null;
     const incomingSlotIndex = branch.kvCache.materializedLen;
 
+    const noise = captureNoise(opts?.prng);
     const round = runModeCRound({
       ...opts,
+      prng: noise.prng,
       weights,
       kvCache: branch.kvCache,
       policy: effectivePolicy,
       schedule,
-      pendingBonusTokenId:
-        opts?.pendingBonusTokenId !== undefined
-          ? opts.pendingBonusTokenId
-          : branch.pendingBonusTokenId,
-      prefixLastLogits:
-        opts?.prefixLastLogits !== undefined ? opts.prefixLastLogits : branch.prefixLastLogits,
+      pendingBonusTokenId: branch.pendingBonusTokenId,
+      prefixLastLogits: branch.prefixLastLogits,
       roundIndex,
       seed,
       requestGenId: opts?.requestGenId ?? this._requestGate.currentGenId(),
@@ -4116,11 +4269,11 @@ export class SigmaSession {
     branch.mode = 'C';
     branch.windowIndex += 1;
     branch.stepIndex += 1;
-    branch.lastModeCRound = round;
+    branch.lastModeCRound = snapshotModeC(round);
     branch.lastCoord = round.coord;
 
     const { branchId: _omitId, ...recordedOpts } = opts ?? {};
-    branch.replayLog.push({ kind: 'modeC', opts: { ...recordedOpts } });
+    branch.replayLog.push({ kind: 'modeC', opts: replayValues({ ...recordedOpts, draftNoiseZ1: recordedOpts.draftNoiseZ1 ?? noise.generated[0] }) });
 
     const invariantReport = assertSpecInvariants(branch, weights);
     branch.lastInvariantReport = invariantReport;
@@ -4133,154 +4286,56 @@ export class SigmaSession {
    * without mutating the branch's persistent clean KV cache slab.
    */
   runModeDSyncOnBranch(opts: SigmaSessionModeDOptions): SigmaSessionModeDOutput {
-    const branch = this.resolveBranchOrThrow(opts.branchId);
-    const weights = this.getWeightsForScale(branch.modelScale);
-    const effectivePolicy = mergePolicy(branch.policy, opts.policy);
-    const seed =
-      opts.seed ??
-      deriveSigmaSeed(branch.crnSeed, 'modeD', branch.windowIndex, weights.scale);
-
-    const result = runModeDSync({
-      ...opts,
-      weights,
-      kvCache: branch.kvCache.materializedLen > 0 ? branch.kvCache : null,
-      promptTokenIds:
-        branch.kvCache.materializedLen > 0 ? undefined : branch.promptTokenIds,
-      policy: effectivePolicy,
-      seed,
-      requestGenId: opts.cancellation?.requestGenId ?? opts.requestGenId ?? this._requestGate.currentGenId(),
-    });
-
-    if (result.cancelled) {
-      return Object.freeze({
-        branch,
-        result,
-        invariantReport: null,
-        cancelled: true,
-      });
-    }
-
-    branch.mode = 'D';
-    branch.stepIndex += 1;
-    branch.lastModeDResult = result;
-    branch.lastCoord = buildBranchCoord(branch, weights, {
-      mode: 'D',
-      gamma: result.gamma0,
-      streamBranch: 'C',
-      slotIndex: Math.max(0, result.candidateLen - 1),
-    });
-
-    const {
-      branchId: _omitId,
-      cancellation: _omitCancel,
-      onProgress: _omitProg,
-      ...recordedOpts
-    } = opts;
-    branch.replayLog.push({
-      kind: 'modeD',
-      opts: {
-        ...recordedOpts,
-        candidateTokenIds: Int32Array.from(opts.candidateTokenIds),
-      },
-    });
-
-    const invariantReport = assertSpecInvariants(branch, weights);
-    branch.lastInvariantReport = invariantReport;
-
-    return Object.freeze({
-      branch,
-      result,
-      invariantReport,
-      cancelled: false,
-    });
+    const snapshot = this.scoringRequest(opts);
+    return this.finishScore(snapshot, runModeDSync(snapshot.inputs));
   }
 
-  /**
-   * Executes cooperative `<= 8 ms`/slice `4L`-chunked Mode D NELBO scoring on the branch using
-   * the session's monotonic `requestGenId` cancellation gate (Guard #6).
-   * Guarantees ZERO stale branch writes when cancelled!
-   */
-  async runModeDCooperativeOnBranch(
-    opts: SigmaSessionModeDOptions,
-  ): Promise<SigmaSessionModeDOutput> {
+  private scoringRequest(opts: SigmaSessionModeDOptions) {
+    if ('promptIds' in opts || 'promptTokenIds' in opts || 'kvCache' in opts)
+      throw new RangeError('The branch owns its prompt');
     const branch = this.resolveBranchOrThrow(opts.branchId);
     const weights = this.getWeightsForScale(branch.modelScale);
-    const effectivePolicy = mergePolicy(branch.policy, opts.policy);
-    const cancellation = opts.cancellation ?? this.createCancellationToken();
-    const seed =
-      opts.seed ??
-      deriveSigmaSeed(branch.crnSeed, 'modeD', branch.windowIndex, weights.scale);
+    const revision = branch.revision;
+    const token = opts.cancellation ?? this.createCancellationToken();
+    const generation = this.currentRequestGenId();
+    const cancellation = {
+      requestGenId: token.requestGenId,
+      isCancelled: () => token.isCancelled() || generation !== this.currentRequestGenId() ||
+        branch !== this.getBranch(branch.branchId) || revision !== branch.revision,
+    };
+    const saved = replayValues(opts);
+    const inputs = {
+      ...saved, ...snapshotSigmaPrefix(branch, weights), cancellation,
+      onProgress: opts.onProgress, yieldTurn: opts.yieldTurn, now: opts.now,
+      policy: mergePolicy(branch.policy, opts.policy),
+      seed: opts.seed ?? deriveSigmaSeed(branch.crnSeed, 'modeD', branch.windowIndex, weights.scale),
+    };
+    return { branch, inputs, saved };
+  }
 
-    // Snapshot branch KV length before cooperative execution to guarantee zero mutation.
-    const kvCache = branch.kvCache.materializedLen > 0 ? branch.kvCache : null;
-
-    const result = await runModeDCooperative(
-      {
-        ...opts,
-        weights,
-        kvCache,
-        promptTokenIds: kvCache !== null ? undefined : branch.promptTokenIds,
-        policy: effectivePolicy,
-        seed,
-        cancellation,
-        requestGenId: cancellation.requestGenId,
-      },
-      opts.onProgress,
-    );
-
-    // Guard #6: suppress ALL state writes if this request was cancelled or superseded.
-    if (result.cancelled || cancellation.isCancelled()) {
-      return Object.freeze({
-        branch,
-        result,
-        invariantReport: null,
-        cancelled: true,
-      });
-    }
-
-    // Ensure the branch still exists in the session before mutating it.
-    if (!this.branches.has(branch.branchId)) {
-      return Object.freeze({
-        branch,
-        result,
-        invariantReport: null,
-        cancelled: true,
-      });
-    }
-
-    branch.mode = 'D';
-    branch.stepIndex += 1;
-    branch.lastModeDResult = result;
-    branch.lastCoord = buildBranchCoord(branch, weights, {
-      mode: 'D',
-      gamma: result.gamma0,
-      streamBranch: 'C',
-      slotIndex: Math.max(0, result.candidateLen - 1),
+  private finishScore(request: ReturnType<SigmaSession['scoringRequest']>, result: SigmaModeDResultEx): SigmaSessionModeDOutput {
+    const { branch, inputs, saved } = request;
+    if (result.cancelled || inputs.cancellation.isCancelled())
+      return Object.freeze({ branch, result, invariantReport: null, cancelled: true });
+    const staged = this.staging ? this : this.stage(branch);
+    const b = staged.resolveBranchOrThrow(branch.branchId);
+    b.kvCache = branch.kvCache;
+    b.mode = 'D';
+    b.stepIndex++;
+    b.lastModeDResult = result;
+    b.lastCoord = buildBranchCoord(b, inputs.weights, {
+      mode: 'D', gamma: result.gamma0, streamBranch: 'C', slotIndex: Math.max(0,result.candidateLen-1),
     });
+    b.replayLog.push({ kind:'modeD', opts:saved });
+    const invariantReport = assertSpecInvariants(b, inputs.weights);
+    b.lastInvariantReport = invariantReport;
+    if (!this.staging) this.publish(staged, branch);
+    return Object.freeze({ branch, result, invariantReport, cancelled: false });
+  }
 
-    const {
-      branchId: _omitId,
-      cancellation: _omitCancel,
-      onProgress: _omitProg,
-      ...recordedOpts
-    } = opts;
-    branch.replayLog.push({
-      kind: 'modeD',
-      opts: {
-        ...recordedOpts,
-        candidateTokenIds: Int32Array.from(opts.candidateTokenIds),
-      },
-    });
-
-    const invariantReport = assertSpecInvariants(branch, weights);
-    branch.lastInvariantReport = invariantReport;
-
-    return Object.freeze({
-      branch,
-      result,
-      invariantReport,
-      cancelled: false,
-    });
+  async runModeDCooperativeOnBranch(opts: SigmaSessionModeDOptions): Promise<SigmaSessionModeDOutput> {
+    const snapshot = this.scoringRequest(opts);
+    return this.finishScore(snapshot, await runModeDCooperative(snapshot.inputs, opts.onProgress));
   }
 
   // --------------------------------------------------------------------------

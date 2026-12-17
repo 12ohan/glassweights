@@ -2210,3 +2210,19 @@ describe('5. Clean-Room Isolation Scan Across ALL Files in src/sigma/scene/', ()
     expect(pickSrc).not.toMatch(/sigma/i);
   });
 });
+
+it('hits all physical sampler legends from the default camera through real projected rays', () => {
+  const s = makeSession({prefill:true});
+  s.stepModeA({numSteps:3, guidanceScale:2});
+  const scene = buildSigmaSteeringScene(s);
+  const m = makeViewportMetrics(0,0,1440,900,1,0,0);
+  const p = scene.cameraPreset;
+  const camera = buildCameraSnapshot(fitPerspectiveToBounds(p.bounds,p.azimuthDeg,p.elevationDeg,m.innerWidth,m.innerHeight),p.bounds,m);
+  for (const [idx,id] of [SIGMA_STEERING_PART_IDS.trackU1,SIGMA_STEERING_PART_IDS.trackU2,SIGMA_STEERING_PART_IDS.trackU3].entries()) {
+    const xy = projectWorldToClientCss([6.55+(idx-1)*0.78,0.22,0.27],camera);
+    expect(xy.visible).toBe(true);
+    const hit = pickMacroBay(clientPointToRay(xy.x,xy.y,camera),scene.pickBoxes,[]);
+    expect(hit?.partId).toBe(id);
+    expect(scene.pickBoxes.filter(b=>b.partId===id).length).toBeGreaterThan(1);
+  }
+});

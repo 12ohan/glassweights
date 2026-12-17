@@ -175,7 +175,12 @@ export interface SigmaModeDRecDrawTelemetry {
  * while exposing full per-position breakdowns, Guard #2 endpoint label, Guard #3 Welford badge,
  * bipolar `Delta_cross` non-inequality flags (`A-58`), and slice/chunk latency telemetry (Guard #6).
  */
+export type SigmaModeDProvenance = Omit<SigmaModeDRunOptions,
+  'weights' | 'kvCache' | 'now' | 'yieldTurn' | 'cancellation' | 'onProgress'>;
+
 export interface SigmaModeDResultEx extends SigmaModeDResult {
+  /** Detached input values, never callbacks, live slab or co-resident weights. */
+  readonly drawInputs: SigmaModeDProvenance;
   /** Exact `FP64` signal scale `alpha_0 = sqrt(sigmoid(-gamma_0))` at finite learned `gamma_0`. */
   readonly alpha0: number;
   /** Guard #2 mandatory endpoint label (NEVER claims zero-noise!). */
@@ -338,6 +343,7 @@ export interface SigmaModeDRankCooperativeResult {
 
 /** On-demand `A-60` drilldown reconstruction for a single Mode D diffusion draw `(t_k, z_{t_k})`. */
 export interface SigmaModeDDrawDrilldownResult {
+  readonly finalHidden: Float32Array;
   readonly drawIndex: number;
   readonly replicateIndex: number;
   readonly t: number;
@@ -614,7 +620,25 @@ function validateDrawOrderPermutation(
   return out;
 }
 
+function validatePromptSources(opts: SigmaModeDRankOptions): void {
+  const { promptTokenIds: a, promptIds: b, kvCache: kv } = opts;
+  if (a && b && (a.length !== b.length || a.some((id, i) => b[i] !== id))) {
+    throw new RangeError('Conflicting prompt aliases');
+  }
+  if (!kv) return;
+  validateKvCacheCompat(kv, opts.weights);
+  const ids = a ?? b;
+  if (kv.committedLen !== kv.materializedLen || (ids && ids.length !== kv.materializedLen))
+    throw new RangeError('Mode D requires a complete prompt matching KV length');
+  for (let i = 0; i < kv.materializedLen; i++) {
+    if (kv.positionIds[i] !== i || (ids && ids[i] !== kv.tokenIds[i]))
+      throw new RangeError('Mode D prompt does not match KV positions or token IDs');
+  }
+}
+
 function validateKvCacheCompat(kvCache: SigmaKvCacheSlab, weights: SigmaWeights): void {
+  if (kvCache.weightHash !== weights.weightHash)
+    throw new RangeError('Mode D KV weight hash mismatch');
   if (kvCache.scale !== weights.scale) {
     throw new RangeError(
       `KV cache scale "${kvCache.scale}" does not match weights scale "${weights.scale}".`,
@@ -757,6 +781,7 @@ export function verifyDrawOrderShuffleInvariance(
 // ============================================================================
 
 interface ResolvedModeDConfig {
+  readonly drawInputs: SigmaModeDProvenance;
   readonly weights: SigmaWeights;
   readonly promptTokenIds: Int32Array | null;
   readonly externalKvCache: SigmaKvCacheSlab | null;
@@ -806,13 +831,14 @@ function resolveModeDConfig(
   );
   const candidateLen = candidateIds.length;
 
+  validatePromptSources(opts);
   const rawPrompt = opts.promptTokenIds ?? opts.promptIds;
   const promptTokenIds =
     rawPrompt !== undefined
       ? validateAndCopyTokenIds(rawPrompt, V, 'promptTokenIds', false)
       : null;
 
-  const externalKvCache = opts.kvCache ?? null;
+  const externalKvCache = opts.kvCache ? structuredClone(opts.kvCache) : null;
   if (externalKvCache !== null) {
     validateKvCacheCompat(externalKvCache, weights);
     if (promptTokenIds !== null && promptTokenIds.length !== externalKvCache.materializedLen) {
@@ -917,8 +943,20 @@ function resolveModeDConfig(
   const prunePrefillLayerNL = opts.policy?.pruneLayerNL ?? true;
   const requestGenId = opts.cancellation?.requestGenId ?? opts.requestGenId ?? 0;
 
+  const { kvCache: _kv, weights: _weights, onProgress: _progress, now: _now, yieldTurn: _yield,
+    cancellation: _cancel, requestGenId: _request, promptIds: _alias, ...inputs } = opts;
+  const drawInputs = Object.freeze({
+    ...structuredClone(inputs),
+    seed: baseSeed,
+    // Typed-array views cannot be frozen. Store canonical immutable token IDs
+    // even for slab-only callers, independent of the mutable scorer scratch.
+    candidateTokenIds: Object.freeze(Array.from(candidateIds)),
+    promptTokenIds: Object.freeze(Array.from(
+      promptTokenIds ?? externalKvCache?.tokenIds.subarray(0, promptLen) ?? [],
+    )),
+  });
   return {
-    weights,
+    weights, drawInputs,
     promptTokenIds,
     externalKvCache,
     promptLen,
@@ -939,14 +977,14 @@ function resolveModeDConfig(
     gamma1,
     alpha0,
     sigma0,
-    bernsteinIncrements: opts.bernsteinIncrements ?? weights.bernsteinIncrements,
-    legacyMlp: opts.legacyMlp ?? weights.legacyMlp,
+    bernsteinIncrements: drawInputs.bernsteinIncrements ?? weights.bernsteinIncrements,
+    legacyMlp: drawInputs.legacyMlp ?? weights.legacyMlp,
     disableOutputPrior,
     prunePrefillLayerNL,
     explicitOffsetU: opts.stratifiedOffsetU,
-    diffNoises: opts.diffNoises,
-    recNoises: opts.recNoises,
-    ropeTables: opts.ropeTables,
+    diffNoises: drawInputs.diffNoises,
+    recNoises: drawInputs.recNoises,
+    ropeTables: drawInputs.ropeTables,
     requestGenId,
   };
 }
@@ -1809,6 +1847,7 @@ class ModeDChunkDriver {
     return {
       scale: cfg.weights.scale,
       weightHash: cfg.weights.weightHash,
+      drawInputs: cfg.drawInputs,
       candidateTokenIds: Int32Array.from(cfg.candidateIds),
       candidateLen: lCand,
       promptLen: cfg.promptLen,
@@ -1945,6 +1984,7 @@ class ModeDChunkDriver {
     return {
       scale: cfg.weights.scale,
       weightHash: cfg.weights.weightHash,
+      drawInputs: cfg.drawInputs,
       candidateTokenIds: Int32Array.from(cfg.candidateIds),
       candidateLen: lCand,
       promptLen: cfg.promptLen,
@@ -2022,6 +2062,7 @@ class ModeDChunkDriver {
     return {
       scale: cfg.weights.scale,
       weightHash: cfg.weights.weightHash,
+      drawInputs: cfg.drawInputs,
       candidateTokenIds: Int32Array.from(cfg.candidateIds),
       candidateLen: lCand,
       promptLen: cfg.promptLen,
@@ -2561,6 +2602,7 @@ function materializeSharedPromptKvSync(opts: SigmaModeDRankOptions): {
   readonly kvCache: SigmaKvCacheSlab | null;
   readonly promptTokenIds: Int32Array | undefined;
 } {
+  validatePromptSources(opts);
   const rawPrompt = opts.promptTokenIds ?? opts.promptIds;
   const V = opts.weights.config.vocabSize;
   const promptIds =
@@ -2570,7 +2612,7 @@ function materializeSharedPromptKvSync(opts: SigmaModeDRankOptions): {
 
   if (opts.kvCache !== undefined && opts.kvCache !== null) {
     validateKvCacheCompat(opts.kvCache, opts.weights);
-    return { kvCache: opts.kvCache, promptTokenIds: promptIds };
+    return { kvCache: structuredClone(opts.kvCache), promptTokenIds: promptIds };
   }
   if (promptIds === undefined || promptIds.length === 0) {
     return { kvCache: null, promptTokenIds: promptIds };
@@ -2762,6 +2804,9 @@ export function rankModeDCandidates(
     return attachRankSyncMeta([], true, requestGenId);
   }
 
+  candidates = structuredClone(candidates);
+  const { weights, cancellation, onProgress: progressHook, now, yieldTurn, ...values } = opts;
+  opts = { ...structuredClone(values), weights, cancellation, onProgress: progressHook, now, yieldTurn };
   const rankBy = opts.rankBy ?? 'nelboPerChar';
   const blockSize = opts.weights.config.blockSize;
   const { kvCache, promptTokenIds } = materializeSharedPromptKvSync(opts);
@@ -2833,6 +2878,9 @@ export async function rankModeDCandidatesCooperative(
     });
   }
 
+  candidates = structuredClone(candidates);
+  const { weights, cancellation, onProgress: progressHook, now, yieldTurn, ...values } = opts;
+  opts = { ...structuredClone(values), weights, cancellation, onProgress: progressHook, now, yieldTurn };
   const rankBy = opts.rankBy ?? 'nelboPerChar';
   const blockSize = opts.weights.config.blockSize;
   const promptLenHint =
@@ -3014,6 +3062,7 @@ export function reconstructModeDDiffDrawState(
   });
 
   let readoutPass2: SigmaDenseReadoutResult | null = null;
+  let finalHidden = bb1.finalHidden;
   let ePred = readoutPass1.expectedEmbedFp64;
 
   if (cfg.kappaFb === 2) {
@@ -3026,6 +3075,7 @@ export function reconstructModeDDiffDrawState(
       { seqLen: lCand, measureWeirDelta: false },
     );
     const bb2 = runM5Pass(l0Pass2.hCond);
+    finalHidden = bb2.finalHidden;
     readoutPass2 = denseReadoutFp64Acc({
       hidden: bb2.finalHidden,
       diffusionHead: cfg.weights.diffusionHead,
@@ -3061,6 +3111,7 @@ export function reconstructModeDDiffDrawState(
   }
 
   return Object.freeze({
+    finalHidden,
     drawIndex,
     replicateIndex,
     t: tK,

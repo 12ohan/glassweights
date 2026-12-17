@@ -33,6 +33,8 @@ import {
 } from './attention';
 import {
   appendKvCacheSlab,
+  cloneKvCacheSlab,
+  publishSigmaKv,
   assembleLayer0Continuous,
   embedCleanTokens,
   encodeCleanTokensToKvCache,
@@ -547,7 +549,7 @@ function resolveDraftNoiseZ1(
  * Reconstructs exact Stream-1 `ar_head` logits for the last materialized clean token in `kvCache`
  * (`kvCache.tokenIds[T - 1]` attending `kvCache[0..T-2]` + itself) without mutating `kvCache`.
  */
-function reconstructLastMaterializedLogits(
+export function reconstructLastMaterializedLogits(
   kvCache: SigmaKvCacheSlab,
   weights: SigmaWeights,
   opts: SigmaModeCRoundOptions,
@@ -626,7 +628,7 @@ function buildDivergenceMetadata(params: {
 
   const notes =
     schedule === 'hf_eager'
-      ? 'HF modeling_nemotron_labs_sigma.py:914-922 eagerly runs a separate 3rd _encode_clean(bonus) call immediately after verify so k_pend = 0 at every round boundary (S11).'
+      ? 'November HF modeling_nemotron_labs_sigma.py:914-922 eagerly runs a separate 3rd _encode_clean(bonus) call immediately after verify so k_pend = 0 at every round boundary (S11).'
       : schedule === 'III-A'
         ? 'Paper-optimal lazy Pending Bonus Shuttle (k_pend = 1): Call 1 fuses clean Row 0 (y_bonus, LoRA OFF, Layer-N_L LIVE) + L_prime noisy draft slots in mask M_III_A (2 calls/round, S11/S27).'
         : 'Decoupled lazy Schedule III-B (k_pend = 1): Call 0 M1 (1 row) + Call 1 M2 (L_prime rows) + Call 2 M1 verify (L_prime rows) achieves bit-exact output and pair parity with III-A (S27).';
@@ -827,6 +829,19 @@ export function evaluateModeCScissor(
  *   - Exact greedy verification retains strictly `+a` accepted draft KV slots and evicts `L' - a` rejected slots.
  */
 export function runModeCRound(opts: SigmaModeCRoundOptions): SigmaModeCRoundResultEx {
+  const kvCache = cloneKvCacheSlab(opts.kvCache);
+  const result = computeModeCRound({ ...opts, kvCache });
+  if (opts.cancellation?.isCancelled()) throw new Error('Mode C cancelled before commit');
+  publishSigmaKv(opts.kvCache, kvCache);
+  return { ...result, kvCache: opts.kvCache };
+}
+
+export type SigmaModeCRoundSnapshot = Omit<SigmaModeCRoundResultEx, 'kvCache'>;
+export function snapshotModeC({ kvCache: _live, ...record }: SigmaModeCRoundResultEx): SigmaModeCRoundSnapshot {
+  return structuredClone(record);
+}
+
+function computeModeCRound(opts: SigmaModeCRoundOptions): SigmaModeCRoundResultEx {
   const { weights, kvCache } = opts;
   validateKvCacheCompat(kvCache, weights);
 
@@ -842,7 +857,7 @@ export function runModeCRound(opts: SigmaModeCRoundOptions): SigmaModeCRoundResu
   const usePaperLora = drafterMode === 'paper_lora';
   const draftHeadWeight = usePaperLora ? weights.drafter.wOut2Draft : weights.diffusionHead;
   const disableOutputPrior = opts.disableOutputPrior ?? policy.disableOutputPrior;
-  const terminalMapBypass = opts.terminalMapBypass ?? policy.terminalMapBypass;
+  const terminalMapBypass = opts.terminalMapBypass ?? (policy.hfRevision === 'december' || policy.terminalMapBypass);
   const zeroOutRow0LayerNLTest = opts.zeroOutRow0LayerNLTest === true;
 
   const lPrime = assertPositiveInt(opts.blockSize ?? cfg.blockSize, 'blockSize');
@@ -1182,9 +1197,9 @@ export function runModeCRound(opts: SigmaModeCRoundOptions): SigmaModeCRoundResu
   // --------------------------------------------------------------------------
   // EXACT `+a` KV RETENTION & `L' - a` EVICTION (NEVER `+(a + 1)`!)
   // --------------------------------------------------------------------------
-  if (tCurr + a > kvCache.capacity) {
+  if (tCurr + a + 1 > kvCache.capacity) {
     throw new RangeError(
-      `Mode C accepted drafts exceed KV cache capacity: T_curr (${tCurr}) + a (${a}) > capacity (${kvCache.capacity}).`,
+      `Mode C accepted drafts plus bonus exceed KV cache capacity: T_curr (${tCurr}) + a (${a}) + 1 > capacity (${kvCache.capacity}).`,
     );
   }
 

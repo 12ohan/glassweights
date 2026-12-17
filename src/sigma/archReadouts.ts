@@ -39,8 +39,8 @@ export const READ_ONLY_TRAINING_BADGE = 'READ-ONLY · NO GRADIENTS' as const;
 export type SigmaLatentCarryBytes = 4 | 8;
 
 export interface SigmaHbmPackedCfgOverheadNote {
-  readonly gb200PackedCfgOverheadPct: 1.8;
-  readonly h100PackedCfgOverheadPct: 4.2;
+  readonly h100TransformerOverheadPct: 1.8;
+  readonly h100PerNfeOverheadPct: 4.2;
   readonly browserCpuM3OverM2Range: readonly [1.5, 1.62];
   readonly summary: string;
 }
@@ -122,16 +122,16 @@ export interface SigmaProdSpecMetrics {
   readonly twoTCross: number;
   readonly twoTCrossCeil: number;
 
-  // H100 / GB200 HBM-bound packed-CFG contrast vs. browser CPU compute-bound execution
+  // H100 HBM-bound packed-CFG contrast vs. browser CPU compute-bound execution
   readonly hbmPackedCfgNote: SigmaHbmPackedCfgOverheadNote;
 }
 
 const HBM_PACKED_CFG_OVERHEAD_NOTE: SigmaHbmPackedCfgOverheadNote = Object.freeze({
-  gb200PackedCfgOverheadPct: 1.8,
-  h100PackedCfgOverheadPct: 4.2,
+  h100TransformerOverheadPct: 1.8,
+  h100PerNfeOverheadPct: 4.2,
   browserCpuM3OverM2Range: Object.freeze([1.5, 1.62] as const),
   summary:
-    'Batch-1 HBM-bound serving amortizes weight + 1x prefix KV reads across packed M3 CFG rows (+1.8% on GB200, +4.2% on H100), whereas browser CPU V8 execution is compute-bound (M3/M2 = 1.50x-1.62x at T_hist = 64, still beating 2.00x via 1x prefix conservation).',
+    'Batch-1 HBM-bound serving amortizes weight + 1x prefix KV reads across packed M3 CFG rows (Sigma-unreg-3B, L′=32, BF16, single H100: +1.8% transformer, +4.2% per NFE), whereas browser CPU V8 execution is compute-bound (M3/M2 = 1.50x-1.62x at T_hist = 64, still beating 2.00x via 1x prefix conservation).',
 });
 
 /**
@@ -782,17 +782,17 @@ export const SIGMA_A69_TRAINING_FREEZE_MATRIX: SigmaA69TrainingFreezeMatrix = Ob
       stageIndex: 2,
       stageName: 'SFT',
       objectiveSummary:
-        'Supervised instruction fine-tuning over 848,087 conversations, ChatML control tokens (IDs 10-17 with < 1e-6 U-repair), and YaRN context extension 4,096 -> 8,192 (rho_ext: 0.25 -> 0.50).',
+        'Supervised instruction fine-tuning over 848,087 conversations, ChatML control tokens (IDs 10-17; U-repair on affected 8B initialization only), and YaRN context extension 4,096 -> 8,192 (rho_ext: 0.25 -> 0.50).',
       trainableParams: Object.freeze([
         'Shared backbone (26L/34L)',
-        'embed_tokens (with < 1e-6 U-repair on newly added special rows 10, 11)',
-        'diffusion_head (and ar_head when retained), E, A_z, A_c, A_t, schedule',
+        'embed_tokens (U, affected 8B rows only for near-zero repair)',
+        'diffusion_head, ar_head, A_z, A_c, A_t',
       ]),
       frozenParams: Object.freeze([
-        'None (full-model SFT; HF 3B/8B-instruct release strips ar_head to 2VD)',
+        'E, schedule and endpoints (release removes ar_head after SFT)',
       ]),
       preservesExactModeBAr: false,
-      arPreservationVerdict: 'NOT preserved (full-model SFT updates shared backbone and embeddings).',
+      arPreservationVerdict: 'NOT preserved (SFT updates shared backbone and embeddings).',
       empiricalEvidenceNote:
         '848,087 instruction conversations; extends context window from 4,096 to 8,192 via YaRN 0.50.',
       citation: 'arxiv.tex:4262-4302',
@@ -805,10 +805,10 @@ export const SIGMA_A69_TRAINING_FREEZE_MATRIX: SigmaA69TrainingFreezeMatrix = Ob
         'Few-step distribution matching distillation (M in {2, 4, 8, 16} phases) on uniform log-NSR grid for fast Mode A-prime generation.',
       trainableParams: Object.freeze([
         'Shared backbone student (26L/34L)',
-        'diffusion_head (P_z), continuous front-end (A_z, A_c, A_t), E',
+        'diffusion_head (P_z), continuous front-end (A_z, A_c, A_t)',
       ]),
       frozenParams: Object.freeze([
-        'Frozen teacher reference & learned gamma_bounds endpoints (ar_head shipped in 3VD checkpoints while shared backbone changes)',
+        'E, schedule, endpoints, ar_head and teacher reference',
       ]),
       preservesExactModeBAr: false,
       arPreservationVerdict:
@@ -847,10 +847,10 @@ export const SIGMA_A69_TRAINING_FREEZE_MATRIX: SigmaA69TrainingFreezeMatrix = Ob
         'Zero-LoRA end-to-end self-speculative acceptance optimization using LK-hybrid loss over [1..min(a+1, L\')] plus 128-token AR retention KL (powers HF distill-spec-* checkpoints).',
       trainableParams: Object.freeze([
         'Whole shared backbone (26L/34L unfrozen, zero LoRA adapters)',
-        'diffusion_head (P_z) and ar_head (P_c)',
+        'diffusion_head (P_z)',
       ]),
       frozenParams: Object.freeze([
-        'Frozen reference AR teacher used solely to compute the 128-token retention KL regularizer',
+        'E, schedule, endpoints, ar_head; frozen reference AR teacher used solely to compute the 128-token retention KL regularizer',
       ]),
       preservesExactModeBAr: false,
       arPreservationVerdict:
@@ -875,8 +875,8 @@ export interface SigmaA71AcceptanceSupervisionCard {
   readonly supervisionWindowFormula: string;
   readonly lkHybridLossFormula: string;
   readonly tauLK: 3;
-  readonly topKUnionSize: 200;
-  readonly etaHybrid: 0.5;
+  readonly topKPerDistribution: 200;
+  readonly tvStopGradientScale: 0.5;
   readonly retentionKlTotalTokens: 128;
   readonly retentionKlDraftTokens: 32;
   readonly retentionKlContextTokens: 96;
@@ -908,17 +908,17 @@ export const SIGMA_A71_ACCEPTANCE_SUPERVISION_CARD: SigmaA71AcceptanceSupervisio
   title: 'A-71 Acceptance-Supervision Spotlight (LK-Hybrid + 128-Token Retention KL)',
   supervisionWindowFormula: 'j in [1 .. min(a + 1, L\')]',
   lkHybridLossFormula:
-    'L_acc = (1 / |J|) * sum_{j=1}^{min(a+1, L\')} [ (1 - eta) * KL_top200(p_AR^(j) || p_draft^(j); tau_LK=3) + eta * L_logit_top200(l_AR^(j), l_draft^(j)) ]',
+    'L_acc = λ_DMD L_DMD + λ_LK L_LK + λ̂_ret L_ret. L_LK = E[mean_j(ν_j KL(p_3 || q_3) + (1−ν_j) TV(p_3,q_3) − log q_1(v★))]; ν_j = exp(−0.5 sg(1−TV(p_3,q_3))). p: verifier, q: draft.',
   tauLK: 3,
-  topKUnionSize: 200,
-  etaHybrid: 0.5,
+  topKPerDistribution: 200,
+  tvStopGradientScale: 0.5,
   retentionKlTotalTokens: 128,
   retentionKlDraftTokens: 32,
   retentionKlContextTokens: 96,
   retentionKlFormula:
     'L_retain = (1 / 128) * sum_{pos in last 128 (96 context + 32 draft)} KL(p_ref_AR^(pos) || p_curr_AR^(pos))',
   scopeNote:
-    'Strictly read-only educational specification of arxiv.tex:4890-4999. Supervises every accepted draft slot plus the first mismatch slot (a + 1, capped at L\') over the top-200 vocabulary union at temperature tau_LK = 3 and mixing weight eta = 0.5, paired with 128-token AR retention KL.',
+    'Strictly read-only educational specification of arxiv.tex:4890-4999. Supervises every accepted draft slot plus the first mismatch slot (a + 1, capped at L\') over the union of each distribution’s top 200 (up to 400). Renormalize both at temperature 3 and the draft at temperature 1 on that same union. Use stop-gradient (sg) inside the exponential, paired with 128-token AR retention KL.',
   citation: 'arxiv.tex:4890-4999',
 });
 

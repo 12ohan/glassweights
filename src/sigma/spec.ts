@@ -414,6 +414,7 @@ export const SIGMA_MINI_CONFIGS: Readonly<Record<SigmaModelScale, SigmaMiniConfi
 // ============================================================================
 
 export const SIGMA_DEFAULT_POLICY_PAPER_OPTIMAL: SigmaExecutionPolicy = Object.freeze({
+  hfRevision: null,
   usePackedM3: true,
   useFusedM4: true,
   pruneLayerNL: true,
@@ -426,6 +427,7 @@ export const SIGMA_DEFAULT_POLICY_PAPER_OPTIMAL: SigmaExecutionPolicy = Object.f
 });
 
 export const SIGMA_POLICY_HF_SHIPPED: SigmaExecutionPolicy = Object.freeze({
+  hfRevision: 'november',
   usePackedM3: false,
   useFusedM4: false,
   pruneLayerNL: false,
@@ -1800,4 +1802,54 @@ export function decodeSigmaTokens(tokenIds: ArrayLike<number>): string[] {
     out[i] = decodeSigmaToken(tokenIds[i]);
   }
   return out;
+}
+
+// Pin by repository rather than list position. These are generation contracts,
+// not a claim that the miniature has the corresponding production weights.
+const DECEMBER_PINS: Readonly<Record<string, string>> = {
+  'Sigma-3B': 'a1ce62ecb9fcc25e5cfba7eff81e3e6ee5173ebd',
+  'Sigma-8B': '1ce07d33fb6af06b6d2bf8a60decd360f114caa8',
+  'Sigma-3B-instruct': '82ec3a7ae90ae4b9d50311ae9cc055202b7d0f30',
+  'Sigma-8B-instruct': 'cd032e1bb5e3890d285b0e30ea189ebd1f889f12',
+  'Sigma-distill-3B-nfe2': '851fe8c57132f57efd2c90e9f0c787558cb47eeb',
+  'Sigma-distill-3B-nfe4': 'c57bed9b80e3630c8f11f7c6e0df80884e9279b3',
+  'Sigma-distill-3B-nfe8': '7aba5fd3190b026e21ac7864d27010ac2b4590cd',
+  'Sigma-distill-3B-nfe16': '82add3b03306c79a5c339a51a8534abd3c96ab37',
+  'Sigma-distill-8B-nfe2': '22b79cc558b90af79c259b811a56f28ee52addb3',
+  'Sigma-distill-8B-nfe4': 'a0d7c889d6087e293857748b5a18c7ce37ed2f10',
+  'Sigma-distill-8B-nfe8': 'f97bbf6d2d333296241a5587cb03568f6a0e944a',
+  'Sigma-distill-8B-nfe16': '46fc66b26da987151c54697630c33d3ff4b8b4f9',
+  'Sigma-distill-spec-3B': 'a940bf298d9e3a9674b418a73a14c2447061b5a6',
+  'Sigma-distill-spec-8B': '2127d610bf64316807d120420025f1fdd2db78ae',
+};
+export const SIGMA_DECEMBER_INVENTORY = Object.freeze(SIGMA_CHECKPOINT_INVENTORY.map(
+  ({ shortName, repoId, scale, nativeNfe }) => Object.freeze({
+    repoId, scale, pinnedCommitSha: DECEMBER_PINS[shortName],
+    nativeNfe: shortName.includes('-nfe') ? nativeNfe : null,
+    samplingBounds: shortName.includes('-nfe') ? Object.freeze([-3, 6] as const) : null,
+  }),
+));
+
+export const SIGMA_POLICY_HF_DECEMBER: SigmaExecutionPolicy = Object.freeze({
+  ...SIGMA_POLICY_HF_SHIPPED,
+  hfRevision: 'december',
+  nativeNfe: 2,
+  modeCSchedule: 'III-A',
+});
+
+/** Fresh-x0 generation only. Neither speculative draft nor Mode D calls this. */
+export function resolveSigmaDmdSampling(
+  scale: SigmaModelScale, policy: SigmaExecutionPolicy, learned: readonly [number, number],
+  phases?: number, bounds?: readonly [number, number],
+) {
+  const selected = policy.hfRevision === 'december'
+    ? SIGMA_DECEMBER_INVENTORY.find(c => c.scale === scale && c.nativeNfe === (policy.nativeNfe ?? 2))
+    : undefined;
+  if (policy.hfRevision === 'december' && (!selected || (phases != null && phases !== selected.nativeNfe))) {
+    throw new RangeError('Use the selected December checkpoint native NFE.');
+  }
+  return {
+    phases: phases ?? selected?.nativeNfe ?? 2,
+    bounds: bounds ?? selected?.samplingBounds ?? learned,
+  };
 }
