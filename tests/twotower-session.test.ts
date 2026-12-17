@@ -1536,3 +1536,21 @@ it('preserves executed t and canonicalizes explicit valid upper-edge variates be
     expect(() => commit(u.fill(1))).toThrow();
   }
 });
+
+it('keeps semantic no-ops referentially stable and invalidates memory on trace changes', () => {
+  const s = createTwoTowerSession(createDefaultTwoTowerModel(),{retainedTraceBays:[1],maxRetainedTraces:2});
+  expect(updateTwoTowerSessionConfig(s, {...s.pendingConfig,eosTokenIds:[...s.pendingConfig.eosTokenIds]})).toBe(s);
+  const ref = runTwoTowerDiffusionRefinement(initTwoTowerDiffusionBlock(s));
+  const handles = [getLatestContextExecution(ref)!.execution.segments[0],getActiveRecord(ref).denoiserPass!];
+  for (const h of handles) {
+    const initial = h.retentionRevision();
+    h.getLayerTrace(6);
+    const next = h.retentionRevision();
+    expect(next).toBeGreaterThan(initial);
+    h.getLayerTrace(13);
+    expect(h.retentionRevision()).toBeGreaterThan(next);
+    const last = h.retentionRevision();
+    h.releaseEagerTraces();
+    expect(h.retentionRevision()).toBeGreaterThan(last);
+  }
+});

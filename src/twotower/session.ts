@@ -1286,6 +1286,12 @@ export function updateTwoTowerSessionConfig(
 ): TwoTowerSession {
   const vocabSize = session.model.contextModel.config.vocabSize;
   const nextPendingConfig = validateAndMergeConfig(session.pendingConfig, patch, vocabSize);
+  const current = session.pendingConfig;
+  if (current.mode === nextPendingConfig.mode && current.blockSize === nextPendingConfig.blockSize &&
+      current.stepsPerBlock === nextPendingConfig.stepsPerBlock && current.temperature === nextPendingConfig.temperature &&
+      current.confidenceThreshold === nextPendingConfig.confidenceThreshold && current.samplingSeed === nextPendingConfig.samplingSeed &&
+      current.eosTokenIds.length === nextPendingConfig.eosTokenIds.length &&
+      current.eosTokenIds.every((id, i) => nextPendingConfig.eosTokenIds[i] === id)) return session;
   return Object.freeze({
     ...session,
     pendingConfig: nextPendingConfig,
@@ -2514,4 +2520,18 @@ export function measureTwoTowerSessionRetainedBytes(
     uniqueContextSnapshotCount: uniqueContextSnapshots.size,
     uniqueBlockConditioningCount: uniqueBlockBases.size,
   });
+}
+
+/** Session objects are immutable, but the lazy trace stores they own can change in place. */
+export function sessionTraceRevision(session: TwoTowerSession): number {
+  let revision = 0;
+  for (const branch of session.branches) {
+    for (const record of branch.records) {
+      if (record.contextExecution) {
+        for (const segment of record.contextExecution.segments) revision += segment.retentionRevision();
+      }
+      revision += record.denoiserPass?.retentionRevision() ?? 0;
+    }
+  }
+  return revision;
 }

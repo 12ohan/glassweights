@@ -25,6 +25,7 @@
  * ZERO runtime dependencies. ZERO Nano files modified. Quiet reciprocal navigation link back to Nano.
  */
 
+import { bindSamplerField } from './samplerFields';
 import { inferGqaCellHead, type GqaCellRef } from '../../math/gqaSim';
 import {
   formatMambaHeadId,
@@ -91,6 +92,8 @@ import {
   navigateTwoTowerSessionBack,
   navigateTwoTowerSessionForward,
   restartTwoTowerSession,
+  sessionTraceRevision,
+  planTwoTowerRefinementConfidence,
   runTwoTowerDiffusionRefinement,
   stepTwoTowerSessionAr,
   stepTwoTowerSessionMockAr,
@@ -1079,6 +1082,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   let towerFocus: TwoTowerPairedFocus = 'paired';
   let gqaBayId = 6;
   let pairedPart: string | null = null;
+  let selectedGqaHead = 0;
   let gqaGroup0Head = 0;
   let gqaGroup1Head = 16;
   let gqaSelectedCell: { readonly tower: 'context' | 'denoiser'; readonly cell: GqaCellRef } | null =
@@ -1188,6 +1192,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   let lastFooterRefreshMs = 0;
   let disposed = false;
   let cachedMemBreakdown: TwoTowerSessionMemoryBreakdown | null = null;
+  let cachedMemRevision = -1;
   let cachedMemSessionRef: TwoTowerSession | null = null;
 
   function getActiveDisplaySession(): TwoTowerSession {
@@ -1196,7 +1201,9 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
 
   function getCachedMemoryBreakdown(): TwoTowerSessionMemoryBreakdown {
     const active = getActiveDisplaySession();
-    if (cachedMemBreakdown === null || cachedMemSessionRef !== active) {
+    const revision = sessionTraceRevision(active);
+    if (cachedMemBreakdown === null || cachedMemSessionRef !== active || cachedMemRevision !== revision) {
+      cachedMemRevision = revision;
       cachedMemSessionRef = active;
       cachedMemBreakdown = measureTwoTowerSessionRetainedBytes(active);
     }
@@ -1651,7 +1658,6 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   const stepsKRange = el('input', 'sp-range');
   stepsKRange.type = 'range';
   stepsKRange.min = '1';
-  stepsKRange.max = '12';
   stepsKRange.step = '1';
   stepsKRange.setAttribute('aria-label', 'Refinement budget K slider');
   stepsKRange.dataset.testid = 'sampler-steps-slider';
@@ -1659,7 +1665,6 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   stepsKNum.id = 'sp-sampler-k-num';
   stepsKNum.type = 'number';
   stepsKNum.min = '1';
-  stepsKNum.max = '12';
   stepsKNum.step = '1';
   stepsKNum.dataset.testid = 'sampler-steps-input';
   stepsKRow.append(stepsKRange, stepsKNum);
@@ -2256,7 +2261,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   }
 
   function renderTimelineDock(activeSession: TwoTowerSession): void {
-    const timeline: TwoTowerTimelineModel = buildTwoTowerTimelineModel(activeSession);
+    const timeline: TwoTowerTimelineModel = buildTwoTowerTimelineModel(activeSession, getCachedMemoryBreakdown());
     const nav = timeline.navigation;
     const rh = timeline.retainedHistory;
     const lockedByTour = tourActive;
@@ -2310,7 +2315,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     spBtnRestart.disabled = lockedByTour;
     spBtnRestart.title = lockedByTour
       ? 'Exit Guided Tour to restart exploration session'
-      : 'Restart session on default 8-token prompt';
+      : `Restart with the retained ${activeSession.promptTokenIds.length}-token prompt`;
 
     const prunedTag =
       rh.prunedRecordCount > 0 || rh.hasPrunedContextTraces
@@ -2654,9 +2659,11 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         opt.value = String(h);
         headSelect.append(opt);
       }
-      headSelect.value = String(gqaSelectedCell?.cell.headIndex ?? gqaGroup0Head);
+      headSelect.value = String(selectedGqaHead);
       headSelect.addEventListener('change', () => {
         const h = Number(headSelect.value);
+        selectedGqaHead = h;
+        gqaHoveredCell = null;
         if (h < 16) gqaGroup0Head = h;
         else gqaGroup1Head = h;
         gqaSelectedCell = null;
@@ -2894,6 +2901,10 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         }
       }
       if (diag?.focusExpert !== null && diag?.focusExpert !== undefined) {
+        const rank = (diag.selectionMargin?.rankedExpertIds.indexOf(diag.focusExpert) ?? -1) + 1;
+        if (rank > 8) {
+          expertSelect.add(new Option(`#${rank} ${formatExpertId(diag.focusExpert)}`, String(diag.focusExpert)));
+        }
         expertSelect.value = String(diag.focusExpert);
       }
       expertSelect.addEventListener('change', () => {
@@ -2976,6 +2987,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         b.dataset.testid = `output-tower-${role}`;
         b.setAttribute('aria-pressed', isAct ? 'true' : 'false');
         b.addEventListener('click', () => {
+          outputSelectedCandidateId = null;
           outputTowerRole = role;
           outputFocusToken = undefined;
           outputActiveCell = null;
@@ -2997,6 +3009,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       }
       tokSelect.value = String(diag?.focusToken ?? Math.max(0, count - 1));
       tokSelect.addEventListener('change', () => {
+        outputSelectedCandidateId = null;
         outputFocusToken = Number(tokSelect.value);
         outputActiveCell = null;
         geometryDirty = true;
@@ -3350,11 +3363,12 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       syncSamplerConfigControls(configScope);
     }
 
-    // 8. Refresh telemetry footer immediately on scene/state change
-    refreshTelemetryFooter(true);
   }
 
+  let samplerOwner: TwoTowerSession | null = null;
   function renderSamplerTab(activeSession: TwoTowerSession): void {
+    if (activeSession === samplerOwner) return;
+    samplerOwner = activeSession;
     const sm: TwoTowerAdvancedSamplerInspectorModel = buildAdvancedSamplerInspectorModel(activeSession);
     const configScope: TwoTowerConfigScopeModel = buildTwoTowerConfigScopeModel(activeSession);
 
@@ -3370,6 +3384,14 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     );
     caveat.append(caveatStrong, document.createTextNode(sm.calibrationDisclaimer));
     samplerReadoutMount.append(caveat);
+    if (getActiveRecord(activeSession).kind === 'diffusion_refinement' && getSessionCapabilities(activeSession).canCommitRefinementConfidence) {
+      const plan = planTwoTowerRefinementConfidence(activeSession);
+      const preview = el('p', 'sp-note',
+        `Next Commit Conf · ${plan.targetBranchId} · T=${plan.configAtStep.temperature} · γ=${plan.configAtStep.confidenceThreshold} · ` +
+        `IDs [${plan.unmaskStep.predicted.join(', ')}] · retain ${plan.unmaskStep.tokensCommittedCount} · default variates`);
+      preview.dataset.testid = 'next-commit-preview';
+      samplerReadoutMount.append(preview);
+    }
 
     // 2. Summary Metrics Card
     const summaryCard = el('section', 'sp-card');
@@ -3379,7 +3401,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       sm.source === 'current_record'
         ? el('span', 'sp-badge sp-badge--emerald', `Active Commit Rec #${sm.sourceRecordIndex}`)
         : sm.source === 'prior_commit_record'
-          ? el('span', 'sp-badge sp-badge--time', `Prior Commit Rec #${sm.sourceRecordIndex}`)
+          ? el('span', 'sp-badge sp-badge--time', sm.sourceRecordIndex === null ? 'Prior commit, evicted' : `Prior Commit Rec #${sm.sourceRecordIndex}`)
           : el('span', 'sp-badge sp-badge--muted', 'No Commit Yet');
     sHead.append(el('h2', 'sp-card-title', 'MDLM Confidence Unmasking Summary'), sourceBadge);
     summaryCard.append(sHead, el('p', 'sp-note', sm.sourceNote));
@@ -3391,8 +3413,8 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       const dl = el('dl', 'sp-kv-grid');
       addKvCell(
         dl,
-        'Executed t = nMasked/B',
-        `${et.nMaskedBefore}/${et.blockSize} = ${et.tModel.toFixed(3)}`,
+        et.tModel === et.nMaskedBefore / et.blockSize ? 'Executed t = nMasked/B' : 'Executed t override',
+        `${et.tModel.toFixed(3)} · mask fraction ${et.nMaskedBefore}/${et.blockSize}`,
       );
       addKvCell(
         dl,
@@ -3469,6 +3491,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     card.addEventListener('click', () => {
       mambaLocalPos = slot.blockPosition;
       timestepLocalPos = slot.blockPosition;
+      outputSelectedCandidateId = null;
       outputFocusToken = slot.blockPosition;
       geometryDirty = true;
       scheduleDraw();
@@ -3619,9 +3642,22 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     modeScopeChip.classList.toggle('is-diff', pMode.differsFromHistorical);
   }
 
+  function tableRegion(name: string) {
+    const region = el('div', 'sp-mini-table-wrap');
+    region.tabIndex = 0;
+    region.setAttribute('role', 'region');
+    region.setAttribute('aria-label', name);
+    region.append(el('span', 'sp-table-cue', 'Scroll horizontally with ← →'));
+    return region;
+  }
+
+  let architectureKey = '';
   function renderArchitectureTab(view: TwoTowerSessionViewState): void {
     const activeBlockSize =
       view.activeBlock?.blockConfig.blockSize ?? view.historicalConfig.blockSize;
+    const key = `${view.committedPrefixLen}/${activeBlockSize}/${view.modeAtRecord}`;
+    if (key === architectureKey) return;
+    architectureKey = key;
     const readout: TwoTowerArchitecturalReadout = buildTwoTowerArchitecturalReadout(
       view.committedPrefixLen,
       activeBlockSize,
@@ -3792,7 +3828,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       ),
       optBox,
       makeCompareBar(
-        `${transientKv.categoryLabel} (Ephemeral Denoiser Scratchpad)`,
+        transientKv.categoryLabel,
         transientKv.ephemeralDenoiserBlockKvDualDisplay,
         12,
         'sp-bar-fill--den',
@@ -3845,7 +3881,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     scCard.append(legend);
 
     // Compact scaling table for anchor lengths (strict nowrap so headers & regime labels NEVER split mid-word!)
-    const scTblWrap = el('div', 'sp-mini-table-wrap');
+    const scTblWrap = tableRegion('Cache scaling table');
     const scTbl = el('table', 'sp-mini-table sp-mini-table--scaling');
     scTbl.dataset.testid = 'arch-scaling-table';
     const scThead = el('thead');
@@ -3890,7 +3926,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     );
     precCard.append(precHead);
 
-    const pTblWrap = el('div', 'sp-mini-table-wrap');
+    const pTblWrap = tableRegion('Precision table');
     const pTbl = el('table', 'sp-mini-table sp-mini-table--prose');
     const pThead = el('thead');
     const pHr = el('tr');
@@ -4890,17 +4926,72 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     window.__TWOTOWER_TELEMETRY__ = buildTelemetrySnapshot();
   }
 
+  let dockKey = '';
+  let dockRecord: TwoTowerSessionRecord | undefined;
+  function syncDock(scene: TwoTowerSpatialScene, record: TwoTowerSessionRecord) {
+    const key = [viewMode, reducedMotion, towerFocus, activeLinkerChannel, gqaBayId,
+      mambaBayId, mambaHead, mambaLocalPos, timestepBayId, timestepLocalPos,
+      moeBayId, moeTowerRole, moeFocusToken, moeFocusExpert, embedTowerRole, embedFocusToken,
+      outputTowerRole, outputFocusToken, tourActive].join('|');
+    if (key !== dockKey || record !== dockRecord) {
+      renderBottomDock(scene);
+      dockKey = key;
+      dockRecord = record;
+    }
+    const selector = bottomDock.querySelector<HTMLSelectElement>('[data-testid="gqa-head-select"]');
+    if (selector && selector.value !== String(selectedGqaHead)) selector.value = String(selectedGqaHead);
+    for (const button of bottomDock.querySelectorAll<HTMLButtonElement>('button[data-testid]')) {
+      const id = button.dataset.testid!;
+      let active: boolean;
+      if (id === 'stepper-play') {
+        active = stepperPlaying;
+        const label = active ? 'Pause' : 'Play';
+        if (button.textContent !== label) button.textContent = label;
+      } else if (id === 'btn-replay-wave') {
+        active = macroReplayActive;
+        const label = active ? 'Stop Wave' : 'Replay Wave';
+        if (button.textContent !== label) button.textContent = label;
+      } else if (id.startsWith('stepper-')) {
+        active = id === (stepperStep === null ? 'stepper-off' : `stepper-step-${stepperStep}`);
+      } else continue;
+      if (button.getAttribute('aria-pressed') !== String(active)) {
+        button.classList.toggle('is-active', active);
+        button.setAttribute('aria-pressed', String(active));
+      }
+    }
+  }
+
+  let timelineOwner: TwoTowerSession['branches'] | undefined;
+  let timelineVersion = -1;
+  let timelineBeat = -1;
   function syncAllUi(): void {
     const activeSession = getActiveDisplaySession();
     const view = resolveTwoTowerSessionViewState(activeSession);
     syncHeaderAndSessionStrip(view);
-    renderTimelineDock(activeSession);
     if (currentScene) {
       canvasTitleEl.textContent = currentScene.title;
       canvasSubEl.textContent = currentScene.subtitle;
       canvasTitleBox.title = currentScene.subtitle;
-      renderBottomDock(currentScene);
+      syncDock(currentScene, view.record);
+      const bay = inspectedBay();
+      if (workbenchOpen && bay !== lastSpatialBay) workbenchCtrl?.setInspectedBay(bay);
+      lastSpatialBay = bay;
       renderInspector(currentScene, view);
+    }
+    const revision = sessionTraceRevision(activeSession);
+    const beat = tourActive ? tourSnapshot?.beatIndex ?? -1 : -1;
+    if (timelineOwner !== activeSession.branches || beat !== timelineBeat) {
+      renderTimelineDock(activeSession);
+      timelineOwner = activeSession.branches;
+      timelineBeat = beat;
+    } else if (timelineVersion !== revision) {
+      const {retainedHistory: rh} = buildTwoTowerTimelineModel(activeSession, getCachedMemoryBreakdown());
+      const pruned = rh.prunedRecordCount || rh.hasPrunedContextTraces ? ` · ${rh.prunedRecordCount} pruned` : '';
+      tlRetentionBadge.textContent = `Rec ${rh.retainedRecordCount}/${rh.maxRecords} · ${rh.retainedBytesDisplay}${pruned}`;
+    }
+    timelineVersion = revision;
+    if (currentScene) {
+      refreshTelemetryFooter(true);
     }
     publishTelemetry();
   }
@@ -4924,6 +5015,8 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     moeSelectedCell = null;
     embedActiveCell = null;
     outputActiveCell = null;
+    outputSelectedCandidateId = null;
+    pairedPart = null;
   }
 
   function switchViewMode(nextMode: TwoTowerSpatialViewMode, instantFit = true): void {
@@ -4991,7 +5084,21 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   }
 
   function applySessionUpdate(next: TwoTowerSession, fromWorkbench = false, note?: string): void {
+    if (next === session) return;
+    const pendingOnly = session.branches === next.branches && session.activeBranchId === next.activeBranchId;
     session = next;
+    if (pendingOnly && currentScene) {
+      if (!fromWorkbench && workbenchOpen) workbenchCtrl?.syncSession(session, note);
+      const diag = currentScene.diagnostics;
+      if (viewMode === 'output' && diag?.samplerPresentationSource === 'live_refinement_preview') {
+        const plan = planTwoTowerRefinementConfidence(session);
+        currentScene = { ...currentScene, diagnostics: {
+          ...diag, samplerPresentation: plan.samplerPresentation, variateDigest: plan.variateProvenance.variateDigest,
+        }};
+      }
+      syncAllUi();
+      return;
+    }
     cachedMemBreakdown = null;
     mambaLocalPos = 0;
     timestepLocalPos = 0;
@@ -5000,7 +5107,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     embedFocusToken = undefined;
     outputFocusToken = undefined;
     clearDirectCellSelectionForView();
-    if (!fromWorkbench && workbenchCtrl) {
+    if (!fromWorkbench && workbenchOpen && workbenchCtrl) {
       workbenchCtrl.syncSession(session, note);
     }
     geometryDirty = true;
@@ -5105,9 +5212,6 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   gammaRange.addEventListener('input', () => {
     gammaNum.value = Number(gammaRange.value).toFixed(2);
   });
-  gammaRange.addEventListener('change', () => applyThreshold(Number(gammaRange.value), 'Custom'));
-  gammaNum.addEventListener('change', () => applyThreshold(Number(gammaNum.value), 'Custom'));
-
   const applyBlockWidth = (b: 4 | 8) => {
     runSessionAction(
       () => updateTwoTowerSessionConfig(session, { blockSize: b }),
@@ -5117,39 +5221,15 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   btnB4.addEventListener('click', () => applyBlockWidth(4));
   btnB8.addEventListener('click', () => applyBlockWidth(8));
 
-  const applyStepsK = (raw: number) => {
-    if (!Number.isFinite(raw)) return;
-    const clamped = Math.max(1, Math.min(12, Math.round(raw)));
-    runSessionAction(
-      () => updateTwoTowerSessionConfig(session, { stepsPerBlock: clamped }),
-      `Next-block refinement budget K set to ${clamped}.`,
-    );
-  };
-  stepsKRange.addEventListener('input', () => {
-    stepsKNum.value = stepsKRange.value;
-  });
-  stepsKRange.addEventListener('change', () => applyStepsK(Number(stepsKRange.value)));
-  stepsKNum.addEventListener('change', () => applyStepsK(Number(stepsKNum.value)));
-
-  tempNum.addEventListener('change', () => {
-    const val = Number(tempNum.value);
-    if (!Number.isFinite(val)) return;
-    const clamped = Math.max(0, Math.min(2, val));
-    runSessionAction(
-      () => updateTwoTowerSessionConfig(session, { temperature: clamped }),
-      `Sampling temperature set to ${clamped}.`,
-    );
-  });
-
-  seedNum.addEventListener('change', () => {
-    const val = Number(seedNum.value);
-    if (!Number.isFinite(val)) return;
-    const seed = Math.trunc(val);
-    runSessionAction(
-      () => updateTwoTowerSessionConfig(session, { samplingSeed: seed }),
-      `Sampling seed set to ${seed}.`,
-    );
-  });
+  stepsKRange.addEventListener('input', () => { stepsKNum.value = stepsKRange.value; });
+  for (const [field, input] of [
+    ['stepsPerBlock', stepsKNum], ['stepsPerBlock', stepsKRange],
+    ['confidenceThreshold', gammaNum], ['confidenceThreshold', gammaRange],
+    ['temperature', tempNum], ['samplingSeed', seedNum],
+  ] as const) {
+    bindSamplerField(input, field, () => session.pendingConfig, value =>
+      runSessionAction(() => updateTwoTowerSessionConfig(session, { [field]: value })));
+  }
 
   // Wire Topbar Tour, Reset & Workbench buttons
   btnTourToggle.addEventListener('click', () => {
@@ -5163,6 +5243,15 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     }
   });
 
+  let lastSpatialBay = 6;
+  function inspectedBay(): number {
+    if (viewMode === 'paired_gqa') return gqaBayId;
+    if (viewMode === 'paired_mamba') return mambaBayId;
+    if (viewMode === 'moe') return moeBayId;
+    if (viewMode === 'timestep') return timestepBayId;
+    return selectedBayId && selectedBayId > 0 && selectedBayId <= 52 ? selectedBayId : 6;
+  }
+
   function setWorkbenchOpen(open: boolean, restoreFocus = true): void {
     if (open && tourActive) return;
     workbenchOpen = open;
@@ -5174,6 +5263,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     if (open) {
       if (!workbenchCtrl) {
         workbenchCtrl = mountTwoTowerDiagnosticWorkbench(drawerBody, {
+          initialBay: inspectedBay(),
           initialSession: session,
           onSessionChange: (nextSession) => {
             if (tourActive) return;
@@ -5182,6 +5272,8 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
           onInspectedBayChange: (bayId) => {
             if (tourActive) return;
             selectedBayId = bayId;
+            lastSpatialBay = inspectedBay();
+            syncAllUi();
             if (viewMode === 'macro') {
               geometryDirty = true;
               scheduleDraw();
@@ -5189,8 +5281,9 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
           },
         });
       } else {
-        workbenchCtrl.syncSession(session);
+        workbenchCtrl.syncSession(session, undefined, inspectedBay());
       }
+      syncAllUi();
       drawerCloseBtn.focus();
     } else if (restoreFocus) {
       btnToggleWorkbench.focus();
@@ -5504,7 +5597,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       if (isClick) {
         selectedBayId = hit ? hit.bayId : null;
         selectedTower = hit?.towerRole ?? 'shared';
-        if (selectedBayId !== null && selectedBayId >= 1 && selectedBayId <= 52 && workbenchCtrl) {
+        if (selectedBayId !== null && selectedBayId >= 1 && selectedBayId <= 52 && workbenchOpen && workbenchCtrl) {
           workbenchCtrl.setInspectedBay(selectedBayId);
         }
       } else {
@@ -5539,6 +5632,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       if (isClick) {
         const h = inferGqaCellHead(cell);
         if (h !== null) {
+          selectedGqaHead = h;
           if (h < 16) gqaGroup0Head = h;
           else gqaGroup1Head = h;
         }

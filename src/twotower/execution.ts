@@ -166,6 +166,7 @@ export interface TwoTowerContextSegmentTraceHandle {
   getMoeTrace(bayId: number): MoeSimResult;
   getGqaTrace(bayId: number): GqaSimResult;
   getLayerTraceOrigin(bayId: number): TwoTowerContextTraceOrigin | null;
+  retentionRevision(): number;
   retainedTraceBayIds(): readonly number[];
   releaseEagerTraces(): void;
   retainedTypedArrayBytes(): number;
@@ -272,6 +273,7 @@ export interface TwoTowerDenoiserPassResult {
   getMambaTrace(bayId: number): MambaSimResult;
   getMoeTrace(bayId: number): MoeSimResult;
   getGqaTrace(bayId: number): GqaSimResult;
+  retentionRevision(): number;
   retainedTraceBayIds(): readonly number[];
   /** Drop retained simulator traces to bound memory while preserving 0-ULP lazy reconstruction. */
   releaseEagerTraces(): void;
@@ -1082,6 +1084,7 @@ function buildContextSegmentTraceHandle(params: {
 
   const eagerSet = new Set<number>(eagerBays);
   const maxRetainedTraces = traceLimit(eagerSet.size, params.maxRetainedTraces);
+  let revision = 0;
   const retainedTraces = new Map<number, TwoTowerContextLayerTrace>();
 
   for (const bayId of step.retainedTraceBayIds()) {
@@ -1167,6 +1170,7 @@ function buildContextSegmentTraceHandle(params: {
     });
 
     if (maxRetainedTraces > eagerSet.size) {
+      revision++;
       retainedTraces.set(bayId, rebuilt);
       while (retainedTraces.size > maxRetainedTraces) {
         let evictId: number | null = null;
@@ -1219,6 +1223,7 @@ function buildContextSegmentTraceHandle(params: {
     Array.from(retainedTraces.keys()).sort((a, b) => a - b);
 
   const releaseEagerTraces = (): void => {
+    if (retainedTraces.size) revision++;
     retainedTraces.clear();
     eagerSet.clear();
   };
@@ -1254,6 +1259,7 @@ function buildContextSegmentTraceHandle(params: {
     getMoeTrace,
     getGqaTrace,
     getLayerTraceOrigin,
+    retentionRevision: () => revision,
     retainedTraceBayIds,
     releaseEagerTraces,
     retainedTypedArrayBytes,
@@ -1946,6 +1952,7 @@ export function runTwoTowerDenoiserPass(
 
   const eagerSet = new Set<number>(options?.retainedTraceBays ?? DEFAULT_RETAINED_TRACE_BAYS);
   const maxRetainedTraces = traceLimit(eagerSet.size, options?.maxRetainedTraces);
+  let revision = 0;
   const retainedTraces = new Map<number, TwoTowerDenoiserLayerTrace>();
 
   let currentX = privateResidualStreams[0];
@@ -2072,6 +2079,7 @@ export function runTwoTowerDenoiserPass(
       modulation: privateLayerModulations[bayId - 1],
     });
     if (maxRetainedTraces > eagerSet.size) {
+      revision++;
       retainedTraces.set(bayId, rebuilt);
       while (retainedTraces.size > maxRetainedTraces) {
         let evictId: number | null = null;
@@ -2119,6 +2127,7 @@ export function runTwoTowerDenoiserPass(
     Array.from(retainedTraces.keys()).sort((a, b) => a - b);
 
   const releaseEagerTraces = (): void => {
+    if (retainedTraces.size) revision++;
     retainedTraces.clear();
     eagerSet.clear();
   };
@@ -2186,6 +2195,7 @@ export function runTwoTowerDenoiserPass(
     getMambaTrace,
     getMoeTrace,
     getGqaTrace,
+    retentionRevision: () => revision,
     retainedTraceBayIds,
     releaseEagerTraces,
     retainedTypedArrayBytes,

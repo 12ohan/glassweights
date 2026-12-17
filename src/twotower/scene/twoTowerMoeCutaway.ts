@@ -103,6 +103,7 @@ export interface MoeSelectionMarginInfo {
   readonly biasDelta: number;
   readonly routerPrecisionPolicy: RouterPrecisionPolicy;
   readonly isTightMargin: boolean;
+  readonly rankedExpertIds: readonly number[];
   readonly top8Summary: readonly MoeTop8MarginEntry[];
 }
 
@@ -246,6 +247,7 @@ export function computeMoeSelectionMargin(
     biasDelta,
     routerPrecisionPolicy: sim.routerPrecisionPolicy,
     isTightMargin: choiceScoreMargin < 0.02,
+    rankedExpertIds: Object.freeze(ranked),
     top8Summary: Object.freeze(top8Summary),
   });
 }

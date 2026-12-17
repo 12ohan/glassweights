@@ -2849,3 +2849,14 @@ body {
     transition: none !important;
   }
 }
+
+.sp-table-cue {
+  display: block;
+  position: sticky;
+  left: 0;
+  font-size: 11px;
+  padding: 5px;
+  color: var(--sp-text);
+}
+.sp-mini-table-wrap:focus-visible { outline: 2px solid currentColor; }
+.sp-mini-table-wrap[role='region'] th { white-space: normal; }

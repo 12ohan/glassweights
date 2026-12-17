@@ -1368,9 +1368,9 @@ export function buildTwoTowerArchitecturalReadout(
         : 'AR mode executes strictly on Context Tower; Denoiser Tower is bypassed with 0 B ephemeral block KV.';
 
   const mockArMambaS2Note =
-    mode === 'mock_ar'
-      ? `Optional implementation-specific Context-tower boundary snapshot (${formatMiB(mem.mockArMambaS2SnapshotBytes, 2)}) retained prior to the final token so Mock-AR can replay last_token through Denoiser; NOT transient Denoiser block KV.`
-      : '0 B outside Mock-AR mode (the Context-tower mamba_s2 boundary snapshot is allocated solely in Mock-AR mode).';
+    `Extra required by the decoding algorithm: ${mode === 'mock_ar' ? formatMiB(mem.mockArMambaS2SnapshotBytes, 2) : '0 B'}. ` +
+    'Only Mock-AR reads the prior boundary. The pinned implementation and this miniature retain mamba_s2 in all modes. ' +
+    'The reference snapshots the pre-extension state. The miniature splits a block into B−1 and one token to retain the penultimate state.';
 
   const crossGpuMirrorConditionNote =
     mode === 'mask_diffusion'
@@ -1957,11 +1957,13 @@ function detectReleasedEagerContextTraces(session: TwoTowerSession): boolean {
  * milestones, `completed_uncommitted`, `eos_terminated`, `capacity_exhausted`, branch roster,
  * retained-history / pruning metadata, and navigation capabilities.
  */
-export function buildTwoTowerTimelineModel(session: TwoTowerSession): TwoTowerTimelineModel {
+export function buildTwoTowerTimelineModel(
+  session: TwoTowerSession,
+  memoryBreakdown = measureTwoTowerSessionRetainedBytes(session),
+): TwoTowerTimelineModel {
   const activeBranch = getActiveBranch(session);
   const activeRecord = getActiveRecord(session);
   const caps = getSessionCapabilities(session);
-  const memoryBreakdown = measureTwoTowerSessionRetainedBytes(session);
   const latestCtx = getLatestContextExecution(session);
 
   const records = activeBranch.records;
@@ -2221,10 +2223,7 @@ export function buildTwoTowerConfigScopeModel(
   const modeScope: TwoTowerConfigApplicabilityScope = hasActiveUncommittedBlock
     ? 'next_block'
     : 'next_step';
-  const eosScope: TwoTowerConfigApplicabilityScope =
-    hasActiveUncommittedBlock && activeBlock.status !== 'completed_uncommitted'
-      ? 'next_block'
-      : 'next_step';
+  const eosScope: TwoTowerConfigApplicabilityScope = 'next_step';
 
   const makeScopeBadge = (scope: TwoTowerConfigApplicabilityScope): string => {
     switch (scope) {
@@ -2349,7 +2348,7 @@ export function buildTwoTowerConfigScopeModel(
       differsFromActiveBlock: false,
       scopeBadge: makeScopeBadge(eosScope),
       scopeNote:
-        'Checked post-block commit in mask_diffusion (full-block EOS semantics) and after token commit in AR / Mock-AR.',
+        'Next applicable step checks pending EOS. Diffusion stops only after the full block commits.',
     }),
     Object.freeze({
       key: 'initialPromptTokens' as const,
@@ -2512,7 +2511,7 @@ export function buildAdvancedSamplerInspectorModel(
       sourceCursorIndex = priorMatch.cursorIndex;
       sourceNote = `No confidence commit on current ${record.kind} record #${record.identity.recordIndex}; showing prior confidence commit from record #${priorMatch.record.identity.recordIndex} (Block #${sourceBlockId}, r=${presentation.stepIndex}).`;
     } else {
-      sourceNote = `No confidence commit on current ${record.kind} record #${record.identity.recordIndex}; showing activeBlock.latestSamplerPresentation (Block #${sourceBlockId}, r=${presentation.stepIndex}).`;
+      sourceNote = `No confidence commit on current ${record.kind} record #${record.identity.recordIndex}; showing prior commit, evicted from history (Block #${sourceBlockId}, r=${presentation.stepIndex}).`;
     }
   } else if (record.kind === 'diffusion_block_commit') {
     const priorMatch = findMatchingPriorConfidenceCommitRecord(
