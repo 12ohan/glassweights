@@ -25,12 +25,14 @@ import {
   type TocSectionId,
   type ViewMode,
 } from '../model/state';
-import { fmtSigned, formatEpsLabel, GQA_STEPPER_STEPS } from '../math/gqaSim';
+import { fmtSigned } from '../shared/format';
+import { formatEpsLabel, GQA_STEPPER_STEPS } from '../math/gqaSim';
 import type { HybridExecutionResult } from '../math/hybridFlow';
 import {
   getActiveDecodeBranch,
   getActiveDecodeStep,
   type HybridDecodeSession,
+  type HybridIncrementalStepResult,
 } from '../math/incrementalDecode';
 import { MAMBA_STEPPER_STEPS } from '../math/mambaSim';
 import {
@@ -58,7 +60,7 @@ import {
   type CutawaySceneGeometry,
 } from '../scene/cutaways';
 import { computeMoeSheetReveal } from '../scene/moeSpatial';
-import { describeSpineWaveStage } from '../scene/spine';
+import { describeSpineWaveStage, macroWeightPrecision } from '../scene/spine';
 import {
   beatsForChapter,
   getWalkthroughBeat,
@@ -70,6 +72,8 @@ import {
 } from '../story/walkthrough';
 
 import {
+  handleRadioGroupKeydown,
+  syncRadioGroup,
   FOCUSABLE_SELECTOR,
   getFocusableElements,
   handleModalTabTrap,
@@ -88,6 +92,48 @@ export {
   shouldDeferGlobalShortcut,
 };
 
+// Coalesce range events, retaining the user's value across intervening UI syncs.
+export function bindRange(input: HTMLInputElement, apply: (value: number) => void, cleanup: (() => void)[]) {
+  let frame: number | undefined;
+  let value: number;
+  const flush = () => {
+    if (frame === undefined) return;
+    cancelAnimationFrame(frame);
+    frame = undefined;
+    if (Number.isFinite(value)) apply(value);
+  };
+  const queue = () => {
+    value = Number(input.value);
+    frame ??= requestAnimationFrame(flush);
+  };
+  input.addEventListener('input', queue);
+  input.addEventListener('change', flush);
+  input.addEventListener('pointerup', flush);
+  cleanup.push(() => {
+    if (frame !== undefined) cancelAnimationFrame(frame);
+    input.removeEventListener('input', queue);
+    input.removeEventListener('change', flush);
+    input.removeEventListener('pointerup', flush);
+  });
+}
+
+export function bindRadios<T>(buttons: HTMLButtonElement[], values: T[], select: (value: T) => void, cleanup: (() => void)[]) {
+  const key = (ev: KeyboardEvent) => handleRadioGroupKeydown(buttons, ev, (_, i) => select(values[i]));
+  buttons.forEach((button, i) => {
+    const click = () => select(values[i]);
+    button.addEventListener('click', click);
+    button.addEventListener('keydown', key);
+    cleanup.push(() => {
+      button.removeEventListener('click', click);
+      button.removeEventListener('keydown', key);
+    });
+  });
+  return (value: T) => {
+    syncRadioGroup(buttons, values.indexOf(value));
+    buttons.forEach((button, i) => button.classList.toggle('is-active', values[i] === value));
+  };
+}
+
 export type CrossBayNodeKind = 'embedding' | 'output' | BayKind;
 
 export interface CrossBayNeighbor {
@@ -99,6 +145,18 @@ export interface CrossBayNeighbor {
   readonly shortLabel: string;
   /** Full descriptive label for active breadcrumb pill & tooltip, e.g. "Bay 01 Mamba-2". */
   readonly label: string;
+}
+
+type Stream = HybridExecutionResult | HybridIncrementalStepResult;
+
+function streamTokens(stream: Stream) {
+  return 'newTokenLabels' in stream
+    ? { ids: stream.newTokenIds, labels: stream.newTokenLabels, offset: stream.prefixTokens }
+    : { ids: stream.tokenIds, labels: stream.tokenLabels, offset: 0 };
+}
+
+export function hasCutaway(id: number) {
+  return [0, 1, 2, 6, 42, 43, 52, 53].includes(id);
 }
 
 export interface CrossBayNeighbors {
@@ -253,7 +311,8 @@ export interface ControlsCallbacks {
   onGqaClearCell: () => void;
   onToggleAutoFollow: () => void;
   onSelectExecutionMode: (mode: ExecutionMode) => void;
-  onDecodeStepToken: (tokenId: number) => void;
+  onStageCandidate?: (tokenId: number, source: HybridDecodeSession) => void;
+  onDecodeStepToken: (tokenId: number, source: HybridDecodeSession) => void;
   onDecodeStepGreedy: () => void;
   onDecodeNavStep: (stepIndex: number) => void;
   onDecodeSwitchBranch: (branchId: string) => void;
@@ -285,7 +344,12 @@ interface SectionCopy {
   readonly inspectKind?: BayKind;
 }
 
-const WEIGHTS_SUMMARY_LINE = 'Weights: 31.6B (~63 GB, ~94% MoE) · 3.2B active';
+// Pinned safetensors headers, including correction biases and quantization
+// scales. These decimal payload sizes are independent of sequence state.
+const checkpointBytes = {
+  bf77c3174f68ad409e1c2aa60daeb46e32d1c606: 63_155_892_352,
+  '9bee19446c0dfd01f356e10979d225b2a6621944': 32_679_949_312,
+} as const;
 const SHARED_EXPERT_NOTE =
   'Shared expert width 3,712 (= 2 × 1,856 in NVIDIA paper, fused in checkpoint)';
 
@@ -706,7 +770,7 @@ export function computeEditorialCacheKey(
           return `mr1:s2:sl${rev.activeSlot}:f${rev.isActiveSlotFinal ? 1 : 0}:b${rev.termBucket}:ps${stateSlot}:pb${stateBucket}`;
         })()
       : 'mrna';
-  return `${state.executionMode}:${decodeKey}:${tourKey}:${waveKey}:${stepPlayKey}:${moeRevealKey}:${execKey}:${boundTok}:${state.mode}:et${state.embeddingFocusToken}:ot${state.outputFocusToken}:${state.mambaBayId}:${effMambaHead}:${effMambaTok}:${state.mambaStateToken ?? 'last'}:${state.mambaTemporalPlaying ? 'tplay' : 'tpause'}:${state.moeBayId}:${effMoeTok}:${effMoeExp}:${state.moeTokenCycling ? 'mplay' : 'mpause'}:${state.gqaBayId}:${effGqaG0}:${effGqaG1}:${state.section}:${activeBayId ?? 'none'}:${state.selectedBay ?? 'none'}:${activePart ?? 'none'}:${state.selectedPart ?? 'none'}:${state.precision}:${state.tokens}`;
+  return `${state.executionMode}:${decodeKey}:${tourKey}:${waveKey}:${stepPlayKey}:${moeRevealKey}:${execKey}:${boundTok}:${state.mode}:et${state.embeddingFocusToken}:ot${state.outputFocusToken}:${state.mambaBayId}:${effMambaHead}:${effMambaTok}:${state.mambaStateToken ?? 'last'}:${state.mambaTemporalPlaying ? 'tplay' : 'tpause'}:${state.moeBayId}:${effMoeTok}:${effMoeExp}:${state.moeTokenCycling ? 'mplay' : 'mpause'}:${state.gqaBayId}:${effGqaG0}:${effGqaG1}:${activeCutaway?.gqaStats?.selectedQueryHead}:${state.section}:${activeBayId ?? 'none'}:${state.selectedBay ?? 'none'}:${activePart ?? 'none'}:${state.selectedPart ?? 'none'}:${state.precision}:${state.tokens}`;
 }
 
 interface SpineWaveHudNodes {
@@ -735,13 +799,15 @@ export class MacroControls {
   private readonly spec: NemotronSpec;
   private readonly els: ControlsElements;
   private readonly cb: ControlsCallbacks;
+  private syncExecution!: (mode: ExecutionMode) => void;
+  private syncPrecision!: (mode: PrecisionMode) => void;
   private readonly cleanupFns: (() => void)[] = [];
 
   private lastReadoutKey = '';
   private lastEditorialKey = '';
   private boundaryInspectToken: number | null = null;
+  private bookend: { step: number | null; progress: number } | null = null;
   private selectedCandidateTokenId: number | null = null;
-  private lastDecodeStepId = '';
   private tocCompactUserOverride: boolean | null = null;
   private isSidebarTopCompact = false;
   private lastSyncedState: SceneState | null = null;
@@ -919,11 +985,10 @@ export class MacroControls {
       this.cb.onTokensChange(Math.min(MAX_TOKENS, cur + 1));
     });
 
-    this.on(this.els.execModeFull, 'click', () => this.cb.onSelectExecutionMode('full_sequence'));
-    this.on(this.els.execModeDecode, 'click', () => this.cb.onSelectExecutionMode('ar_decode'));
-
-    this.on(this.els.precisionBf16, 'click', () => this.cb.onPrecisionChange('bf16'));
-    this.on(this.els.precisionFp8, 'click', () => this.cb.onPrecisionChange('fp8_selective'));
+    this.syncExecution = bindRadios([this.els.execModeFull, this.els.execModeDecode],
+      ['full_sequence', 'ar_decode'], this.cb.onSelectExecutionMode, this.cleanupFns);
+    this.syncPrecision = bindRadios([this.els.precisionBf16, this.els.precisionFp8],
+      ['bf16', 'fp8_selective'], this.cb.onPrecisionChange, this.cleanupFns);
 
     this.on(this.els.fitBtn, 'click', () => this.cb.onFitAll());
     this.on(this.els.zoomBayBtn, 'click', () => this.cb.onZoomSelectedBay());
@@ -1007,12 +1072,7 @@ export class MacroControls {
         this.on(btn, 'keydown', onStepTabKeydown);
       }
     }
-    this.on(this.els.gqaStepScrub, 'input', () => {
-      const val = Number.parseInt(this.els.gqaStepScrub.value, 10);
-      if (Number.isFinite(val)) {
-        this.cb.onGqaStepScrub(Math.max(0, Math.min(100, val)) / 100);
-      }
-    });
+    bindRange(this.els.gqaStepScrub, value => this.cb.onGqaStepScrub(value / 100), this.cleanupFns);
   }
 
   closeFormulaNotePopover(): boolean {
@@ -1029,21 +1089,19 @@ export class MacroControls {
     autoFollowManualPaused = false,
     activeExecution: HybridExecutionResult | null = null,
     decodeSession: HybridDecodeSession | null = null,
+    candidate: number | null = null,
+    bookend: MacroControls['bookend'] = null,
   ): void {
+    this.bookend = bookend;
+    if (this.lastSyncedDecodeSession !== decodeSession) {
+      this.boundaryInspectToken = null;
+      this.lastEditorialKey = '';
+    }
     this.lastSyncedState = state;
+    this.selectedCandidateTokenId = candidate;
     this.lastSyncedCutaway = activeCutaway;
     this.lastSyncedExecution = activeExecution;
     this.lastSyncedDecodeSession = decodeSession;
-    if (decodeSession) {
-      const activeStep = getActiveDecodeStep(decodeSession);
-      if (activeStep.stepExecutionId !== this.lastDecodeStepId) {
-        this.lastDecodeStepId = activeStep.stepExecutionId;
-        this.selectedCandidateTokenId = activeStep.greedyNextToken.tokenId;
-      }
-    } else {
-      this.lastDecodeStepId = '';
-      this.selectedCandidateTokenId = null;
-    }
     if (this.boundaryInspectToken !== null && this.boundaryInspectToken >= state.tokens) {
       this.boundaryInspectToken = state.tokens - 1;
     }
@@ -1090,31 +1148,29 @@ export class MacroControls {
 
     if (!usesLiveMathDock) {
       this.closeFormulaNotePopover();
+      this.els.gqaStepPlay.setAttribute('aria-pressed', 'false');
+    } else {
+      this.syncMathDock(state, activeCutaway, autoFollowManualPaused, decodeSession, activeExecution);
     }
 
     if (state.mode === 'tower') {
       this.els.floatingBadge.textContent = 'Nemotron 3 Nano 30B-A3B · 3.2B active';
     } else if (state.mode === 'cutaway_embedding') {
       this.els.floatingBadge.textContent = 'Cutaway: Embedding (NoPE) · 131,072 × 2,688 Untied';
-      this.syncMathDock(state, activeCutaway, autoFollowManualPaused, decodeSession, activeExecution);
     } else if (state.mode === 'cutaway_mamba') {
       this.els.floatingBadge.textContent =
         state.mambaBayId === 42
           ? 'Cutaway: Mamba-2 · Bay 42 Feeder (BF16 §4.2)'
           : 'Cutaway: Mamba-2 · Bay 01 (47.1 MiB fixed state)';
-      this.syncMathDock(state, activeCutaway, autoFollowManualPaused, decodeSession, activeExecution);
     } else if (state.mode === 'cutaway_moe') {
       this.els.floatingBadge.textContent =
         state.moeBayId === 52
           ? 'Cutaway: MoE 128+1 · Bay 52 Final MoE (6 Active + Shared 3,712)'
           : 'Cutaway: MoE 128+1 · Bay 02 (6 Active + Shared 3,712)';
-      this.syncMathDock(state, activeCutaway, autoFollowManualPaused, decodeSession, activeExecution);
     } else if (state.mode === 'cutaway_output') {
       this.els.floatingBadge.textContent = 'Cutaway: Output & Untied LM Head · 2,688 → 131,072';
-      this.syncMathDock(state, activeCutaway, autoFollowManualPaused, decodeSession, activeExecution);
     } else {
       this.els.floatingBadge.textContent = `Cutaway: GQA Attention · Bay ${formatBayId(state.gqaBayId)} (32Q / 2KV, NoPE)`;
-      this.syncMathDock(state, activeCutaway, autoFollowManualPaused, decodeSession, activeExecution);
     }
 
     // Sync active TOC & mini-diagram highlight
@@ -1145,10 +1201,7 @@ export class MacroControls {
 
     // Execution mode toggle (Full Sequence vs Cached Incremental AR Decode)
     const isArDecode = state.executionMode === 'ar_decode';
-    this.els.execModeFull.classList.toggle('is-active', !isArDecode);
-    this.els.execModeFull.setAttribute('aria-checked', String(!isArDecode));
-    this.els.execModeDecode.classList.toggle('is-active', isArDecode);
-    this.els.execModeDecode.setAttribute('aria-checked', String(isArDecode));
+    this.syncExecution(state.executionMode);
 
     // Scrubber & precision (scrubber follows active decode sequence length in AR Decode mode)
     const tokenStr = String(state.tokens);
@@ -1162,11 +1215,7 @@ export class MacroControls {
     this.els.tokenDec.disabled = isArDecode || state.tokens <= MIN_TOKENS;
     this.els.tokenInc.disabled = isArDecode || state.tokens >= MAX_TOKENS;
 
-    const isBf16 = state.precision === 'bf16';
-    this.els.precisionBf16.classList.toggle('is-active', isBf16);
-    this.els.precisionBf16.setAttribute('aria-checked', String(isBf16));
-    this.els.precisionFp8.classList.toggle('is-active', !isBf16);
-    this.els.precisionFp8.setAttribute('aria-checked', String(!isBf16));
+    this.syncPrecision(state.precision);
 
     // Zoom bay button (hidden when disabled or no bay selected) & bay stepping row (Tower only)
     const isTower = state.mode === 'tower';
@@ -1229,18 +1278,27 @@ export class MacroControls {
       this.lastReadoutKey = readoutKey;
       const mem = memoryFor(this.spec, state.tokens, state.precision);
       const fmt = formatMemoryReadout(mem);
+      const revision = state.precision === 'bf16'
+        ? 'bf77c3174f68ad409e1c2aa60daeb46e32d1c606' : '9bee19446c0dfd01f356e10979d225b2a6621944';
+      const bytes = checkpointBytes[revision];
+      const gate = macroWeightPrecision(this.spec.bays[1], state.precision).router.toUpperCase();
 
       this.els.memoryReadoutLines.innerHTML = '';
       const rows = [
         { text: fmt.mambaText, cls: 'readout-line readout-fixed' },
         { text: fmt.kvText, cls: 'readout-line readout-kv' },
         { text: fmt.referenceText, cls: 'readout-line readout-ref' },
-        { text: WEIGHTS_SUMMARY_LINE, cls: 'readout-line readout-weights' },
+        {
+          text: `Weights · ${state.precision === 'bf16' ? 'BF16' : 'FP8 Selective'} · ${(bytes / 1e9).toFixed(2)} GB`,
+          cls: 'readout-line readout-weights',
+          title: `Tensor payload ${bytes} B (${revision}) · pre-norm BF16 · gate ${gate} · excludes sequence state`,
+        },
       ];
       for (const r of rows) {
         const div = document.createElement('div');
         div.className = r.cls;
         div.textContent = r.text;
+        if (r.title) div.title = r.title;
         this.els.memoryReadoutLines.appendChild(div);
       }
     }
@@ -1259,6 +1317,9 @@ export class MacroControls {
 
     if (editorialKey !== this.lastEditorialKey) {
       this.lastEditorialKey = editorialKey;
+      const panel = this.els.editorialPanel;
+      const focused = document.activeElement as HTMLElement | null;
+      const restore = focused && panel.classList.contains('is-tour-mode') && panel.contains?.(focused);
       if (state.tourActive) {
         this.renderWalkthroughPanel(state, activeCutaway, activeExecution, decodeSession);
       } else if (isTower) {
@@ -1274,6 +1335,13 @@ export class MacroControls {
         );
       } else {
         this.renderCutawayEditorial(state, activePart, activeCutaway, activeExecution, decodeSession);
+      }
+      if (restore) {
+        const { testid, tourBeat } = focused.dataset;
+        const selector = testid ? `[data-testid="${testid}"]` : tourBeat ? `[data-tour-beat="${tourBeat}"]` : '#' + focused.id;
+        const target = state.tourActive && selector !== '#' && panel.querySelector<HTMLButtonElement>(selector);
+        const fallback = panel.querySelector<HTMLElement>('.tour-arrow-btn:enabled') ?? this.els.tourToggleBtn;
+        (target && !target.disabled ? target : fallback).focus();
       }
     }
 
@@ -1656,7 +1724,7 @@ export class MacroControls {
         );
         const absT = (sim?.startTokenOffset ?? 0) + activeT;
         const tokLbl = sim?.tokenLabels[activeT] ?? `t${absT}`;
-        const zeroPads = Math.max(0, 3 - absT);
+        const zeroPads = Math.max(0, 3 - activeT - (sim?.initialConvHistory ?? 0));
         this.els.gqaFormulaTensor.textContent = `Miniature Mamba-2 · Bay ${formatBayId(state.mambaBayId)}`;
         this.els.gqaFormulaCoord.textContent = `Active: ${formatMambaHeadId(activeH)} (G${activeG}) · t${absT} "${tokLbl}"`;
         this.els.gqaFormulaEq.textContent =
@@ -1714,13 +1782,9 @@ export class MacroControls {
       }
     }
 
-    const activeTourBeat = state.tourActive ? getWalkthroughBeat(state.tourBeat) : null;
-    const bookendTourStep =
-      (isEmbed || isOutput) && activeTourBeat && activeTourBeat.mode === state.mode
-        ? (activeTourBeat.stepperStep ?? null)
-        : null;
+    const bookendStep = this.bookend?.step ?? null;
     const stepperActive = isEmbed || isOutput
-      ? bookendTourStep !== null
+      ? bookendStep !== null
       : isMamba
         ? state.mambaStepperActive
         : isMoe
@@ -1734,14 +1798,14 @@ export class MacroControls {
           ? state.moeStepperPlaying
           : state.gqaStepperPlaying;
     const stepperStep = isEmbed || isOutput
-      ? (bookendTourStep ?? 0)
+      ? (bookendStep ?? 0)
       : isMamba
         ? state.mambaStepperStep
         : isMoe
           ? state.moeStepperStep
           : state.gqaStepperStep;
     const stepperSub = isEmbed || isOutput
-      ? 0
+      ? this.bookend?.progress ?? 0
       : isMamba
         ? state.mambaStepperSubProgress
         : isMoe
@@ -1969,7 +2033,7 @@ export class MacroControls {
             };
           })()
         : null;
-    const displayCopy = resolveBeatDisplayCopy(beat, liveDecodeSummary);
+    const displayCopy = resolveBeatDisplayCopy(beat, liveDecodeSummary, state.precision);
 
     const scrollBody = document.createElement('div');
     scrollBody.className = 'tour-scroll-body';
@@ -1983,7 +2047,7 @@ export class MacroControls {
 
     const badge = document.createElement('span');
     badge.className = 'ed-badge';
-    if (beat.precision === 'fp8_selective') badge.classList.add('ed-badge-gold');
+    if (state.precision === 'fp8_selective') badge.classList.add('ed-badge-gold');
     badge.textContent = displayCopy.badge;
 
     header.append(title, badge);
@@ -2160,22 +2224,12 @@ export class MacroControls {
         false,
         this.lastSyncedExecution,
         this.lastSyncedDecodeSession,
+        this.selectedCandidateTokenId,
+        this.bookend,
       );
     }
   }
 
-  private setSelectedCandidateToken(tokenId: number): void {
-    this.selectedCandidateTokenId = tokenId;
-    if (this.lastSyncedState) {
-      this.sync(
-        this.lastSyncedState,
-        this.lastSyncedCutaway,
-        false,
-        this.lastSyncedExecution,
-        this.lastSyncedDecodeSession,
-      );
-    }
-  }
 
   /**
    * Lightweight interactive Cached Incremental AR Decode session panel (Gate B).
@@ -2328,7 +2382,7 @@ export class MacroControls {
     resetBtn.className = 'mtemp-btn ar-reset-btn';
     resetBtn.dataset.testid = 'ar-decode-reset';
     resetBtn.textContent = 'Reset';
-    resetBtn.title = 'Reset cached AR decode session back to 4-token prefill';
+    resetBtn.title = `Reset to ${session.initialPromptTokenIds.length}-token prefill`;
     resetBtn.addEventListener('click', () => this.cb.onDecodeReset());
 
     const snapInfo = document.createElement('span');
@@ -2347,7 +2401,7 @@ export class MacroControls {
 
     const predHead = document.createElement('div');
     predHead.className = 'ar-pred-head';
-    predHead.textContent = `Predicted Next Token at t${prov.tokenRange[1]} (Not Yet Inserted):`;
+    predHead.textContent = `Predicted Next Token at t${step.totalTokens} (Not Yet Inserted):`;
     card.appendChild(predHead);
 
     const candList = document.createElement('div');
@@ -2359,10 +2413,11 @@ export class MacroControls {
       const row = document.createElement('button');
       row.type = 'button';
       row.className = `ar-cand-row${isSelected ? ' is-selected' : ''}`;
+      row.disabled = !canStepMore;
       row.dataset.decodeCandidate = String(pred.tokenId);
       row.setAttribute('aria-pressed', String(isSelected));
       row.title = `Select synthetic candidate "${pred.label}" (vocab #${pred.tokenId}) for insertion`;
-      row.addEventListener('click', () => this.setSelectedCandidateToken(pred.tokenId));
+      row.addEventListener('click', () => this.cb.onStageCandidate?.(pred.tokenId, session));
 
       const rankEl = document.createElement('span');
       rankEl.className = i === 0 ? 'ar-cand-rank is-greedy' : 'ar-cand-rank';
@@ -2405,7 +2460,7 @@ export class MacroControls {
     insertBtn.title = isHistoricalStep
       ? `Fork a new branch from step ${session.activeStepIndex + 1} with "${stagedPred.label}" (preserves prior branch)`
       : `Insert "${stagedPred.label}" at position t${step.totalTokens} and run 1 cached incremental step`;
-    insertBtn.addEventListener('click', () => this.cb.onDecodeStepToken(stagedPred.tokenId));
+    insertBtn.addEventListener('click', () => this.cb.onDecodeStepToken(stagedPred.tokenId, session));
 
     const greedyBtn = document.createElement('button');
     greedyBtn.type = 'button';
@@ -2496,24 +2551,24 @@ export class MacroControls {
     return card;
   }
 
-  private buildEmbeddingNumericalCard(exec: HybridExecutionResult): HTMLDivElement {
+  private buildNumericalCard(exec: Stream, embedding: boolean): HTMLDivElement {
     const T = exec.tokens;
-    const tok = Math.max(0, Math.min(T - 1, this.boundaryInspectToken ?? T - 1));
-    const tokId = exec.tokenIds[tok];
-    const tokLabel = exec.tokenLabels[tok] ?? `t${tok}`;
-
+    const { ids, labels, offset } = streamTokens(exec);
+    const tok = Math.min(T - 1, this.boundaryInspectToken ?? T - 1);
+    const position = `t${offset + tok} "${labels[tok]}"`;
     const card = document.createElement('div');
     card.className = 'ed-flow-card';
-    card.dataset.testid = 'embedding-flow-card';
-
+    card.dataset.testid = embedding ? 'embedding-flow-card' : 'output-flow-card';
     const head = document.createElement('div');
     head.className = 'ed-flow-head';
     const title = document.createElement('span');
     title.className = 'ed-flow-title';
-    title.textContent = `Live Mini Embedding · t${tok} "${tokLabel}" (id ${tokId})`;
+    title.textContent = embedding
+      ? `Live Mini Embedding · ${position} (id ${ids[tok]})`
+      : `Final RMSNorm & LM Head · ${position}`;
     const tag = document.createElement('span');
     tag.className = 'ed-flow-tag';
-    tag.textContent = 'NoPE · X₀';
+    tag.textContent = embedding ? 'NoPE · X₀' : `ε=${formatEpsLabel(exec.finalNorm.eps)}`;
     head.append(title, tag);
 
     const tokStrip = document.createElement('div');
@@ -2522,11 +2577,12 @@ export class MacroControls {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = `ed-flow-tok-btn${i === tok ? ' is-active' : ''}`;
-      btn.textContent = `t${i} ${exec.tokenLabels[i] ?? ''}`.trim();
+      btn.textContent = `t${offset + i} ${labels[i]}`;
       btn.addEventListener('click', () => this.setBoundaryInspectToken(i));
       tokStrip.appendChild(btn);
     }
 
+    if (!embedding) return this.buildOutputNumericalCard(exec, tok, card, head, tokStrip);
     const vecGrid = document.createElement('div');
     vecGrid.className = 'ed-flow-vec-grid';
     let sumSq = 0;
@@ -2548,7 +2604,7 @@ export class MacroControls {
 
     const meta = document.createElement('div');
     meta.className = 'ed-flow-meta';
-    meta.textContent = `RMS(X₀[:, t${tok}]) = ${rms.toFixed(3)} · → Bay 01 Mamba-2 Input X (bit-exact)`;
+    meta.textContent = `RMS(X₀[:, t${offset + tok}]) = ${rms.toFixed(3)} · → Bay 01 Mamba-2 Input X (bit-exact)`;
 
     const note = document.createElement('div');
     note.className = 'ed-flow-note';
@@ -2567,42 +2623,13 @@ export class MacroControls {
     return card;
   }
 
-  private buildOutputNumericalCard(exec: HybridExecutionResult): HTMLDivElement {
-    const T = exec.tokens;
-    const tok = Math.max(0, Math.min(T - 1, this.boundaryInspectToken ?? T - 1));
-    const tokLabel = exec.tokenLabels[tok] ?? `t${tok}`;
+  private buildOutputNumericalCard(exec: Stream, tok: number, card: HTMLDivElement, head: HTMLDivElement, tokStrip: HTMLDivElement) {
     const fn = exec.finalNorm;
-    const preds = exec.lmHead.topKByToken[tok] ?? [];
+    const preds = exec.lmHead.topKByToken[tok];
     const maxProb = Math.max(0.05, preds[0]?.prob ?? 0.25);
-
-    const card = document.createElement('div');
-    card.className = 'ed-flow-card';
-    card.dataset.testid = 'output-flow-card';
-
-    const head = document.createElement('div');
-    head.className = 'ed-flow-head';
-    const title = document.createElement('span');
-    title.className = 'ed-flow-title';
-    title.textContent = `Final RMSNorm & LM Head · t${tok} "${tokLabel}"`;
-    const tag = document.createElement('span');
-    tag.className = 'ed-flow-tag';
-    tag.textContent = `ε=${formatEpsLabel(fn.eps)}`;
-    head.append(title, tag);
-
-    const tokStrip = document.createElement('div');
-    tokStrip.className = 'ed-flow-tok-strip';
-    for (let i = 0; i < T; i++) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `ed-flow-tok-btn${i === tok ? ' is-active' : ''}`;
-      btn.textContent = `t${i} ${exec.tokenLabels[i] ?? ''}`.trim();
-      btn.addEventListener('click', () => this.setBoundaryInspectToken(i));
-      tokStrip.appendChild(btn);
-    }
-
     const meta = document.createElement('div');
     meta.className = 'ed-flow-meta';
-    meta.textContent = `← Bay 52 Final MoE Y (bit-exact) · rms_final = ${fn.rms[tok].toFixed(3)} · Top-5 Next Tokens:`;
+    meta.textContent = `← Bay 52 Final MoE Y (bit-exact) · rms_final = ${fn.rms[tok].toFixed(6)} · Top-5 Next Tokens:`;
 
     const predList = document.createElement('div');
     predList.className = 'ed-flow-pred-list';
@@ -2628,7 +2655,7 @@ export class MacroControls {
 
       const prob = document.createElement('span');
       prob.className = 'ed-flow-pred-prob';
-      prob.textContent = `${(pred.prob * 100).toFixed(1)}%`;
+      prob.textContent = `${(pred.prob * 100).toFixed(2)}%`;
 
       row.append(word, track, logit, prob);
       predList.appendChild(row);
@@ -2671,6 +2698,7 @@ export class MacroControls {
       );
     }
 
+    const stream = decodeSession ? getActiveDecodeStep(decodeSession) : activeExecution;
     if (bayId !== null) {
       const bay = this.spec.bays[bayId - 1];
       if (bay) {
@@ -2681,7 +2709,7 @@ export class MacroControls {
             ? 'Compute: BF16 weights & activations'
             : computePrec === 'bf16'
               ? 'Compute: BF16 preserved (sensitive bay in FP8 Selective)'
-              : 'Compute: FP8 weights & activations (quantized)';
+              : 'FP8 projections · BF16 pre-norm';
 
         let storageLine: string;
         let narrative: string;
@@ -2703,18 +2731,17 @@ export class MacroControls {
         } else {
           storageLine = 'Memory: 0 B token history (stateless MoE layer)';
           narrative = `Bay ${formatBayId(bay.id)} routes each token through a 128-score sigmoid gate to activate six routed experts (width 1,856, non-gated ReLU²) in parallel alongside one always-active shared expert.`;
-          extraSpecs.push(SHARED_EXPERT_NOTE);
+          const gate = macroWeightPrecision(bay, precision).router;
+          extraSpecs.push(`Router gate weights: ${gate.toUpperCase()}`, SHARED_EXPERT_NOTE);
         }
 
-        if (activeExecution) {
-          const sum = activeExecution.baySummaries[bay.id - 1];
-          const lastT = activeExecution.tokens - 1;
-          if (sum) {
-            const tokLabel = activeExecution.tokenLabels[lastT] ?? `t${lastT}`;
-            extraSpecs.push(
-              `Unified mini stream (t${lastT} "${tokLabel}"): RMS ${sum.rmsIn[lastT].toFixed(2)} → Δ ${sum.rmsDelta[lastT].toFixed(2)} → ${sum.rmsOut[lastT].toFixed(2)}`,
-            );
-          }
+        if (stream) {
+          const sum = stream.baySummaries[bay.id - 1];
+          const j = stream.tokens - 1;
+          const { labels, offset } = streamTokens(stream);
+          extraSpecs.push(
+            `Unified mini stream (t${offset + j} "${labels[j]}"): RMS ${sum.rmsIn[j].toFixed(3)} → Δ ${sum.rmsDelta[j].toFixed(3)} → ${sum.rmsOut[j].toFixed(3)}`,
+          );
         }
 
         const header = document.createElement('div');
@@ -2756,7 +2783,7 @@ export class MacroControls {
         inspectBtn.addEventListener('click', () => {
           this.cb.onInspectInternals(bay.kind, bay.id);
         });
-        actions.appendChild(inspectBtn);
+        if (hasCutaway(bay.id)) actions.appendChild(inspectBtn);
 
         panel.append(header, sub, p, list, actions);
         return;
@@ -2790,10 +2817,8 @@ export class MacroControls {
     }
 
     panel.append(header, p);
-    if (activeExecution && section === 'embedding') {
-      panel.appendChild(this.buildEmbeddingNumericalCard(activeExecution));
-    } else if (activeExecution && section === 'output') {
-      panel.appendChild(this.buildOutputNumericalCard(activeExecution));
+    if (stream && (section === 'embedding' || section === 'output')) {
+      panel.appendChild(this.buildNumericalCard(stream, section === 'embedding'));
     }
     panel.appendChild(list);
 
@@ -2894,25 +2919,25 @@ export class MacroControls {
     nav.dataset.testid = 'cutaway-breadcrumb';
     nav.setAttribute('aria-label', 'Cross-bay continuity');
 
-    if (neighbors.prev) {
-      const prevNode = neighbors.prev;
-      const prevBtn = document.createElement('button');
-      prevBtn.type = 'button';
-      prevBtn.className = 'cutaway-breadcrumb-btn';
-      prevBtn.dataset.breadcrumbDir = 'prev';
-      prevBtn.dataset.breadcrumbBay = String(prevNode.bayId);
-      const rmsSuffix = fmtRmsSuffix(prevNode);
-      prevBtn.textContent = `← ${prevNode.shortLabel}${rmsSuffix}`;
-      prevBtn.title = `Jump upstream to ${prevNode.label}${rmsSuffix}`;
-      prevBtn.addEventListener('click', () => this.navigateToCrossBayNeighbor(prevNode));
-      nav.appendChild(prevBtn);
-
-      const sep = document.createElement('span');
-      sep.className = 'cutaway-breadcrumb-sep';
-      sep.setAttribute('aria-hidden', 'true');
-      sep.textContent = '·';
-      nav.appendChild(sep);
-    }
+    const appendNeighbor = (node: CrossBayNeighbor, dir: 'prev' | 'next') => {
+      const label = node.shortLabel + fmtRmsSuffix(node);
+      if (!hasCutaway(node.bayId)) {
+        const summary = document.createElement('span');
+        summary.textContent = label;
+        nav.appendChild(summary);
+        return;
+      }
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cutaway-breadcrumb-btn';
+      btn.dataset.breadcrumbDir = dir;
+      btn.dataset.breadcrumbBay = String(node.bayId);
+      btn.textContent = dir === 'prev' ? '← ' + label : label + ' →';
+      btn.title = node.label;
+      btn.addEventListener('click', () => this.navigateToCrossBayNeighbor(node));
+      nav.appendChild(btn);
+    };
+    if (neighbors.prev) appendNeighbor(neighbors.prev, 'prev');
 
     const currSpan = document.createElement('span');
     currSpan.className = 'cutaway-breadcrumb-current';
@@ -2924,25 +2949,7 @@ export class MacroControls {
     }
     nav.appendChild(currSpan);
 
-    if (neighbors.next) {
-      const nextNode = neighbors.next;
-      const sep = document.createElement('span');
-      sep.className = 'cutaway-breadcrumb-sep';
-      sep.setAttribute('aria-hidden', 'true');
-      sep.textContent = '·';
-      nav.appendChild(sep);
-
-      const nextBtn = document.createElement('button');
-      nextBtn.type = 'button';
-      nextBtn.className = 'cutaway-breadcrumb-btn';
-      nextBtn.dataset.breadcrumbDir = 'next';
-      nextBtn.dataset.breadcrumbBay = String(nextNode.bayId);
-      const rmsSuffix = fmtRmsSuffix(nextNode);
-      nextBtn.textContent = `${nextNode.shortLabel}${rmsSuffix} →`;
-      nextBtn.title = `Jump downstream to ${nextNode.label}${rmsSuffix}`;
-      nextBtn.addEventListener('click', () => this.navigateToCrossBayNeighbor(nextNode));
-      nav.appendChild(nextBtn);
-    }
+    if (neighbors.next) appendNeighbor(neighbors.next, 'next');
 
     return nav;
   }
@@ -3236,7 +3243,7 @@ export class MacroControls {
         const outCard = this.buildOutputCutawayInspector(state, activeExecution, decodeSession);
         if (outCard) panel.appendChild(outCard);
       } else if (state.mode === 'cutaway_gqa') {
-        panel.appendChild(this.buildGqaHeadSelector(state.selectedPart, state.hoveredPart));
+        panel.appendChild(this.buildGqaHeadSelector(state.selectedPart, cutaway?.gqaStats?.selectedQueryHead ?? parseQueryHeadPartId(state.hoveredPart)));
       } else if (state.mode === 'cutaway_mamba') {
         const effHead = cutaway?.mambaStats?.activeHead ?? state.mambaActiveHead;
         panel.appendChild(this.buildMambaTemporalControls(state, cutaway));
@@ -3302,7 +3309,7 @@ export class MacroControls {
         : 'Deterministic miniature Mamba-2 sim (d=8, 16H/8G, dₕ=4, dₛ=4; Float32, rounded). Sequence decks grow with T while the 4-tap Conv1D buffer and Hₜ₋₁ ⇄ Hₜ pedestal stay fixed.';
 
       specs = [
-        ...(activeExecution
+        ...(activeExecution || decodeSession
           ? [
               isFeeder
                 ? 'Unified 52-layer stream: Residual Y feeds Bay 43 GQA Input X bit-exact'
@@ -3330,7 +3337,7 @@ export class MacroControls {
         `Runs a deterministic miniature MoE simulator (d=8, 128 routed top-6, d_exp=4, d_shared=8 = 2×, ×2.5; Float32 storage, rounded outputs). For token t${absFTok} "${tokLabel}", RMSNorm forks in parallel into the sparse 128-expert bank (non-gated ReLU², no gate_proj) and the always-on 2× shared expert.`;
 
       specs = [
-        ...(activeExecution
+        ...(activeExecution || decodeSession
           ? [
               state.moeBayId === 52
                 ? 'Unified 52-layer stream: Final Residual Y → Final RMSNorm (ε=1e−5) → Untied LM Head'
@@ -3352,7 +3359,7 @@ export class MacroControls {
         `Thirty-two query heads (Group 0: Q00–Q15 → KV₀; Group 1: Q16–Q31 → KV₁) drive a deterministic miniature simulator with Float32 tensor storage and rounded outputs (d=8, dₕ=4, NoPE, ε=${gqaEps}). Hover or click any cell for rounded numerical explanations.`;
 
       specs = [
-        ...(activeExecution
+        ...(activeExecution || decodeSession
           ? [
               state.gqaBayId === 43
                 ? `Unified 52-layer stream: Input X = Bay 42 Mamba-2 Feeder Residual Y bit-exact (ε=${gqaEps})`
@@ -3433,7 +3440,7 @@ export class MacroControls {
     } else {
       panel.append(header, p, list);
       if (state.mode === 'cutaway_gqa') {
-        panel.appendChild(this.buildGqaHeadSelector(state.selectedPart, state.hoveredPart));
+        panel.appendChild(this.buildGqaHeadSelector(state.selectedPart, cutaway?.gqaStats?.selectedQueryHead ?? parseQueryHeadPartId(state.hoveredPart)));
       }
     }
     panel.appendChild(actions);
@@ -3563,12 +3570,12 @@ export class MacroControls {
   }
 
   /** Interactive Q00..Q31 head selector grouped into 16:1 KV banks inside GQA inspector. */
-  private buildGqaHeadSelector(selectedPart: string | null, hoveredPart: string | null): HTMLDivElement {
+  private buildGqaHeadSelector(selectedPart: string | null, head: number | null): HTMLDivElement {
     const wrap = document.createElement('div');
     wrap.className = 'qhead-selector';
     wrap.setAttribute('data-testid', 'gqa-head-selector');
 
-    const activeHead = parseQueryHeadPartId(hoveredPart ?? selectedPart);
+    const activeHead = head ?? parseQueryHeadPartId(selectedPart);
     const pinnedHead = parseQueryHeadPartId(selectedPart);
 
     const topRow = document.createElement('div');
@@ -3650,7 +3657,7 @@ export class MacroControls {
     );
     const absTok = (sim?.startTokenOffset ?? 0) + tok;
     const tokLabel = sim?.tokenLabels[tok] ?? `t${absTok}`;
-    const zeroPads = Math.max(0, 3 - absTok);
+    const zeroPads = Math.max(0, 3 - tok - (sim?.initialConvHistory ?? 0));
 
     const topRow = document.createElement('div');
     topRow.className = 'qhead-top-row';

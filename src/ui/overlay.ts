@@ -150,108 +150,24 @@ function ensureOverlayV3Styles(): void {
   .overlay-popover-source { fill: none; stroke-width: 1.25; stroke-dasharray: 3 2.5; stroke-linecap: round; stroke-opacity: 0.68; }
   .overlay-popover-source-indigo { stroke: #3861BD; }
   .overlay-popover-source-teal { stroke: #1A8A7A; }
-  .ov-cell-popover {
-    position: absolute; top: 0; left: 0; pointer-events: none; z-index: 8;
-    display: flex; flex-direction: column; gap: 3px; max-width: 396px;
-    padding: 5px 8px; border-radius: 6px;
-    background-color: rgba(20, 24, 31, 0.95);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    color: #F8FAFC;
-    box-shadow: 0 6px 18px rgba(15, 23, 42, 0.24);
-    overflow: hidden; box-sizing: border-box;
-    will-change: transform;
-  }
-  .ov-cell-popover-head {
-    display: flex; align-items: center; gap: 5px;
-    min-width: 0; max-width: 100%; overflow: hidden;
-    font-size: 10px; line-height: 13px; white-space: nowrap;
-  }
-  .ov-cell-popover-tensor {
-    flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
-    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
-    font-weight: 700; color: #FFFFFF;
-  }
-  .ov-cell-popover-coord {
-    flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
-    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-    font-weight: 600; color: #94A3B8; font-variant-numeric: tabular-nums;
-  }
-  .ov-cell-popover-badge {
-    flex: 0 1 auto; max-width: 112px; min-width: 0; overflow: hidden; text-overflow: ellipsis;
-    margin-left: auto; padding: 0 4px; border-radius: 3px;
-    background-color: rgba(255, 255, 255, 0.12); color: #E2E8F0;
-    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-    font-size: 9px; font-weight: 600;
-  }
-  .ov-cell-popover-body {
-    display: flex; align-items: center; gap: 6px;
-    min-width: 0; max-width: 100%; overflow: hidden; white-space: nowrap;
-  }
+  .ov-cell-popover { flex-direction: column; gap: 3px; }
+  .ov-cell-popover-head { font-size: 10px; line-height: 13px; }
+  .ov-cell-popover-body { white-space: nowrap; }
   .ov-cell-popover-dots {
     display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0;
   }
   .ov-operand-dot {
     width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0;
   }
-  .ov-cell-popover-eq {
-    flex: 1 1 auto; min-width: 0;
-    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-    font-size: 10.5px; line-height: 14px; color: #E2E8F0;
-    overflow: hidden; text-overflow: ellipsis;
-  }
+  .ov-cell-popover-eq { text-overflow: ellipsis; }
   .ov-cell-popover-val {
-    margin-left: auto; flex-shrink: 0; padding: 1px 5px; border-radius: 3px;
-    background-color: #C83E27; color: #FFFFFF;
-    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-    font-size: 10.5px; line-height: 14px; font-weight: 700;
-    font-variant-numeric: tabular-nums;
-  }
-  .ov-cell-popover.is-accumulating {
-    border-color: rgba(217, 119, 6, 0.55);
+    padding: 1px 5px; border-radius: 3px; background-color: #C83E27; line-height: 14px;
   }
   .ov-cell-popover-val.is-masked {
     background-color: rgba(100, 116, 139, 0.45); color: #E2E8F0;
   }
-  .ov-cell-popover-val.is-accumulating {
-    background-color: #B45309; color: #FFFFFF;
-  }
-  .ov-cell-num {
-    position: absolute; top: 0; left: 0; height: 13px; padding: 0 3px;
-    display: inline-flex; align-items: center; justify-content: center;
-    border-radius: 2px; pointer-events: none; z-index: 2;
-    background-color: rgba(248, 250, 252, 0.86); color: #0F172A;
-    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-    font-size: 9px; line-height: 12px; font-weight: 600;
-    font-variant-numeric: tabular-nums; white-space: nowrap;
-    box-shadow: 0 0 0 0.5px rgba(15, 23, 42, 0.12);
-    will-change: transform;
-  }
-  .ov-cell-num.is-active {
-    background-color: #C83E27; color: #FFFFFF; font-weight: 700; z-index: 5;
-    box-shadow: 0 1px 3px rgba(200, 62, 39, 0.35);
-  }
-  .ov-cell-num.is-accumulating {
-    background-color: #B45309; color: #FFFFFF; font-weight: 700; z-index: 6;
-    box-shadow: 0 1px 3px rgba(180, 83, 9, 0.38);
-  }
-  .ov-cell-num.is-masked {
-    background-color: rgba(241, 245, 249, 0.74); color: #475569; font-weight: 500;
-  }
-  .ov-axis-header {
-    position: absolute; top: 0; left: 0; height: 15px; padding: 0 4px;
-    display: inline-flex; align-items: center;
-    border-radius: 3px; pointer-events: none; z-index: 3;
-    background-color: rgba(248, 249, 251, 0.94);
-    border: 1px solid rgba(148, 163, 184, 0.45);
-    color: #334155;
-    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-    font-size: 9.5px; line-height: 13px; font-weight: 600;
-    font-variant-numeric: tabular-nums; white-space: nowrap;
-    will-change: transform;
-  }
-  .ov-axis-header.is-active {
-    background-color: #14181F; border-color: #14181F; color: #FFFFFF; z-index: 5;
-  }
+  .ov-cell-num { height: 13px; align-items: center; justify-content: center; }
+  .ov-axis-header { height: 15px; align-items: center; }
   .ov-axis-header.is-dim {
     background-color: rgba(238, 242, 248, 0.94);
     border-color: rgba(56, 97, 189, 0.36); color: #2B4C96;
@@ -766,7 +682,8 @@ export class MacroOverlay {
     const leaderSegs: string[] = [];
 
     const minY = input.topInsetPx ?? 84;
-    const maxY = Math.max(minY + 40, hostHeight - (input.bottomInsetPx ?? 30));
+    const maxY = hostHeight - (input.bottomInsetPx ?? 30);
+    if (maxY - minY < 20) return;
 
     const pillFont = '600 11px system-ui, -apple-system, sans-serif';
     const monoFont = '500 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
@@ -825,9 +742,7 @@ export class MacroOverlay {
             break;
           }
         }
-        if (!placed && lm.partId !== activePart && lm.tone !== 'gold' && lm.id !== 'g-nope') {
-          continue;
-        }
+        if (!placed) continue;
       }
 
       const el = this.getOrCreateCutawayNode(lm.id);
@@ -962,7 +877,7 @@ export class MacroOverlay {
       }
 
       const isDetail = lm.tier === 'detail';
-      const w = this.measureText(lm.label, isDetail ? monoFont : sheetFont) + (isDetail ? 10 : 12);
+      const w = this.measureText(lm.label, isDetail ? monoFont : sheetFont) + (isDetail ? 13 : 16);
       const h = isDetail ? 17 : 18;
       const gap = 4;
 
@@ -1007,7 +922,7 @@ export class MacroOverlay {
             break;
           }
         }
-        if (!placed && !isAct && !(hasActiveOpFocus && isParticipating)) continue;
+        if (!placed) continue;
       }
 
       const el = this.getOrCreateCutawayNode(lm.id);
@@ -1209,8 +1124,10 @@ export class MacroOverlay {
       48;
 
     const maxCardW = Math.max(120, Math.min(396, hostWidth - 16));
-    const cardW = clamp(Math.max(headW, bodyW), Math.min(148, maxCardW), maxCardW);
-    const cardH = bodyW > maxCardW ? 66 : 48;
+    const cardW = Math.floor(clamp(Math.max(headW, bodyW), Math.min(148, maxCardW), maxCardW));
+    this.cellPopover.style.width = `${cardW}px`;
+    this.cellPopover.style.display = 'flex';
+    const cardH = this.cellPopover.offsetHeight || (bodyW > maxCardW ? 66 : 48);
 
     const anchorX = clamp(pt.x, 6, hostWidth - 6);
     const anchorY = clamp(pt.y, minY, maxY);
@@ -1327,10 +1244,12 @@ export class MacroOverlay {
       avoidRects,
       targetSheetRect,
       marginX: 8,
-    });
-
-    this.cellPopover.style.width = `${placed.width.toFixed(0)}px`;
-    this.cellPopover.style.display = 'flex';
+    }, occupied);
+    if (!placed) {
+      // The dock still presents the full equation in a constrained viewport.
+      this.cellPopover.style.display = 'none';
+      return null;
+    }
     this.cellPopover.style.pointerEvents = 'none';
     this.cellPopover.style.transform = `translate3d(${placed.x.toFixed(1)}px, ${placed.y.toFixed(1)}px, 0)`;
 

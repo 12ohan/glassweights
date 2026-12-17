@@ -543,6 +543,14 @@ describe('Refinement #2: Unified 8-Token Guided Walkthrough Continuity & Dynamic
     }
     expect(resolveBeatDisplayCopy(beat73, canonicalSummary).badge).toBe('Bay 43 · branch-0 · [1 × 9]');
 
+    for (const mode of ['bf16','fp8_selective'] as const) {
+      const copy = resolveBeatDisplayCopy(beat72, canonicalSummary, mode);
+      const slope = mode === 'bf16' ? 6 : 3;
+      expect(copy.takeaways.join(' ')).toContain('+' + slope + ' KiB/tok');
+      expect(copy.takeaways.join(' ')).toContain('+0.375 KiB/tok mini');
+      expect(copy.paragraphs.join(' ')).toContain(9 * slope + ' KiB ' + (slope === 6 ? 'BF16' : 'FP8'));
+    }
+
     // 2. Forked & advanced branch (branch-1, 10P + 1S = 11, t10)
     const prefillStateSession = navigateDecodeSession(session, 0);
     const altCandidate = getActiveDecodeStep(prefillStateSession).predictedNextTokens[1];

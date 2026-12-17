@@ -2,7 +2,15 @@ import { expect, test, type Locator, type Page } from '@playwright/test';
 import { PAGES_BASE_PATH, PAGES_BASE_URL, ROOT_BASE_URL } from '../../playwright.config';
 import { assertCanvasNonBlank, waitFrames } from './helpers';
 
+import { createDefaultHybridModel } from '../../src/math/hybridFlow';
+import { createDecodeSession, getActiveDecodeStep } from '../../src/math/incrementalDecode';
+import { buildOutputCutaway } from '../../src/scene/outputCutaway';
+import { localToWorldOnFrame } from '../../src/render/sheetFrame';
+
 interface WebGL2Telemetry {
+  vp?: number[];
+  bufferWrites: number;
+  atlasDiffs: number[];
   hasWebGL2: boolean;
   glErrors: number[];
   totalDrawCalls: number;
@@ -58,6 +66,8 @@ function attachErrorGuards(page: Page): PageErrorGuard {
 async function installWebGL2Telemetry(page: Page): Promise<void> {
   await page.addInitScript(() => {
     const telemetry: WebGL2Telemetry = {
+      bufferWrites: 0,
+      atlasDiffs: [],
       hasWebGL2: false,
       glErrors: [],
       totalDrawCalls: 0,
@@ -122,6 +132,11 @@ async function installWebGL2Telemetry(page: Page): Promise<void> {
         return ctx;
       }
       wrappedContexts.add(gl);
+      const matrix = gl.uniformMatrix4fv.bind(gl);
+      gl.uniformMatrix4fv = (location, transpose, data, ...args) => {
+        telemetry.vp = Array.from(data);
+        matrix(location, transpose, data, ...args);
+      };
 
       const shaderSources = new WeakMap<WebGLShader, string>();
       const programShaders = new WeakMap<WebGLProgram, WebGLShader[]>();
@@ -171,8 +186,24 @@ async function installWebGL2Telemetry(page: Page): Promise<void> {
         origBindBuffer(target, buffer);
       };
 
+      // Keep the copy inside the page. Only changed-byte counts cross the wire.
+      let previous: Uint8Array | undefined;
+      const upload = gl.texImage2D.bind(gl);
+      gl.texImage2D = ((...args: unknown[]) => {
+        const data = args[8];
+        if (args[2] === gl.RG32F && data instanceof Float32Array) {
+          const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+          let diff = 0;
+          for (let i = 0; i < bytes.length; i++) if (bytes[i] !== previous?.[i]) diff++;
+          telemetry.atlasDiffs.push(diff);
+          previous = bytes.slice();
+        }
+        return (upload as (...a: unknown[]) => void)(...args);
+      }) as WebGL2RenderingContext['texImage2D'];
+
       const origBufferData = gl.bufferData.bind(gl);
       gl.bufferData = ((...args: unknown[]) => {
+        telemetry.bufferWrites++;
         const [target, srcData] = args;
         if (
           target === gl.ARRAY_BUFFER &&
@@ -954,6 +985,7 @@ test.describe('Nemotron 3 Nano v1.0 · WebGL2 & UI Hardening Smoke Suite', () =>
     expect(popRunningText).toContain('(2/6)');
     expect(popRunningText).not.toContain('w ≈');
 
+    await checkLabelSpace(page);
     const popBox = await popover.boundingBox();
     expect(popBox).not.toBeNull();
     expect(popBox!.x).toBeGreaterThanOrEqual(stageBox!.x - 1);
@@ -993,6 +1025,7 @@ test.describe('Nemotron 3 Nano v1.0 · WebGL2 & UI Hardening Smoke Suite', () =>
     });
 
     await expect(popover).toBeVisible();
+    await checkLabelSpace(page);
     const gqaPopBox = await popover.boundingBox();
     expect(gqaPopBox).not.toBeNull();
     expect(gqaPopBox!.x).toBeGreaterThanOrEqual(stageBox!.x - 1);
@@ -1143,4 +1176,545 @@ test.describe('Nemotron 3 Nano v1.0 · WebGL2 & UI Hardening Smoke Suite', () =>
     expect(errorResponses).toEqual([]);
     guard.assertClean();
   });
+});
+
+async function openNano(page: Page, width = 1440, height = 900, reduce = true) {
+  await page.setViewportSize({ width, height });
+  await page.emulateMedia({ reducedMotion: reduce ? 'reduce' : 'no-preference' });
+  await installWebGL2Telemetry(page);
+  await page.goto(ROOT_BASE_URL);
+  await page.locator('#tour-toggle-btn').click();
+}
+
+async function pickWorld(page: Page, [x, y, z]: readonly number[]) {
+  const m = (await getTelemetry(page)).vp!;
+  const clip = (i: number) => m[i] * x + m[i + 4] * y + m[i + 8] * z + m[i + 12];
+  const rect = (await page.locator('#gl-canvas').boundingBox())!;
+  await page.mouse.click(
+    rect.x + (rect.width * (1 + clip(0) / clip(3))) / 2,
+    rect.y + (rect.height * (1 - clip(1) / clip(3))) / 2,
+  );
+  await waitFrames(page, 2);
+}
+
+for (const [width, height] of [
+  [1440, 900],
+  [1280, 330],
+]) {
+  test(`Nano output picks stage only the live distribution at ${width}`, async ({ page }) => {
+    await openNano(page, width, height);
+    await page.locator('#exec-mode-decode').click();
+    await page.locator('[data-mode="cutaway_output"]').click();
+    await waitFrames(page, 3);
+    const model = createDefaultHybridModel();
+    const step = getActiveDecodeStep(createDecodeSession(model, { promptTokenIds: [0, 1, 2, 3] }));
+    const boxes = (focusToken: number) =>
+      buildOutputCutaway({
+        model,
+        residualIn: step.residualStreams[52],
+        finalNorm: step.finalNorm,
+        lmHead: step.lmHead,
+        tokenLabels: step.newTokenLabels,
+        focusToken,
+        precision: 'bf16',
+        selectedPart: null,
+        hoveredPart: null,
+        isArDecode: true,
+      }).solidPickBoxes;
+    const row = boxes(3).find((b) => b.partId === 'residual-in')!.frame!;
+    const bar = (t: number, rank: number) =>
+      boxes(t).find((b) => b.partId === 'output-cand-' + step.lmHead.topKByToken[t][rank].tokenId)!
+        .frame!.center;
+    await pickWorld(page, localToWorldOnFrame(row, 0, 0.5, -0.375));
+    await expect(page.locator('#gqa-math-dock')).toContainText('t0');
+    await pickWorld(page, bar(0, 0));
+    await expect(page.locator('#token-value')).toHaveText('4 / 16 (AR)');
+    await expect(page.locator('#gqa-math-dock')).toContainText('memory');
+    await pickWorld(page, localToWorldOnFrame(row, 0, 0.5, 0.375));
+    await pickWorld(page, bar(3, 1));
+    await expect(page.locator('#token-value')).toHaveText('4 / 16 (AR)');
+    const insert = page.getByTestId('ar-insert-selected');
+    await expect(insert).toContainText('growing');
+    // Stage from either surface, switch focus away and return to the live source.
+    await page.locator('.ar-cand-row').first().click();
+    await expect(insert).toContainText('across');
+    await page.locator('.ar-cand-row').nth(1).click();
+    await expect(insert).toContainText('growing');
+    await pickWorld(page, localToWorldOnFrame(row, 0, 0.5, -0.375));
+    await expect(insert).toContainText('across');
+    await pickWorld(page, localToWorldOnFrame(row, 0, 0.5, 0.375));
+    await pickWorld(page, bar(3, 1));
+    await expect(insert).toContainText('growing');
+    await insert.click();
+    await expect(page.locator('.ar-seq-chip').last()).toContainText('t4 growing');
+  });
+}
+
+test('Nano tour retains keyboard focus, selects Q16 and restores the macro preset', async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto(ROOT_BASE_URL);
+  const next = page.getByTestId('tour-beat-next');
+  await next.focus();
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.tour-counter')).toContainText('3 / 22');
+  await page.getByTestId('tour-beat-prev').press('Enter');
+  await expect(page.locator('.tour-counter')).toContainText('2 / 22');
+  await page.locator('[data-tour-beat="13"]').press('Enter');
+  await expect(page.locator('#gqa-formula-head')).toContainText(/Q16.*KV1/);
+  await expect(page.locator('#gqa-formula-eq')).toContainText('64');
+  await page.locator('#tour-exit-btn').press('Enter');
+  await expect(page.locator('#tour-toggle-btn')).toBeFocused();
+  await page.locator('[data-mode="tower"]').click();
+  await page.locator('.toc-btn[data-section="overview"]').click();
+  await page.locator('[data-mode="cutaway_moe"]').click();
+  await page.locator('[data-mode="tower"]').click();
+  await expect(page.locator('[data-preset="overview"]')).toHaveClass(/is-active/);
+});
+
+test('Nano tour exit cancels flights, playback and slow waves even before first draw', async ({
+  page,
+}) => {
+  await installWebGL2Telemetry(page);
+  await page.goto(ROOT_BASE_URL);
+  for (const beat of [16, 5, 19]) {
+    await page.evaluate((i) => {
+      document.querySelector<HTMLButtonElement>('[data-tour-beat="' + i + '"]')!.click();
+      if (i === 19) document.getElementById('tour-exit-btn')!.click();
+    }, beat);
+    if (beat !== 19) {
+      await waitFrames(page, 2);
+      await page.locator('#tour-exit-btn').click();
+    }
+    await waitFrames(page, 3);
+    await expect(page.locator('#spine-wave-hud')).toBeHidden();
+    await expect(page.locator('#gqa-step-play')).toHaveAttribute('aria-pressed', 'false');
+    const before = await getTelemetry(page);
+    await page.waitForTimeout(250);
+    const after = await getTelemetry(page);
+    expect(after.vp).toEqual(before.vp);
+    expect(after.pendingRafCount).toBe(0);
+    expect(after.totalDrawCalls).toBe(before.totalDrawCalls);
+    if (beat !== 19) await page.locator('#tour-toggle-btn').click();
+  }
+  await expect(page.locator('#token-value')).toHaveText('4 / 16 (AR)');
+});
+
+async function cycleContext(page: Page) {
+  const canvas = page.locator('#gl-canvas');
+  const fallback = page.locator('#webgl-fallback');
+  const ext = await canvas.evaluateHandle(
+    (el: HTMLCanvasElement) => el.getContext('webgl2')!.getExtension('WEBGL_lose_context')!,
+  );
+  await ext.evaluate((e) => e.loseContext());
+  await expect(fallback).toBeVisible();
+  await ext.evaluate((e) => e.restoreContext());
+  await expect(fallback).toBeHidden();
+  await waitFrames(page, 3);
+  await assertCanvasRenderedNonBlank(canvas, 'restored context');
+}
+
+test('Nano resumes Fast, preserves paused replay and redraws idle GQA after context loss', async ({
+  page,
+}) => {
+  await openNano(page, 1440, 900, false);
+  await page.locator('#exec-mode-decode').click();
+  await page.getByTestId('ar-step-greedy').click();
+  const pause = page.getByTestId('spine-wave-hud-pause');
+  await expect(page.locator('#spine-wave-hud')).toBeVisible();
+  expect(await pause.evaluate((el) => getComputedStyle(el).display)).toBe('none');
+  await pause.evaluate((el: HTMLElement) => el.click());
+  await cycleContext(page);
+  await expect(page.locator('#spine-wave-hud')).toBeHidden();
+  await page.getByTestId('ar-replay-wave-slow').click();
+  await pause.click();
+  const pct = page.getByTestId('spine-wave-hud-pct');
+  const value = await pct.innerText();
+  await cycleContext(page);
+  await expect(pause).toContainText('Resume');
+  await expect(pct).toHaveText(value);
+  await pause.click();
+  await expect(pct).not.toHaveText(value);
+  await page.locator('[data-mode="cutaway_gqa"]').click();
+  await expect.poll(async () => (await getTelemetry(page)).pendingRafCount).toBe(0);
+  await cycleContext(page);
+  await page.locator('#gqa-step-play').click();
+  await expect(page.locator('#gqa-step-play')).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('Nano bookend scrubs, direct steps and manual tour overrides share global progress', async ({
+  page,
+}) => {
+  await openNano(page);
+  const slider = page.locator('#gqa-step-scrub');
+  const active = page.locator('.gqa-step-pill[aria-selected=true]');
+  for (const [name, count] of [
+    ['embedding', 4],
+    ['output', 6],
+  ] as const) {
+    await page.locator('[data-mode="cutaway_' + name + '"]').click();
+    for (const pct of [0, 1, 49, 67, 99, 100]) {
+      await setRangeInputValue(slider, pct);
+      await expect(slider).toHaveValue(String(pct));
+      await expect(active).toHaveAttribute(
+        'data-gqa-step',
+        String(Math.min(count - 1, Math.floor((count * pct) / 100))),
+      );
+      await expect(active).toHaveAttribute('tabindex', '0');
+    }
+    await page.locator('[data-gqa-step="1"]').click();
+    await expect(slider).toHaveValue(String(Math.round(100 / count)));
+    await page.locator('#gqa-step-prev').click();
+    await expect(active).toHaveAttribute('data-gqa-step', '0');
+    await page.locator('#gqa-step-next').click();
+    await page.locator('#gqa-step-play').click();
+    await expect(active).toHaveAttribute('data-gqa-step', '2');
+    await page.keyboard.press('Escape');
+    await expect(active).toHaveCount(0);
+  }
+  await page.locator('#tour-toggle-btn').click();
+  await page.locator('[data-tour-beat="18"]').click();
+  await setRangeInputValue(slider, 67);
+  await expect(active).toHaveAttribute('data-gqa-step', '4');
+  await page.getByTestId('tour-resume-beat').click();
+  await expect(slider).toHaveValue('0');
+});
+
+test('Nano radio keys stay local and dialogs hand focus back to the opener', async ({ page }) => {
+  await openNano(page);
+  await page.locator('#exec-mode-full').press('ArrowRight');
+  await expect(page.locator('#exec-mode-decode')).toBeFocused();
+  await expect(page.locator('#exec-mode-decode')).toHaveAttribute('aria-checked', 'true');
+  await expect(page.getByTestId('inspect-internals-btn')).toHaveCount(0);
+  await page.locator('#fit-btn').focus();
+  const memory = page.locator('#memory-chart-drawer');
+  const shortcuts = page.locator('#shortcuts-popover');
+  await page.keyboard.press('m');
+  await page.keyboard.press('4');
+  await expect(page.locator('[data-mode="tower"]')).toHaveAttribute('aria-selected', 'true');
+  await memory.getByRole('radio').first().press('ArrowDown');
+  await expect(memory.getByRole('radio').last()).toBeFocused();
+  await expect(page.locator('#precision-fp8')).toHaveAttribute('aria-checked', 'true');
+  await page.keyboard.press('?');
+  await expect(memory).toBeHidden();
+  await expect(page.locator('#shortcuts-close')).toBeFocused();
+  await page.keyboard.press('m');
+  await expect(shortcuts).toBeHidden();
+  await expect(memory.locator('.mem-close-btn')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#fit-btn')).toBeFocused();
+});
+
+async function reachable(target: Locator) {
+  await target.scrollIntoViewIfNeeded();
+  expect(
+    await target.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+    }),
+    String(target),
+  ).toBe(true);
+}
+
+async function checkLabelSpace(page: Page) {
+  await waitFrames(page, 3);
+  const collisions = await page.evaluate(() => {
+    const boxes = (selector: string) =>
+      Array.from(document.querySelectorAll(selector))
+        .map((el) => el.getBoundingClientRect())
+        .filter((r) => r.width && r.height);
+    const reserved = boxes('#floating-toolbar, #gqa-math-dock, .ov-cell-popover');
+    return boxes('.ov-sheet-label.is-active, .ov-pill, .ov-sheet-label:not(.is-dimmed)').filter(
+      (a) =>
+        reserved.some(
+          (b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom,
+        ),
+    );
+  });
+  expect(collisions).toHaveLength(0);
+}
+
+test('Nano short desktop provides reachable controls and correct rays below 240px', async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.setViewportSize({ width: 1280, height: 330 });
+  await installWebGL2Telemetry(page);
+  await page.goto(ROOT_BASE_URL);
+  for (const height of [330, 270]) {
+    await page.setViewportSize({ width: 1280, height });
+    await waitFrames(page, 3);
+    await checkLabelSpace(page);
+    await page.getByTestId('model-switcher-trigger').click();
+    await page.keyboard.press('End');
+    await reachable(page.locator('.nv-switcher-item').nth(6));
+    await page.keyboard.press('Escape');
+    await reachable(page.locator('#tour-continue-btn'));
+    await reachable(page.locator('#tour-exit-btn'));
+    await page.keyboard.press('?');
+    await reachable(page.locator('.shortcut-row').last());
+    await page.keyboard.press('Escape');
+  }
+  await page.locator('#tour-exit-btn').click();
+  expect((await page.locator('#gl-canvas').boundingBox())!.height).toBeLessThan(240);
+  await pickWorld(page, [4.6, -43.95, 0]);
+  await expect(page.locator('.ed-title')).toContainText('Bay 27');
+  await checkLabelSpace(page);
+  await page.locator('[data-mode="cutaway_gqa"]').click();
+  await page.locator('[data-gqa-step="2"]').click();
+  await checkLabelSpace(page);
+});
+
+test('Nano pinch handoff, lost capture, pan and orbit at DPR 2', async ({ browser }) => {
+  const page = await browser.newPage({
+    hasTouch: true,
+    deviceScaleFactor: 2,
+    viewport: { width: 1024, height: 800 },
+  });
+  await openNano(page, 1024, 800);
+  const cdp = await page.context().newCDPSession(page);
+  const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', xs: number[]) =>
+    cdp.send('Input.dispatchTouchEvent', {
+      type,
+      touchPoints: xs.map((x) => ({ x, y: 390, id: x < 750 ? 1 : 2 })),
+    });
+  const view = async () => {
+    await waitFrames(page, 3);
+    return (await getTelemetry(page)).vp!;
+  };
+  for (const first of [true, false]) {
+    const before = await view();
+    await touch('touchStart', [645, 800]);
+    await touch('touchMove', [595, 800]);
+    const zoom = await view();
+    expect(zoom).not.toEqual(before);
+    await touch('touchEnd', first ? [800] : [595]);
+    await touch('touchMove', first ? [801] : [596]);
+    await touch('touchEnd', []);
+    expect(await view()).toEqual(zoom);
+    await expect(page.getByTestId('inspect-internals-btn')).toHaveCount(0);
+  }
+  const canvas = page.locator('#gl-canvas');
+  // CDP can end all contacts together. Explicitly deliver a lone move
+  // after each possible first release as well.
+  for (const release of [1, 2]) {
+    await canvas.evaluate((el) => {
+      for (const [id, x] of [
+        [1, 645],
+        [2, 800],
+      ])
+        el.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            pointerId: id,
+            pointerType: 'touch',
+            clientX: x,
+            clientY: 390,
+          }),
+        );
+      el.dispatchEvent(
+        new PointerEvent('pointermove', {
+          pointerId: 1,
+          pointerType: 'touch',
+          clientX: 595,
+          clientY: 390,
+        }),
+      );
+    });
+    const zoom = await view();
+    await canvas.evaluate((el, id) => {
+      for (const [type, pointerId] of [
+        ['pointerup', id],
+        ['pointermove', 3 - id],
+        ['pointerup', 3 - id],
+      ] as const)
+        el.dispatchEvent(
+          new PointerEvent(type, { pointerId, pointerType: 'touch', clientX: 596, clientY: 390 }),
+        );
+    }, release);
+    expect(await view()).toEqual(zoom);
+  }
+  const start = await view();
+  await canvas.evaluate((el) => {
+    for (const type of ['pointerdown', 'lostpointercapture', 'pointermove', 'pointerup']) {
+      el.dispatchEvent(
+        new PointerEvent(type, {
+          pointerId: 77,
+          pointerType: 'touch',
+          clientX: type === 'pointerdown' ? 650 : 750,
+          clientY: 390,
+        }),
+      );
+    }
+  });
+  expect(await view()).toEqual(start);
+  for (const button of ['left', 'right'] as const) {
+    await page.mouse.move(600, 380);
+    const before = await view();
+    await page.mouse.down({ button });
+    await page.mouse.move(650, 420);
+    await page.mouse.up({ button });
+    expect(await view()).not.toEqual(before);
+  }
+  await page.close();
+});
+
+test('Nano efficiency keeps one pending scrub per frame and flushes the last probe', async ({
+  page,
+}) => {
+  await openNano(page);
+  await page.locator('[data-mode="cutaway_gqa"]').click();
+  await waitFrames(page, 2);
+  const slider = page.locator('#gqa-step-scrub');
+  const writes = await slider.evaluate(async (input: HTMLInputElement) => {
+    const t = window.__webgl2Telemetry!;
+    const before = t.bufferWrites;
+    for (const pct of [1, 20, 30, 47, 55, 60, 65, 67]) {
+      input.value = String(pct);
+      input.dispatchEvent(new Event('input'));
+    }
+    const queued = t.bufferWrites - before;
+    await new Promise(requestAnimationFrame);
+    return { queued, rendered: t.bufferWrites - before, value: input.value };
+  });
+  expect(writes.queued).toBe(0);
+  expect(writes.rendered).toBeGreaterThan(0);
+  expect(writes.rendered).toBeLessThanOrEqual(6);
+  expect(writes.value).toBe('67');
+  await page.keyboard.press('m');
+  const probe = page.locator('#mem-probe-slider');
+  const result = await probe.evaluate((el: HTMLInputElement) => {
+    const svg = document.querySelector('.mem-svg')!;
+    const out = () => document.querySelector('.mem-probe-output')!.textContent;
+    const start = out();
+    for (const n of [0, 31, 500, 909, 1000]) {
+      el.value = String(n);
+      el.dispatchEvent(new Event('input'));
+    }
+    const pending = out() === start;
+    el.dispatchEvent(new Event('pointerup'));
+    return { pending, retained: svg.isConnected, output: out(), value: el.value };
+  });
+  expect(result).toMatchObject({ pending: true, retained: true, value: '1000' });
+  expect(result.output).toMatch(/1M|1,048,576/);
+});
+
+test('Nano efficiency compares RG32F bytes across presentation, Q27, Mamba and GL replacement', async ({
+  page,
+}) => {
+  await openNano(page);
+  const diffs = async () => (await getTelemetry(page)).atlasDiffs;
+  for (const mode of ['embedding', 'moe', 'output', 'mamba', 'gqa']) {
+    await page.locator('[data-mode="cutaway_' + mode + '"]').click();
+    await waitFrames(page, 2);
+    const start = (await diffs()).length;
+    for (const pct of [0, 20, 49, 67, 99])
+      await setRangeInputValue(page.locator('#gqa-step-scrub'), pct);
+    await page.locator('#precision-fp8').click();
+    await page.locator('#precision-bf16').click();
+    if (mode === 'mamba') {
+      await page.keyboard.press('Escape');
+      await page.getByTestId('mamba-t-prev').click();
+    }
+    const changes = (await diffs()).slice(start);
+    expect.soft(changes, mode).not.toContain(0);
+    if (mode === 'mamba') expect(changes.some((n) => n > 0)).toBe(true);
+  }
+  await page.keyboard.press('Escape');
+  const before = (await diffs()).length;
+  await page.locator('[data-qhead="27"]').click();
+  await waitFrames(page, 2);
+  expect((await diffs()).slice(before)).toEqual([expect.any(Number)]);
+  expect((await diffs()).at(-1)).toBeGreaterThan(0);
+  await cycleContext(page);
+  expect((await diffs()).slice(before + 1)).toEqual([0]);
+});
+
+test('Nano retries without MSAA after a failed resolve allocation', async ({ page }) => {
+  await page.addInitScript(() => {
+    const gl = WebGL2RenderingContext.prototype;
+    const create = gl.createFramebuffer;
+    let count = 0;
+    gl.createFramebuffer = function (this: WebGL2RenderingContext) {
+      if (++count === 2) {
+        document.documentElement.dataset.resolveFailed = 'yes';
+        return null;
+      }
+      return create.call(this);
+    } as typeof create;
+  });
+  await openNano(page);
+  await expect(page.locator('html')).toHaveAttribute('data-resolve-failed', 'yes');
+  await assertCanvasRenderedNonBlank(page.locator('#gl-canvas'), 'resolve failure');
+  expect((await getTelemetry(page)).glErrors).toEqual([]);
+});
+
+test('Nano Tower follows the live AR step through back, fork, branch and mode changes', async ({
+  page,
+}) => {
+  await openNano(page);
+  await page.locator('#exec-mode-decode').click();
+  await page.getByTestId('ar-step-greedy').click();
+  await page.locator('#sidebar-toc-toggle').click();
+  await page.locator('.toc-btn[data-section="mamba"]').click();
+  await expect(page.locator('#editorial-panel')).toContainText(
+    't4 "across"): RMS 1.000 → Δ 0.167 → 0.957',
+  );
+  await page.locator('.toc-btn[data-section="output"]').click();
+  const output = page.getByTestId('output-flow-card');
+  await expect(output).toContainText('1.326807');
+  await expect(output).toContainText(/memory.*17\.35%/);
+  await page.getByTestId('ar-step-prev').click();
+  await expect(output).toContainText('t3 ');
+  const insert = page.getByTestId('ar-insert-selected');
+  const second = page.locator('.ar-cand-row').nth(1);
+  await second.click();
+  await expect(insert).toContainText('growing');
+  const stale = await insert.elementHandle();
+  await insert.click();
+  await expect(output).toContainText('t4 "growing"');
+  await page.locator('[data-decode-branch="branch-0"]').click();
+  await expect(output).toContainText('t4 "across"');
+  await stale!.evaluate((el: HTMLElement) => el.click());
+  await expect(output).toContainText('t4 "across"');
+  await second.click();
+  await page.locator('[data-mode="cutaway_output"]').click();
+  await expect(insert).toContainText('memory');
+});
+
+test('Nano Full and AR breadcrumbs dispatch only exact supported destinations', async ({
+  page,
+}) => {
+  await openNano(page);
+  const breadcrumb = page.getByTestId('cutaway-breadcrumb');
+  const current = page.getByTestId('cutaway-breadcrumb-current');
+  const follow = async (id: number, label: string) => {
+    const link = breadcrumb.locator('[data-breadcrumb-bay="' + id + '"]');
+    await expect(link).toContainText(label);
+    await link.click();
+    await expect(current).toContainText(label);
+    if (id > 0 && id < 53) {
+      const kind = id === 1 || id === 42 ? 'mamba' : id === 43 ? 'gqa' : 'moe';
+      await expect(page.locator('[data-' + kind + '-bay="' + id + '"]')).toHaveClass(/is-active/);
+    }
+  };
+  for (const mode of ['full', 'decode']) {
+    await page.locator('#exec-mode-' + mode).click();
+    await page.locator('[data-mode="cutaway_embedding"]').click();
+    await follow(1, 'Bay 01');
+    await follow(2, 'Bay 02');
+    await follow(1, 'Bay 01');
+    await follow(0, 'Embed');
+    await page.locator('[data-mode="cutaway_output"]').click();
+    await follow(52, 'Bay 52');
+    await follow(53, 'Output');
+    await page.locator('[data-mode="cutaway_gqa"]').click();
+    await page.locator('[data-gqa-bay="6"]').click();
+    await expect(breadcrumb).toContainText(/Bay 05.*Bay 06.*Bay 07/);
+    await expect(breadcrumb.getByRole('button')).toHaveCount(0);
+    await page.locator('[data-gqa-bay="43"]').click();
+    await follow(42, 'Bay 42');
+    await follow(43, 'Bay 43');
+  }
 });

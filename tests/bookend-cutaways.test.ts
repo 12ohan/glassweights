@@ -496,6 +496,12 @@ describe('V4 Bookend Cutaways — Dedicated 3D Thin-Sheet Embedding (NoPE) & Out
       expect(f.isMasked).toBe(false);
       expect(Object.is(f.value, c.expectedVal)).toBe(true);
       expect(f.equation).toContain(c.eqContains);
+      if (c.ref.tensor === 'final_norm') expect(f.equation).toContain('γ[2](');
+      if (c.ref.tensor === 'probs') {
+        const logits = Array.from(step.lmHead.logits);
+        const denom = logits.reduce((total,z) => total + Math.exp(z - Math.max(...logits)), 0);
+        expect(f.equation).toContain(` / ${denom.toFixed(3)} =`);
+      }
       expect(f.subEquation.length).toBeGreaterThan(10);
     }
 

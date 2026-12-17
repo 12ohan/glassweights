@@ -714,6 +714,111 @@ describe('V4/V5 MacroControls UI integration', () => {
     controls.dispose();
   });
 
+  it('uses checkpoint payload and prompt provenance independently of generated length', () => {
+    installMockDocument();
+    const { els, raw } = createMockControlsElements();
+    const controls = new MacroControls(NEMOTRON_SPEC, els, createSpyCallbacks());
+    const state = createInitialState(defaultPose, true);
+    const model = createDefaultHybridModel();
+    for (const size of [8, 4]) {
+      const session = stepDecodeSessionGreedy(
+        createDecodeSession(model, { promptTokenIds: defaultTokenIdsForLength(size) }),
+      );
+      Object.assign(state, {
+        tourActive: size === 8,
+        tourBeat: 19,
+        executionMode: 'ar_decode',
+        tokens: size + 1,
+      });
+      for (const [precision, gb, rev, bytes, gate, kv] of [
+        ['bf16', '63.16', 'bf77c317', '63155892352', 'BF16', 6],
+        ['fp8_selective', '32.68', '9bee1944', '32679949312', 'FP32', 3],
+      ] as const) {
+        state.precision = precision;
+        controls.sync(state, null, false, null, session);
+        const line = els.memoryReadoutLines.children[3] as HTMLElement;
+        expect(line.textContent).toContain(gb + ' GB');
+        expect(line.title).toContain(rev);
+        expect(line.title).toContain(bytes);
+        expect(line.title).toContain('gate ' + gate);
+        expect(els.memoryReadoutLines.textContent).toContain(`KV ${kv * (size + 1)} KiB`);
+        expect(
+          raw.editorialPanel.findOne((el) => el.dataset.testid === 'ar-decode-reset')!.title,
+        ).toContain(size + '-token');
+        if (size === 8) {
+          expect(raw.editorialPanel.textContent).toContain(`${9 * kv} KiB at T=9`);
+          expect(
+            raw.editorialPanel
+              .findOne((el) => el.classList.contains('ed-badge'))!
+              .classList.contains('ed-badge-gold'),
+          ).toBe(kv === 3);
+        }
+      }
+    }
+  });
+
+  it('keeps tower cards on the active local AR stream through navigation and branching', () => {
+    installMockDocument();
+    const { els, raw } = createMockControlsElements();
+    const controls = new MacroControls(NEMOTRON_SPEC, els, createSpyCallbacks());
+    const model = createDefaultHybridModel();
+    const session = stepDecodeSessionGreedy(
+      createDecodeSession(model, { promptTokenIds: [0, 1, 2, 3] }),
+    );
+    const state = createInitialState(defaultPose, false);
+    Object.assign(state, {
+      tourActive: false,
+      executionMode: 'ar_decode',
+      tokens: 5,
+      selectedBay: 1,
+    });
+    const stale = runHybridExecution(model, { tokenIds: defaultTokenIdsForLength(5) });
+    controls.sync(state, null, false, stale, session);
+    expect(raw.editorialPanel.textContent).toContain('t4 "across"): RMS 1.000 → Δ 0.167 → 0.957');
+    state.selectedBay = null;
+    state.section = 'output';
+    controls.sync(state, null, false, null, session);
+    const card = () =>
+      raw.editorialPanel.findOne((el) => el.dataset.testid === 'output-flow-card')!;
+    expect(card().textContent).toContain('t4 "across"');
+    expect(card().textContent).toContain('1.326807');
+    expect(card().textContent).toMatch(/memory.*17\.35%/);
+    const back = navigateDecodeSession(session, 0);
+    const alt = getActiveDecodeStep(back).predictedNextTokens[1];
+    for (const branch of [back, stepDecodeSession(back, alt.tokenId), session]) {
+      controls.sync(state, null, false, null, branch);
+      const step = getActiveDecodeStep(branch);
+      expect(card().textContent).toContain(
+        `t${step.totalTokens - 1} "${step.newTokenLabels.at(-1)}"`,
+      );
+    }
+    state.section = 'embedding';
+    controls.sync(state, null, false, null, session);
+    expect(raw.editorialPanel.textContent).toContain('Live Mini Embedding · t4 "across"');
+  });
+
+  it('shows real neighbor summaries without offering jumps to unsupported bays', () => {
+    installMockDocument();
+    const { els, raw } = createMockControlsElements();
+    const controls = new MacroControls(NEMOTRON_SPEC, els, createSpyCallbacks());
+    const model = createDefaultHybridModel();
+    const state = createInitialState(defaultPose, false);
+    Object.assign(state, { tourActive: false, mode: 'cutaway_gqa', gqaBayId: 6 });
+    for (const session of [null, createDecodeSession(model, { promptTokenIds: [0, 1, 2, 3] })]) {
+      state.executionMode = session ? 'ar_decode' : 'full_sequence';
+      controls.sync(
+        state,
+        null,
+        false,
+        runHybridExecution(model, { tokenIds: [0, 1, 2, 3] }),
+        session,
+      );
+      const bc = raw.editorialPanel.findOne((el) => el.dataset.testid === 'cutaway-breadcrumb')!;
+      expect(bc.textContent).toMatch(/Bay 05 M \(.*Bay 06 GQA.*Bay 07 MoE \(/);
+      expect(bc.findAll((el) => el.tagName === 'BUTTON')).toHaveLength(0);
+    }
+  });
+
   it('renders dedicated Embedding & Output editorial panels, cross-bay breadcrumbs with live RMS, and syncs Math Dock formulas', () => {
     installMockDocument();
     const { els, raw } = createMockControlsElements();

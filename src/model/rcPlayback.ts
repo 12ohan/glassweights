@@ -1,3 +1,5 @@
+import { boundedIndex, positiveInt } from '../math/cacheContracts';
+import { readoutCells } from './mambaPlayback';
 import type { GqaSimResult } from '../math/gqaSim';
 import type { HybridModelParameters } from '../math/hybridFlow';
 import {
@@ -11,7 +13,9 @@ import {
   type HybridDecodeSession,
 } from '../math/incrementalDecode';
 import type { MambaSimResult } from '../math/mambaSim';
-import { moeStepperCellForState, type MoeCellRef, type MoeSimResult } from '../math/moeSim';
+import type { MoeSimResult } from '../math/moeSim';
+import { MOE_STEP3_SUM_SPLIT, MOE_STEP5_RESIDUAL_SPLIT } from './moePlayback';
+export { resolveMoeStepperCellForAccum } from './moePlayback';
 import {
   getWalkthroughBeat,
   TOUR_PREFILL_TOKEN_IDS,
@@ -33,12 +37,6 @@ const PLAY_MS_PER_ACCUM_TERM = 400;
 /** Default stage sweep duration (ms) for non-accumulating cutaway Math Stepper stages. */
 const PLAY_BASE_STEP_DURATION_MS = 2200;
 
-/** Fractional split inside MoE Step 4 (`4. Routed ReLU²`): `routed_act` -> `routed_sum`. */
-const MOE_STEP3_SUM_SPLIT = 0.25;
-
-/** Fractional split inside MoE Step 6 (`6. Merge + Res`): `moe_out` -> `residual`. */
-const MOE_STEP5_RESIDUAL_SPLIT = 0.60;
-
 /**
  * Extract the sub-cell fractional progress `∈ [0, 0.998]` within a uniform cell sweep
  * of `cellCount` cells for `subProgress ∈ [0, ACCUM_SETTLE_THRESHOLD)`.
@@ -48,7 +46,7 @@ export function computeSubCellFraction(subProgress: number, cellCount: number): 
   if (!Number.isFinite(subProgress) || subProgress >= ACCUM_SETTLE_THRESHOLD) {
     return 1;
   }
-  const safeCells = Math.max(1, Math.trunc(cellCount));
+  const safeCells = positiveInt(cellCount, 'cellCount');
   const p = Math.max(0, Math.min(0.9999, subProgress));
   const scaled = p * safeCells;
   const frac = scaled - Math.floor(scaled);
@@ -71,7 +69,7 @@ export function resolveGqaAccumTermProgress(
   if (!stepperActive || reducedMotion || hasDirectCellOverride) return 1;
   if (!Number.isFinite(subProgress) || subProgress >= ACCUM_SETTLE_THRESHOLD) return 1;
 
-  const step = Math.max(0, Math.min(5, Math.round(stepperStep)));
+  const step = boundedIndex(stepperStep, 6);
   if (step === 2) {
     // 3. QK^T/sqrt(d): sweeps K = sim.keyTokens cells along latest query row
     return computeSubCellFraction(subProgress, sim.keyTokens);
@@ -95,11 +93,12 @@ export function resolveMambaAccumTermProgress(
   stepperActive: boolean,
   reducedMotion: boolean,
   hasDirectCellOverride: boolean,
+  pin: number | null = null,
 ): number {
   if (!stepperActive || reducedMotion || hasDirectCellOverride) return 1;
   if (!Number.isFinite(subProgress) || subProgress >= ACCUM_SETTLE_THRESHOLD) return 1;
 
-  const step = Math.max(0, Math.min(5, Math.round(stepperStep)));
+  const step = boundedIndex(stepperStep, 6);
   const p01 = Math.max(0, Math.min(0.9999, subProgress));
   if (step === 2) {
     // 3. Causal Conv1D: [0, 0.45) sweeps convKernel slots; [0.45, 1) sweeps dHead post-SiLU x channels
@@ -114,72 +113,9 @@ export function resolveMambaAccumTermProgress(
   }
   if (step === 4) {
     // 5. Readout + D: sweeps y cells along max(tokens, dHead)
-    return computeSubCellFraction(p01, Math.max(sim.tokens, sim.dHead));
+    return computeSubCellFraction(p01, readoutCells(sim, pin));
   }
   return 1;
-}
-
-/**
- * Resolve the active MoE stepper cell during playback/scrubbing, extending Step 4 (`Routed ReLU²`)
- * into `routed_sum` and Step 6 (`Merge + Res`) into `moe_out` so 6-branch weighted accumulation
- * is visibly swept end-to-end without altering `moeStepperCellForState`.
- */
-export function resolveMoeStepperCellForAccum(
-  sim: MoeSimResult,
-  stepperStep: number,
-  subProgress: number,
-  focusToken: number,
-  focusExpert: number,
-): MoeCellRef {
-  const t = Math.max(0, Math.min(sim.tokens - 1, Math.round(focusToken)));
-  const p = Math.max(0, Math.min(0.9999, subProgress));
-  const step = Math.max(0, Math.min(5, Math.round(stepperStep)));
-
-  if (step === 3) {
-    if (p < MOE_STEP3_SUM_SPLIT) {
-      const localP = p / MOE_STEP3_SUM_SPLIT;
-      const hRow = Math.min(sim.dExp - 1, Math.floor(localP * sim.dExp));
-      return {
-        tensor: 'routed_act',
-        row: hRow,
-        col: 0,
-        tokenIndex: t,
-        expertId: focusExpert,
-      };
-    }
-    const localP = (p - MOE_STEP3_SUM_SPLIT) / (1 - MOE_STEP3_SUM_SPLIT);
-    const ch = Math.min(sim.d - 1, Math.floor(localP * sim.d));
-    return {
-      tensor: 'routed_sum',
-      row: t,
-      col: ch,
-      tokenIndex: t,
-      expertId: focusExpert,
-    };
-  }
-
-  if (step === 5) {
-    if (p < MOE_STEP5_RESIDUAL_SPLIT) {
-      const localP = p / MOE_STEP5_RESIDUAL_SPLIT;
-      const ch = Math.min(sim.d - 1, Math.floor(localP * sim.d));
-      return {
-        tensor: 'moe_out',
-        row: t,
-        col: ch,
-        tokenIndex: t,
-      };
-    }
-    const localP = (p - MOE_STEP5_RESIDUAL_SPLIT) / (1 - MOE_STEP5_RESIDUAL_SPLIT);
-    const ch = Math.min(sim.d - 1, Math.floor(localP * sim.d));
-    return {
-      tensor: 'residual',
-      row: t,
-      col: ch,
-      tokenIndex: t,
-    };
-  }
-
-  return moeStepperCellForState(sim, step, p, t, focusExpert);
 }
 
 /**
@@ -198,7 +134,7 @@ export function resolveMoeAccumTermProgress(
   if (!stepperActive || reducedMotion || hasDirectCellOverride) return 1;
   if (!Number.isFinite(subProgress) || subProgress >= ACCUM_SETTLE_THRESHOLD) return 1;
 
-  const step = Math.max(0, Math.min(5, Math.round(stepperStep)));
+  const step = boundedIndex(stepperStep, 6);
   const p = Math.max(0, Math.min(0.9999, subProgress));
   if (step === 2) {
     // 3. Top-6 (×2.5): sweeps topK = 6 slots
@@ -218,7 +154,7 @@ export function resolveMoeAccumTermProgress(
 /** Play duration (seconds) for one GQA stepper stage, paced ~400 ms per operand term. */
 export function gqaStepPlayDurationSec(sim: GqaSimResult, stepperStep: number): number {
   const secPerTerm = PLAY_MS_PER_ACCUM_TERM / 1000;
-  const step = Math.max(0, Math.min(5, Math.round(stepperStep)));
+  const step = boundedIndex(stepperStep, 6);
   if (step === 2) {
     return Math.max(PLAY_BASE_STEP_DURATION_MS / 1000, sim.keyTokens * sim.dHead * secPerTerm);
   }
@@ -229,9 +165,9 @@ export function gqaStepPlayDurationSec(sim: GqaSimResult, stepperStep: number): 
 }
 
 /** Play duration (seconds) for one Mamba-2 stepper stage, paced ~400 ms per operand term. */
-export function mambaStepPlayDurationSec(sim: MambaSimResult, stepperStep: number): number {
+export function mambaStepPlayDurationSec(sim: MambaSimResult, stepperStep: number, pin: number | null = null): number {
   const secPerTerm = PLAY_MS_PER_ACCUM_TERM / 1000;
-  const step = Math.max(0, Math.min(5, Math.round(stepperStep)));
+  const step = boundedIndex(stepperStep, 6);
   if (step === 2) {
     return Math.max(
       PLAY_BASE_STEP_DURATION_MS / 1000,
@@ -247,7 +183,7 @@ export function mambaStepPlayDurationSec(sim: MambaSimResult, stepperStep: numbe
   if (step === 4) {
     return Math.max(
       PLAY_BASE_STEP_DURATION_MS / 1000,
-      Math.max(sim.tokens, sim.dHead) * (sim.dState + 1) * secPerTerm,
+      readoutCells(sim, pin) * (sim.dState + 1) * secPerTerm,
     );
   }
   return PLAY_BASE_STEP_DURATION_MS / 1000;
@@ -256,7 +192,7 @@ export function mambaStepPlayDurationSec(sim: MambaSimResult, stepperStep: numbe
 /** Play duration (seconds) for one MoE stepper stage, paced ~400 ms per operand term. */
 export function moeStepPlayDurationSec(sim: MoeSimResult, stepperStep: number): number {
   const secPerTerm = PLAY_MS_PER_ACCUM_TERM / 1000;
-  const step = Math.max(0, Math.min(5, Math.round(stepperStep)));
+  const step = boundedIndex(stepperStep, 6);
   if (step === 2) {
     return Math.max(PLAY_BASE_STEP_DURATION_MS / 1000, sim.topK * sim.topK * secPerTerm);
   }
@@ -282,7 +218,7 @@ export function gqaAccumTermBucket(
   termProgress: number,
 ): number {
   if (!Number.isFinite(termProgress) || termProgress >= ACCUM_SETTLE_THRESHOLD) return -1;
-  const step = Math.max(0, Math.min(5, Math.round(stepperStep)));
+  const step = boundedIndex(stepperStep, 6);
   const totalTerms = step === 2 ? sim.dHead : step === 4 ? sim.keyTokens : 0;
   if (totalTerms <= 1) return -1;
   return Math.min(totalTerms - 1, Math.floor(Math.max(0, termProgress) * totalTerms));
@@ -294,7 +230,7 @@ export function mambaAccumTermBucket(
   termProgress: number,
 ): number {
   if (!Number.isFinite(termProgress) || termProgress >= ACCUM_SETTLE_THRESHOLD) return -1;
-  const step = Math.max(0, Math.min(5, Math.round(stepperStep)));
+  const step = boundedIndex(stepperStep, 6);
   const totalTerms = step === 2 ? sim.convKernel : step === 3 ? 2 : step === 4 ? sim.dState + 1 : 0;
   if (totalTerms <= 1) return -1;
   return Math.min(totalTerms - 1, Math.floor(Math.max(0, termProgress) * totalTerms));
@@ -306,7 +242,7 @@ export function moeAccumTermBucket(
   termProgress: number,
 ): number {
   if (!Number.isFinite(termProgress) || termProgress >= ACCUM_SETTLE_THRESHOLD) return -1;
-  const step = Math.max(0, Math.min(5, Math.round(stepperStep)));
+  const step = boundedIndex(stepperStep, 6);
   const totalTerms = step === 2 || step === 3 || step === 5 ? sim.topK : 0;
   if (totalTerms <= 1) return -1;
   return Math.min(totalTerms - 1, Math.floor(Math.max(0, termProgress) * totalTerms));
@@ -531,7 +467,7 @@ export function toggleSpineWavePlaybackPause(
   wave: SpineWavePlaybackState,
   reducedMotion: boolean,
 ): SpineWavePlaybackState {
-  if (reducedMotion || wave.progress === null) return wave;
+  if (reducedMotion || wave.mode !== 'instructional' || wave.progress === null) return wave;
   return {
     ...wave,
     paused: !wave.paused,
@@ -563,7 +499,7 @@ export function advanceSpineWavePlayback(
 
   const duration = spineWaveDurationMs(wave.mode);
   const clampedDt = Number.isFinite(dtMs) ? Math.max(0, Math.min(100, dtMs)) : 0;
-  const elapsedMs = wave.elapsedMs + clampedDt;
+  const elapsedMs = (Number.isFinite(wave.elapsedMs) ? Math.max(0, wave.elapsedMs) : 0) + clampedDt;
   const progress = Math.max(0, Math.min(1, elapsedMs / duration));
   if (progress >= 1) {
     return {

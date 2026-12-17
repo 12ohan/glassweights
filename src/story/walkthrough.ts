@@ -1,4 +1,5 @@
-import type { PrecisionMode } from '../model/spec';
+import { memoryFor } from '../model/memory';
+import { NEMOTRON_SPEC, type PrecisionMode } from '../model/spec';
 import type { ExecutionMode, TocSectionId, ViewMode } from '../model/state';
 
 export interface WalkthroughChapter {
@@ -1024,6 +1025,7 @@ export interface LiveDecodeBeatSummary {
 export function resolveBeatDisplayCopy(
   beat: WalkthroughBeat,
   liveDecode?: LiveDecodeBeatSummary | null,
+  precision: PrecisionMode = beat.precision,
 ): {
   readonly badge: string;
   readonly paragraphs: readonly string[];
@@ -1053,24 +1055,25 @@ export function resolveBeatDisplayCopy(
   const kvReusePhrase = `${prefixTokens} reused prefix + ${newTokens} new`;
   const prefixSpan =
     prefixTokens > 1 ? `t0..t${prefixTokens - 1}` : prefixTokens === 1 ? 't0' : 'no cached prefix';
-  const kvFp8KiB = totalTokens * 3;
-
   if (beat.id === '7.2') {
+    const memory = memoryFor(NEMOTRON_SPEC, totalTokens, precision);
+    const kv = memory.kvBytes / 1024;
+    const dtype = precision === 'bf16' ? 'BF16' : 'FP8';
     return {
       badge: `AR Decode · ${branchId} · ${tokenTag} · ${stepSplit}`,
       paragraphs:
         prefixTokens > 0
           ? [
               `Live cached AR Decode on ${branchId} (step ${stepIndex}/${maxStepIndex}) just processed ${tokenTag} using ${kvReusePhrase} (${stepSplit} = ${totalTokens} total tokens, ${matrixShape}): watch the 52-layer propagation wave sweep down the emerald spine from Embedding through every bay to Output.`,
-              `Each bay reveals its true scaling law in real time — 23 Mamba-2 bays refresh in place (69 KiB mini / 47.1 MiB prod fixed), 23 MoE bays hold 0 B, and only 6 GQA bays snap +${newTokens} new KV slice onto +Z (${kvFp8KiB} KiB FP8 total). Next greedy candidate for t${nextPos}: "${greedyNextLabel}".`,
+              `Each bay reveals its true scaling law in real time — 23 Mamba-2 bays refresh in place (69 KiB mini / 47.1 MiB prod fixed), 23 MoE bays hold 0 B, and only 6 GQA bays snap +${newTokens} new KV slice onto +Z (${kv} KiB ${dtype} total). Next greedy candidate for t${nextPos}: "${greedyNextLabel}".`,
             ]
           : [
               `Inspecting prefill step 0/${maxStepIndex} on ${branchId} (${kvReusePhrase} = ${totalTokens} tokens ending at ${tokenTag}, ${matrixShape}): all 52 layers are primed to emit the next token directly from cache.`,
-              `Each bay reveals its true scaling law — 23 Mamba-2 bays hold fixed recurrent state (69 KiB mini / 47.1 MiB prod), 23 MoE bays store 0 B, and 6 GQA bays populate ${totalTokens} verbatim KV slices (${kvFp8KiB} KiB FP8). Next greedy candidate for t${nextPos}: "${greedyNextLabel}".`,
+              `Each bay reveals its true scaling law — 23 Mamba-2 bays hold fixed recurrent state (69 KiB mini / 47.1 MiB prod), 23 MoE bays store 0 B, and 6 GQA bays populate ${totalTokens} verbatim KV slices (${kv} KiB ${dtype}). Next greedy candidate for t${nextPos}: "${greedyNextLabel}".`,
             ],
       takeaways: [
         `${branchId} step ${stepIndex}/${maxStepIndex} (${tokenTag}, ${stepSplit} = ${totalTokens} tokens): 23 fixed Mamba registers (69 KiB mini / 47.1 MiB prod) update in place without growing memory`,
-        `23 MoE bays add 0 B; only 6 GQA bays append KV slices (+3 KiB/tok FP8 prod · +0.375 KiB/tok mini · ${kvFp8KiB} KiB at T=${totalTokens}) · next greedy t${nextPos}: "${greedyNextLabel}"`,
+        `23 MoE bays add 0 B; only 6 GQA bays append KV slices (+${memory.kvBytesPerToken / 1024} KiB/tok ${dtype} prod · +0.375 KiB/tok mini · ${kv} KiB at T=${totalTokens}) · next greedy t${nextPos}: "${greedyNextLabel}"`,
       ],
     };
   }

@@ -558,6 +558,41 @@ describe('V4 · 52-Layer Residual-Spine Propagation Wave', () => {
     expect(waveEnd.ribbonCount).toBeGreaterThan(base.ribbonCount);
   });
 
+  it.each([1, 2, 8, 16])(
+    'defaults K/V highlights and arrows to the terminal slice at T=%i',
+    (tokens) => {
+      for (const mode of ['fast', 'instructional'] as const) {
+        const opts = {
+          spec: NEMOTRON_SPEC,
+          tokens,
+          precision: 'bf16' as const,
+          selectedBay: null,
+          hoveredBay: null,
+        };
+        const propagationWave = { mode, progress: 0.95 };
+        const end = buildMacroSpine({ ...opts, propagationWave });
+        const highlighted = extractSolidsByBayAndPart(end).filter(
+          (s) =>
+            s.hl === 1 &&
+            Math.abs(s.ex - 0.36) < 1e-4 &&
+            Math.abs(s.ey - 0.52) < 1e-4 &&
+            Math.abs(s.ez - 0.3) < 1e-4,
+        );
+        expect(highlighted).toHaveLength(24);
+        for (const s of highlighted)
+          expect(s.cz).toBeCloseTo(KV_TRACK_START_Z + 0.42 * (tokens - 1) + 0.15, 5);
+        const atGqa = { mode, progress: 0.05 + (0.86 * 5.5) / 52 };
+        const arrows = (activeTokenIndex?: number) =>
+          buildMacroSpine({
+            ...opts,
+            propagationWave: { ...atGqa, activeTokenIndex },
+          }).ribbonData;
+        expect(arrows()).toEqual(arrows(tokens));
+        if (tokens > 1) expect(arrows()).not.toEqual(arrows(tokens - 1));
+      }
+    },
+  );
+
   it('respects custom activeTokenIndex on propagationWave when highlighting crossed GQA KV slices', () => {
     const waveCustom = buildMacroSpine({
       spec: NEMOTRON_SPEC,

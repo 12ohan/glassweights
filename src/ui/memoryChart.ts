@@ -9,7 +9,7 @@ import {
   tokensFromLogPosition,
 } from '../model/memory';
 import type { NemotronSpec, PrecisionMode } from '../model/spec';
-import { handleModalTabTrap, restoreFocusIfConnected } from './controls';
+import { bindRadios, bindRange, handleModalTabTrap, restoreFocusIfConnected } from './controls';
 
 export interface MemoryChartCallbacks {
   onClose: () => void;
@@ -74,6 +74,7 @@ export class MemoryScalingDrawer {
   private readonly spec: NemotronSpec;
   private readonly host: HTMLElement;
   private readonly cb: MemoryChartCallbacks;
+  private readonly syncPrecision: (mode: PrecisionMode) => void;
   private readonly cleanupFns: (() => void)[] = [];
 
   private readonly card: HTMLElement;
@@ -86,7 +87,10 @@ export class MemoryScalingDrawer {
   private readonly jumpButtons: HTMLButtonElement[] = [];
   private readonly statsGrid: HTMLDivElement;
 
-  private lastKey = '';
+  private lastPrecision?: PrecisionMode;
+  private lastTokens = 0;
+  private probeLine!: SVGLineElement;
+  private probeDots!: SVGCircleElement[];
   private isOpen = false;
   private previouslyFocused: HTMLElement | null = null;
 
@@ -153,15 +157,15 @@ export class MemoryScalingDrawer {
     this.precisionBf16Btn.className = 'seg-btn';
     this.precisionBf16Btn.setAttribute('role', 'radio');
     this.precisionBf16Btn.textContent = 'BF16';
-    this.on(this.precisionBf16Btn, 'click', () => this.cb.onPrecisionChange('bf16'));
 
     this.precisionFp8Btn = document.createElement('button');
     this.precisionFp8Btn.type = 'button';
     this.precisionFp8Btn.className = 'seg-btn';
     this.precisionFp8Btn.setAttribute('role', 'radio');
     this.precisionFp8Btn.textContent = 'FP8 Selective';
-    this.on(this.precisionFp8Btn, 'click', () => this.cb.onPrecisionChange('fp8_selective'));
 
+    this.syncPrecision = bindRadios([this.precisionBf16Btn, this.precisionFp8Btn],
+      ['bf16', 'fp8_selective'], this.cb.onPrecisionChange, this.cleanupFns);
     seg.append(this.precisionBf16Btn, this.precisionFp8Btn);
 
     this.closeBtn = document.createElement('button');
@@ -204,10 +208,7 @@ export class MemoryScalingDrawer {
     this.probeSlider.step = '1';
     this.probeSlider.className = 'mem-probe-slider';
     this.probeSlider.setAttribute('aria-label', 'Context length from 1 to 1,048,576 tokens');
-    this.on(this.probeSlider, 'input', () => {
-      const norm = Number(this.probeSlider.value) / 1000;
-      this.cb.onProbeTokensChange(tokensFromLogPosition(norm));
-    });
+    bindRange(this.probeSlider, value => this.cb.onProbeTokensChange(tokensFromLogPosition(value / 1000)), this.cleanupFns);
 
     const jumpRow = document.createElement('div');
     jumpRow.className = 'mem-jump-row';
@@ -274,16 +275,17 @@ export class MemoryScalingDrawer {
       this.previouslyFocused = active && typeof active.focus === 'function' ? active : null;
     }
 
-    const clampedTokens = Math.max(1, Math.min(MAX_SCALING_TOKENS, Math.round(probeTokens)));
-    const key = `${precision}:${clampedTokens}`;
-    if (key !== this.lastKey) {
-      this.lastKey = key;
-
-      const isBf16 = precision === 'bf16';
-      this.precisionBf16Btn.classList.toggle('is-active', isBf16);
-      this.precisionBf16Btn.setAttribute('aria-checked', String(isBf16));
-      this.precisionFp8Btn.classList.toggle('is-active', !isBf16);
-      this.precisionFp8Btn.setAttribute('aria-checked', String(!isBf16));
+    const clampedTokens = Number.isFinite(probeTokens)
+      ? Math.max(1, Math.min(MAX_SCALING_TOKENS, Math.round(probeTokens))) : 1;
+    // Model and viewBox are fixed per drawer. CSS scales the entire SVG on resize.
+    const redraw = precision !== this.lastPrecision;
+    if (redraw) {
+      this.lastPrecision = precision;
+      this.syncPrecision(precision);
+      this.renderSvg(precision);
+    }
+    if (redraw || clampedTokens !== this.lastTokens) {
+      this.lastTokens = clampedTokens;
 
       const sliderPos = String(Math.round(logPositionFromTokens(clampedTokens) * 1000));
       if (this.probeSlider.value !== sliderPos) {
@@ -295,7 +297,6 @@ export class MemoryScalingDrawer {
         btn.classList.toggle('is-active', Number(btn.dataset.tokens) === clampedTokens);
       }
 
-      this.renderSvg(precision, clampedTokens);
       this.renderProbeStats(precision, clampedTokens);
     }
 
@@ -304,9 +305,8 @@ export class MemoryScalingDrawer {
     }
   }
 
-  private renderSvg(precision: PrecisionMode, probeTokens: number): void {
+  private renderSvg(precision: PrecisionMode): void {
     const cross = memoryCrossovers(this.spec, precision);
-    const probeMem = memoryFor(this.spec, probeTokens, precision);
     const isFp8 = precision === 'fp8_selective';
 
     const svg = svgEl('svg', {
@@ -429,7 +429,6 @@ export class MemoryScalingDrawer {
       1,
       cross.beatsGqaTokens,
       cross.kvExceedsMambaTokens,
-      probeTokens,
       MAX_SCALING_TOKENS,
     ]);
     for (let i = 0; i <= 96; i++) {
@@ -732,41 +731,15 @@ export class MemoryScalingDrawer {
     );
 
     // --- Interactive Probe Vertical Line & Dots ---
-    const px = mapX(probeTokens);
-    const pyNem = mapY(probeMem.hybridTotalBytes);
-    const pyGqa = mapY(probeMem.referenceBytes);
-
-    svg.appendChild(
-      svgEl('line', {
-        x1: px.toFixed(1),
-        y1: PAD_T,
-        x2: px.toFixed(1),
-        y2: PAD_T + PLOT_H,
-        stroke: '#E04F33',
-        'stroke-width': 1.3,
-        'stroke-dasharray': '3 2',
-      }),
-    );
-    svg.appendChild(
-      svgEl('circle', {
-        cx: px.toFixed(1),
-        cy: pyGqa.toFixed(1),
-        r: 4,
-        fill: '#64748B',
-        stroke: '#E04F33',
-        'stroke-width': 1.5,
-      }),
-    );
-    svg.appendChild(
-      svgEl('circle', {
-        cx: px.toFixed(1),
-        cy: pyNem.toFixed(1),
-        r: 5,
-        fill: '#E04F33',
-        stroke: '#FFFFFF',
-        'stroke-width': 1.8,
-      }),
-    );
+    this.probeLine = svgEl('line', {
+      y1: PAD_T, y2: PAD_T + PLOT_H, stroke: '#E04F33',
+      'stroke-width': 1.3, 'stroke-dasharray': '3 2',
+    });
+    this.probeDots = [
+      svgEl('circle', { r: 4, fill: '#64748B', stroke: '#E04F33', 'stroke-width': 1.5 }),
+      svgEl('circle', { r: 5, fill: '#E04F33', stroke: '#FFFFFF', 'stroke-width': 1.8 }),
+    ];
+    svg.append(this.probeLine, ...this.probeDots);
 
     // Top-left legend inside plot
     const legX = PAD_L + 10;
@@ -825,13 +798,19 @@ export class MemoryScalingDrawer {
 
   private renderProbeStats(precision: PrecisionMode, probeTokens: number): void {
     const m = memoryFor(this.spec, probeTokens, precision);
+    const x = mapX(probeTokens).toFixed(1);
+    this.probeLine.setAttribute('x1', x);
+    this.probeLine.setAttribute('x2', x);
+    this.probeDots.forEach((dot, i) => {
+      dot.setAttribute('cx', x);
+      dot.setAttribute('cy', mapY(i ? m.hybridTotalBytes : m.referenceBytes).toFixed(1));
+    });
     const ratio = m.referenceBytes / m.hybridTotalBytes;
     const savingsText =
       ratio >= 1
         ? `${ratio.toFixed(2)}× smaller`
         : `${(m.hybridTotalBytes / m.referenceBytes).toFixed(1)}× fixed base`;
 
-    this.statsGrid.innerHTML = '';
     const cards: readonly { label: string; value: string; bytes: string; tone?: string }[] = [
       {
         label: 'Mamba-2 fixed (23 bays)',
@@ -854,29 +833,23 @@ export class MemoryScalingDrawer {
         label: '52-layer GQA ref',
         value: formatBytesAdaptive(m.referenceBytes),
         bytes: `${savingsText}`,
-        tone: ratio >= 1 ? 'green' : 'muted',
       },
     ];
 
-    for (const c of cards) {
-      const box = document.createElement('div');
-      box.className = `mem-stat-cell${c.tone ? ` is-${c.tone}` : ''}`;
-
-      const lbl = document.createElement('div');
-      lbl.className = 'mem-stat-label';
-      lbl.textContent = c.label;
-
-      const val = document.createElement('div');
-      val.className = 'mem-stat-value';
-      val.textContent = c.value;
-
-      const sub = document.createElement('div');
-      sub.className = 'mem-stat-sub';
-      sub.textContent = c.bytes;
-
-      box.append(lbl, val, sub);
-      this.statsGrid.appendChild(box);
-    }
+    cards.forEach((c, i) => {
+      let box = this.statsGrid.children[i];
+      if (!box) {
+        box = this.statsGrid.appendChild(document.createElement('div'));
+        box.className = `mem-stat-cell${c.tone ? ` is-${c.tone}` : ''}`;
+        for (const name of ['label', 'value', 'sub']) {
+          box.appendChild(document.createElement('div')).className = 'mem-stat-' + name;
+        }
+      }
+      [c.label, c.value, c.bytes].forEach((text, j) => {
+        const el = box.children[j];
+        if (el.textContent !== text) el.textContent = text;
+      });
+    });
   }
 
   dispose(): void {

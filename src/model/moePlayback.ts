@@ -1,3 +1,4 @@
+import { boundedIndex, finite, positiveInt } from '../math/cacheContracts';
 import {
   moeStepperCellForState,
   type MoeCellRef,
@@ -35,14 +36,78 @@ export function normalizeMoeWeightCell(cell: MoeCellRef): MoeCellRef {
   return rest;
 }
 
-/** Clamp active MoE focus token to `[0..tokens-1]` (defaults to `tokens - 1`). */
-export function resolveActiveMoeFocusToken(
-  moeFocusToken: number | null,
-  tokens: number,
-): number {
-  const clampedT = Math.max(1, Math.round(tokens));
-  const raw = moeFocusToken === null ? clampedT - 1 : moeFocusToken;
-  return Math.max(0, Math.min(clampedT - 1, Math.round(raw)));
+export function resolveActiveMoeFocusToken(token: number | null, tokens: number): number {
+  return boundedIndex(token ?? tokens - 1, positiveInt(tokens, 'tokens'));
+}
+
+/** Fractional split inside MoE Step 4 (`4. Routed ReLU²`): `routed_act` -> `routed_sum`. */
+export const MOE_STEP3_SUM_SPLIT = 0.25;
+
+/** Fractional split inside MoE Step 6 (`6. Merge + Res`): `moe_out` -> `residual`. */
+export const MOE_STEP5_RESIDUAL_SPLIT = 0.60;
+
+/**
+ * Resolve the active MoE stepper cell during playback/scrubbing, extending Step 4 (`Routed ReLU²`)
+ * into `routed_sum` and Step 6 (`Merge + Res`) into `moe_out` so 6-branch weighted accumulation
+ * is visibly swept end-to-end without altering `moeStepperCellForState`.
+ */
+export function resolveMoeStepperCellForAccum(
+  sim: MoeSimResult,
+  stepperStep: number,
+  subProgress: number,
+  focusToken: number,
+  focusExpert: number,
+): MoeCellRef {
+  const t = boundedIndex(focusToken, sim.tokens);
+  focusExpert = boundedIndex(focusExpert, sim.nRoutedExperts);
+  const p = Math.max(0, Math.min(0.9999, finite(subProgress)));
+  const step = boundedIndex(stepperStep, 6);
+
+  if (step === 3) {
+    if (p < MOE_STEP3_SUM_SPLIT) {
+      const localP = p / MOE_STEP3_SUM_SPLIT;
+      const hRow = Math.min(sim.dExp - 1, Math.floor(localP * sim.dExp));
+      return {
+        tensor: 'routed_act',
+        row: hRow,
+        col: 0,
+        tokenIndex: t,
+        expertId: focusExpert,
+      };
+    }
+    const localP = (p - MOE_STEP3_SUM_SPLIT) / (1 - MOE_STEP3_SUM_SPLIT);
+    const ch = Math.min(sim.d - 1, Math.floor(localP * sim.d));
+    return {
+      tensor: 'routed_sum',
+      row: t,
+      col: ch,
+      tokenIndex: t,
+      expertId: focusExpert,
+    };
+  }
+
+  if (step === 5) {
+    if (p < MOE_STEP5_RESIDUAL_SPLIT) {
+      const localP = p / MOE_STEP5_RESIDUAL_SPLIT;
+      const ch = Math.min(sim.d - 1, Math.floor(localP * sim.d));
+      return {
+        tensor: 'moe_out',
+        row: t,
+        col: ch,
+        tokenIndex: t,
+      };
+    }
+    const localP = (p - MOE_STEP5_RESIDUAL_SPLIT) / (1 - MOE_STEP5_RESIDUAL_SPLIT);
+    const ch = Math.min(sim.d - 1, Math.floor(localP * sim.d));
+    return {
+      tensor: 'residual',
+      row: t,
+      col: ch,
+      tokenIndex: t,
+    };
+  }
+
+  return moeStepperCellForState(sim, step, p, t, focusExpert);
 }
 
 /** Remap a MoE cell reference onto token `tok` (synchronizing Top-6 slot expert when applicable). */
@@ -51,12 +116,12 @@ export function remapMoeCellToken(
   tok: number,
   sim: MoeSimResult,
 ): MoeCellRef {
-  const clampedTok = Math.max(0, Math.min(sim.tokens - 1, Math.round(tok)));
+  const clampedTok = boundedIndex(tok, sim.tokens);
   if (isMoeWeightTensor(cell.tensor)) {
     return normalizeMoeWeightCell(cell);
   }
   if (cell.tensor === 'topk_weights') {
-    const slot = Math.max(0, Math.min(sim.topK - 1, cell.rankSlot ?? cell.col));
+    const slot = boundedIndex(cell.rankSlot ?? cell.col, sim.topK);
     const winnerId = sim.topk_indices[clampedTok * sim.topK + slot];
     return { ...cell, tokenIndex: clampedTok, rankSlot: slot, col: slot, expertId: winnerId };
   }
@@ -142,7 +207,7 @@ export function resolveEffectiveMoeCell(
   const tok = resolveActiveMoeFocusToken(moeFocusToken, sim.tokens);
   const exp =
     moeActiveExpert !== null
-      ? Math.max(0, Math.min(sim.nRoutedExperts - 1, moeActiveExpert))
+      ? boundedIndex(moeActiveExpert, sim.nRoutedExperts)
       : sim.topk_indices[tok * sim.topK];
 
   if (moeHoveredCell) {
@@ -166,7 +231,7 @@ export function resolveEffectiveMoeCell(
   }
 
   if (moeStepperActive) {
-    return moeStepperCellForState(
+    return resolveMoeStepperCellForAccum(
       sim,
       moeStepperStep,
       moeStepperSubProgress,
@@ -191,6 +256,7 @@ export function stepMoeFocusToken(
   moeSelectedCell: MoeCellRef | null,
 ): MoeTokenStepResult {
   const cur = resolveActiveMoeFocusToken(moeFocusToken, sim.tokens);
+  if (delta !== 1 && delta !== -1) throw new RangeError('delta');
   const nextToken = (cur + delta + sim.tokens) % sim.tokens;
   const nextSelectedCell =
     moeSelectedCell !== null ? remapMoeCellToken(moeSelectedCell, nextToken, sim) : null;
