@@ -92,6 +92,31 @@ export {
   shouldDeferGlobalShortcut,
 };
 
+// Coalesce range events, retaining the user's value across intervening UI syncs.
+export function bindRange(input: HTMLInputElement, apply: (value: number) => void, cleanup: (() => void)[]) {
+  let frame: number | undefined;
+  let value: number;
+  const flush = () => {
+    if (frame === undefined) return;
+    cancelAnimationFrame(frame);
+    frame = undefined;
+    if (Number.isFinite(value)) apply(value);
+  };
+  const queue = () => {
+    value = Number(input.value);
+    frame ??= requestAnimationFrame(flush);
+  };
+  input.addEventListener('input', queue);
+  input.addEventListener('change', flush);
+  input.addEventListener('pointerup', flush);
+  cleanup.push(() => {
+    if (frame !== undefined) cancelAnimationFrame(frame);
+    input.removeEventListener('input', queue);
+    input.removeEventListener('change', flush);
+    input.removeEventListener('pointerup', flush);
+  });
+}
+
 export function bindRadios<T>(buttons: HTMLButtonElement[], values: T[], select: (value: T) => void, cleanup: (() => void)[]) {
   const key = (ev: KeyboardEvent) => handleRadioGroupKeydown(buttons, ev, (_, i) => select(values[i]));
   buttons.forEach((button, i) => {
@@ -1047,12 +1072,7 @@ export class MacroControls {
         this.on(btn, 'keydown', onStepTabKeydown);
       }
     }
-    this.on(this.els.gqaStepScrub, 'input', () => {
-      const val = Number.parseInt(this.els.gqaStepScrub.value, 10);
-      if (Number.isFinite(val)) {
-        this.cb.onGqaStepScrub(Math.max(0, Math.min(100, val)) / 100);
-      }
-    });
+    bindRange(this.els.gqaStepScrub, value => this.cb.onGqaStepScrub(value / 100), this.cleanupFns);
   }
 
   closeFormulaNotePopover(): boolean {

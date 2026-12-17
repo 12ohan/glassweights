@@ -517,7 +517,7 @@ export interface ValueAtlasKeyInput {
   readonly executionMode: ExecutionMode;
   readonly executionId: string;
   readonly tokenCount: number;
-  readonly precision: PrecisionMode;
+  readonly precision?: PrecisionMode;
   readonly gqaGroup0Head: number;
   readonly gqaGroup1Head: number;
   readonly mambaActiveHead: number;
@@ -525,10 +525,10 @@ export interface ValueAtlasKeyInput {
   readonly moeFocusToken: number;
   readonly moeFocusExpert: number;
   readonly outputFocusToken: number;
-  readonly stepperActive: boolean;
-  readonly stepperStep: number;
-  readonly stepperTermBucket: number;
-  readonly reducedMotion: boolean;
+  readonly stepperActive?: boolean;
+  readonly stepperStep?: number;
+  readonly stepperTermBucket?: number;
+  readonly reducedMotion?: boolean;
   readonly atlasWidth: number;
   readonly atlasHeight: number;
   readonly atlasByteLength: number;
@@ -555,10 +555,7 @@ export function computeValueAtlasContentKey(input: ValueAtlasKeyInput): string {
     input.executionMode,
     input.executionId,
     input.tokenCount,
-    input.precision,
     modeSpecific,
-    input.stepperActive ? `s1:${input.stepperStep}:b${input.stepperTermBucket}` : 's0',
-    input.reducedMotion ? 'rm1' : 'rm0',
     `${input.atlasWidth}x${input.atlasHeight}:${input.atlasByteLength}`,
   ].join('|');
 }
@@ -631,7 +628,8 @@ function boot(): void {
   let pendingHoverRafId: number | null = null;
   let latestHoverClientX = 0;
   let latestHoverClientY = 0;
-  let lastUploadedAtlasKey = '';
+  // The packed arrays are immutable. Hold just the current texture's backing words.
+  let resident: { key: string; width: number; words: Uint32Array } | null = null;
   let lastOverlayRenderKey = '';
   let lastChromeKey = '';
   let sceneBuildVersion = 0;
@@ -1131,48 +1129,14 @@ function boot(): void {
   const currentAtlasKeyForCutaway = (cutaway: CutawaySceneGeometry): string => {
     const atlas = cutaway.valueAtlas;
     if (!atlas) return '';
-    const bayId =
-      state.mode === 'cutaway_mamba'
-        ? state.mambaBayId
-        : state.mode === 'cutaway_moe'
-          ? state.moeBayId
-          : state.mode === 'cutaway_gqa'
-            ? state.gqaBayId
-            : state.mode === 'cutaway_output'
-              ? NEMOTRON_SPEC.bays.length + 1
-              : 0;
     const tokenCount = activeCutawayTokens();
-    const stepperActive =
-      state.mode === 'cutaway_gqa'
-        ? state.gqaStepperActive
-        : state.mode === 'cutaway_mamba'
-          ? state.mambaStepperActive
-          : state.mode === 'cutaway_moe'
-            ? state.moeStepperActive
-            : false;
-    const stepperStep =
-      state.mode === 'cutaway_gqa'
-        ? state.gqaStepperStep
-        : state.mode === 'cutaway_mamba'
-          ? state.mambaStepperStep
-          : state.mode === 'cutaway_moe'
-            ? state.moeStepperStep
-            : 0;
-    const stepperTermBucket =
-      state.mode === 'cutaway_gqa' && cutaway.gqaSim
-        ? gqaAccumTermBucket(cutaway.gqaSim, state.gqaStepperStep, state.gqaAccumTermProgress)
-        : state.mode === 'cutaway_mamba' && cutaway.mambaSim
-          ? mambaAccumTermBucket(cutaway.mambaSim, state.mambaStepperStep, state.mambaAccumTermProgress)
-          : state.mode === 'cutaway_moe' && cutaway.moeSim
-            ? moeAccumTermBucket(cutaway.moeSim, state.moeStepperStep, state.moeAccumTermProgress)
-            : -1;
+    const inspected = cutaway.outputFormula?.cell;
     return computeValueAtlasContentKey({
       mode: state.mode,
-      bayId,
+      bayId: cutaway.bayId,
       executionMode: state.executionMode,
       executionId: currentExecutionIdentity(),
       tokenCount,
-      precision: state.precision,
       gqaGroup0Head: cutaway.gqaStats?.activeGroup0Head ?? state.gqaActiveGroup0Head,
       gqaGroup1Head: cutaway.gqaStats?.activeGroup1Head ?? state.gqaActiveGroup1Head,
       mambaActiveHead: cutaway.mambaStats?.activeHead ?? state.mambaActiveHead,
@@ -1181,11 +1145,8 @@ function boot(): void {
       moeFocusExpert:
         cutaway.moeStats?.focusExpert ??
         (state.mode === 'cutaway_moe' ? activeMoeFocusExpert(cutaway.moeSim ?? activeMoeSim()) : 0),
-      outputFocusToken: clampedOutputFocusToken(tokenCount),
-      stepperActive,
-      stepperStep,
-      stepperTermBucket,
-      reducedMotion: state.reducedMotion,
+      outputFocusToken: inspected?.tensor === 'logits' || inspected?.tensor === 'probs'
+        ? inspected.tokenIndex ?? 0 : clampedOutputFocusToken(tokenCount),
       atlasWidth: atlas.width,
       atlasHeight: atlas.height,
       atlasByteLength: atlas.data.byteLength,
@@ -1212,7 +1173,6 @@ function boot(): void {
             : null,
       });
       currentCutawayScene = null;
-      lastUploadedAtlasKey = '';
       sceneBuildVersion++;
       if (device && !device.isLost && solidsPass && linesPass && ribbonsPass) {
         solidsPass.upload(currentTowerScene.solidData, currentTowerScene.solidCount);
@@ -1234,14 +1194,18 @@ function boot(): void {
       ) {
         if (currentCutawayScene.sheetData && currentCutawayScene.sheetCount && currentCutawayScene.sheetCount > 0) {
           if (currentCutawayScene.valueAtlas) {
-            const atlasKey = currentAtlasKeyForCutaway(currentCutawayScene);
-            if (atlasKey !== lastUploadedAtlasKey) {
-              sheetsPass.uploadValueAtlas(
-                currentCutawayScene.valueAtlas.width,
-                currentCutawayScene.valueAtlas.height,
-                currentCutawayScene.valueAtlas.data,
-              );
-              lastUploadedAtlasKey = atlasKey;
+            const key = currentAtlasKeyForCutaway(currentCutawayScene);
+            if (key !== resident?.key) {
+              const { width, height, data } = currentCutawayScene.valueAtlas;
+              const words = new Uint32Array(data.buffer, data.byteOffset, data.length);
+              // Distinct selections can resolve to identical values. Compare exact
+              // RG32F bits (including masks and signed zeros) for matching shapes.
+              const prev = resident?.words;
+              if (width !== resident?.width || prev?.length !== words.length ||
+                  words.some((word, i) => word !== prev[i])) {
+                sheetsPass.uploadValueAtlas(width, height, data);
+              }
+              resident = { key, width, words };
             }
           }
           sheetsPass.upload(
@@ -1256,7 +1220,6 @@ function boot(): void {
             currentCutawayScene.flowIndices ?? new Uint32Array(0),
           );
         } else {
-          lastUploadedAtlasKey = '';
           solidsPass.upload(currentCutawayScene.solidData, currentCutawayScene.solidCount);
           linesPass.upload(currentCutawayScene.lineData, currentCutawayScene.lineCount);
           ribbonsPass.upload(currentCutawayScene.ribbonData, currentCutawayScene.ribbonCount);
@@ -2035,7 +1998,7 @@ function boot(): void {
     },
     onProbeTokensChange: (tokens: number) => {
       state.memoryProbeTokens = tokens;
-      syncUi();
+      memoryDrawer.sync(state.memoryChartOpen, state.precision, tokens);
     },
   });
 
@@ -3429,7 +3392,7 @@ function boot(): void {
       window.cancelAnimationFrame(pendingRafId);
       pendingRafId = null;
     }
-    lastUploadedAtlasKey = '';
+    resident = null;
     lastOverlayRenderKey = '';
     if (device) device.markLost(true);
     syncUi();
@@ -3446,7 +3409,7 @@ function boot(): void {
     if (!device) return;
     try {
       buildPasses(device.gl);
-      lastUploadedAtlasKey = '';
+      resident = null;
       lastOverlayRenderKey = '';
       device.markLost(false);
       hideFallbackMessage(fallbackEl);
@@ -3456,7 +3419,7 @@ function boot(): void {
       drawNow();
     } catch {
       device.markLost(true);
-      lastUploadedAtlasKey = '';
+      resident = null;
       showFallbackCard(
         fallbackEl,
         'WebGL2 Context Recovery Failed',

@@ -817,6 +817,31 @@ describe('PR-17, PR-3, PR-13: WAI-ARIA Tabs, modal focus trap/restore, concise t
     expect(doc.activeElement).toBe(firstBtn);
   });
 
+  it('reuses axes, probe marks and stats across token changes and redraws for precision', () => {
+    installShimDocument();
+    const host = new ShimElement('div');
+    const drawer = new MemoryScalingDrawer(NEMOTRON_SPEC, host as unknown as HTMLElement, {
+      onClose: vi.fn(), onPrecisionChange: vi.fn(), onProbeTokensChange: vi.fn(),
+    });
+    const nodes = () => host.findAll(el => ['SVG', 'PATH', 'POLYLINE', 'LINE', 'CIRCLE'].includes(el.tagName)
+      || el.className === 'mem-stat-value');
+    drawer.sync(true, 'bf16', 8192);
+    const before = nodes();
+    const dot = before.filter(el => el.tagName === 'CIRCLE').at(-1)!;
+    const cx = dot.getAttribute('cx');
+    const text = host.textContent;
+    drawer.sync(true, 'bf16', 16384);
+    const after = nodes();
+    expect(after.length).toBe(before.length);
+    expect(after.every((node, i) => node === before[i])).toBe(true);
+    expect(dot.getAttribute('cx')).not.toBe(cx);
+    expect(host.textContent).not.toBe(text);
+    drawer.sync(true, 'fp8_selective', 16384);
+    expect(nodes()[0] === before[0]).toBe(false);
+    expect(host.textContent).toContain('6 GQA KV (FP8)');
+    drawer.dispose();
+  });
+
   it('moves focus into MemoryScalingDrawer and Shortcuts Popover on open, traps Tab, and restores focus on close', () => {
     const doc = installShimDocument();
     const host = new ShimElement('div');
@@ -1198,7 +1223,7 @@ describe('PR-11 / PR-12 / PR-14: Idle RAF gate, atlasContentKey invariance, and 
     expect(computeValueAtlasContentKey({ ...baseInput, gqaGroup0Head: 5 })).not.toBe(kHoverCellA);
     expect(computeValueAtlasContentKey({ ...baseInput, bayId: 43 })).not.toBe(kHoverCellA);
     expect(computeValueAtlasContentKey({ ...baseInput, tokenCount: 9 })).not.toBe(kHoverCellA);
-    expect(computeValueAtlasContentKey({ ...baseInput, precision: 'fp8_selective' })).not.toBe(kHoverCellA);
+    expect(computeValueAtlasContentKey({ ...baseInput, precision: 'fp8_selective' })).toBe(kHoverCellA);
     expect(computeValueAtlasContentKey({ ...baseInput, executionId: 'exec-ar-step-2' })).not.toBe(kHoverCellA);
     expect(
       computeValueAtlasContentKey({
@@ -1207,8 +1232,12 @@ describe('PR-11 / PR-12 / PR-14: Idle RAF gate, atlasContentKey invariance, and 
         stepperStep: 2,
         stepperTermBucket: 1,
       }),
-    ).not.toBe(kHoverCellA);
-    expect(computeValueAtlasContentKey({ ...baseInput, reducedMotion: true })).not.toBe(kHoverCellA);
+    ).toBe(kHoverCellA);
+    expect(computeValueAtlasContentKey({ ...baseInput, reducedMotion: true })).toBe(kHoverCellA);
+    expect(computeValueAtlasContentKey({ ...baseInput, gqaGroup1Head: 27 })).not.toBe(kHoverCellA);
+    const mamba = { ...baseInput, mode: 'cutaway_mamba' } as const;
+    expect(computeValueAtlasContentKey({ ...mamba, mambaStateToken: 1 }))
+      .not.toBe(computeValueAtlasContentKey(mamba));
     expect(computeValueAtlasContentKey({ ...baseInput, atlasWidth: 256 })).not.toBe(kHoverCellA);
     expect(computeValueAtlasContentKey({ ...baseInput, mode: 'cutaway_mamba' })).not.toBe(kHoverCellA);
   });

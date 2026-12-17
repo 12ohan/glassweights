@@ -9,6 +9,8 @@ import { localToWorldOnFrame } from '../../src/render/sheetFrame';
 
 interface WebGL2Telemetry {
   vp?: number[];
+  bufferWrites: number;
+  atlasDiffs: number[];
   hasWebGL2: boolean;
   glErrors: number[];
   totalDrawCalls: number;
@@ -64,6 +66,8 @@ function attachErrorGuards(page: Page): PageErrorGuard {
 async function installWebGL2Telemetry(page: Page): Promise<void> {
   await page.addInitScript(() => {
     const telemetry: WebGL2Telemetry = {
+      bufferWrites: 0,
+      atlasDiffs: [],
       hasWebGL2: false,
       glErrors: [],
       totalDrawCalls: 0,
@@ -182,8 +186,24 @@ async function installWebGL2Telemetry(page: Page): Promise<void> {
         origBindBuffer(target, buffer);
       };
 
+      // Keep the copy inside the page. Only changed-byte counts cross the wire.
+      let previous: Uint8Array | undefined;
+      const upload = gl.texImage2D.bind(gl);
+      gl.texImage2D = ((...args: unknown[]) => {
+        const data = args[8];
+        if (args[2] === gl.RG32F && data instanceof Float32Array) {
+          const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+          let diff = 0;
+          for (let i = 0; i < bytes.length; i++) if (bytes[i] !== previous?.[i]) diff++;
+          telemetry.atlasDiffs.push(diff);
+          previous = bytes.slice();
+        }
+        return (upload as (...a: unknown[]) => void)(...args);
+      }) as WebGL2RenderingContext['texImage2D'];
+
       const origBufferData = gl.bufferData.bind(gl);
       gl.bufferData = ((...args: unknown[]) => {
+        telemetry.bufferWrites++;
         const [target, srcData] = args;
         if (
           target === gl.ARRAY_BUFFER &&
@@ -1452,4 +1472,89 @@ test('Nano pinch handoff, lost capture, pan and orbit at DPR 2', async ({browser
     expect(await view()).not.toEqual(before);
   }
   await page.close();
+});
+
+test('Nano efficiency keeps one pending scrub per frame and flushes the last probe', async ({ page }) => {
+  await openNano(page);
+  await page.locator('[data-mode="cutaway_gqa"]').click();
+  await waitFrames(page, 2);
+  const slider = page.locator('#gqa-step-scrub');
+  const writes = await slider.evaluate(async (input: HTMLInputElement) => {
+    const t = window.__webgl2Telemetry!;
+    const before = t.bufferWrites;
+    for (const pct of [1, 20, 30, 47, 55, 60, 65, 67]) {
+      input.value = String(pct);
+      input.dispatchEvent(new Event('input'));
+    }
+    const queued = t.bufferWrites - before;
+    await new Promise(requestAnimationFrame);
+    return { queued, rendered: t.bufferWrites - before, value: input.value };
+  });
+  expect(writes.queued).toBe(0);
+  expect(writes.rendered).toBeGreaterThan(0);
+  expect(writes.rendered).toBeLessThanOrEqual(6);
+  expect(writes.value).toBe('67');
+  await page.keyboard.press('m');
+  const probe = page.locator('#mem-probe-slider');
+  const result = await probe.evaluate((el: HTMLInputElement) => {
+    const svg = document.querySelector('.mem-svg')!;
+    const out = () => document.querySelector('.mem-probe-output')!.textContent;
+    const start = out();
+    for (const n of [0, 31, 500, 909, 1000]) {
+      el.value = String(n);
+      el.dispatchEvent(new Event('input'));
+    }
+    const pending = out() === start;
+    el.dispatchEvent(new Event('pointerup'));
+    return { pending, retained: svg.isConnected, output: out(), value: el.value };
+  });
+  expect(result).toMatchObject({ pending: true, retained: true, value: '1000' });
+  expect(result.output).toMatch(/1M|1,048,576/);
+});
+
+test('Nano efficiency compares RG32F bytes across presentation, Q27, Mamba and GL replacement', async ({ page }) => {
+  await openNano(page);
+  const diffs = async () => (await getTelemetry(page)).atlasDiffs;
+  for (const mode of ['embedding', 'moe', 'output', 'mamba', 'gqa']) {
+    await page.locator('[data-mode="cutaway_' + mode + '"]').click();
+    await waitFrames(page, 2);
+    const start = (await diffs()).length;
+    for (const pct of [0, 20, 49, 67, 99]) await setRangeInputValue(page.locator('#gqa-step-scrub'), pct);
+    await page.locator('#precision-fp8').click();
+    await page.locator('#precision-bf16').click();
+    if (mode === 'mamba') {
+      await page.keyboard.press('Escape');
+      await page.getByTestId('mamba-t-prev').click();
+    }
+    const changes = (await diffs()).slice(start);
+    expect.soft(changes, mode).not.toContain(0);
+    if (mode === 'mamba') expect(changes.some(n => n > 0)).toBe(true);
+  }
+  await page.keyboard.press('Escape');
+  const before = (await diffs()).length;
+  await page.locator('[data-qhead="27"]').click();
+  await waitFrames(page, 2);
+  expect((await diffs()).slice(before)).toEqual([expect.any(Number)]);
+  expect((await diffs()).at(-1)).toBeGreaterThan(0);
+  await cycleContext(page);
+  expect((await diffs()).slice(before + 1)).toEqual([0]);
+});
+
+test('Nano retries without MSAA after a failed resolve allocation', async ({ page }) => {
+  await page.addInitScript(() => {
+    const gl = WebGL2RenderingContext.prototype;
+    const create = gl.createFramebuffer;
+    let count = 0;
+    gl.createFramebuffer = function (this: WebGL2RenderingContext) {
+      if (++count === 2) {
+        document.documentElement.dataset.resolveFailed = 'yes';
+        return null;
+      }
+      return create.call(this);
+    } as typeof create;
+  });
+  await openNano(page);
+  await expect(page.locator('html')).toHaveAttribute('data-resolve-failed', 'yes');
+  await assertCanvasRenderedNonBlank(page.locator('#gl-canvas'), 'resolve failure');
+  expect((await getTelemetry(page)).glErrors).toEqual([]);
 });
