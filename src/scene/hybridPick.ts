@@ -21,7 +21,48 @@ import {
   type MoeCellRef,
   type MoeTensorKey,
 } from '../math/moeSim';
-import type { PickHit } from '../render/pick';
+import type { Vec3 } from '../model/spec';
+import {
+  DEFAULT_FOV_DEG,
+  MAX_CAMERA_DISTANCE,
+  MIN_CAMERA_DISTANCE,
+  type CameraPose,
+} from '../model/state';
+import {
+  aabbCorners,
+  computeCameraBasis,
+  dot3,
+  type AABB,
+  type ViewportMetrics,
+} from '../render/camera';
+import {
+  LINE_INSTANCE_FLOATS,
+  LINE_STYLE_GUIDE,
+  pushBoxFrameXZ,
+  pushDashedFrameXZ,
+  pushFreeGuideLine,
+} from '../render/linePacking';
+import type { PickBox, PickHit } from '../render/pick';
+import { FlowRibbonBuilder } from '../render/ribbons';
+import {
+  makeSheetFrame3D,
+  sheetFrameWorldAabb,
+  type SheetBasisAxes,
+} from '../render/sheetFrame';
+import {
+  SHEET_HL_ACTIVE,
+  SHEET_HL_BF16_GOLD,
+  SHEET_INSTANCE_FLOATS,
+  SHEET_KIND_GHOST_RAIL,
+  SHEET_KIND_STANDARD,
+  SHEET_REVEAL_FLOATS,
+} from '../render/sheets';
+import type { SheetGeomRecord } from './sheetInspector';
+import {
+  SOLID_INSTANCE_FLOATS,
+  type DimensionCaliper,
+  type LandmarkAnchor,
+} from './spine';
 
 const GQA_TENSOR_KEYS = new Set<string>([
   'input', 'rmsnorm', 'w_q', 'w_k', 'w_v', 'q', 'kv_k', 'kv_v',
@@ -38,7 +79,7 @@ const MAMBA_SEQUENCE_TENSOR_KEYS = new Set<string>([
 ]);
 
 const MOE_TENSOR_KEYS = new Set<string>([
-  'input', 'rmsnorm', 'w_router', 'router_bank', 'topk_weights',
+  'input', 'rmsnorm', 'u_mod', 'w_router', 'router_bank', 'topk_weights',
   'routed_w_up', 'routed_pre', 'routed_act', 'routed_w_down', 'routed_sum',
   'shared_w_up', 'shared_act', 'shared_w_down', 'shared_out', 'moe_out', 'residual',
 ]);
@@ -249,4 +290,290 @@ export function pickHitToMoeCell(
     col: hit.hitCol,
     tokenIndex: hit.hitRow,
   };
+}
+
+
+export interface HybridSpatialCameraOptions {
+  readonly topInsetPx?: number;
+  readonly bottomInsetPx?: number;
+  readonly isNarrow?: boolean;
+  readonly azimuthDeg?: number;
+  readonly elevationDeg?: number;
+}
+
+export interface HybridSpatialCameraDefaults {
+  readonly narrowMaxWidth: number;
+  readonly narrowAzimuthDeg: number;
+  readonly wideAzimuthDeg: number;
+  readonly narrowElevationDeg: number;
+  readonly wideElevationDeg: number;
+  readonly narrowFillX: number;
+  readonly wideFillX: number;
+  readonly narrowFillY: number;
+  readonly wideFillY: number;
+}
+
+export const HYBRID_SPATIAL_CAM_DEFAULTS: HybridSpatialCameraDefaults = {
+  narrowMaxWidth: 760,
+  narrowAzimuthDeg: 17,
+  wideAzimuthDeg: 20,
+  narrowElevationDeg: 25,
+  wideElevationDeg: 23.5,
+  narrowFillX: 0.94,
+  wideFillX: 0.96,
+  narrowFillY: 0.90,
+  wideFillY: 0.93,
+};
+
+export function fitHybridSpatialCamera(
+  bounds: AABB,
+  metrics: ViewportMetrics,
+  defaults: HybridSpatialCameraDefaults,
+  options?: HybridSpatialCameraOptions,
+): CameraPose {
+  const isNarrow = options?.isNarrow ?? metrics.innerWidth < defaults.narrowMaxWidth;
+  const topInset = Math.max(0, options?.topInsetPx ?? (isNarrow ? 12 : 84));
+  const bottomInset = Math.max(0, options?.bottomInsetPx ?? (isNarrow ? 12 : 118));
+  const azimuthDeg = options?.azimuthDeg ?? (isNarrow ? defaults.narrowAzimuthDeg : defaults.wideAzimuthDeg);
+  const elevationDeg = options?.elevationDeg ?? (isNarrow ? defaults.narrowElevationDeg : defaults.wideElevationDeg);
+  const fovDeg = DEFAULT_FOV_DEG;
+  const fillX = isNarrow ? defaults.narrowFillX : defaults.wideFillX;
+  const fillY = isNarrow ? defaults.narrowFillY : defaults.wideFillY;
+
+  const basis = computeCameraBasis(azimuthDeg, elevationDeg);
+  const corners = aabbCorners(bounds);
+
+  let minR = Infinity, maxR = -Infinity;
+  let minU = Infinity, maxU = -Infinity;
+  let minE = Infinity, maxE = -Infinity;
+
+  for (const p of corners) {
+    const r = dot3(p, basis.right);
+    const u = dot3(p, basis.up);
+    const e = dot3(p, basis.eyeDir);
+    if (r < minR) minR = r;
+    if (r > maxR) maxR = r;
+    if (u < minU) minU = u;
+    if (u > maxU) maxU = u;
+    if (e < minE) minE = e;
+    if (e > maxE) maxE = e;
+  }
+
+  const midR = 0.5 * (minR + maxR);
+  const midU = 0.5 * (minU + maxU);
+  const midE = 0.5 * (minE + maxE);
+
+  const safeW = Math.max(1, metrics.innerWidth);
+  const safeH = Math.max(1, metrics.innerHeight);
+  const clampedTop = Math.min(topInset, safeH * 0.42);
+  const clampedBottom = Math.min(bottomInset, safeH * 0.42);
+  const usableH = Math.max(80, safeH - clampedTop - clampedBottom);
+  const usableFracY = Math.max(0.25, Math.min(1, usableH / safeH));
+
+  const aspect = Math.max(0.25, safeW / safeH);
+  const tanHalfFovY = Math.tan((fovDeg * 0.5) * (Math.PI / 180));
+  const tanHalfFovX = tanHalfFovY * aspect;
+
+  const ndcYCenter = (clampedBottom - clampedTop) / safeH;
+  const ndcYHalfSpan = Math.max(0.15, fillY * usableFracY);
+  const ndcYMax = ndcYCenter + ndcYHalfSpan;
+  const ndcYMin = ndcYCenter - ndcYHalfSpan;
+
+  let requiredDist = MIN_CAMERA_DISTANCE;
+  for (const p of corners) {
+    const dr = dot3(p, basis.right) - midR;
+    const du = dot3(p, basis.up) - midU;
+    const de = dot3(p, basis.eyeDir) - midE;
+
+    const dX = de + Math.abs(dr) / (tanHalfFovX * fillX);
+    const dYTop = (du / tanHalfFovY + de * ndcYMax) / ndcYHalfSpan;
+    const dYBot = (-du / tanHalfFovY - de * ndcYMin) / ndcYHalfSpan;
+    const dCorner = Math.max(dX, dYTop, dYBot, de + 2.0);
+    if (dCorner > requiredDist) requiredDist = dCorner;
+  }
+
+  const distance = Math.max(MIN_CAMERA_DISTANCE, Math.min(MAX_CAMERA_DISTANCE, requiredDist));
+  const targetShiftU = -ndcYCenter * distance * tanHalfFovY;
+
+  const target: Vec3 = [
+    midR * basis.right[0] + (midU + targetShiftU) * basis.up[0] + midE * basis.eyeDir[0],
+    midR * basis.right[1] + (midU + targetShiftU) * basis.up[1] + midE * basis.eyeDir[1],
+    midR * basis.right[2] + (midU + targetShiftU) * basis.up[2] + midE * basis.eyeDir[2],
+  ];
+
+  return { target, azimuthDeg, elevationDeg, distance, fovDeg };
+}
+
+export interface BaseSpatialSheetSpec {
+  readonly cx: number;
+  readonly cy: number;
+  readonly cz: number;
+  readonly ex: number;
+  readonly ey: number;
+  readonly ez: number;
+  readonly axes: SheetBasisAxes;
+  readonly gridCols: number;
+  readonly gridRows: number;
+  readonly sheetKind?: number;
+  readonly role: number;
+  readonly cellFamily: number;
+  readonly fp8Flag: number;
+  readonly highlight: number;
+  readonly seed: number;
+  readonly partId: string;
+  readonly headIndex?: number;
+  readonly kvHeadIndex?: 0 | 1;
+  readonly groupIndex?: number;
+  readonly tensorKey?: string;
+  readonly tokenIndex?: number;
+  readonly tapIndex?: number;
+  readonly stateTokenIndex?: number;
+  readonly atlasSlice?: { readonly rect: readonly [number, number, number, number]; readonly scale: number; readonly mode: number };
+  readonly registryKey?: string;
+}
+
+export class HybridSpatialBuilder {
+  readonly sheetFloats: number[] = [];
+  readonly basisFloats: number[] = [];
+  readonly revealFloats: number[] = [];
+  readonly solidFloats: number[] = [];
+  readonly lineFloats: number[] = [];
+  readonly pickBoxes: PickBox[] = [];
+  readonly landmarks: LandmarkAnchor[] = [];
+  readonly calipers: DimensionCaliper[] = [];
+  readonly flow = new FlowRibbonBuilder();
+  readonly sheetRegistry = new Map<string, SheetGeomRecord>();
+  readonly activeOpPartIds = new Set<string>();
+  protected readonly bayId: number;
+
+  constructor(bayId: number) {
+    this.bayId = bayId;
+  }
+
+  protected pushBaseSheet(
+    s: BaseSpatialSheetSpec,
+    reveal?: readonly [number, number, number, number],
+    markNonInteractiveGhost = true,
+  ): SheetGeomRecord {
+    const frame = makeSheetFrame3D(
+      [s.cx, s.cy, s.cz],
+      [s.ex, s.ey, s.ez],
+      s.axes.axisU,
+      s.axes.axisN,
+    );
+    const rect = s.atlasSlice ? s.atlasSlice.rect : ([0, 0, 0, 0] as const);
+    const scale = s.atlasSlice ? s.atlasSlice.scale : 1.0;
+    const modeFlag = s.atlasSlice ? s.atlasSlice.mode : 0;
+    const sheetKind = s.sheetKind ?? SHEET_KIND_STANDARD;
+
+    this.sheetFloats.push(
+      s.cx, s.cy, s.cz,
+      s.ex, s.ey, s.ez,
+      s.gridCols, s.gridRows,
+      sheetKind,
+      s.role,
+      s.fp8Flag,
+      s.highlight,
+      s.seed,
+      rect[0], rect[1], rect[2], rect[3],
+      scale,
+      modeFlag, 0,
+    );
+    this.basisFloats.push(
+      frame.axisU[0], frame.axisU[1], frame.axisU[2],
+      frame.axisN[0], frame.axisN[1], frame.axisN[2],
+    );
+    if (reveal) {
+      this.revealFloats.push(reveal[0], reveal[1], reveal[2], reveal[3]);
+    }
+    this.solidFloats.push(
+      s.cx, s.cy, s.cz,
+      s.ex, s.ey, s.ez,
+      s.cellFamily,
+      s.fp8Flag,
+      s.seed,
+      this.bayId,
+      0.2,
+      s.highlight === SHEET_HL_ACTIVE ? 1 : s.highlight === SHEET_HL_BF16_GOLD ? 2 : 0,
+    );
+    const pickFrame = makeSheetFrame3D(
+      frame.center,
+      [frame.extent[0], Math.max(frame.extent[1], 0.085), frame.extent[2]],
+      frame.axisU,
+      frame.axisN,
+    );
+    const worldAabb = sheetFrameWorldAabb(pickFrame);
+    const box: PickBox = {
+      ...(markNonInteractiveGhost ? { nonInteractive: sheetKind === SHEET_KIND_GHOST_RAIL } : {}),
+      bayId: this.bayId,
+      partId: s.partId,
+      headIndex: s.headIndex,
+      ...(s.kvHeadIndex !== undefined ? { kvHeadIndex: s.kvHeadIndex } : {}),
+      ...(s.groupIndex !== undefined ? { groupIndex: s.groupIndex } : {}),
+      tensorKey: s.tensorKey,
+      gridCols: s.tensorKey ? s.gridCols : undefined,
+      gridRows: s.tensorKey ? s.gridRows : undefined,
+      tokenIndex: s.tokenIndex,
+      ...(s.tapIndex !== undefined ? { tapIndex: s.tapIndex } : {}),
+      ...(s.stateTokenIndex !== undefined ? { stateTokenIndex: s.stateTokenIndex } : {}),
+      min: worldAabb.min,
+      max: worldAabb.max,
+      frame: pickFrame,
+    };
+    this.pickBoxes.push(box);
+
+    const rec: SheetGeomRecord = {
+      cx: s.cx, cy: s.cy, cz: s.cz,
+      ex: s.ex, ey: s.ey, ez: s.ez,
+      gridCols: s.gridCols, gridRows: s.gridRows,
+      frame,
+    };
+    if (s.registryKey) this.sheetRegistry.set(s.registryKey, rec);
+    return rec;
+  }
+
+  addGuideLine(
+    ax: number, ay: number, az: number,
+    bx: number, by: number, bz: number,
+    cssWidth = 1.0,
+    style = LINE_STYLE_GUIDE,
+    alpha = 0.55,
+  ): void {
+    pushFreeGuideLine(this.lineFloats, ax, ay, az, bx, by, bz, cssWidth, style, alpha);
+  }
+
+  addBoxFrameXZ(
+    x0: number, z0: number, x1: number, z1: number, y: number,
+    cssWidth = 1.0, style = LINE_STYLE_GUIDE, alpha = 0.45,
+  ): void {
+    pushBoxFrameXZ(this.lineFloats, x0, z0, x1, z1, y, cssWidth, style, alpha);
+  }
+
+  addDashedFrameXZ(
+    x0: number, z0: number, x1: number, z1: number, y: number,
+    style = LINE_STYLE_GUIDE, alpha = 0.42, dash = 0.22, gap = 0.14,
+  ): void {
+    pushDashedFrameXZ(this.lineFloats, x0, z0, x1, z1, y, style, alpha, dash, gap, 0.9);
+  }
+
+  protected packBuffers(includeReveal: boolean) {
+    const flowPacked = this.flow.pack();
+    const sheetCount = this.sheetFloats.length / SHEET_INSTANCE_FLOATS;
+    return {
+      sheetData: new Float32Array(this.sheetFloats),
+      sheetCount,
+      sheetBasisData: new Float32Array(this.basisFloats),
+      ...(includeReveal && this.revealFloats.length === sheetCount * SHEET_REVEAL_FLOATS
+        ? { sheetRevealData: new Float32Array(this.revealFloats) }
+        : {}),
+      solidData: new Float32Array(this.solidFloats),
+      solidCount: this.solidFloats.length / SOLID_INSTANCE_FLOATS,
+      lineData: new Float32Array(this.lineFloats),
+      lineCount: this.lineFloats.length / LINE_INSTANCE_FLOATS,
+      ribbonData: new Float32Array(0),
+      ribbonCount: 0,
+      flowVertices: flowPacked.vertices,
+      flowIndices: flowPacked.indices,
+    };
+  }
 }

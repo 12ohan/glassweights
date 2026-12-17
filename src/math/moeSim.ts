@@ -18,6 +18,7 @@
  * weights are d=2,688, moe_intermediate_size=1,856, moe_shared_expert_intermediate_size=3,712.
  */
 
+import { boundedIndex, finite, queryLength } from './cacheContracts';
 import {
   formatEpsLabel,
   resolveSimTokens,
@@ -68,6 +69,7 @@ export const MOE_SIM_CONFIG = {
 export type MoeTensorKey =
   | 'input'
   | 'rmsnorm'
+  | 'u_mod'
   | 'w_router'
   | 'router_bank'
   | 'topk_weights'
@@ -108,6 +110,8 @@ export interface MoeSheetSpan {
 }
 
 export interface MoeCellFormula extends LayerFormulaReadout {
+  /** Diagnostic only: Y already includes this factor. */
+  readonly residualGate?: { readonly channel: number; readonly value: number };
   readonly cell: MoeCellRef;
   readonly upstreamSpans: readonly MoeSheetSpan[];
   readonly activeExpertId: number | null;
@@ -476,13 +480,7 @@ export function evaluateSingleRoutedExpert(
  * Strictly per-token independent (0 B token cache).
  */
 export function runMoeSim(tokens: number, fixture?: MoeSimFixture): MoeSimResult {
-  const rawT = Math.round(tokens);
-  if (fixture && (!Number.isFinite(tokens) || rawT < 1 || rawT > MOE_SIM_CONFIG.maxTokens)) {
-    throw new RangeError(
-      `MoE query length S (${tokens}) must be in [1..${MOE_SIM_CONFIG.maxTokens}]`,
-    );
-  }
-  const T = Math.max(1, Math.min(MOE_SIM_CONFIG.maxTokens, rawT));
+  const T = queryLength(tokens, MOE_SIM_CONFIG.maxTokens, MOE_SIM_CONFIG.d, fixture);
   if (!fixture) {
     const cached = defaultSimCache.get(T);
     if (cached) return cached;
@@ -492,6 +490,7 @@ export function runMoeSim(tokens: number, fixture?: MoeSimFixture): MoeSimResult
   const { d, nRoutedExperts, topK, dExp, dShared, routedScalingFactor, probDenomEps } =
     MOE_SIM_CONFIG;
   const rmsNormEps = fixture?.rmsNormEps ?? MOE_SIM_CONFIG.rmsNormEps;
+  if (!(finite(rmsNormEps) > 0)) throw new RangeError('Invalid RMS epsilon');
   const routerPrecisionPolicy: RouterPrecisionPolicy =
     fixture?.routerPrecisionPolicy ?? 'float32_nano';
   const postNormMod = fixture?.postNormMod;
@@ -518,7 +517,7 @@ export function runMoeSim(tokens: number, fixture?: MoeSimFixture): MoeSimResult
   // Slice X [d, T]
   const X = new Float32Array(d * T);
   if (fixture?.X) {
-    X.set(fixture.X.subarray(0, d * T));
+    X.set(fixture.X);
   } else {
     for (let i = 0; i < d; i++) {
       for (let t = 0; t < T; t++) {
@@ -757,7 +756,7 @@ export function runMoeSim(tokens: number, fixture?: MoeSimFixture): MoeSimResult
 
   const result: MoeSimResult = {
     tokens: T,
-    startTokenOffset: Math.max(0, Math.trunc(fixture?.startTokenOffset ?? 0)),
+    startTokenOffset: Math.max(0, Math.trunc(finite(fixture?.startTokenOffset ?? 0))),
     tokenIds,
     tokenLabels,
     d,
@@ -900,6 +899,8 @@ export function describeMoeCellFormula(
   const expId = Math.max(0, Math.min(sim.nRoutedExperts - 1, inferredExp ?? defaultFocusExpert));
   const expTag = formatExpertId(expId);
 
+  const operand = sim.U_mod ? 'u_mod' : 'rmsnorm';
+  const inSym = sim.U_mod ? 'U_mod' : 'U';
   switch (rawCell.tensor) {
     case 'input': {
       const t = Math.max(0, Math.min(T - 1, rawCell.row));
@@ -951,22 +952,49 @@ export function describeMoeCellFormula(
       };
     }
 
+    case 'u_mod': {
+      if (!sim.U_mod) {
+        return describeMoeCellFormula(sim, { ...rawCell, tensor: 'rmsnorm' }, defaultFocusToken, defaultFocusExpert);
+      }
+      const t = boundedIndex(rawCell.row, T);
+      const ch = boundedIndex(rawCell.col, d);
+      const value = sim.U_mod[ch * T + t];
+      return {
+        cell: { tensor: 'u_mod', row: t, col: ch, tokenIndex: t },
+        tensorLabel: 'AdaLN U_mod',
+        coordLabel: `t${absTok(t)} · ch ${ch}`,
+        headBadge: 'Post-norm',
+        value,
+        isMasked: false,
+        valueText: fmtSigned(value, 3),
+        equation: `U_mod = U(${fmtSigned(sim.U[ch * T + t], 3)}) × (1 + scale) + shift = ${fmtSigned(value, 3)}`,
+        subEquation: 'Router, routed and shared expert input',
+        upstreamSpans: [{ tensor: 'rmsnorm', rowStart: t, rowEnd: t, colStart: ch, colEnd: ch, tokenIndex: t }],
+        activeExpertId: null,
+        isIdleExpert: false,
+      };
+    }
+
     case 'w_router': {
       const e = Math.max(0, Math.min(sim.nRoutedExperts - 1, rawCell.row));
       const ch = Math.max(0, Math.min(d - 1, rawCell.col));
       const wv = sim.W_router[e * d + ch];
+      const rp = describeRouterPrecision(sim.routerPrecisionPolicy);
+      const isF64 = sim.routerPrecisionPolicy === 'float64_reference';
       return {
         cell: { ...rawCell, row: e, col: ch, expertId: e },
-        tensorLabel: 'W_router (FP32)',
+        tensorLabel: isF64 ? `W_router (${rp.storage} → ${rp.arithmetic})` : 'W_router (FP32)',
         coordLabel: `${formatExpertId(e)} · ch ${ch}`,
-        headBadge: 'Always FP32 · No Bias',
+        headBadge: isF64 ? `${rp.storage} Store · ${rp.arithmetic} Score · No Bias` : 'Always FP32 · No Bias',
         value: wv,
         isMasked: false,
         valueText: fmtSigned(wv, 3),
         equation: `W_router[${formatExpertId(e)}, ${ch}] = ${fmtSigned(wv, 3)}  (e_bias[${formatExpertId(e)}] = ${fmtSigned(sim.e_score_correction_bias[e], 3)})`,
-        subEquation: `Prod: 128 × 2,688 linear gate kept strictly FP32 (never FP8) for stable Top-6 selection.`,
+        subEquation: isF64
+          ? `${inSym} → Prod: 128 × 2,688 ${rp.storage} weights scored in ${rp.arithmetic} (Mini: ${rp.miniature}, never FP8).`
+          : `${inSym} → Prod: 128 × 2,688 linear gate kept strictly FP32 (never FP8) for stable Top-6 selection.`,
         upstreamSpans: [
-          { tensor: 'rmsnorm', rowStart: tokIdx, rowEnd: tokIdx, colStart: ch, colEnd: ch, tokenIndex: tokIdx },
+          { tensor: operand, rowStart: tokIdx, rowEnd: tokIdx, colStart: ch, colEnd: ch, tokenIndex: tokIdx },
         ],
         activeExpertId: e,
         isIdleExpert: false,
@@ -995,13 +1023,13 @@ export function describeMoeCellFormula(
         isMasked: !ev.isActive,
         valueText: ev.isActive ? `w=${ev.appliedWeight.toFixed(3)}` : `skip (0)`,
         equation: ev.isActive
-          ? `choice = σ(${fmtSigned(ev.logit, 2)})(${ev.unbiasedScore.toFixed(3)}) + bias(${fmtSigned(ev.bias, 3)}) = ${ev.choiceScore.toFixed(3)} → Top-6 #${(ev.activeRank ?? 0) + 1}`
-          : `choice = σ(${fmtSigned(ev.logit, 2)})(${ev.unbiasedScore.toFixed(3)}) + bias(${fmtSigned(ev.bias, 3)}) = ${ev.choiceScore.toFixed(3)} → Rank #${ev.choiceRank + 1} (skipped, 0 weight)`,
+          ? `${inSym} → choice = σ(${fmtSigned(ev.logit, 2)})(${ev.unbiasedScore.toFixed(3)}) + bias(${fmtSigned(ev.bias, 3)}) = ${ev.choiceScore.toFixed(3)} → Top-6 #${(ev.activeRank ?? 0) + 1}`
+          : `${inSym} → choice = σ(${fmtSigned(ev.logit, 2)})(${ev.unbiasedScore.toFixed(3)}) + bias(${fmtSigned(ev.bias, 3)}) = ${ev.choiceScore.toFixed(3)} → Rank #${ev.choiceRank + 1} (skipped, 0 weight)`,
         subEquation: ev.isActive
           ? `Weight gathered from UNBIASED σ = ${ev.unbiasedScore.toFixed(3)} (bias excluded) → norm × 2.5 = ${ev.appliedWeight.toFixed(3)}.`
           : `Not in Top-6 for t${absTok(tokIdx)}; detail sheets preview its hypothetical ReLU² weights on demand while layer contribution stays 0.`,
         upstreamSpans: [
-          { tensor: 'rmsnorm', rowStart: tokIdx, rowEnd: tokIdx, colStart: 0, colEnd: d - 1, tokenIndex: tokIdx },
+          { tensor: operand, rowStart: tokIdx, rowEnd: tokIdx, colStart: 0, colEnd: d - 1, tokenIndex: tokIdx },
           { tensor: 'w_router', rowStart: expId, rowEnd: expId, colStart: 0, colEnd: d - 1, expertId: expId },
         ],
         activeExpertId: expId,
@@ -1061,7 +1089,6 @@ export function describeMoeCellFormula(
       const ev = evaluateSingleRoutedExpert(sim, expId, tokIdx);
       const wv = sim.W_up[(expId * dExp + hRow) * d + iCol];
       const expertIn = sim.U_mod ?? sim.U;
-      const inSym = sim.U_mod ? 'U_mod' : 'U';
       return {
         cell: { tensor: 'routed_w_up', row: hRow, col: iCol, tokenIndex: tokIdx, expertId: expId },
         tensorLabel: `${expTag} W_up`,
@@ -1075,7 +1102,7 @@ export function describeMoeCellFormula(
           ? `Only 2 matrices per expert (W_up + W_down, zero bias). Contributes to h[${hRow}] = ${fmtSigned(ev.h[hRow], 3)}.`
           : `Idle expert (${expTag}, rank #${ev.choiceRank + 1}): previewing weights only; zero compute/contribution in layer sum.`,
         upstreamSpans: [
-          { tensor: 'rmsnorm', rowStart: tokIdx, rowEnd: tokIdx, colStart: iCol, colEnd: iCol, tokenIndex: tokIdx },
+          { tensor: operand, rowStart: tokIdx, rowEnd: tokIdx, colStart: iCol, colEnd: iCol, tokenIndex: tokIdx },
         ],
         activeExpertId: expId,
         isIdleExpert: !ev.isActive,
@@ -1095,13 +1122,13 @@ export function describeMoeCellFormula(
         value: hv,
         isMasked: !ev.isActive,
         valueText: fmtSigned(hv, 3),
-        equation: `h[${expTag}, ${hRow}] = Σᵢ W_up[${hRow}, i]·U[i, t${absTok(tokIdx)}] = ${fmtSigned(hv, 3)}  → ReLU² = ${av.toFixed(3)}`,
+        equation: `h[${expTag}, ${hRow}] = Σᵢ W_up[${hRow}, i]·${inSym}[i, t${absTok(tokIdx)}] = ${fmtSigned(hv, 3)}  → ReLU² = ${av.toFixed(3)}`,
         subEquation: ev.isActive
           ? `Non-gated pre-activation (no SwiGLU gate branch). Negative entries become exact 0.`
           : `Hypothetical preview for idle expert ${expTag} (rank #${ev.choiceRank + 1}, 0 layer contribution).`,
         upstreamSpans: [
           { tensor: 'routed_w_up', rowStart: hRow, rowEnd: hRow, colStart: 0, colEnd: d - 1, expertId: expId, tokenIndex: tokIdx },
-          { tensor: 'rmsnorm', rowStart: tokIdx, rowEnd: tokIdx, colStart: 0, colEnd: d - 1, tokenIndex: tokIdx },
+          { tensor: operand, rowStart: tokIdx, rowEnd: tokIdx, colStart: 0, colEnd: d - 1, tokenIndex: tokIdx },
         ],
         activeExpertId: expId,
         isIdleExpert: !ev.isActive,
@@ -1206,7 +1233,6 @@ export function describeMoeCellFormula(
       const iCol = Math.max(0, Math.min(d - 1, rawCell.col));
       const wv = sim.W_up_s[hRow * d + iCol];
       const expertIn = sim.U_mod ?? sim.U;
-      const inSym = sim.U_mod ? 'U_mod' : 'U';
       return {
         cell: { tensor: 'shared_w_up', row: hRow, col: iCol, tokenIndex: tokIdx },
         tensorLabel: 'Shared W_up (2×)',
@@ -1218,7 +1244,7 @@ export function describeMoeCellFormula(
         equation: `W_up_s[${hRow}, ${iCol}] = ${fmtSigned(wv, 3)} × ${inSym}[${iCol}, t${absTok(tokIdx)}](${fmtSigned(expertIn[iCol * T + tokIdx], 3)})`,
         subEquation: `Always-on double-width shared expert (d_shared=8 = 2×d_exp; prod 3,712 = 2×1,856, fused in checkpoint).`,
         upstreamSpans: [
-          { tensor: 'rmsnorm', rowStart: tokIdx, rowEnd: tokIdx, colStart: iCol, colEnd: iCol, tokenIndex: tokIdx },
+          { tensor: operand, rowStart: tokIdx, rowEnd: tokIdx, colStart: iCol, colEnd: iCol, tokenIndex: tokIdx },
         ],
         activeExpertId: null,
         isIdleExpert: false,
@@ -1241,9 +1267,10 @@ export function describeMoeCellFormula(
           hv > 0
             ? `a_shared[${hRow}, t${absTok(tokIdx)}] = max(0, ${fmtSigned(hv, 3)})² = ${av.toFixed(3)}`
             : `a_shared[${hRow}, t${absTok(tokIdx)}] = max(0, ${fmtSigned(hv, 3)})² = 0.000`,
-        subEquation: `Double-width non-gated ReLU² (no SwiGLU gate_proj, no router gating, NO 2.5× scaling).`,
+        subEquation: `${inSym} → Double-width non-gated ReLU² (no SwiGLU gate_proj, no router gating, NO 2.5× scaling).`,
         upstreamSpans: [
           { tensor: 'shared_w_up', rowStart: hRow, rowEnd: hRow, colStart: 0, colEnd: d - 1, tokenIndex: tokIdx },
+          { tensor: operand, rowStart: tokIdx, rowEnd: tokIdx, colStart: 0, colEnd: d - 1, tokenIndex: tokIdx },
         ],
         activeExpertId: null,
         isIdleExpert: false,
@@ -1332,6 +1359,7 @@ export function describeMoeCellFormula(
       const tl = sim.tokenLabels[t] ?? `t${absTok(t)}`;
       const gateVal = sim.residualGateApplied && sim.residualGate ? sim.residualGate[ch] : null;
       return {
+        ...(gateVal !== null ? { residualGate: { channel: ch, value: gateVal } } : {}),
         cell: { tensor: 'residual', row: t, col: ch, tokenIndex: t },
         tensorLabel: 'Residual Out Y',
         coordLabel: `t${absTok(t)} "${tl}" · ch ${ch}`,
@@ -1356,6 +1384,36 @@ export function describeMoeCellFormula(
 }
 
 /** 6-Step MoE Math Stepper definitions aligned with the docked Formula Inspector. */
+export interface RouterPrecisionDescriptor {
+  readonly storage: 'FP32' | 'BF16';
+  readonly arithmetic: 'FP32' | 'FP64';
+  readonly miniature: 'FP32' | 'FP32→FP64';
+}
+
+export function describeRouterPrecision(
+  policy: RouterPrecisionPolicy = 'float32_nano',
+): RouterPrecisionDescriptor {
+  return policy === 'float64_reference'
+    ? { storage: 'BF16', arithmetic: 'FP64', miniature: 'FP32→FP64' }
+    : { storage: 'FP32', arithmetic: 'FP32', miniature: 'FP32' };
+}
+
+export function moeStepperSteps(
+  policy: RouterPrecisionPolicy = 'float32_nano',
+): readonly StepperStepDef[] {
+  if (policy !== 'float64_reference') return MOE_STEPPER_STEPS;
+  const rp = describeRouterPrecision(policy);
+  return MOE_STEPPER_STEPS.map((s) =>
+    s.index === 1
+      ? {
+          ...s,
+          title: `${rp.storage} Store / ${rp.arithmetic} Router + e_score_correction_bias`,
+          summary: `Score sigmoid(W_router·U) + e_score_correction_bias in ${rp.arithmetic} (${rp.storage} prod weights; Mini ${rp.miniature}).`,
+        }
+      : s,
+  );
+}
+
 export const MOE_STEPPER_STEPS: readonly StepperStepDef[] = [
   {
     index: 0,
@@ -1403,12 +1461,13 @@ export function moeStepperCellForState(
   focusToken: number,
   focusExpert: number,
 ): MoeCellRef {
-  const t = Math.max(0, Math.min(sim.tokens - 1, focusToken));
-  const p = Math.max(0, Math.min(0.9999, subProgress));
+  const t = boundedIndex(focusToken, sim.tokens);
+  const expertId = boundedIndex(focusExpert, sim.nRoutedExperts);
+  const p = Math.max(0, Math.min(0.9999, finite(subProgress)));
   const topSlot = Math.min(sim.topK - 1, Math.floor(p * sim.topK));
   const slotExpert = sim.topk_indices[t * sim.topK + topSlot];
 
-  switch (Math.max(0, Math.min(5, stepIndex))) {
+  switch (boundedIndex(stepIndex, 6)) {
     case 0: {
       const ch = Math.min(sim.d - 1, Math.floor(p * sim.d));
       return { tensor: 'rmsnorm', row: t, col: ch, tokenIndex: t };
@@ -1441,7 +1500,7 @@ export function moeStepperCellForState(
         row: hRow,
         col: 0,
         tokenIndex: t,
-        expertId: focusExpert,
+        expertId,
       };
     }
     case 4: {
@@ -1455,8 +1514,10 @@ export function moeStepperCellForState(
     }
     case 5:
     default: {
-      const ch = Math.min(sim.d - 1, Math.floor(p * sim.d));
-      return { tensor: 'residual', row: t, col: ch, tokenIndex: t };
+      const merge = p < 0.6;
+      const local = merge ? p / 0.6 : (p - 0.6) / 0.4;
+      const col = Math.min(sim.d - 1, Math.floor(local * sim.d));
+      return { tensor: merge ? 'moe_out' : 'residual', row: t, col, tokenIndex: t };
     }
   }
 }

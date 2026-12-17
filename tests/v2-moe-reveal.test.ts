@@ -479,9 +479,8 @@ describe('V2 · Progressive Accumulation Reveal (`sheetRevealData`)', () => {
     expect(revealAt(s6, findIdx(s6, (b) => b.tensorKey === 'shared_out'))[0]).toBe(SHEET_REVEAL_NONE);
     const moeOutRev = revealAt(s6, findIdx(s6, (b) => b.tensorKey === 'moe_out'));
     const resRev = revealAt(s6, findIdx(s6, (b) => b.tensorKey === 'residual'));
-    expect(moeOutRev[0]).toBe(SHEET_REVEAL_ROW_MAJOR);
-    expect(moeOutRev[1]).toBe(5);
-    expect(moeOutRev[2]).toBe(focusTok);
+    // Once the residual sweep starts, the parallel merge must stay fully visible.
+    expect(moeOutRev[0]).toBe(SHEET_REVEAL_NONE);
     expect(resRev[0]).toBe(SHEET_REVEAL_ROW_MAJOR);
     expect(resRev[1]).toBe(5);
     expect(resRev[2]).toBe(focusTok);

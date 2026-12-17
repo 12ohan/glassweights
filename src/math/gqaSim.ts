@@ -9,6 +9,7 @@
  * Token labels are educational words (not Nemotron tokenizer output or checkpoint inference).
  */
 
+import { boundedIndex, finite, queryLength, rawInputRms } from './cacheContracts';
 export const EDUCATIONAL_TOKENS = [
   'How',
   'does',
@@ -142,7 +143,7 @@ export function resolveSimTokens(
   const tokenIds = new Int32Array(tokens);
   if (fixtureTokenIds) {
     for (let t = 0; t < tokens; t++) {
-      tokenIds[t] = fixtureTokenIds[t] ?? t;
+      tokenIds[t] = finite(fixtureTokenIds[t] ?? t);
     }
     const tokenLabels: string[] = [];
     for (let t = 0; t < tokens; t++) {
@@ -473,13 +474,7 @@ const simCache = new Map<number, GqaSimResult>();
 export function runGqaSim(tokens: number, fixture?: GqaSimFixture): GqaSimResult {
   const { d, nQ, nKv, dHead, qConcatDim, maxTokens } = GQA_SIM_CONFIG;
   const kvIn = fixture?.kvCacheIn;
-  const rawT = Math.round(tokens);
-  if (fixture && (!Number.isFinite(tokens) || rawT < 1 || rawT > maxTokens)) {
-    throw new RangeError(
-      `GQA query length S (${tokens}) must be in [1..${maxTokens}] (independent of prefixLen and kvCacheIn.maxTokens)`,
-    );
-  }
-  const T = Math.max(1, Math.min(maxTokens, rawT));
+  const T = queryLength(tokens, maxTokens, d, fixture);
   if (!fixture) {
     const cached = simCache.get(T);
     if (cached) return cached;
@@ -513,9 +508,10 @@ export function runGqaSim(tokens: number, fixture?: GqaSimFixture): GqaSimResult
       );
     }
     const minKvLen = nKv * dHead * kvIn.maxTokens;
-    if (kvIn.K.length < minKvLen || kvIn.V.length < minKvLen) {
+    if (!(kvIn.K instanceof Float32Array && kvIn.V instanceof Float32Array) ||
+        kvIn.K.length !== minKvLen || kvIn.V.length !== minKvLen) {
       throw new RangeError(
-        `kvCacheIn.K/V length (${kvIn.K.length}/${kvIn.V.length}) < expected ${minKvLen}`,
+        `kvCacheIn.K/V length (${kvIn.K.length}/${kvIn.V.length}) !== expected ${minKvLen}`,
       );
     }
     P = kvIn.seqLen;
@@ -523,6 +519,7 @@ export function runGqaSim(tokens: number, fixture?: GqaSimFixture): GqaSimResult
 
   const keyTokens = P + T;
   const rmsEps = fixture?.rmsEps ?? GQA_SIM_CONFIG.rmsEps;
+  if (!(finite(rmsEps) > 0)) throw new RangeError('Invalid RMS epsilon');
   const gamma = fixture?.gamma ?? SIM_PARAMS.gamma;
   const W_Q = fixture?.W_Q ?? SIM_PARAMS.W_Q;
   const W_K = fixture?.W_K ?? SIM_PARAMS.W_K;
@@ -540,7 +537,7 @@ export function runGqaSim(tokens: number, fixture?: GqaSimFixture): GqaSimResult
     const labels: string[] = [];
     for (let k = 0; k < P; k++) {
       const pid = kvIn?.prefixTokenIds?.[k] ?? -1;
-      keyTokenIds[k] = pid;
+      keyTokenIds[k] = finite(pid);
       labels.push(kvIn?.prefixTokenLabels?.[k] ?? (pid >= 0 ? `id:${pid}` : `cache#${k}`));
     }
     for (let t = 0; t < T; t++) {
@@ -553,7 +550,7 @@ export function runGqaSim(tokens: number, fixture?: GqaSimFixture): GqaSimResult
   // 1. Slice or copy input X [8, T]
   const X = new Float32Array(d * T);
   if (fixture?.X) {
-    X.set(fixture.X.subarray(0, d * T));
+    X.set(fixture.X);
   } else {
     for (let i = 0; i < d; i++) {
       for (let t = 0; t < T; t++) {
@@ -914,7 +911,7 @@ export function describeCellFormula(sim: GqaSimResult, rawCell: GqaCellRef): Gqa
         isMasked: false,
         valueText: fmtSigned(val),
         equation: `X[${i}, ${tAbs}] = ${fmtSigned(val)} (incoming residual state before RMSNorm)`,
-        subEquation: `Token ${tokStr(sim, t)} · RMS(X[:, ${tAbs}]) = ${sim.rms[t].toFixed(3)} · NoPE (no positional encoding added)`,
+        subEquation: `Token ${tokStr(sim, t)} · RMS(X[:, ${tAbs}]) = ${rawInputRms(sim, t, sim.rmsEps).toFixed(3)} · NoPE (no positional encoding added)`,
         targetSpan: { tensor: 'input', rowStart: t, rowEnd: t, colStart: i, colEnd: i, role: 'target' },
         upstreamSpans: [],
       };
@@ -1526,13 +1523,13 @@ export function stepperCellForState(
   step: number,
   subProgress: number,
 ): GqaCellRef {
-  const h = Math.max(0, Math.min(31, Math.round(activeHead)));
+  const h = boundedIndex(activeHead, sim.nQ);
   const g: 0 | 1 = h < 16 ? 0 : 1;
   const T = sim.tokens;
-  const p = Math.max(0, Math.min(0.9999, subProgress));
+  const p = Math.max(0, Math.min(0.9999, finite(subProgress)));
   const lastTok = T - 1;
 
-  switch (Math.max(0, Math.min(5, Math.round(step)))) {
+  switch (boundedIndex(step, 6)) {
     case 0: {
       // RMSNorm: sweep channels 0..7 on the latest token (or across tokens)
       const ch = Math.floor(p * sim.d);

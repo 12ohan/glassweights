@@ -6,36 +6,24 @@ import type {
   HybridPrediction,
 } from '../math/hybridFlow';
 import { NEMOTRON_SPEC, type PrecisionMode, type Vec3 } from '../model/spec';
-import {
-  DEFAULT_FOV_DEG,
-  MAX_CAMERA_DISTANCE,
-  MIN_CAMERA_DISTANCE,
-  type CameraPose,
-} from '../model/state';
-import {
-  aabbCorners,
-  computeCameraBasis,
-  dot3,
-  type AABB,
-  type ViewportMetrics,
-} from '../render/camera';
-import {
-  LINE_INSTANCE_FLOATS,
-  LINE_STYLE_GUIDE,
-  pushFreeGuideLine,
-} from '../render/linePacking';
-import type { PickBox, PickHit } from '../render/pick';
-import { FlowRibbonBuilder, type FlowRibbonColor } from '../render/ribbons';
+import type { CameraPose } from '../model/state';
+import type { AABB, ViewportMetrics } from '../render/camera';
+import { LINE_STYLE_GUIDE } from '../render/linePacking';
+import type { PickHit } from '../render/pick';
+import type { FlowRibbonColor } from '../render/ribbons';
 import {
   FRAME_XY_AXES,
   FRAME_XZ_AXES,
   FRAME_YZ_AXES,
   localToWorldOnFrame,
   makeSheetFrame3D,
-  sheetFrameWorldAabb,
   type SheetBasisAxes,
   type SheetFrame3D,
 } from '../render/sheetFrame';
+import {
+  fitHybridSpatialCamera,
+  HybridSpatialBuilder,
+} from './hybridPick';
 import {
   SHEET_HL_ACTIVE,
   SHEET_HL_BF16_GOLD,
@@ -43,7 +31,6 @@ import {
   SHEET_HL_NORMAL,
   SHEET_HL_OPERAND_B,
   SHEET_HL_PATHWAY,
-  SHEET_INSTANCE_FLOATS,
   SHEET_KIND_STANDARD,
   SHEET_ROLE_NORM,
   SHEET_ROLE_RESIDUAL,
@@ -57,7 +44,7 @@ import {
   type AtlasSlice,
   type Rg32fValueAtlas,
 } from './atlasPacker';
-import type { ActiveSheetCellGrid, CellPopoverSpec } from '../ui/overlay';
+import type { ActiveSheetCellGrid, CellPopoverSpec } from '../shared/overlayLayout';
 import type { CutawayPartInfo, CutawaySceneGeometry } from './cutaways';
 import {
   CELL_OP_A_FILL,
@@ -83,7 +70,6 @@ import {
   type LayerFormulaReadout,
   type SheetFocusEntry,
   type SheetFocusSet,
-  type SheetGeomRecord,
   type StepperStepDef,
   type WorldSpan3D,
 } from './sheetInspector';
@@ -91,9 +77,6 @@ import {
   CELL_ACTIVATION_GREEN,
   CELL_MOE_AMBER,
   CELL_WEIGHT_BLUE,
-  SOLID_INSTANCE_FLOATS,
-  type DimensionCaliper,
-  type LandmarkAnchor,
 } from './spine';
 
 export type OutputTensorKey =
@@ -126,12 +109,24 @@ export interface OutputSheetSpan {
 
 export interface OutputCellFormula extends LayerFormulaReadout {
   readonly cell: OutputCellRef;
+  readonly softmax?: SoftmaxSummary;
   readonly isMasked: false;
   readonly targetSpan: OutputSheetSpan;
   readonly upstreamSpans: readonly OutputSheetSpan[];
 }
 
+export interface OutputMetadata {
+  /** Assertions about the supplied head, never a reinterpretation of its storage. */
+  readonly V?: number;
+  readonly d?: number;
+  readonly role?: string;
+  readonly modelCount?: string;
+  readonly predictionAlignment?: 'shifted' | 'unshifted';
+  readonly candidateMode?: 'inspect' | 'stage' | 'historical';
+}
+
 export interface OutputFormulaInput {
+  readonly metadata?: OutputMetadata;
   readonly model: HybridModelParameters;
   readonly residualIn: Float32Array;
   readonly finalNorm: HybridFinalNormResult;
@@ -140,6 +135,31 @@ export interface OutputFormulaInput {
   readonly startTokenOffset?: number;
   readonly focusToken?: number;
   readonly isArDecode?: boolean;
+}
+
+function outputAxes(input: OutputFormulaInput) {
+  const { model, lmHead, tokenLabels, metadata } = input;
+  const { d, vocabSize } = model.config;
+  const T = tokenLabels.length;
+  if ((metadata?.V ?? vocabSize) !== vocabSize || (metadata?.d ?? d) !== d || T < 1 || T > 16 ||
+      lmHead.W_lm_head.length !== vocabSize * d || lmHead.logits.length !== vocabSize * T ||
+      lmHead.probs.length !== vocabSize * T || input.residualIn.length !== d * T ||
+      input.finalNorm.U_final.length !== d * T) throw new RangeError('Output shape mismatch');
+  return { d, vocabSize, T };
+}
+
+function prediction(input: OutputFormulaInput, t: number) {
+  const meta = input.metadata;
+  const shifted = meta?.predictionAlignment !== 'unshifted';
+  const historical = meta?.candidateMode === 'historical' || (shifted && t < input.tokenLabels.length - 1);
+  const stage = shifted && !historical && (meta?.candidateMode === 'stage' ||
+    (meta?.candidateMode === undefined && input.isArDecode));
+  return {
+    stage, historical,
+    label: shifted ? 'Next-Token' : 'Same-Position',
+    role: meta?.role ?? 'Untied LM Head',
+    target: (input.startTokenOffset ?? 0) + t + (shifted ? 1 : 0),
+  };
 }
 
 export interface BuildOutputCutawayOptions extends OutputFormulaInput {
@@ -167,131 +187,72 @@ export const OUTPUT_SPATIAL_FIT_BOUNDS: AABB = {
   max: [9.10, 3.40, 1.85],
 };
 
-export const OUTPUT_STEPPER_STEPS: readonly StepperStepDef[] = Object.freeze([
-  {
-    index: 0,
-    shortLabel: 'Bay 52 Y',
-    title: '1. Bay 52 Residual Stream',
-    summary: 'Final residual output Y₅₂ exits Bay 52 MoE along the emerald Residual Highway.',
-  },
-  {
-    index: 1,
-    shortLabel: 'Final Norm',
-    title: '2. Final RMSNorm (ε=1e−5) + γ',
-    summary: 'Per-token RMS normalization (ε = 1e−5) followed by learned per-channel scale γ.',
-  },
-  {
-    index: 2,
-    shortLabel: 'W_lm_head',
-    title: '3. Untied LM Head Projection',
-    summary: 'Independent W_lm_head [32 × 8] mini (131,072 × 2,688 prod, ≠ W_embed) projects U_final into vocabulary space.',
-  },
-  {
-    index: 3,
-    shortLabel: 'Logits',
-    title: '4. Vocabulary Logits [32 × 1]',
-    summary: 'Linear dot products z[v] = W_lm_head[v, :] · U_final[:, t] across all V vocabulary entries.',
-  },
-  {
-    index: 4,
-    shortLabel: 'Softmax',
-    title: '5. Softmax Agg → Probs [32 × 1]',
-    summary: 'Numerically stable softmax subtracts max(z) and divides by Σexp(z − max) to form next-token probabilities.',
-  },
-  {
-    index: 5,
-    shortLabel: 'Top-5 / AR',
-    title: '6. Top-5 Candidates & AR Loop',
-    summary: 'Top-5 candidate bars elevate cleanly for inspection or interactive AR next-token selection.',
-  },
-]);
+export function outputStepperSteps({ V = 32, d = 8, predictionAlignment, role }: OutputMetadata = {}): readonly StepperStepDef[] {
+  const shifted = predictionAlignment !== 'unshifted';
+  return Object.freeze([
+    {
+      index: 0,
+      shortLabel: 'Bay 52 Y',
+      title: '1. Bay 52 Residual Stream',
+      summary: 'Final residual output Y₅₂ exits Bay 52 MoE along the emerald Residual Highway.',
+    },
+    {
+      index: 1,
+      shortLabel: 'Final Norm',
+      title: '2. Final RMSNorm (ε=1e−5) + γ',
+      summary: 'Per-token RMS normalization (ε = 1e−5) followed by learned per-channel scale γ.',
+    },
+    {
+      index: 2,
+      shortLabel: 'W_lm_head',
+      title: `3. ${role ?? 'Untied LM Head'} Projection`,
+      summary: `Independent W_lm_head [${V} × ${d}] mini (131,072 × 2,688 prod, ≠ W_embed) projects U_final into vocabulary space.`,
+    },
+    {
+      index: 3,
+      shortLabel: 'Logits',
+      title: `4. Vocabulary Logits [${V} × 1]`,
+      summary: 'Linear dot products z[v] = W_lm_head[v, :] · U_final[:, t] across all V vocabulary entries.',
+    },
+    {
+      index: 4,
+      shortLabel: 'Softmax',
+      title: `5. Softmax Agg → Probs [${V} × 1]`,
+      summary: 'Subtract max(z) and divide by Σexp(z − max).',
+    },
+    {
+      index: 5,
+      shortLabel: shifted ? 'Top-5 / AR' : 'Top-5',
+      title: shifted ? '6. Top-5 Candidates & AR Loop' : '6. Same-Position Candidates',
+      summary: 'Inspect the five most likely tokens at the prediction position.',
+    },
+  ]);
+}
+
+export const OUTPUT_STEPPER_STEPS = outputStepperSteps();
 
 /**
  * Exact 8-corner projective camera fitter for the 3D Output & Untied LM Head Cutaway.
  * Keeps all 8 corners of `bounds` strictly inside the unobstructed viewport band.
  */
+const OUTPUT_CAM_DEFAULTS = {
+  narrowMaxWidth: 560,
+  narrowAzimuthDeg: 16,
+  wideAzimuthDeg: 19,
+  narrowElevationDeg: 22,
+  wideElevationDeg: 20.5,
+  narrowFillX: 0.94,
+  wideFillX: 0.95,
+  narrowFillY: 0.90,
+  wideFillY: 0.92,
+} as const;
+
 export function fitSpatialOutputCamera(
   metrics: ViewportMetrics,
   bounds: AABB = OUTPUT_SPATIAL_FIT_BOUNDS,
   options?: SpatialOutputFitOptions,
 ): CameraPose {
-  const isNarrow = options?.isNarrow ?? metrics.innerWidth < 560;
-  const topInset = Math.max(0, options?.topInsetPx ?? (isNarrow ? 12 : 84));
-  const bottomInset = Math.max(0, options?.bottomInsetPx ?? (isNarrow ? 12 : 118));
-  const azimuthDeg = options?.azimuthDeg ?? (isNarrow ? 16 : 19);
-  const elevationDeg = options?.elevationDeg ?? (isNarrow ? 22 : 20.5);
-  const fovDeg = DEFAULT_FOV_DEG;
-  const fillX = isNarrow ? 0.94 : 0.95;
-  const fillY = isNarrow ? 0.90 : 0.92;
-
-  const basis = computeCameraBasis(azimuthDeg, elevationDeg);
-  const corners = aabbCorners(bounds);
-
-  let minR = Infinity, maxR = -Infinity;
-  let minU = Infinity, maxU = -Infinity;
-  let minE = Infinity, maxE = -Infinity;
-
-  for (const p of corners) {
-    const r = dot3(p, basis.right);
-    const u = dot3(p, basis.up);
-    const e = dot3(p, basis.eyeDir);
-    if (r < minR) minR = r;
-    if (r > maxR) maxR = r;
-    if (u < minU) minU = u;
-    if (u > maxU) maxU = u;
-    if (e < minE) minE = e;
-    if (e > maxE) maxE = e;
-  }
-
-  const midR = 0.5 * (minR + maxR);
-  const midU = 0.5 * (minU + maxU);
-  const midE = 0.5 * (minE + maxE);
-
-  const safeW = Math.max(1, metrics.innerWidth);
-  const safeH = Math.max(1, metrics.innerHeight);
-  const clampedTop = Math.min(topInset, safeH * 0.42);
-  const clampedBottom = Math.min(bottomInset, safeH * 0.42);
-  const usableH = Math.max(80, safeH - clampedTop - clampedBottom);
-  const usableFracY = Math.max(0.25, Math.min(1, usableH / safeH));
-
-  const aspect = Math.max(0.25, safeW / safeH);
-  const tanHalfFovY = Math.tan((fovDeg * 0.5) * (Math.PI / 180));
-  const tanHalfFovX = tanHalfFovY * aspect;
-
-  const ndcYCenter = (clampedBottom - clampedTop) / safeH;
-  const ndcYHalfSpan = Math.max(0.15, fillY * usableFracY);
-  const ndcYMax = ndcYCenter + ndcYHalfSpan;
-  const ndcYMin = ndcYCenter - ndcYHalfSpan;
-
-  let requiredDist = MIN_CAMERA_DISTANCE;
-  for (const p of corners) {
-    const dr = dot3(p, basis.right) - midR;
-    const du = dot3(p, basis.up) - midU;
-    const de = dot3(p, basis.eyeDir) - midE;
-
-    const dX = de + Math.abs(dr) / (tanHalfFovX * fillX);
-    const dYTop = (du / tanHalfFovY + de * ndcYMax) / ndcYHalfSpan;
-    const dYBot = (-du / tanHalfFovY - de * ndcYMin) / ndcYHalfSpan;
-    const dCorner = Math.max(dX, dYTop, dYBot, de + 2.0);
-    if (dCorner > requiredDist) requiredDist = dCorner;
-  }
-
-  const distance = Math.max(MIN_CAMERA_DISTANCE, Math.min(MAX_CAMERA_DISTANCE, requiredDist));
-  const targetShiftU = -ndcYCenter * distance * tanHalfFovY;
-
-  const target: Vec3 = [
-    midR * basis.right[0] + (midU + targetShiftU) * basis.up[0] + midE * basis.eyeDir[0],
-    midR * basis.right[1] + (midU + targetShiftU) * basis.up[1] + midE * basis.eyeDir[1],
-    midR * basis.right[2] + (midU + targetShiftU) * basis.up[2] + midE * basis.eyeDir[2],
-  ];
-
-  return {
-    target,
-    azimuthDeg,
-    elevationDeg,
-    distance,
-    fovDeg,
-  };
+  return fitHybridSpatialCamera(bounds, metrics, OUTPUT_CAM_DEFAULTS, options);
 }
 
 /** Parse `'output-cand-<vocabId>'` pick part ID into integer vocabId, or null if not a candidate bar. */
@@ -352,16 +313,8 @@ const OUT_ATLAS_W = 32;
 const OUT_ATLAS_H = 64;
 
 /**
- * Pack every live Float32 tensor for the Output & Untied LM Head cutaway into a single
- * 32×64 RG32F WebGL2 texture atlas (zero fake textures, bit-exact Float32):
- *   y =  0..31, x =  0..7  : W_lm_head [32 × 8]     (row = vocabId, col = ch)
- *   y =  0..31, x =  8     : Logits [32 × 1]        (row = vocabId, col = 0)
- *   y =  0..31, x =  9     : Probs [32 × 1]         (row = vocabId, col = 0, mode = 1)
- *   y =  0..1,  x = 10     : Softmax Agg [2 × 1]    (row 0 = maxLogit, row 1 = sumExp)
- *   y = 32..32+T-1, x=0..7 : Bay 52 Residual Y [T×8](row = t, col = ch)
- *   y = 32..32+T-1, x=8..15: Final Norm U_final[T×8](row = t, col = ch)
- *   y = 32..32+T-1, x=16   : RMS Agg [T × 1]        (row = t, col = 0)
- *   y = 48,     x =  0..7  : Final Norm γ [1 × 8]   (row = 0, col = ch)
+ * Place token rows after all V vocabulary rows (including special tokens).
+ * Nano keeps its original 32×64 layout, residual at y=32 and γ at y=48.
  */
 function buildOutputValueAtlas(
   model: HybridModelParameters,
@@ -374,7 +327,9 @@ function buildOutputValueAtlas(
 ): OutputValueAtlas {
   const d = model.config.d;
   const vocabSize = model.config.vocabSize;
-  const writer = createRg32fAtlas(OUT_ATLAS_W, OUT_ATLAS_H);
+  const tokenY = Math.max(32, vocabSize);
+  const gammaY = tokenY + 16;
+  const writer = createRg32fAtlas(Math.max(OUT_ATLAS_W, 2 * d + 1), Math.max(OUT_ATLAS_H, gammaY + 1));
   const { data, setTexel, makeRect } = writer;
 
   // 1. Untied W_lm_head [32, 8], Logits [32, 1], Probs [32, 1]
@@ -387,27 +342,27 @@ function buildOutputValueAtlas(
     const lv = lmHead.logits[v * T + focusTok];
     const pv = lmHead.probs[v * T + focusTok];
     if (Number.isFinite(lv) && Math.abs(lv) > maxAbsLogit) maxAbsLogit = Math.abs(lv);
-    setTexel(8, v, lv);
-    setTexel(9, v, pv);
+    setTexel(d, v, lv);
+    setTexel(d + 1, v, pv);
   }
 
   // 2. Softmax Agg [2, 1]: row 0 = maxLogit, row 1 = sumExp
-  setTexel(10, 0, Math.fround(smSummary.maxLogit));
-  setTexel(10, 1, Math.fround(smSummary.sumExp));
+  setTexel(d + 2, 0, Math.fround(smSummary.maxLogit));
+  setTexel(d + 2, 1, Math.fround(smSummary.sumExp));
   const scaleSmAgg = 1 / Math.max(1.0, Math.abs(smSummary.maxLogit), Math.abs(smSummary.sumExp));
 
   // 3. Bay 52 Residual Y [T, 8], Final RMSNorm U_final [T, 8], RMS Agg [T, 1]
   for (let t = 0; t < T; t++) {
     for (let ch = 0; ch < d; ch++) {
-      setTexel(ch, 32 + t, residualIn[ch * T + t]);
-      setTexel(8 + ch, 32 + t, finalNorm.U_final[ch * T + t]);
+      setTexel(ch, tokenY + t, residualIn[ch * T + t]);
+      setTexel(d + ch, tokenY + t, finalNorm.U_final[ch * T + t]);
     }
-    setTexel(16, 32 + t, finalNorm.rms[t]);
+    setTexel(2 * d, tokenY + t, finalNorm.rms[t]);
   }
 
   // 4. Learned Final RMSNorm scale γ [1, 8]
   for (let ch = 0; ch < d; ch++) {
-    setTexel(ch, 48, finalNorm.gamma[ch]);
+    setTexel(ch, gammaY, finalNorm.gamma[ch]);
   }
 
   const scaleRes = 1 / computeMaxAbs(residualIn, 1.0);
@@ -418,19 +373,19 @@ function buildOutputValueAtlas(
   const scaleLogits = 1 / Math.max(maxAbsLogit, 1.0);
 
   return {
-    width: OUT_ATLAS_W,
-    height: OUT_ATLAS_H,
+    width: writer.width,
+    height: writer.height,
     data,
-    residualIn: { rect: makeRect(0, 32, d, T), scale: scaleRes, mode: 0 },
-    finalNorm: { rect: makeRect(8, 32, d, T), scale: scaleNorm, mode: 0 },
-    rmsAgg: { rect: makeRect(16, 32, 1, T), scale: scaleRms, mode: 0 },
-    gamma: { rect: makeRect(0, 48, d, 1), scale: scaleGamma, mode: 0 },
+    residualIn: { rect: makeRect(0, tokenY, d, T), scale: scaleRes, mode: 0 },
+    finalNorm: { rect: makeRect(d, tokenY, d, T), scale: scaleNorm, mode: 0 },
+    rmsAgg: { rect: makeRect(2 * d, tokenY, 1, T), scale: scaleRms, mode: 0 },
+    gamma: { rect: makeRect(0, gammaY, d, 1), scale: scaleGamma, mode: 0 },
     wLmHead: { rect: makeRect(0, 0, d, vocabSize), scale: scaleWLm, mode: 0 },
-    logits: { rect: makeRect(8, 0, 1, vocabSize), scale: scaleLogits, mode: 0 },
-    softmaxAgg: { rect: makeRect(10, 0, 1, 2), scale: scaleSmAgg, mode: 0 },
-    probs: { rect: makeRect(9, 0, 1, vocabSize), scale: 1.0, mode: 1 },
+    logits: { rect: makeRect(d, 0, 1, vocabSize), scale: scaleLogits, mode: 0 },
+    softmaxAgg: { rect: makeRect(d + 2, 0, 1, 2), scale: scaleSmAgg, mode: 0 },
+    probs: { rect: makeRect(d + 1, 0, 1, vocabSize), scale: 1.0, mode: 1 },
     probSingleRow: (vocabId: number): AtlasSlice => ({
-      rect: makeRect(9, Math.max(0, Math.min(vocabSize - 1, vocabId)), 1, 1),
+      rect: makeRect(d + 1, Math.max(0, Math.min(vocabSize - 1, vocabId)), 1, 1),
       scale: 1.0,
       mode: 1,
     }),
@@ -445,12 +400,13 @@ export function describeOutputCellFormula(
   cell: OutputCellRef,
 ): OutputCellFormula {
   const { model, residualIn, finalNorm, lmHead, tokenLabels } = input;
-  const d = model.config.d;
-  const vocabSize = model.config.vocabSize;
-  const T = Math.max(1, Math.min(16, tokenLabels.length));
+  const { d, vocabSize, T } = outputAxes(input);
   const offset = input.startTokenOffset ?? 0;
+  if (!Number.isFinite(offset) || offset < 0) throw new RangeError(`Invalid startTokenOffset ${offset}`);
+  const rawFocus = input.focusToken ?? T - 1;
+  if (!Number.isFinite(rawFocus)) throw new RangeError(`Invalid focusToken ${rawFocus}`);
   const epsLabel = formatEpsLabel(finalNorm.eps);
-  const defaultFocusT = Math.max(0, Math.min(T - 1, Math.trunc(input.focusToken ?? T - 1)));
+  const defaultFocusT = Math.max(0, Math.min(T - 1, Math.trunc(rawFocus)));
 
   const clampT = (t: number) => Math.max(0, Math.min(T - 1, Math.trunc(t)));
   const clampV = (v: number) => Math.max(0, Math.min(vocabSize - 1, Math.trunc(v)));
@@ -497,7 +453,7 @@ export function describeOutputCellFormula(
       value: uVal,
       isMasked: false,
       valueText: fmtSigned(uVal),
-      equation: `U_final[ch${ch}, t${absT}] = (${fmtSigned(xVal)} / ${rms.toFixed(3)}) · γ[${fmtSigned(gVal)}] = ${fmtSigned(uVal)}`,
+      equation: `U_final[ch${ch}, t${absT}] = (${fmtSigned(xVal)} / ${rms.toFixed(3)}) · γ[${ch}](${fmtSigned(gVal)}) = ${fmtSigned(uVal)}`,
       subEquation: `rms(t${absT}) = √(mean(Y₅₂²) + ${epsLabel}) = ${rms.toFixed(4)} · learned γ[${ch}] = ${fmtSigned(gVal)}`,
       targetSpan: { tensor: 'final_norm', rowStart: t, rowEnd: t, colStart: ch, colEnd: ch, role: 'target' },
       upstreamSpans: [
@@ -515,14 +471,14 @@ export function describeOutputCellFormula(
     const embVal = model.W_embed[vid * d + ch];
     return {
       cell: { tensor: 'w_lm_head', row: vid, col: ch, vocabId: vid },
-      tensorLabel: 'Untied LM Head W_lm_head',
+      tensorLabel: `${input.metadata?.role ?? 'Untied LM Head'} W_lm_head`,
       coordLabel: `W_lm_head[v=${vid} "${word}", ch=${ch}]`,
       headBadge: `Untied Weights ≠ W_embed · [${vocabSize}×${d}] mini · [131,072×2,688] prod`,
       value: wVal,
       isMasked: false,
       valueText: fmtSigned(wVal),
       equation: `W_lm_head[id=${vid} ("${word}"), ch${ch}] = ${fmtSigned(wVal)} (≠ W_embed = ${fmtSigned(embVal)})`,
-      subEquation: 'Independent output head (tie_word_embeddings = false, no bias) · Synthetic V=32 mini (131,072 prod)',
+      subEquation: `Independent output head (no bias) · Synthetic V=${vocabSize} mini (131,072 prod)`,
       targetSpan: { tensor: 'w_lm_head', rowStart: vid, rowEnd: vid, colStart: ch, colEnd: ch, role: 'target' },
       upstreamSpans: [],
     };
@@ -553,7 +509,7 @@ export function describeOutputCellFormula(
       isMasked: false,
       valueText: fmtSigned(lv),
       equation: `z["${candWord}" (#${vid}), t${absT}] = Σ_{i=0..${d - 1}} W_lm_head[${vid}, i] · U_final[i, t${absT}] = ${fmtSigned(lv)}`,
-      subEquation: `${preview} = ${fmtSigned(lv)} · Synthetic Float32 mini (not 31.6B checkpoint)`,
+      subEquation: `${preview} = ${fmtSigned(lv)} · Synthetic Float32 mini · ${input.metadata?.modelCount ?? 'not checkpoint logits'}`,
       targetSpan: { tensor: 'logits', rowStart: vid, rowEnd: vid, colStart: 0, colEnd: 0, role: 'target' },
       upstreamSpans: [
         { tensor: 'final_norm', rowStart: t, rowEnd: t, colStart: 0, colEnd: d - 1, role: 'operand_a' },
@@ -572,19 +528,21 @@ export function describeOutputCellFormula(
   const pv = lmHead.probs[vid * T + t];
   const sm = computeSoftmaxSummary(lmHead.logits, vocabSize, T, t);
   const rank = sm.ranks[vid];
+  const pred = prediction(input, t);
 
   return {
     cell: { tensor: 'probs', row: vid, col: 0, tokenIndex: t, vocabId: vid },
-    tensorLabel: 'Next-Token Softmax Probability',
-    coordLabel: `P(next="${candWord}" #${vid} | t${absT} "${tokWord}")`,
+    softmax: sm,
+    tensorLabel: `${pred.label} Softmax Probability`,
+    coordLabel: `P(t${pred.target}="${candWord}" #${vid} | t${absT} "${tokWord}")`,
     headBadge: `Rank #${rank} · ${(pv * 100).toFixed(1)}% · V=${vocabSize} mini (${NEMOTRON_SPEC.vocabSize.toLocaleString()} prod)`,
     value: pv,
     isMasked: false,
     valueText: `${(pv * 100).toFixed(2)}% (${pv.toFixed(4)})`,
-    equation: `P("${candWord}" | t${absT}) = exp(${fmtSigned(lv)} − ${fmtSigned(sm.maxLogit)}) / Σexp(${sm.sumExp.toFixed(3)}) = ${pv.toFixed(4)}`,
+    equation: `P("${candWord}" | t${absT}) = exp(${fmtSigned(lv)} − ${fmtSigned(sm.maxLogit)}) / ${sm.sumExp.toFixed(3)} = ${pv.toFixed(4)}`,
     subEquation:
       `Stable softmax over V=${vocabSize} synthetic vocab (max=${fmtSigned(sm.maxLogit)}, Σexp=${sm.sumExp.toFixed(3)})` +
-      (input.isArDecode ? ' · Click a Top-5 bar to stage next AR token' : ''),
+      (pred.stage ? ' · Click a Top-5 bar to stage next AR token' : pred.historical ? ' · Historical' : ''),
     targetSpan: { tensor: 'probs', rowStart: vid, rowEnd: vid, colStart: 0, colEnd: 0, role: 'target' },
     upstreamSpans: [
       { tensor: 'logits', rowStart: vid, rowEnd: vid, colStart: 0, colEnd: 0, role: 'operand_a' },
@@ -664,121 +622,25 @@ interface OutputSheetSpec {
   readonly cellFamily: number;
 }
 
-class OutputSceneBuilder {
-  readonly sheetFloats: number[] = [];
-  readonly basisFloats: number[] = [];
-  readonly solidFloats: number[] = [];
-  readonly lineFloats: number[] = [];
-  readonly pickBoxes: PickBox[] = [];
-  readonly landmarks: LandmarkAnchor[] = [];
-  readonly calipers: DimensionCaliper[] = [];
-  readonly flow = new FlowRibbonBuilder();
-  readonly sheetRegistry = new Map<string, SheetGeomRecord>();
-
-  addSheet(s: OutputSheetSpec): SheetFrame3D {
-    const frame = makeSheetFrame3D(
-      [s.cx, s.cy, s.cz],
-      [s.ex, s.ey, s.ez],
-      s.axes.axisU,
-      s.axes.axisN,
-    );
-
-    const rect = s.atlasSlice ? s.atlasSlice.rect : ([0, 0, 0, 0] as const);
-    const scale = s.atlasSlice ? s.atlasSlice.scale : 1.0;
-    const modeFlag = s.atlasSlice ? s.atlasSlice.mode : 0;
-
-    this.sheetFloats.push(
-      s.cx, s.cy, s.cz,
-      s.ex, s.ey, s.ez,
-      s.gridCols, s.gridRows,
-      s.sheetKind,
-      s.role,
-      s.fp8Flag,
-      s.highlight,
-      s.seed,
-      rect[0], rect[1], rect[2], rect[3],
-      scale,
-      modeFlag, 0,
-    );
-
-    this.basisFloats.push(
-      frame.axisU[0], frame.axisU[1], frame.axisU[2],
-      frame.axisN[0], frame.axisN[1], frame.axisN[2],
-    );
-
-    this.solidFloats.push(
-      s.cx, s.cy, s.cz,
-      s.ex, s.ey, s.ez,
-      s.cellFamily,
-      s.fp8Flag,
-      s.seed,
-      53, // Output bookend bayId = 53 (immediately after Bay 52)
-      0.2,
-      s.highlight === SHEET_HL_ACTIVE ? 1 : s.highlight === SHEET_HL_BF16_GOLD ? 2 : 0,
-    );
-
-    const pickFrame = makeSheetFrame3D(
-      frame.center,
-      [frame.extent[0], Math.max(frame.extent[1], 0.085), frame.extent[2]],
-      frame.axisU,
-      frame.axisN,
-    );
-    const worldAabb = sheetFrameWorldAabb(pickFrame);
-    this.pickBoxes.push({
-      bayId: 53,
-      partId: s.partId,
-      headIndex: s.headIndex,
-      tensorKey: s.tensorKey,
-      gridCols: s.tensorKey ? s.gridCols : undefined,
-      gridRows: s.tensorKey ? s.gridRows : undefined,
-      tokenIndex: s.tokenIndex,
-      min: worldAabb.min,
-      max: worldAabb.max,
-      frame: pickFrame,
-    });
-
-    if (s.registryKey) {
-      this.sheetRegistry.set(s.registryKey, {
-        cx: s.cx,
-        cy: s.cy,
-        cz: s.cz,
-        ex: s.ex,
-        ey: s.ey,
-        ez: s.ez,
-        gridCols: s.gridCols,
-        gridRows: s.gridRows,
-        frame,
-      });
-    }
-
-    return frame;
+class OutputSceneBuilder extends HybridSpatialBuilder {
+  constructor() {
+    super(53);
   }
 
-  addGuideLine(
+  addSheet(s: OutputSheetSpec): SheetFrame3D {
+    return this.pushBaseSheet(s, undefined, false).frame!;
+  }
+
+  override addGuideLine(
     ax: number, ay: number, az: number,
     bx: number, by: number, bz: number,
-    cssWidth = 1.0,
-    style = LINE_STYLE_GUIDE,
-    alpha = 0.5,
+    cssWidth = 1.0, style = LINE_STYLE_GUIDE, alpha = 0.5,
   ): void {
-    pushFreeGuideLine(this.lineFloats, ax, ay, az, bx, by, bz, cssWidth, style, alpha);
+    super.addGuideLine(ax, ay, az, bx, by, bz, cssWidth, style, alpha);
   }
 
   pack() {
-    const flowPacked = this.flow.pack();
-    return {
-      sheetData: new Float32Array(this.sheetFloats),
-      sheetCount: this.sheetFloats.length / SHEET_INSTANCE_FLOATS,
-      sheetBasisData: new Float32Array(this.basisFloats),
-      solidData: new Float32Array(this.solidFloats),
-      solidCount: this.solidFloats.length / SOLID_INSTANCE_FLOATS,
-      lineData: new Float32Array(this.lineFloats),
-      lineCount: this.lineFloats.length / LINE_INSTANCE_FLOATS,
-      ribbonData: new Float32Array(0),
-      ribbonCount: 0,
-      flowVertices: flowPacked.vertices,
-      flowIndices: flowPacked.indices,
-    };
+    return this.packBuffers(false);
   }
 }
 
@@ -811,7 +673,7 @@ function buildOutputPartCatalog(
   top5: readonly HybridPrediction[],
   smSummary: SoftmaxSummary,
   precision: PrecisionMode,
-  isArDecode: boolean,
+  pred: ReturnType<typeof prediction>,
 ): Record<string, CutawayPartInfo> {
   const isFp8 = precision === 'fp8_selective';
   const top1 = top5[0];
@@ -821,7 +683,7 @@ function buildOutputPartCatalog(
       title: 'Bay 52 Residual Output (Y₅₂)',
       badge: `Emerald Residual Highway · t${absFocusT} "${focusWord}"`,
       summary:
-        'Final residual state exiting Bay 52 (the 23rd MoE layer) after traversing all 52 hybrid layers. Enters Final RMSNorm before next-token projection.',
+        'Bay 52 sends its residual stream to Final RMSNorm.',
       specs: [
         `Hidden width: d = ${d} miniature (${NEMOTRON_SPEC.hidden.toLocaleString()} production)`,
         `Focus token: t${absFocusT} "${focusWord}"`,
@@ -833,7 +695,7 @@ function buildOutputPartCatalog(
       title: 'Final RMS Aggregator',
       badge: `ε = ${epsLabel}`,
       summary:
-        'Computes per-token root-mean-square denominator √(mean(Y₅₂²) + ε) across the hidden dimension prior to channel rescaling.',
+        'Per-token denominator: √(mean(Y₅₂²) + ε).',
       specs: [
         `RMSNorm epsilon: ε = ${epsLabel} (NemotronHRMSNorm)`,
         'One scalar RMS denominator per token position',
@@ -844,7 +706,7 @@ function buildOutputPartCatalog(
       title: 'Final RMSNorm Learned Scale (γ)',
       badge: isFp8 ? 'BF16 Preserved · [1 × d]' : 'BF16 · [1 × d]',
       summary:
-        'Learned non-unit per-channel weight vector γ multiplying the normalized hidden activations before the untied LM head.',
+        'γ scales each normalized channel before projection.',
       specs: [
         `Shape: [${d}] miniature ([${NEMOTRON_SPEC.hidden.toLocaleString()}] production)`,
         'Zero additive bias (RMSNorm, not LayerNorm)',
@@ -855,7 +717,7 @@ function buildOutputPartCatalog(
       title: `Final RMSNorm Output (U_final)`,
       badge: `ε = ${epsLabel} · Pre-LM Head`,
       summary:
-        'Normalized, γ-scaled hidden state ready for linear projection into vocabulary logits.',
+        'Projects into vocabulary logits after scaling by γ.',
       specs: [
         `Formula: U_final = (Y₅₂ / √(mean(Y₅₂²) + ${epsLabel})) · γ`,
         `Focus token: t${absFocusT} "${focusWord}"`,
@@ -863,10 +725,10 @@ function buildOutputPartCatalog(
     },
     'w-lm-head': {
       id: 'w-lm-head',
-      title: 'Untied LM Head Projection (W_lm_head)',
+      title: `${pred.role} Projection (W_lm_head)`,
       badge: isFp8 ? 'Untied ≠ W_embed · BF16' : 'Untied ≠ W_embed',
       summary:
-        'Strictly untied vocabulary projection matrix (tie_word_embeddings: false). Keeps output classification weights completely independent from input W_embed.',
+        'Independent of W_embed (tie_word_embeddings: false).',
       specs: [
         `Production shape: ${NEMOTRON_SPEC.hidden.toLocaleString()} → ${NEMOTRON_SPEC.vocabSize.toLocaleString()} (352.3M params)`,
         `Miniature Float32 table: ${vocabSize} × ${d} (synthetic, ≠ W_embed)`,
@@ -878,7 +740,7 @@ function buildOutputPartCatalog(
       title: `Vocabulary Logits [${vocabSize} × 1]`,
       badge: `Focus t${absFocusT} · V=${vocabSize} mini (131,072 prod)`,
       summary:
-        'Unnormalized vocabulary scores computed as z[v] = W_lm_head[v, :] · U_final[:, t] for the active token position.',
+        'z[v] = W_lm_head[v, :] · U_final[:, t]',
       specs: [
         `Max logit: ${fmtSigned(smSummary.maxLogit)} ("${top1?.label ?? '?'}")`,
         `Synthetic miniature vocabulary (V = ${vocabSize} · 131,072 prod)`,
@@ -889,7 +751,7 @@ function buildOutputPartCatalog(
       title: 'Softmax Aggregator (max, Σexp)',
       badge: `max = ${fmtSigned(smSummary.maxLogit, 2)} · Σexp = ${smSummary.sumExp.toFixed(2)}`,
       summary:
-        'Computes the shift-invariant maximum logit and partition sum Σexp(z − max) for numerically stable vocabulary softmax.',
+        'Subtract max(z) before exponentiation for numerical stability.',
       specs: [
         `max(z) = ${fmtSigned(smSummary.maxLogit, 4)}`,
         `Σexp(z − max) = ${smSummary.sumExp.toFixed(4)}`,
@@ -897,16 +759,15 @@ function buildOutputPartCatalog(
     },
     'probs': {
       id: 'probs',
-      title: `Next-Token Probabilities [${vocabSize} × 1]`,
+      title: `${pred.label} Probabilities [${vocabSize} × 1]`,
       badge: `Top-1: "${top1?.label ?? '?'}" (${((top1?.prob ?? 0) * 100).toFixed(1)}%)`,
       summary:
-        'Normalized probability distribution over the vocabulary. The Top-5 candidate rows elevate into clickable 3D bars on the right.',
+        'Inspect probabilities for this position in the Top-5 bars.',
       specs: [
         `Greedy argmax: "${top1?.label ?? '?'}" (#${top1?.tokenId ?? 0}) · ${((top1?.prob ?? 0) * 100).toFixed(2)}%`,
-        'V=32 synthetic Float32 mini · 131,072 prod (not 31.6B checkpoint logits)',
-        isArDecode
-          ? 'AR Decode active: click any Top-5 bar to stage/feed that candidate into the next step'
-          : 'Switch to AR Decode to feed a Top-5 candidate back through all 52 layers',
+        `V=${vocabSize} synthetic Float32 mini · 131,072 prod`,
+        pred.stage ? 'Click a Top-5 bar to stage the next AR token'
+          : pred.historical ? 'Historical distribution · inspection only' : 'Inspection only',
       ],
     },
   };
@@ -918,9 +779,8 @@ function buildOutputPartCatalog(
       id: partId,
       title: `Top-5 Candidate #${rank + 1}: "${c.label}"`,
       badge: `id #${c.tokenId} · ${(c.prob * 100).toFixed(1)}% · z=${fmtSigned(c.logit, 2)}`,
-      summary: isArDecode
-        ? `Ranked #${rank + 1} synthetic continuation for t${absFocusT}. Clicking stages "${c.label}" (#${c.tokenId}) for the next cached AR decode step.`
-        : `Ranked #${rank + 1} synthetic continuation for t${absFocusT} from the untied miniature LM head (V=32 mini · 131,072 prod).`,
+      summary: `Rank #${rank + 1} for t${pred.target} · ${pred.role} (V=${vocabSize} mini).` +
+        (pred.stage ? ' Click to stage for AR decode.' : ''),
       specs: [
         `Logit z[#${c.tokenId}] = ${fmtSigned(c.logit, 4)}`,
         `Probability P("${c.label}") = ${(c.prob * 100).toFixed(2)}% (${c.prob.toFixed(4)})`,
@@ -950,15 +810,20 @@ export function buildOutputCutaway(
     selectedPart,
     hoveredPart,
     activeCell,
-    isArDecode = false,
-    selectedCandidateTokenId = null,
   } = opts;
 
-  const T = Math.max(1, Math.min(16, tokenLabels.length));
-  const d = model.config.d;
-  const vocabSize = model.config.vocabSize;
+  const { T, d, vocabSize } = outputAxes(opts);
   const offset = opts.startTokenOffset ?? 0;
-  const focusTok = Math.max(0, Math.min(T - 1, Math.trunc(opts.focusToken ?? T - 1)));
+  if (!Number.isFinite(offset) || offset < 0) throw new RangeError(`Invalid startTokenOffset ${offset}`);
+  const rawFocus = opts.focusToken ?? T - 1;
+  if (!Number.isFinite(rawFocus)) throw new RangeError(`Invalid focusToken ${rawFocus}`);
+  // A vocabulary cell selects the whole column, including the atlas, bars, and popup.
+  const activeFormula = activeCell ? describeOutputCellFormula(opts, activeCell) : null;
+  const column = activeFormula?.cell;
+  const inspected = column?.tensor === 'probs' || column?.tensor === 'logits' ? column.tokenIndex : undefined;
+  const focusTok = inspected ?? Math.max(0, Math.min(T - 1, Math.trunc(rawFocus)));
+  const pred = prediction(opts, focusTok);
+  const selectedCandidateTokenId = pred.stage ? opts.selectedCandidateTokenId ?? null : null;
   const absFocusT = offset + focusTok;
   const focusWord = tokenLabels[focusTok] ?? `t${absFocusT}`;
   const epsLabel = formatEpsLabel(finalNorm.eps);
@@ -966,11 +831,7 @@ export function buildOutputCutaway(
 
   const top5: readonly HybridPrediction[] = lmHead.topKByToken[focusTok] ?? [];
   const top5Set = new Set<number>(top5.map((c) => c.tokenId));
-  const smSummary = computeSoftmaxSummary(lmHead.logits, vocabSize, T, focusTok);
-
-  const activeFormula = activeCell
-    ? describeOutputCellFormula(opts, activeCell)
-    : null;
+  const smSummary = activeFormula?.softmax ?? computeSoftmaxSummary(lmHead.logits, vocabSize, T, focusTok);
   const focusSet = buildOutputFocusSet(activeFormula);
   const hasCellTrace = focusSet.active;
   const activePart = hoveredPart ?? selectedPart;
@@ -1527,7 +1388,7 @@ export function buildOutputCutaway(
   // -------------------------------------------------------------------------
   // 5. Curved AR Decode Feedback Loop Arrow (when isArDecode is true)
   // -------------------------------------------------------------------------
-  if (isArDecode && chosenBarEndPt) {
+  if (pred.stage && chosenBarEndPt) {
     const loopY = 3.24;
     const loopZ = -1.35;
     const loopCol = hasCellTrace ? RIBBON_DIMMED : RIBBON_SSM_LOOP;
@@ -1673,7 +1534,7 @@ export function buildOutputCutaway(
               ? 'Untied ≠ W_emb'
               : c.tensor === 'logits'
                 ? 'W_lm · U'
-                : `Rank #${smSummary.ranks[cVocab] ?? 1}`;
+                : `Rank #${smSummary.ranks[cVocab]}`;
       const popEq =
         c.tensor === 'residual_in'
           ? `Y₅₂[ch${c.col}, t${cAbsT}] · rms=${finalNorm.rms[cTok].toFixed(2)}`
@@ -1683,7 +1544,7 @@ export function buildOutputCutaway(
               ? `W_lm_head[${cVocab}, ch${c.col}] (≠ W_embed)`
               : c.tensor === 'logits'
                 ? `Σ_{i=0..${d - 1}} W_lm_head[${cVocab}, i] · U_final[i, t${cAbsT}]`
-                : `exp(${fmtSigned(lmHead.logits[cVocab * T + cTok], 2)} − ${fmtSigned(smSummary.maxLogit, 2)}) / Σexp`;
+                : `exp(${fmtSigned(lmHead.logits[cVocab * T + cTok], 2)} − ${fmtSigned(smSummary.maxLogit, 2)}) / ${smSummary.sumExp.toFixed(3)}`;
       cellPopover = {
         world: targetSpan.frontPoint,
         tensorLabel: popTensorLabel,
@@ -1904,7 +1765,7 @@ export function buildOutputCutaway(
     },
     {
       id: 'out-top5-header',
-      label: 'Top-5 Next-Token Strip',
+      label: `Top-5 ${pred.label} Strip`,
       sublabel: `V=${vocabSize} mini · ${NEMOTRON_SPEC.vocabSize.toLocaleString()} prod`,
       world: [xTop5Left + 0.85, top5StartY + 0.36, 0.24],
       partId: top5[0] ? `output-cand-${top5[0].tokenId}` : 'probs',
@@ -1963,7 +1824,7 @@ export function buildOutputCutaway(
       top5,
       smSummary,
       precision,
-      isArDecode,
+      pred,
     ),
   };
 }

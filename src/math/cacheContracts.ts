@@ -168,6 +168,10 @@ export interface HybridDecodeCacheState {
 
 /** External boundary-state seed for initializing a validated, defensively cloned `HybridDecodeCacheState`. */
 export interface ExternalDecodeCacheSeed {
+  /** Preserve explicit model identity when importing an existing snapshot. */
+  readonly modelId?: string;
+  readonly parameterFingerprint?: string;
+  /** A zero-length prefix requires zero SSM and convolution buffers. */
   readonly processedTokens: number;
   readonly maxTokens?: number;
   readonly precisionMetadata?: PrecisionMode;
@@ -179,6 +183,7 @@ export interface ExternalDecodeCacheSeed {
       readonly K: Float32Array;
       readonly V: Float32Array;
       readonly seqLen?: number;
+      readonly storageDtypeMetadata?: GqaLayerKvCache['storageDtypeMetadata'];
       readonly maxTokens?: number;
     }
   >;
@@ -188,6 +193,7 @@ export interface ExternalDecodeCacheSeed {
       readonly convState: Float32Array;
       readonly ssmState: Float32Array;
       readonly processedTokens?: number;
+      readonly storageDtypeMetadata?: MambaLayerBoundaryState['storageDtypeMetadata'];
     }
   >;
 }
@@ -234,7 +240,7 @@ export interface IncrementalDecodeStepInput {
   readonly stepIndex?: number;
   /** Override which bay IDs retain full simulator traces eagerly (`traceOrigin: 'computed_this_step'`). */
   readonly retainedTraceBays?: readonly number[];
-  /** Maximum number of full layer traces retained inside this step result (bounded LRU). */
+  /** Positive integral cap including pinned bays. Explicit pins must fit; misses at a full pinned cap are uncached. */
   readonly maxRetainedTraces?: number;
 }
 
@@ -252,4 +258,43 @@ export interface IncrementalDecodeStepResult {
   readonly logits: Float32Array;
   /** Softmax probabilities for the newly processed positions, shape `[vocabSize, newTokenIds.length]`. */
   readonly probs: Float32Array;
+}
+
+/** Shared by full sequence and incremental execution before cache lookup or allocation. */
+export function positiveInt(value: number, name: string): number {
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new RangeError(`${name} must be an integer >= 1, got ${value}`);
+  }
+  return value;
+}
+
+export function finite(value: number): number {
+  if (!Number.isFinite(value)) throw new RangeError(`Non-finite value: ${value}`);
+  return value;
+}
+
+/** Normalize UI step, head, token and channel coordinates before indexing. */
+export function boundedIndex(value: number, size: number): number {
+  return Math.max(0, Math.min(size - 1, Math.round(finite(value))));
+}
+
+/** Non-fixture demos clamp; a supplied fixture must describe exactly the query. */
+export function queryLength(tokens: number, limit: number, d: number, fixture?: { readonly X?: Float32Array }): number {
+  const n = Math.round(finite(tokens));
+  if (fixture) {
+    if (n < 1 || n > limit) throw new RangeError(`Query length S (${tokens}) must be in [1..${limit}]`);
+    if (fixture.X !== undefined && (!(fixture.X instanceof Float32Array) || fixture.X.length !== n * d ||
+      !fixture.X.every(Number.isFinite))) throw new RangeError('Expected finite X[d,T]');
+  }
+  return Math.max(1, Math.min(limit, n));
+}
+
+/** Channel-major raw input statistic. The saved denominator may instead be for X_mod. */
+export function rawInputRms(sim: { X: Float32Array; tokens: number; d: number }, t: number, eps: number): number {
+  let sum = 0;
+  for (let i = 0; i < sim.d; i++) {
+    const v = sim.X[i * sim.tokens + t];
+    sum += v * v;
+  }
+  return Math.fround(Math.sqrt(sum / sim.d + eps));
 }

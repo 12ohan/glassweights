@@ -1,4 +1,5 @@
 import {
+  describeRouterPrecision,
   evaluateSingleRoutedExpert,
   formatExpertId,
   MOE_SIM_CONFIG,
@@ -9,35 +10,23 @@ import {
   type MoeTensorKey,
 } from '../math/moeSim';
 import type { Vec3 } from '../model/spec';
+import type { CameraPose } from '../model/state';
+import type { AABB, ViewportMetrics } from '../render/camera';
 import {
-  DEFAULT_FOV_DEG,
-  MAX_CAMERA_DISTANCE,
-  MIN_CAMERA_DISTANCE,
-  type CameraPose,
-} from '../model/state';
-import {
-  aabbCorners,
-  computeCameraBasis,
-  dot3,
-  type AABB,
-  type ViewportMetrics,
-} from '../render/camera';
-import {
-  LINE_INSTANCE_FLOATS,
   LINE_STYLE_ACTIVE,
   LINE_STYLE_BF16_GOLD,
   LINE_STYLE_GUIDE,
-  pushBoxFrameXZ,
-  pushDashedFrameXZ,
-  pushFreeGuideLine,
 } from '../render/linePacking';
-import type { PickBox } from '../render/pick';
-import { FlowRibbonBuilder, type FlowRibbonColor } from '../render/ribbons';
+import type { FlowRibbonColor } from '../render/ribbons';
+import {
+  fitHybridSpatialCamera,
+  HYBRID_SPATIAL_CAM_DEFAULTS,
+  HybridSpatialBuilder,
+} from './hybridPick';
 import {
   FRAME_XZ_AXES,
   FRAME_YZ_AXES,
   makeSheetFrame3D,
-  sheetFrameWorldAabb,
   type SheetBasisAxes,
 } from '../render/sheetFrame';
 import {
@@ -48,9 +37,7 @@ import {
   SHEET_HL_OPERAND_A,
   SHEET_HL_OPERAND_B,
   SHEET_HL_PATHWAY,
-  SHEET_INSTANCE_FLOATS,
   SHEET_KIND_GHOST_RAIL,
-  SHEET_KIND_STANDARD,
   SHEET_REVEAL_NONE,
   SHEET_REVEAL_ROW_MAJOR,
   SHEET_REVEAL_UNCOMPUTED,
@@ -63,7 +50,7 @@ import {
   SHEET_ROLE_SOFTMAX,
   SHEET_ROLE_WEIGHT,
 } from '../render/sheets';
-import type { ActiveSheetCellGrid, CellPopoverSpec } from '../ui/overlay';
+import type { ActiveSheetCellGrid, CellPopoverSpec } from '../shared/overlayLayout';
 import {
   computeMoeFocusedAccumulation,
   type FocusedAccumulationResult,
@@ -104,9 +91,6 @@ import {
   CELL_NEUTRAL,
   CELL_SSM_CYAN,
   CELL_WEIGHT_BLUE,
-  SOLID_INSTANCE_FLOATS,
-  type DimensionCaliper,
-  type LandmarkAnchor,
 } from './spine';
 
 /**
@@ -135,86 +119,7 @@ export function fitSpatialMoeCamera(
   metrics: ViewportMetrics,
   options?: SpatialMoeFitOptions,
 ): CameraPose {
-  const isNarrow = options?.isNarrow ?? metrics.innerWidth < 760;
-  const topInset = Math.max(0, options?.topInsetPx ?? (isNarrow ? 12 : 84));
-  const bottomInset = Math.max(0, options?.bottomInsetPx ?? (isNarrow ? 12 : 118));
-  const azimuthDeg = options?.azimuthDeg ?? (isNarrow ? 17 : 20);
-  const elevationDeg = options?.elevationDeg ?? (isNarrow ? 25 : 23.5);
-  const fovDeg = DEFAULT_FOV_DEG;
-  const fillX = isNarrow ? 0.94 : 0.96;
-  const fillY = isNarrow ? 0.90 : 0.93;
-
-  const basis = computeCameraBasis(azimuthDeg, elevationDeg);
-  const corners = aabbCorners(bounds);
-
-  let minR = Infinity;
-  let maxR = -Infinity;
-  let minU = Infinity;
-  let maxU = -Infinity;
-  let minE = Infinity;
-  let maxE = -Infinity;
-
-  for (const p of corners) {
-    const r = dot3(p, basis.right);
-    const u = dot3(p, basis.up);
-    const e = dot3(p, basis.eyeDir);
-    if (r < minR) minR = r;
-    if (r > maxR) maxR = r;
-    if (u < minU) minU = u;
-    if (u > maxU) maxU = u;
-    if (e < minE) minE = e;
-    if (e > maxE) maxE = e;
-  }
-
-  const midR = 0.5 * (minR + maxR);
-  const midU = 0.5 * (minU + maxU);
-  const midE = 0.5 * (minE + maxE);
-
-  const safeW = Math.max(1, metrics.innerWidth);
-  const safeH = Math.max(1, metrics.innerHeight);
-  const clampedTop = Math.min(topInset, safeH * 0.42);
-  const clampedBottom = Math.min(bottomInset, safeH * 0.42);
-  const usableH = Math.max(80, safeH - clampedTop - clampedBottom);
-  const usableFracY = Math.max(0.25, Math.min(1, usableH / safeH));
-
-  const aspect = Math.max(0.25, safeW / safeH);
-  const tanHalfFovY = Math.tan((fovDeg * 0.5) * (Math.PI / 180));
-  const tanHalfFovX = tanHalfFovY * aspect;
-
-  const ndcYCenter = (clampedBottom - clampedTop) / safeH;
-  const ndcYHalfSpan = Math.max(0.15, fillY * usableFracY);
-  const ndcYMax = ndcYCenter + ndcYHalfSpan;
-  const ndcYMin = ndcYCenter - ndcYHalfSpan;
-
-  let requiredDist = MIN_CAMERA_DISTANCE;
-  for (const p of corners) {
-    const dr = dot3(p, basis.right) - midR;
-    const du = dot3(p, basis.up) - midU;
-    const de = dot3(p, basis.eyeDir) - midE;
-
-    const dX = de + Math.abs(dr) / (tanHalfFovX * fillX);
-    const dYTop = (du / tanHalfFovY + de * ndcYMax) / ndcYHalfSpan;
-    const dYBot = (-du / tanHalfFovY - de * ndcYMin) / ndcYHalfSpan;
-    const dCorner = Math.max(dX, dYTop, dYBot, de + 2.0);
-    if (dCorner > requiredDist) requiredDist = dCorner;
-  }
-
-  const distance = Math.max(MIN_CAMERA_DISTANCE, Math.min(MAX_CAMERA_DISTANCE, requiredDist));
-  const targetShiftU = -ndcYCenter * distance * tanHalfFovY;
-
-  const target: Vec3 = [
-    midR * basis.right[0] + (midU + targetShiftU) * basis.up[0] + midE * basis.eyeDir[0],
-    midR * basis.right[1] + (midU + targetShiftU) * basis.up[1] + midE * basis.eyeDir[1],
-    midR * basis.right[2] + (midU + targetShiftU) * basis.up[2] + midE * basis.eyeDir[2],
-  ];
-
-  return {
-    target,
-    azimuthDeg,
-    elevationDeg,
-    distance,
-    fovDeg,
-  };
+  return fitHybridSpatialCamera(bounds, metrics, HYBRID_SPATIAL_CAM_DEFAULTS, options);
 }
 
 /**
@@ -241,6 +146,7 @@ export type MoeRevealTag =
   | 'ghost_rail'
   | 'input'
   | 'rmsnorm'
+  | 'u_mod'
   | 'weight'
   | 'router_bank'
   | 'topk_unbiased'
@@ -265,6 +171,7 @@ export interface MoeRevealContext {
   readonly activeRankMap: ReadonlyMap<number, number>;
   readonly sim: MoeSimResult;
   readonly pulsePhase: number;
+  readonly subProgress?: number;
 }
 
 const REVEAL_NONE_TUPLE: SheetRevealTuple = [SHEET_REVEAL_NONE, 0, 0, 0];
@@ -295,11 +202,30 @@ export function computeMoeSheetReveal(
   const d = sim.d;
 
   switch (tag) {
+    case 'u_mod':
     case 'rmsnorm': {
-      if (step > 0) return REVEAL_NONE_TUPLE;
-      const tok = activeCell?.tensor === 'rmsnorm' ? clampInt(activeCell.row, 0, T - 1) : focusToken;
-      const ch = activeCell?.tensor === 'rmsnorm' ? clampInt(activeCell.col, 0, d - 1) : 0;
-      return [SHEET_REVEAL_ROW_MAJOR, ch, tok, pulsePhase];
+      if (step > 0 || (tag === 'rmsnorm' && activeCell?.tensor === 'u_mod')) return REVEAL_NONE_TUPLE;
+      if (activeCell?.tensor === tag) {
+        return [SHEET_REVEAL_ROW_MAJOR, clampInt(activeCell.col, 0, d - 1), clampInt(activeCell.row, 0, T - 1), pulsePhase];
+      }
+      if (tag === 'u_mod') {
+        if (!sim.U_mod) return REVEAL_UNCOMPUTED_TUPLE;
+        if (ctx.subProgress !== undefined && Number.isFinite(ctx.subProgress)) {
+          const p = Math.max(0, Math.min(1, ctx.subProgress));
+          if (p >= 0.999) return REVEAL_NONE_TUPLE;
+          return [SHEET_REVEAL_ROW_MAJOR, clampInt(Math.floor(p * d), 0, d - 1), focusToken, pulsePhase];
+        }
+        if (activeCell?.tensor === 'rmsnorm') {
+          return [SHEET_REVEAL_ROW_MAJOR, clampInt(activeCell.col, 0, d - 1), clampInt(activeCell.row, 0, T - 1), pulsePhase];
+        }
+        return REVEAL_NONE_TUPLE;
+      }
+      if (ctx.subProgress !== undefined && Number.isFinite(ctx.subProgress)) {
+        const p = Math.max(0, Math.min(1, ctx.subProgress));
+        if (p >= 0.999) return REVEAL_NONE_TUPLE;
+        return [SHEET_REVEAL_ROW_MAJOR, clampInt(Math.floor(p * d), 0, d - 1), focusToken, pulsePhase];
+      }
+      return [SHEET_REVEAL_ROW_MAJOR, 0, focusToken, pulsePhase];
     }
 
     case 'router_bank': {
@@ -428,15 +354,25 @@ export function computeMoeSheetReveal(
     case 'moe_out':
     case 'residual': {
       if (step < 5) return REVEAL_UNCOMPUTED_TUPLE;
-      const outTok =
-        activeCell?.tensor === 'residual' || activeCell?.tensor === 'moe_out'
-          ? clampInt(activeCell.row, 0, T - 1)
-          : focusToken;
-      const outCh =
-        activeCell?.tensor === 'residual' || activeCell?.tensor === 'moe_out'
-          ? clampInt(activeCell.col, 0, d - 1)
-          : 0;
-      return [SHEET_REVEAL_ROW_MAJOR, outCh, outTok, pulsePhase];
+      if (activeCell?.tensor === tag) {
+        return [SHEET_REVEAL_ROW_MAJOR, clampInt(activeCell.col, 0, d - 1),
+          clampInt(activeCell.row, 0, T - 1), pulsePhase];
+      }
+      if (activeCell?.tensor === 'residual') return REVEAL_NONE_TUPLE;
+      if (activeCell?.tensor === 'moe_out') return REVEAL_UNCOMPUTED_TUPLE;
+      if (ctx.subProgress === undefined || !Number.isFinite(ctx.subProgress)) {
+        return REVEAL_NONE_TUPLE;
+      }
+      const p = Math.max(0, Math.min(1, ctx.subProgress));
+      if (p >= 0.999) return REVEAL_NONE_TUPLE;
+      if (p < 0.6) {
+        return tag === 'moe_out'
+          ? [SHEET_REVEAL_ROW_MAJOR, clampInt(Math.floor((p / 0.6) * d), 0, d - 1), focusToken, pulsePhase]
+          : REVEAL_UNCOMPUTED_TUPLE;
+      }
+      return tag === 'moe_out'
+        ? REVEAL_NONE_TUPLE
+        : [SHEET_REVEAL_ROW_MAJOR, clampInt(Math.floor(((p - 0.6) / 0.4) * d), 0, d - 1), focusToken, pulsePhase];
     }
   }
 }
@@ -457,8 +393,9 @@ export function buildMoeActiveOpPartIds(
       case 'input':
         parts.add('residual-in');
         break;
+      case 'u_mod':
       case 'rmsnorm':
-        parts.add('rmsnorm');
+        parts.add(tensor);
         break;
       case 'w_router':
         parts.add('w-router');
@@ -582,6 +519,7 @@ export function buildMoeCellPopover(params: {
   const expId = clampInt(c.expertId ?? activeFormula.activeExpertId ?? focusExpert, 0, sim.nRoutedExperts - 1);
   const expTag = formatExpertId(expId);
 
+  const operand = sim.U_mod ? 'U_mod' : 'U';
   let coordLabel = activeFormula.coordLabel;
   let badge: string | undefined;
   let equation = activeFormula.equation;
@@ -599,21 +537,28 @@ export function buildMoeCellPopover(params: {
       const ch = clampInt(c.col, 0, d - 1);
       const xv = sim.X[ch * T + t];
       const g = sim.gamma_in[ch];
-      badge = 'ε=1e−5';
+      badge = activeFormula.headBadge ?? undefined;
       equation = `(${fmtSigned(xv, 2)} / ${sim.rms[t].toFixed(2)}) × γ[${ch}](${g.toFixed(2)})`;
       break;
     }
+    case 'u_mod':
+      badge = 'AdaLN';
+      equation = activeFormula.equation.replace(/\s*=\s*[^=]+$/, '');
+      break;
     case 'w_router': {
       const e = clampInt(c.row, 0, sim.nRoutedExperts - 1);
       const ch = clampInt(c.col, 0, d - 1);
-      badge = 'FP32 Gate';
+      const rp = describeRouterPrecision(sim.routerPrecisionPolicy);
+      badge = sim.routerPrecisionPolicy === 'float64_reference'
+        ? `${rp.storage}/${rp.arithmetic} · ${operand}`
+        : `FP32 · ${operand}`;
       equation = `W_router[${formatExpertId(e)}, ${ch}] · bias ${fmtSigned(sim.e_score_correction_bias[e], 3)}`;
       break;
     }
     case 'router_bank': {
       const ev = evaluateSingleRoutedExpert(sim, expId, tok);
       badge = ev.isActive ? `Top-6 #${(ev.activeRank ?? 0) + 1}` : `Idle #${ev.choiceRank + 1}`;
-      equation = `σ(${fmtSigned(ev.logit, 2)}) + bias(${fmtSigned(ev.bias, 2)}) = ${ev.choiceScore.toFixed(3)}`;
+      equation = `${operand} → σ(${fmtSigned(ev.logit, 2)}) + bias(${fmtSigned(ev.bias, 2)}) = ${ev.choiceScore.toFixed(3)}`;
       break;
     }
     case 'topk_weights': {
@@ -621,7 +566,8 @@ export function buildMoeCellPopover(params: {
       const rawS = sim.topk_raw_scores[tok * sim.topK + slot];
       let rawSum = 0;
       for (let m = 0; m < sim.topK; m++) rawSum += sim.topk_raw_scores[tok * sim.topK + m];
-      badge = 'FP32 · ×2.5';
+      const rp = describeRouterPrecision(sim.routerPrecisionPolicy);
+      badge = `${rp.arithmetic} · ×2.5`;
       equation = `(${rawS.toFixed(3)} / Σ₆ ${rawSum.toFixed(3)}) × 2.5`;
       break;
     }
@@ -629,7 +575,7 @@ export function buildMoeCellPopover(params: {
       const hRow = clampInt(c.row, 0, sim.dExp - 1);
       const iCol = clampInt(c.col, 0, d - 1);
       badge = activeFormula.isIdleExpert ? 'Idle Preview' : 'No gate_proj';
-      equation = `W_up[${expTag}, h${hRow}, c${iCol}] × U[${iCol}, t${absTok}]`;
+      equation = `W_up[${expTag}, h${hRow}, c${iCol}] × ${operand}[${iCol}, t${absTok}]`;
       break;
     }
     case 'routed_pre': {
@@ -637,7 +583,7 @@ export function buildMoeCellPopover(params: {
       const ev = evaluateSingleRoutedExpert(sim, expId, tok);
       coordLabel = `t${absTok} "${tokWord}" · h${hRow}`;
       badge = ev.h[hRow] > 0 ? 'Pass ReLU²' : 'Zeroed ≤0';
-      equation = `W_up[${expTag}, h${hRow}] · U[:, t${absTok}] → a=${ev.a[hRow].toFixed(2)}`;
+      equation = `W_up[${expTag}, h${hRow}] · ${operand}[:, t${absTok}] → a=${ev.a[hRow].toFixed(2)}`;
       break;
     }
     case 'routed_act': {
@@ -666,14 +612,14 @@ export function buildMoeCellPopover(params: {
       const hRow = clampInt(c.row, 0, sim.dShared - 1);
       const iCol = clampInt(c.col, 0, d - 1);
       badge = '2× Shared';
-      equation = `W_up_s[s${hRow}, c${iCol}] × U[${iCol}, t${absTok}]`;
+      equation = `W_up_s[s${hRow}, c${iCol}] × ${operand}[${iCol}, t${absTok}]`;
       break;
     }
     case 'shared_act': {
       const hRow = clampInt(c.row, 0, sim.dShared - 1);
       const hv = sim.shared_h[hRow * T + tok];
       coordLabel = `t${absTok} "${tokWord}" · s${hRow}`;
-      badge = '2× Always-On';
+      badge = `2× Always-On · ${operand}`;
       equation = `max(0, ${fmtSigned(hv, 3)})² (3,712 width)`;
       break;
     }
@@ -706,6 +652,11 @@ export function buildMoeCellPopover(params: {
     default: {
       const t = clampInt(c.row, 0, T - 1);
       const ch = clampInt(c.col, 0, d - 1);
+      if (activeFormula.residualGate) {
+        badge = 'X + gate·y_moe';
+        equation = activeFormula.equation.replace(/\s*=\s*[^=]+$/, '');
+        break; // Use the authoritative gated formula; Y is already gated.
+      }
       badge = 'X + y_moe';
       equation = `X(${fmtSigned(sim.X[ch * T + t], 2)}) + y_moe(${fmtSigned(sim.y_moe[ch * T + t], 2)})`;
       break;
@@ -1014,13 +965,10 @@ export function buildMoeActiveCellGrids(params: {
 
   // Optional active-step target grid when inspecting RMSNorm, Pre-Act h, Shared ReLU², MoE Out, or Residual
   let priorityGrid: ActiveSheetCellGrid | null = null;
-  if (activeTensor === 'rmsnorm') {
+  if (activeTensor === 'rmsnorm' || activeTensor === 'u_mod') {
     priorityGrid = makeTokenRowSliceGrid(
-      'rmsnorm',
-      'rmsnorm',
-      sim.U,
-      activeFormula!.cell.row,
-      'RMSNorm U',
+      activeTensor, activeTensor, activeTensor === 'u_mod' ? sim.U_mod! : sim.U,
+      activeFormula!.cell.row, activeTensor === 'u_mod' ? 'AdaLN U_mod' : 'RMSNorm U',
       clampInt(activeFormula!.cell.col, 0, d - 1),
     );
   } else if (activeTensor === 'routed_pre') {
@@ -1090,6 +1038,13 @@ export function buildMoeActiveCellGrids(params: {
   if (priorityGrid) {
     ordered.push(priorityGrid);
   }
+  if (sim.U_mod) {
+    const input = activeFormula?.upstreamSpans.find(s => s.tensor === 'u_mod');
+    if (input) {
+      const grid = makeTokenRowSliceGrid('u_mod', 'u_mod', sim.U_mod, input.rowStart, 'AdaLN U_mod');
+      if (grid) ordered.push(grid);
+    }
+  }
   for (const item of grids) {
     if (activeTensor && item.key === activeTensor) {
       ordered.unshift(item.grid);
@@ -1125,167 +1080,20 @@ interface SpatialMoeSheetSpec {
   readonly reveal?: SheetRevealTuple;
 }
 
-class SpatialMoeBuilder {
-  readonly sheetFloats: number[] = [];
-  readonly basisFloats: number[] = [];
-  readonly revealFloats: number[] = [];
-  readonly solidFloats: number[] = [];
-  readonly lineFloats: number[] = [];
-  readonly pickBoxes: PickBox[] = [];
-  readonly landmarks: LandmarkAnchor[] = [];
-  readonly calipers: DimensionCaliper[] = [];
-  readonly flow = new FlowRibbonBuilder();
-  readonly sheetRegistry = new Map<string, SheetGeomRecord>();
-  private readonly bayId: number;
+class SpatialMoeBuilder extends HybridSpatialBuilder {
   private readonly revealEnabled: boolean;
 
   constructor(bayId: number, revealEnabled = false) {
-    this.bayId = bayId;
+    super(bayId);
     this.revealEnabled = revealEnabled;
   }
 
   addSheet(s: SpatialMoeSheetSpec): SheetGeomRecord {
-    const frame = makeSheetFrame3D(
-      [s.cx, s.cy, s.cz],
-      [s.ex, s.ey, s.ez],
-      s.axes.axisU,
-      s.axes.axisN,
-    );
-
-    const rect = s.atlasSlice ? s.atlasSlice.rect : ([0, 0, 0, 0] as const);
-    const scale = s.atlasSlice ? s.atlasSlice.scale : 1.0;
-    const modeFlag = s.atlasSlice ? s.atlasSlice.mode : 0;
-
-    // 1. SheetsPass instance (20 floats = 80 bytes)
-    this.sheetFloats.push(
-      s.cx, s.cy, s.cz,
-      s.ex, s.ey, s.ez,
-      s.gridCols, s.gridRows,
-      s.sheetKind ?? SHEET_KIND_STANDARD,
-      s.role,
-      s.fp8Flag,
-      s.highlight,
-      s.seed,
-      rect[0], rect[1], rect[2], rect[3],
-      scale,
-      modeFlag, 0,
-    );
-
-    // 2. Parallel 3D basis buffer (6 floats: axisU, axisN; axisV = U x N in shader)
-    this.basisFloats.push(
-      frame.axisU[0], frame.axisU[1], frame.axisU[2],
-      frame.axisN[0], frame.axisN[1], frame.axisN[2],
-    );
-
-    // 2b. Optional parallel V2 progressive reveal buffer (4 floats: mode, colFrontier, rowFrontier, pulsePhase)
-    if (this.revealEnabled) {
-      const rv = s.reveal ?? REVEAL_NONE_TUPLE;
-      this.revealFloats.push(rv[0], rv[1], rv[2], rv[3]);
-    }
-
-    // 3. 1-to-1 mirror in solidData (12 floats: fp8Flag at +7, seed at +8)
-    this.solidFloats.push(
-      s.cx, s.cy, s.cz,
-      s.ex, s.ey, s.ez,
-      s.cellFamily,
-      s.fp8Flag,
-      s.seed,
-      this.bayId,
-      0.2,
-      s.highlight === SHEET_HL_ACTIVE ? 1 : s.highlight === SHEET_HL_BF16_GOLD ? 2 : 0,
-    );
-
-    // 4. Oriented PickBox (slightly padded along axisN for crisp 3D picking)
-    const pickFrame = makeSheetFrame3D(
-      frame.center,
-      [frame.extent[0], Math.max(frame.extent[1], 0.085), frame.extent[2]],
-      frame.axisU,
-      frame.axisN,
-    );
-    const worldAabb = sheetFrameWorldAabb(pickFrame);
-    this.pickBoxes.push({
-      bayId: this.bayId,
-      partId: s.partId,
-      headIndex: s.headIndex,
-      tensorKey: s.tensorKey,
-      gridCols: s.tensorKey ? s.gridCols : undefined,
-      gridRows: s.tensorKey ? s.gridRows : undefined,
-      tokenIndex: s.tokenIndex,
-      min: worldAabb.min,
-      max: worldAabb.max,
-      frame: pickFrame,
-    });
-
-    const rec: SheetGeomRecord = {
-      cx: s.cx,
-      cy: s.cy,
-      cz: s.cz,
-      ex: s.ex,
-      ey: s.ey,
-      ez: s.ez,
-      gridCols: s.gridCols,
-      gridRows: s.gridRows,
-      frame,
-    };
-    if (s.registryKey) {
-      this.sheetRegistry.set(s.registryKey, rec);
-    }
-    return rec;
-  }
-
-  addGuideLine(
-    ax: number, ay: number, az: number,
-    bx: number, by: number, bz: number,
-    cssWidth = 1.0,
-    style = LINE_STYLE_GUIDE,
-    alpha = 0.55,
-  ): void {
-    pushFreeGuideLine(this.lineFloats, ax, ay, az, bx, by, bz, cssWidth, style, alpha);
-  }
-
-  addBoxFrameXZ(
-    x0: number,
-    z0: number,
-    x1: number,
-    z1: number,
-    y: number,
-    cssWidth = 1.0,
-    style = LINE_STYLE_GUIDE,
-    alpha = 0.45,
-  ): void {
-    pushBoxFrameXZ(this.lineFloats, x0, z0, x1, z1, y, cssWidth, style, alpha);
-  }
-
-  addDashedFrameXZ(
-    x0: number,
-    z0: number,
-    x1: number,
-    z1: number,
-    y: number,
-    style = LINE_STYLE_GUIDE,
-    alpha = 0.42,
-    dash = 0.22,
-    gap = 0.14,
-  ): void {
-    pushDashedFrameXZ(this.lineFloats, x0, z0, x1, z1, y, style, alpha, dash, gap, 0.9);
+    return this.pushBaseSheet(s, this.revealEnabled ? (s.reveal ?? REVEAL_NONE_TUPLE) : undefined);
   }
 
   pack() {
-    const flowPacked = this.flow.pack();
-    return {
-      sheetData: new Float32Array(this.sheetFloats),
-      sheetCount: this.sheetFloats.length / SHEET_INSTANCE_FLOATS,
-      sheetBasisData: new Float32Array(this.basisFloats),
-      ...(this.revealEnabled ? { sheetRevealData: new Float32Array(this.revealFloats) } : {}),
-      solidData: new Float32Array(this.solidFloats),
-      solidCount: this.solidFloats.length / SOLID_INSTANCE_FLOATS,
-      lineData: new Float32Array(this.lineFloats),
-      lineCount: this.lineFloats.length / LINE_INSTANCE_FLOATS,
-      ribbonData: new Float32Array(0),
-      ribbonCount: 0,
-      flowVertices: flowPacked.vertices,
-      flowIndices: flowPacked.indices,
-    };
+    return this.packBuffers(this.revealEnabled);
   }
 }
 
@@ -1422,6 +1230,7 @@ export function buildMoeSpatialScene(ctx: BuildMoeSpatialContext): CutawaySceneG
     activeRankMap,
     sim,
     pulsePhase,
+    subProgress: stepperSubProgress,
   };
   const sheetReveal = (
     tag: MoeRevealTag,
@@ -1454,7 +1263,8 @@ export function buildMoeSpatialScene(ctx: BuildMoeSpatialContext): CutawaySceneG
 
   // X Stage Anchors (left -> right)
   const xInput = -8.35;
-  const xRms = -6.75;
+  const xRms = atlas.U_mod ? -7.23 : -6.75;
+  const xFork = atlas.U_mod ? -6.24 : xRms;
   const xWRouter = -5.12;
   const bankCenterX = -2.15;
   const xUnbiased = 0.34;
@@ -1532,6 +1342,7 @@ export function buildMoeSpatialScene(ctx: BuildMoeSpatialContext): CutawaySceneG
   // 1. STAGE 1: Input X, Pre-MoE RMSNorm & Overhead Emerald Residual Bridge
   // ==========================================================================
   const ioW = 0.88;
+  const normW = atlas.U_mod ? 0.68 : ioW;
   const resInHl = sheetHighlight({ tensor: 'input', isAggregate: true }, ['residual-in'], [0, 5]);
   addGhostSeqRail(xInput, BASE_Y, 0, ioW, ioMaxZ, 0.1, resInHl);
   b.addSheet({
@@ -1630,35 +1441,34 @@ export function buildMoeSpatialScene(ctx: BuildMoeSpatialContext): CutawaySceneG
   b.addGuideLine(xResOut, BASE_Y, -ioMaxZ * 0.5, xResOut, bridgeY, bridgeZ, 0.85, LINE_STYLE_GUIDE, 0.45);
 
   // Pre-MoE RMSNorm (U)
-  const rmsHl = sheetHighlight({ tensor: 'rmsnorm', isAggregate: true }, ['rmsnorm'], [0]);
-  addGhostSeqRail(xRms, BASE_Y, 0, ioW, ioMaxZ, 0.3, rmsHl);
-  b.addSheet({
-    cx: xRms,
-    cy: BASE_Y,
-    cz: zAnchoredCenter(0, ioMaxZ, ioLiveZ),
-    ex: ioW,
-    ey: SHEET_THICK,
-    ez: ioLiveZ,
-    axes: FRAME_XZ_AXES,
-    gridCols: sim.d,
-    gridRows: clampedT,
-    role: SHEET_ROLE_NORM,
-    fp8Flag: 0,
-    highlight: rmsHl,
-    seed: 23,
-    partId: 'rmsnorm',
-    tensorKey: 'rmsnorm',
-    atlasSlice: atlas.rmsnorm,
-    registryKey: 'rmsnorm',
-    cellFamily: CELL_MOE_AMBER,
-    reveal: sheetReveal('rmsnorm'),
-  });
+  const addNorm = (cx: number, key: 'rmsnorm' | 'u_mod', atlasSlice: AtlasSlice) => {
+    const highlight = sheetHighlight({ tensor: key, isAggregate: true }, [key], [0]);
+    addGhostSeqRail(cx, BASE_Y, 0, normW, ioMaxZ, 0.3, highlight);
+    b.addSheet({
+      cx, cy: BASE_Y, cz: zAnchoredCenter(0, ioMaxZ, ioLiveZ),
+      ex: normW, ey: SHEET_THICK, ez: ioLiveZ,
+      axes: FRAME_XZ_AXES, gridCols: sim.d, gridRows: clampedT,
+      role: SHEET_ROLE_NORM, fp8Flag: 0, highlight, seed: 23,
+      partId: key, tensorKey: key, atlasSlice, registryKey: key,
+      cellFamily: CELL_MOE_AMBER, reveal: sheetReveal(key),
+    });
+    return highlight;
+  };
+  const rmsHl = addNorm(xRms, 'rmsnorm', atlas.rmsnorm);
+  if (atlas.U_mod) {
+    addNorm(xFork, 'u_mod', atlas.U_mod);
+    const z = zAnchoredCenter(0, ioMaxZ, ioLiveZ);
+    b.flow.addPolyline3D([[xRms + normW / 2, BASE_Y + 0.04, z], [xFork - normW / 2, BASE_Y + 0.04, z]],
+      [0, 1, 0], 0.08, hasCellTrace ? RIBBON_DIMMED : RIBBON_RESIDUAL, true, 0.12, 0.12, false);
+    b.landmarks.push({ id: 'moe-mod', label: 'AdaLN U_mod', partId: 'u_mod',
+      world: [xFork, 0.16, -ioMaxZ * 0.5 - 0.24], align: 'top', tier: 'primary' });
+  }
 
   // Input -> RMSNorm
   b.flow.addPolyline3D(
     [
       [xInput + ioW * 0.5 + 0.04, BASE_Y + 0.04, 0],
-      [xRms - ioW * 0.5 - 0.05, BASE_Y + 0.04, 0],
+      [xRms - normW * 0.5 - 0.05, BASE_Y + 0.04, 0],
     ],
     [0, 1, 0],
     0.105,
@@ -1710,8 +1520,8 @@ export function buildMoeSpatialScene(ctx: BuildMoeSpatialContext): CutawaySceneG
   // RMSNorm -> Upright W_router (Rear Sparse Fork)
   const routerForkAct = !hasCellTrace && (wRouterHl === SHEET_HL_ACTIVE || step === 1 || step === 2);
   b.flow.addCubic3D(
-    [xRms + ioW * 0.5 + 0.04, BASE_Y + 0.05, -0.35],
-    [xRms + ioW * 0.5 + 0.45, wRouterY * 0.55, zRouted],
+    [xFork + normW * 0.5 + 0.04, BASE_Y + 0.05, -0.35],
+    [xFork + normW * 0.5 + 0.45, wRouterY * 0.55, zRouted],
     [xWRouter - 0.52, wRouterY, zRouted],
     [xWRouter - 0.06, wRouterY, zRouted],
     [0, 1, 0],
@@ -2582,8 +2392,8 @@ export function buildMoeSpatialScene(ctx: BuildMoeSpatialContext): CutawaySceneG
       : RIBBON_SHARED_FLOW;
 
   b.flow.addCubic3D(
-    [xRms + ioW * 0.5 + 0.04, BASE_Y + 0.05, 0.45],
-    [xRms + 1.40, BASE_Y + 0.25, zShared],
+    [xFork + normW * 0.5 + 0.04, BASE_Y + 0.05, 0.45],
+    [xFork + 1.40, BASE_Y + 0.25, zShared],
     [xSharedUp - 1.35, sharedWUpY, zShared],
     [xSharedUp - 0.06, sharedWUpY, zShared],
     [0, 1, 0],
@@ -2705,7 +2515,7 @@ export function buildMoeSpatialScene(ctx: BuildMoeSpatialContext): CutawaySceneG
   // ==========================================================================
   // When idle (no cell trace), subtly highlight focused token row on Input / RMSNorm / Routed Sum / Shared Out
   if (!activeFormula) {
-    for (const seqKey of ['input', 'rmsnorm', 'routed_sum', 'shared_out'] as const) {
+    for (const seqKey of ['input', 'rmsnorm', 'u_mod', 'routed_sum', 'shared_out'] as const) {
       const rec = b.sheetRegistry.get(seqKey);
       if (!rec) continue;
       const rowSpan = spanFromSheetGrid(rec, focusToken, focusToken, 0, rec.gridCols - 1);
@@ -3109,8 +2919,8 @@ export function buildMoeSpatialScene(ctx: BuildMoeSpatialContext): CutawaySceneG
   const reg = (k: string) => b.sheetRegistry.get(k);
   const allBranches = [0, 1, 2, 3, 4, 5].map((j) => reg(`routed_branch:${j}`));
   const opFocusBounds: Record<number, AABB> = {
-    0: computeSheetGroupBounds([reg('input'), reg('rmsnorm')], 0.48, 0.28, 0.48, MOE_SPATIAL_FIT_BOUNDS),
-    1: computeSheetGroupBounds([reg('rmsnorm'), reg('w_router'), bankEnvelope], 0.48, 0.36, 0.48, MOE_SPATIAL_FIT_BOUNDS),
+    0: computeSheetGroupBounds([reg('input'), reg('rmsnorm'), reg('u_mod')], 0.48, 0.28, 0.48, MOE_SPATIAL_FIT_BOUNDS),
+    1: computeSheetGroupBounds([reg(atlas.U_mod ? 'u_mod' : 'rmsnorm'), reg('w_router'), bankEnvelope], 0.48, 0.36, 0.48, MOE_SPATIAL_FIT_BOUNDS),
     2: computeSheetGroupBounds([bankEnvelope, reg('topk_unbiased'), reg('topk_weights')], 0.48, 0.36, 0.48, MOE_SPATIAL_FIT_BOUNDS),
     3: computeSheetGroupBounds(
       [reg('routed_w_up'), reg('routed_pre'), reg('routed_act'), reg('routed_w_down'), ...allBranches, reg('routed_sum')],

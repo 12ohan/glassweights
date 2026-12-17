@@ -1,3 +1,4 @@
+import { formatEpsLabel } from '../math/gqaSim';
 /**
  * Stage A+1 · Increment 4: Granular MoE (128+1) Cutaway Foundation & Live Mathematics
  * (`Bay 02 · Granular MoE 128+1` and optional quick switch `Bay 52 · Final MoE`).
@@ -23,6 +24,7 @@
 
 import {
   describeMoeCellFormula,
+  describeRouterPrecision,
   evaluateSingleRoutedExpert,
   formatExpertId,
   inferMoeCellExpert,
@@ -384,6 +386,7 @@ function buildMoePartCatalog(params: {
   readonly focusExpTag: string;
   readonly activeExpertIds: readonly number[];
   readonly focusedEval: ReturnType<typeof evaluateSingleRoutedExpert>;
+  readonly sim: MoeSimResult;
   readonly hideFocusedWeight?: boolean;
 }): Record<string, CutawayPartInfo> {
   const {
@@ -395,6 +398,7 @@ function buildMoePartCatalog(params: {
     focusExpTag,
     activeExpertIds,
     focusedEval,
+    sim,
     hideFocusedWeight = false,
   } = params;
   const partCatalog: Record<string, CutawayPartInfo> = {
@@ -411,30 +415,35 @@ function buildMoePartCatalog(params: {
     },
     rmsnorm: {
       id: 'rmsnorm',
-      title: 'Pre-MoE RMSNorm (ε = 1e−5)',
-      badge: isFp8Mode ? 'FP8 Selective (prod)' : 'BF16 (prod)',
-      summary:
-        'Normalizes each token vector by √(mean(X²) + 1e−5) × γ_in before forking in parallel to BOTH the sparse 128-expert router path (rear/center) and the always-on double-width shared expert (front).',
+      title: `Pre-MoE RMSNorm (ε = ${formatEpsLabel(sim.eps)})`,
+      badge: 'BF16 (prod)',
+      summary: sim.U_mod ? 'RMSNorm feeds AdaLN before routing.' : 'RMSNorm feeds the router and shared expert.',
       specs: [
-        'Matches NVIDIA NemotronH rms_norm_eps = 1e−5 (learned non-unit γ_in, no bias)',
-        'Strictly per-token independent: mutating any other token t′ ≠ t leaves U[:, t] unchanged.',
+        'U = X / √(mean(X²) + ε) × γ_in',
+        'Independent per token.',
       ],
     },
-    'w-router': {
-      id: 'w-router',
-      title: 'Router Gate Linear (W_router · 128 × 2,688)',
-      badge: 'Always FP32 (Never FP8)',
-      summary:
-        'Computes 128 expert logits per token without linear bias, applies sigmoid, and adds learned e_score_correction_bias for Top-6 selection only. Kept strictly FP32 in production even under FP8 Selective (NVIDIA §4.2).',
-      specs: [
-        'Production: 128 × 2,688 (344K params, FP32) · Miniature: 128 × 8 (no bias)',
-        'e_score_correction_bias guides load-balanced selection without distorting expert weights.',
-      ],
-    },
+    'w-router': (() => {
+      const isF64 = sim.routerPrecisionPolicy === 'float64_reference';
+      const rp = describeRouterPrecision(sim.routerPrecisionPolicy);
+      return {
+        id: 'w-router',
+        title: 'Router Gate Linear (W_router · 128 × 2,688)',
+        badge: isF64 ? `${rp.storage} Store · ${rp.arithmetic} Score (Never FP8)` : 'Always FP32 (Never FP8)',
+        summary:
+          'Sigmoid scores use e_score_correction_bias only for Top-6 selection.',
+        specs: [
+          isF64
+            ? `Production: 128 × 2,688 (344K params, ${rp.storage} store, ${rp.arithmetic} score) · Miniature: 128 × 8 (${rp.miniature}, no bias)`
+            : 'Production: 128 × 2,688 (344K params, FP32) · Miniature: 128 × 8 (no bias)',
+          'e_score_correction_bias guides load-balanced selection without distorting expert weights.',
+        ],
+      };
+    })(),
     'router-unbiased': {
       id: 'router-unbiased',
       title: 'Unbiased Sigmoid Scores (Bias Stripped)',
-      badge: 'Always FP32 · All 6 in Denom',
+      badge: sim.routerPrecisionPolicy === 'float64_reference' ? 'FP64 Scoring · All 6 in Denom' : 'Always FP32 · All 6 in Denom',
       summary:
         'After Top-6 winners are selected using biased choice scores (σ + e_score_correction_bias), the bias is discarded. All six selected UNBIASED sigmoid scores σ_m (including the numerator expert itself) sum into the normalization denominator Σ₆ σ_m.',
       specs: [
@@ -621,7 +630,11 @@ export function buildMoECutaway(opts: BuildMoECutawayOptions): CutawaySceneGeome
   const sim = opts.simOverride ?? runMoeSim(clampedT);
 
   // Token-independent weight cells (w_router, shared_w_up, shared_w_down) must never pin focusToken
-  const effectiveActiveCell = opts.activeCell ? normalizeMoeWeightCell(opts.activeCell) : null;
+  const rawActiveCell = opts.activeCell ? normalizeMoeWeightCell(opts.activeCell) : null;
+  const effectiveActiveCell =
+    rawActiveCell && rawActiveCell.tensor === 'u_mod' && !sim.U_mod
+      ? { ...rawActiveCell, tensor: 'rmsnorm' as const }
+      : rawActiveCell;
   const focusToken = Math.max(
     0,
     Math.min(clampedT - 1, effectiveActiveCell?.tokenIndex ?? opts.focusToken ?? clampedT - 1),
@@ -677,8 +690,20 @@ export function buildMoECutaway(opts: BuildMoECutawayOptions): CutawaySceneGeome
     focusExpTag,
     activeExpertIds,
     focusedEval,
+    sim,
     hideFocusedWeight,
   });
+
+  if (sim.U_mod) {
+    partCatalog.u_mod = {
+      id: 'u_mod', title: 'AdaLN U_mod', badge: 'Post-norm',
+      summary: 'The router and both expert paths consume U_mod, not raw RMSNorm U.',
+      specs: ['U_mod = U × (1 + scale) + shift'],
+    };
+  }
+  if (sim.residualGateApplied) {
+    partCatalog['residual-out'] = { ...partCatalog['residual-out'], summary: 'Y = X + gate ⊙ (y_routed + y_shared)' };
+  }
 
   const moeStats: MoECutawayStats = {
     bayId,
@@ -756,6 +781,7 @@ export function buildMoECutaway(opts: BuildMoECutawayOptions): CutawaySceneGeome
     activeRankMap,
     sim,
     pulsePhase,
+    subProgress: opts.stepperSubProgress,
   };
   const sheetReveal = (
     tag: MoeRevealTag,
@@ -796,6 +822,7 @@ export function buildMoECutaway(opts: BuildMoECutawayOptions): CutawaySceneGeome
   const seqDepth = Math.min(1.42, 0.44 + clampedT * 0.062);
   const resX = 6.20;
   const rmsX = 0.80;
+  const forkX = atlas.U_mod ? rmsX - 2.4 : rmsX;
   const zTop = -5.85;
   const zRouter = -3.45;
   const zTopk = -1.15;
@@ -881,27 +908,25 @@ export function buildMoECutaway(opts: BuildMoECutawayOptions): CutawaySceneGeome
   // ==========================================================================
   // 2. TOP PRE-NORM: RMSNorm (U) ──► Parallel Fork
   // ==========================================================================
-  const rmsHl = sheetHighlight({ tensor: 'rmsnorm', isAggregate: true }, ['rmsnorm'], [0]);
-  b.addSheet({
-    cx: rmsX,
-    cy: sheetY(rmsHl),
-    cz: zTop,
-    ex: 1.72,
-    ey: SHEET_T,
-    ez: seqDepth,
-    gridCols: sim.d,
-    gridRows: clampedT,
-    role: SHEET_ROLE_NORM,
-    fp8Flag: 0,
-    highlight: rmsHl,
-    seed: 23,
-    partId: 'rmsnorm',
-    tensorKey: 'rmsnorm',
-    atlasSlice: atlas.rmsnorm,
-    registryKey: 'rmsnorm',
-    cellFamily: CELL_MOE_AMBER,
-    reveal: sheetReveal('rmsnorm'),
-  });
+  const addNorm = (cx: number, key: 'rmsnorm' | 'u_mod', atlasSlice: AtlasSlice) => {
+    const highlight = sheetHighlight({ tensor: key, isAggregate: true }, [key], [0]);
+    b.addSheet({
+      cx, cy: sheetY(highlight), cz: zTop,
+      ex: 1.72, ey: SHEET_T, ez: seqDepth,
+      gridCols: sim.d, gridRows: clampedT, role: SHEET_ROLE_NORM,
+      fp8Flag: 0, highlight, seed: 23, partId: key, tensorKey: key,
+      atlasSlice, registryKey: key, cellFamily: CELL_MOE_AMBER, reveal: sheetReveal(key),
+    });
+    return highlight;
+  };
+  const rmsHl = addNorm(rmsX, 'rmsnorm', atlas.rmsnorm);
+  if (atlas.U_mod) {
+    addNorm(forkX, 'u_mod', atlas.U_mod);
+    b.flow.addPolylineXZ([{ x: rmsX - 0.92, z: zTop }, { x: forkX + 0.92, z: zTop }],
+      0.008, 0.13, hasCellTrace ? RIBBON_DIMMED : RIBBON_QUIET, true, 0.22, 0.22);
+    b.landmarks.push({ id: 'moe-mod', label: 'AdaLN U_mod', partId: 'u_mod',
+      world: [forkX, 0.08, zTop - seqDepth * 0.5 - 0.22], align: 'top', tier: 'primary' });
+  }
 
   // Input -> RMSNorm horizontal tap
   b.flow.addPolylineXZ(
@@ -1119,8 +1144,8 @@ export function buildMoECutaway(opts: BuildMoECutawayOptions): CutawaySceneGeome
         ? RIBBON_DIMMED
         : RIBBON_PATHWAY_SOFT;
   b.flow.addCubicXZ(
-    { x: rmsX - 0.42, z: zTop + seqDepth * 0.5 + 0.06 },
-    { x: rmsX - 0.80, z: (zTop + zRouter - bankD * 0.5) * 0.5 },
+    { x: forkX - 0.42, z: zTop + seqDepth * 0.5 + 0.06 },
+    { x: forkX - 0.80, z: (zTop + zRouter - bankD * 0.5) * 0.5 },
     { x: routedCenterX, z: (zTop + zRouter - bankD * 0.5) * 0.5 },
     { x: routedCenterX, z: bankTop - 0.14 },
     0.008,
@@ -1579,8 +1604,8 @@ export function buildMoECutaway(opts: BuildMoECutawayOptions): CutawaySceneGeome
         : RIBBON_SSM_LOOP;
 
   b.flow.addCubicXZ(
-    { x: rmsX + 0.42, z: zTop + seqDepth * 0.5 + 0.06 },
-    { x: rmsX + 0.90, z: (zTop + zSharedUp - sharedWUpD * 0.5) * 0.5 },
+    { x: forkX + 0.42, z: zTop + seqDepth * 0.5 + 0.06 },
+    { x: forkX + 0.90, z: (zTop + zSharedUp - sharedWUpD * 0.5) * 0.5 },
     { x: sharedX, z: (zTop + zSharedUp - sharedWUpD * 0.5) * 0.5 },
     { x: sharedX, z: zSharedUp - sharedWUpD * 0.5 - 0.08 },
     0.008,
@@ -1847,7 +1872,7 @@ export function buildMoECutaway(opts: BuildMoECutawayOptions): CutawaySceneGeome
     },
     {
       id: 'moe-rms',
-      label: 'RMSNorm (ε=1e−5)',
+      label: `RMSNorm (ε=${formatEpsLabel(sim.eps)})`,
       world: [rmsX, 0.08, zTop - seqDepth * 0.5 - 0.22],
       partId: 'rmsnorm',
       align: 'top',
@@ -2018,8 +2043,8 @@ export function buildMoECutaway(opts: BuildMoECutawayOptions): CutawaySceneGeome
   const packed = b.pack();
   const reg = (k: string) => b.sheetRegistry.get(k);
   const opFocusBounds: Record<number, AABB> = {
-    0: computeSheetGroupBounds([reg('input'), reg('rmsnorm')], 0.50, 0.12, 0.50, MOE_FIT_BOUNDS),
-    1: computeSheetGroupBounds([reg('rmsnorm'), reg('w_router'), bankEnvelope], 0.50, 0.12, 0.50, MOE_FIT_BOUNDS),
+    0: computeSheetGroupBounds([reg('input'), reg('rmsnorm'), reg('u_mod')], 0.50, 0.12, 0.50, MOE_FIT_BOUNDS),
+    1: computeSheetGroupBounds([reg(atlas.U_mod ? 'u_mod' : 'rmsnorm'), reg('w_router'), bankEnvelope], 0.50, 0.12, 0.50, MOE_FIT_BOUNDS),
     2: computeSheetGroupBounds([bankEnvelope, reg('topk_weights')], 0.50, 0.12, 0.50, MOE_FIT_BOUNDS),
     3: computeSheetGroupBounds([reg('routed_w_up'), reg('routed_pre'), reg('routed_act'), reg('routed_w_down'), reg('routed_sum')], 0.50, 0.12, 0.50, MOE_FIT_BOUNDS),
     4: computeSheetGroupBounds([reg('shared_w_up'), reg('shared_act'), reg('shared_w_down'), reg('shared_out')], 0.50, 0.12, 0.50, MOE_FIT_BOUNDS),
