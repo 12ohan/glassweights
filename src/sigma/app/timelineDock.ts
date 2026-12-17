@@ -631,7 +631,8 @@ export function createSigmaTimelineDock(
     if (!isDraggingWindow && winSlider.value !== String(curW)) {
       winSlider.value = String(curW);
     }
-    winSlider.disabled = state.tourActive || state.modeDRunning || maxW === 0;
+    winSlider.disabled =
+      state.tourActive || state.modeDRunning || state.mode === 'D' || state.mode === 'B' || maxW === 0;
     const text = sanitizeUiText(`${prefix}${curW}/${maxW}`);
     if (winVal.textContent !== text) {
       winVal.textContent = text;
@@ -671,7 +672,8 @@ export function createSigmaTimelineDock(
     );
 
     const locked = state.tourActive || state.modeDRunning;
-    btnStepBack.disabled = locked || (curS <= 0 && state.windowIndex <= 0);
+    btnStepBack.disabled =
+      locked || (curS <= 0 && (isModeD || state.mode === 'B' || state.windowIndex <= 0));
     const full = state.atCapacity && curS === maxS && state.windowIndex === state.maxWindowIndex;
     btnStepFwd.disabled = btnPlayOrStep.disabled = locked || Boolean(full);
     btnStepFwd.title = full ? 'Capacity reached. Inspect history or reset to continue.' : 'Step forward';
@@ -795,7 +797,7 @@ export function createSigmaTimelineDock(
   function update(state: SigmaTimelineDockStateEx): void {
     if (destroyed) return;
     if (
-      state.midSessionGuardNotice !== null &&
+      state.midSessionGuardNotice === null ||
       state.midSessionGuardNotice !== dismissedStateNotice
     ) {
       dismissedStateNotice = null;

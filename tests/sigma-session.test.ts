@@ -1950,3 +1950,190 @@ it('requires verifiable KV and copied Mode D identities, not just compatible dim
   expect(Object.isFrozen(result.drawInputs.candidateTokenIds)).toBe(true);
   expect(result.drawInputs.candidateTokenIds).toEqual(opts.candidateTokenIds);
 });
+
+describe('State-Exec hardening regressions (REG01/V28, V18, V44, V04 round-trip)', () => {
+  it('SIGMA-REG01/V28: empty clean_reset wipes fault KV cleanly; no-op switch on healthy branch preserves revision, Mode D & genId', () => {
+    const sFault = createSigmaSession({ modelScale: '3b', mode: 'A', promptTokenIds: [1, 6, 64, 65] });
+    const cleanRef = createSigmaSession({ modelScale: '3b', mode: 'A', promptTokenIds: [1, 6, 64, 65] });
+    const comp = sFault.runFaultBreakerComparison('premature_layer_prune', { persistFaultBranch: true });
+    const fid = comp.faultBranch.branchId;
+
+    // Empty change `{}` with `clean_reset` on a persisted fault branch MUST wipe corrupted KV before clearing fault flags.
+    const reset = sFault.requestConfigSwitch({}, 'clean_reset', { branchId: fid });
+    expect(reset.isFaultBranch).toBe(false);
+    expect(reset.activeFaultId).toBeNull();
+    expect(reset.committedTokens).toEqual([1, 6, 64, 65]);
+    expect(assertSpecInvariants(reset, sFault.getActiveWeights()).allPassed).toBe(true);
+    const refSlab = cleanRef.getActiveBranch().kvCache;
+    for (let l = 0; l < refSlab.numLayers; l++) {
+      expect(Array.from(reset.kvCache.keys[l])).toEqual(Array.from(refSlab.keys[l]));
+      expect(Array.from(reset.kvCache.values[l])).toEqual(Array.from(refSlab.values[l]));
+    }
+
+    // Empty change `{}` on a healthy branch MUST be a pure no-op (zero staging, zero Mode D wipe, zero cancellation).
+    const sHealthy = createSigmaSession({ modelScale: '3b', mode: 'A', promptTokenIds: [1, 6, 64, 65] });
+    const dOut = sHealthy.runModeDSyncOnBranch({ candidateTokenIds: [64, 67, 70], kDiff: 2, kRec: 1, seed: 42 });
+    const b = sHealthy.getActiveBranch();
+    const revBefore = b.revision;
+    const tok = sHealthy.createCancellationToken();
+    const genBefore = sHealthy.currentRequestGenId();
+    const returned = sHealthy.requestConfigSwitch({});
+    expect(returned).toBe(b);
+    expect(b.revision).toBe(revBefore);
+    expect(b.lastModeDResult).toBe(dOut.result);
+    expect(sHealthy.currentRequestGenId()).toBe(genBefore);
+    expect(tok.isCancelled()).toBe(false);
+  });
+
+  it('SIGMA-V18: direct createCancellationToken() is cancelled by every branch/KV mutator but not by read-only finishScore', async () => {
+    const s = createSigmaSession({ modelScale: '3b', mode: 'A', promptTokenIds: [1, 6, 64, 65] });
+    expect(s.currentRequestGenId()).toBe(0);
+
+    const checkMutatorCancels = (mutate: () => void) => {
+      const tok = s.createCancellationToken();
+      expect(tok.isCancelled()).toBe(false);
+      mutate();
+      expect(tok.isCancelled()).toBe(true);
+    };
+
+    checkMutatorCancels(() => s.stepModeA({ numSteps: 1 }));
+    checkMutatorCancels(() => s.stepModeAPrime({ numPhases: 2 }));
+    checkMutatorCancels(() => s.stepModeB());
+    checkMutatorCancels(() => s.stepModeC({ schedule: 'III-A' }));
+    checkMutatorCancels(() => s.prefillPrompt([1, 6, 64, 65], { resetExisting: true }));
+    const child = s.forkBranch(s.primaryBranchId, 'Fork1', { activate: true });
+    checkMutatorCancels(() => s.forkBranch(s.primaryBranchId, 'Fork2'));
+    checkMutatorCancels(() => s.evictBranch(child.branchId));
+    checkMutatorCancels(() => s.requestConfigSwitch({ mode: 'B' }, 'clean_reset'));
+
+    // Read-only Mode D completion must NOT cancel its own or sibling read-only generation token.
+    const readTok = s.createCancellationToken();
+    const genBeforeScore = s.currentRequestGenId();
+    const coopOut = await s.runModeDCooperativeOnBranch({
+      candidateTokenIds: [64, 67, 70],
+      kDiff: 2,
+      kRec: 1,
+      cancellation: readTok,
+      yieldTurn: async () => {},
+    });
+    expect(coopOut.cancelled).toBe(false);
+    expect(s.currentRequestGenId()).toBe(genBeforeScore);
+    expect(readTok.isCancelled()).toBe(false);
+  });
+
+  it('SIGMA-V44: prefillPrompt(resetExisting=false) appends cleanly & repeated Mode D runs coalesce replayLog', () => {
+    // 1. Append onto populated prompt branch without wiping
+    const s = createSigmaSession({ modelScale: '3b', mode: 'B', kvCapacity: 12, promptTokenIds: [1, 6, 64, 65, 67] });
+    s.prefillPrompt([10, 11], { resetExisting: false });
+    const b = s.getActiveBranch();
+    expect(b.committedTokens).toEqual([1, 6, 64, 65, 67, 10, 11]);
+    expect(b.promptTokenIds).toEqual([1, 6, 64, 65, 67, 10, 11]);
+    expect(b.kvCache.materializedLen).toBe(7);
+    expect(assertSpecInvariants(b, s.getActiveWeights()).allPassed).toBe(true);
+
+    // Overflow during append rolls back atomically without mutating existing prefix
+    expect(() => s.prefillPrompt([12, 13, 14, 15, 16, 17], { resetExisting: false })).toThrow(RangeError);
+    expect(b.committedTokens).toEqual([1, 6, 64, 65, 67, 10, 11]);
+    expect(b.kvCache.materializedLen).toBe(7);
+
+    // Append onto lazy Mode C branch flushes pending bonus cleanly before appending
+    const sLazy = createSigmaSession({ modelScale: '3b', mode: 'C', promptTokenIds: [1, 6, 64, 65] });
+    sLazy.stepModeC({ schedule: 'III-A', seed: 1234 });
+    const bLazy = sLazy.getActiveBranch();
+    const prevTokens = [...bLazy.committedTokens];
+    expect(bLazy.pendingBonusTokenId).not.toBeNull();
+    sLazy.prefillPrompt([10, 11], { resetExisting: false });
+    expect(bLazy.pendingBonusTokenId).toBeNull();
+    expect(bLazy.committedTokens).toEqual([...prevTokens, 10, 11]);
+    expect(bLazy.kvCache.materializedLen).toBe(prevTokens.length + 2);
+    expect(assertSpecInvariants(bLazy, sLazy.getActiveWeights()).allPassed).toBe(true);
+
+    // 2. Repeated read-only Mode D runs coalesce trailing replayLog entry and replay latest candidate
+    const sD = createSigmaSession({ modelScale: '3b', mode: 'A', promptTokenIds: [1, 6, 64, 65] });
+    sD.stepModeA({ numSteps: 2, seed: 77 });
+    for (let i = 0; i < 30; i++) {
+      sD.runModeDSyncOnBranch({
+        candidateTokenIds: i === 29 ? [70, 71, 75] : [64, 65, 67],
+        kDiff: 2,
+        kRec: 1,
+        seed: 100 + i,
+      });
+    }
+    const bD = sD.getActiveBranch();
+    expect(bD.replayLog).toHaveLength(2);
+    expect(bD.replayLog[0].kind).toBe('modeA');
+    expect(bD.replayLog[1].kind).toBe('modeD');
+    const latestNelbo = bD.lastModeDResult!.nelbo;
+    const replayed = sD.requestConfigSwitch({ policy: { pruneLayerNL: false } }, 'deterministic_replay');
+    expect(replayed.replayLog).toHaveLength(2);
+    expect(Array.from(replayed.lastModeDResult!.candidateTokenIds)).toEqual([70, 71, 75]);
+    expect(Math.abs(replayed.lastModeDResult!.nelbo - latestNelbo)).toBeLessThan(1e-5);
+  });
+
+  it('SIGMA-V04 round-trip: Mode C III-A -> Mode D -> Mode B/C & Mode A deferred -> Mode D -> Mode A/B/C flush pending tokens cleanly', async () => {
+    const score = { candidateTokenIds: [64, 67, 70], kDiff: 4, kRec: 2, seed: 515 };
+
+    // Mode C III-A -> Mode D -> Mode B & Mode C
+    for (const nextMode of ['B', 'C'] as const) {
+      const s = createSigmaSession({ modelScale: '3b', mode: 'C', promptTokenIds: [1, 6, 64, 65] });
+      s.stepModeC({ schedule: 'III-A', seed: 1234 });
+      const b = s.getActiveBranch();
+      const matBefore = b.kvCache.materializedLen;
+      const pendBonus = b.pendingBonusTokenId;
+      const commBefore = [...b.committedTokens];
+      expect(pendBonus).not.toBeNull();
+
+      const dOut = await s.runModeDCooperativeOnBranch({ ...score, yieldTurn: async () => {} });
+      expect(dOut.cancelled).toBe(false);
+      expect(dOut.result.promptLen).toBe(commBefore.length);
+      expect(b.mode).toBe('D');
+      expect(b.kvCache.materializedLen).toBe(matBefore);
+      expect(b.pendingBonusTokenId).toBe(pendBonus);
+
+      if (nextMode === 'B') {
+        const bStep = s.stepModeB();
+        expect(bStep.step.inputTokenId).toBe(pendBonus);
+        expect(b.pendingBonusTokenId).toBeNull();
+        expect(b.committedTokens).toEqual(commBefore);
+        expect(b.kvCache.materializedLen).toBe(commBefore.length);
+        expect(bStep.invariantReport.allPassed).toBe(true);
+      } else {
+        const cStep = s.stepModeC({ schedule: 'III-A', seed: 1235 });
+        expect(cStep.round.incomingBonusTokenId).toBe(pendBonus);
+        expect(cStep.invariantReport.allPassed).toBe(true);
+      }
+    }
+
+    // Mode A deferred -> Mode D -> Mode A & Mode B & Mode C
+    for (const nextMode of ['A', 'B', 'C'] as const) {
+      const s = createSigmaSession({ modelScale: '3b', mode: 'A', promptTokenIds: [1, 6, 64, 65] });
+      s.stepModeA({ numSteps: 2, seed: 321, deferCommitToNextM4: true });
+      const b = s.getActiveBranch();
+      const matBefore = b.kvCache.materializedLen;
+      const pendClean = [...b.pendingCleanTokenIds];
+      const commBefore = [...b.committedTokens];
+      expect(pendClean.length).toBeGreaterThan(0);
+
+      const dOut = s.runModeDSyncOnBranch(score);
+      expect(dOut.result.promptLen).toBe(commBefore.length);
+      expect(b.mode).toBe('D');
+      expect(b.kvCache.materializedLen).toBe(matBefore);
+      expect(b.pendingCleanTokenIds).toEqual(pendClean);
+
+      if (nextMode === 'A') {
+        const aStep = s.stepModeA({ numSteps: 2, seed: 322 });
+        expect(b.pendingCleanTokenIds).toEqual([]);
+        expect(aStep.invariantReport.allPassed).toBe(true);
+      } else if (nextMode === 'B') {
+        const bStep = s.stepModeB();
+        expect(b.pendingCleanTokenIds).toEqual([]);
+        expect(b.kvCache.materializedLen).toBe(commBefore.length + 1);
+        expect(bStep.invariantReport.allPassed).toBe(true);
+      } else {
+        const cStep = s.stepModeC({ schedule: 'III-A', seed: 323 });
+        expect(b.pendingCleanTokenIds).toEqual([]);
+        expect(cStep.invariantReport.allPassed).toBe(true);
+      }
+    }
+  });
+});

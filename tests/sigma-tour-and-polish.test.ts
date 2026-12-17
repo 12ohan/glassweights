@@ -65,6 +65,8 @@ import {
   computeA55PassConditionalAudit,
   computeA61XRayPrecisionLegend,
   createSigmaDrawerPolishPlugin,
+  renderA03ComplementStripCard,
+  renderA55PassConditionalAuditCard,
   renderTier2DrawerPolish,
   SIGMA_DRAWER_POLISH_ITEM_ORDER,
 } from '../src/sigma/app/drawerPolish';
@@ -2697,5 +2699,178 @@ describe('3. Static CSS/DOM Class Coverage & Clean-Room Hygiene Guard', () => {
     }
 
     expect(sharedLeakViolations).toEqual([]);
+  });
+});
+
+describe('4. UI-Charts audit fixes (SIGMA-V37 Polish memoization, SIGMA-V45 A-55 hf_eager & A-03 Illustrative)', () => {
+  it('SIGMA-V37: memoizes pure Polish compute helpers and avoids full DOM teardown on unchanged or w-only steering updates', () => {
+    // Pure compute helper memoization returns identical frozen instances for repeat calls
+    const a35a = computeA35UShiftProbe({ scale: '3b' });
+    const a35b = computeA35UShiftProbe({ scale: '3b' });
+    const a35c = computeA35UShiftProbe({ scale: '8b' });
+    expect(a35b).toBe(a35a);
+    expect(a35c).not.toBe(a35a);
+
+    const a22a = computeA22Layer0ZeroInitCheck({ scale: '3b' });
+    const a22b = computeA22Layer0ZeroInitCheck({ scale: '3b' });
+    expect(a22b).toBe(a22a);
+
+    const a26a = computeA26A27ComputeTable({ scale: '3b', miniPrefixLen: 32, miniCommitRows: 4 });
+    const a26b = computeA26A27ComputeTable({ scale: '3b', miniPrefixLen: 32, miniCommitRows: 4 });
+    expect(a26b).toBe(a26a);
+
+    const a55a = computeA55PassConditionalAudit({ scale: '3b', tCurr: 8, drafterMode: 'paper_lora', schedule: 'III-A' });
+    const a55b = computeA55PassConditionalAudit({ scale: '3b', tCurr: 8, drafterMode: 'paper_lora', schedule: 'III-A' });
+    expect(a55b).toBe(a55a);
+
+    const a39a = computeA39ResidualSignalGauge({ activeScale: '3b', candidateLen: 8 });
+    const a39b = computeA39ResidualSignalGauge({ activeScale: '3b', candidateLen: 8 });
+    expect(a39b).toBe(a39a);
+
+    // Keyed DOM preservation in renderTier2DrawerPolish
+    const harness = createMockDomHarness();
+    harness.stubGlobalDocument();
+    harness.stubGlobalWindow();
+    try {
+      const session = createSigmaSession({ modelScale: '3b', mode: 'A' });
+      session.stepModeA({ numSteps: 2, guidanceScale: 1.5 });
+      const steeringScene1 = buildSigmaSpatialScene('steering', session, {
+        subtab: 'cfg',
+        w: 1.5,
+        tau: 0.7,
+        samplerKind: 'U2_ddim',
+      });
+      const baseState = Object.freeze({
+        ...createDefaultSigmaAppState(session.activeBranchId),
+        activeView: 'steering' as const,
+        steeringW: 1.5,
+        steeringTau: 0.7,
+      });
+      const ctx1: SigmaDrawerPolishContext = {
+        state: baseState,
+        coord: session.getActiveBranch().lastCoord,
+        activeScene: steeringScene1,
+      };
+
+      const host = harness.makeNode('div');
+      const handle = renderTier2DrawerPolish(host as unknown as HTMLElement, ctx1);
+      const initialCards = host.querySelectorAll('[data-polish-item]');
+      expect(initialCards).toHaveLength(8);
+
+      // Track innerHTML wipes on polish stack root
+      const stackRoot = harness.findByTestId(host, 'sigma-polish-stack')!;
+      let rootInnerHtmlWrites = 0;
+      const origDesc = Object.getOwnPropertyDescriptor(stackRoot, 'innerHTML')!;
+      Object.defineProperty(stackRoot, 'innerHTML', {
+        get: () => origDesc.get!.call(stackRoot),
+        set: (v: string) => {
+          rootInnerHtmlWrites += 1;
+          origDesc.set!.call(stackRoot, v);
+        },
+        configurable: true,
+      });
+
+      // 1. Exact same ctx -> 0 DOM wipes and identical 8 card nodes
+      handle.update(ctx1);
+      expect(rootInnerHtmlWrites).toBe(0);
+      const afterSame = host.querySelectorAll('[data-polish-item]');
+      for (let i = 0; i < 8; i += 1) {
+        expect(afterSame[i]).toBe(initialCards[i]);
+      }
+
+      // 2. Pure steeringW change (1.5 -> 3.0) with same tau -> scale/invariant cards (A-38, A-35, A-26/27, A-55, A-39, A-22, A-61) stay untouched!
+      const steeringScene2 = buildSigmaSpatialScene('steering', session, {
+        subtab: 'cfg',
+        w: 3.0,
+        tau: 0.7,
+        samplerKind: 'U2_ddim',
+      });
+      handle.update({
+        ...ctx1,
+        state: Object.freeze({ ...baseState, steeringW: 3.0 }),
+        activeScene: steeringScene2,
+      });
+      const afterWDrag = host.querySelectorAll('[data-polish-item]');
+      for (const idx of [0, 1, 2, 3, 4, 5, 7]) {
+        expect(afterWDrag[idx]).toBe(initialCards[idx]);
+      }
+
+      // 3. steeringTau change (0.7 -> 0.45) replaces A-38 (idx 0) while preserving unchanged Cards 1..5 & 7!
+      const steeringScene3 = buildSigmaSpatialScene('steering', session, {
+        subtab: 'cfg',
+        w: 3.0,
+        tau: 0.45,
+        samplerKind: 'U2_ddim',
+      });
+      handle.update({
+        ...ctx1,
+        state: Object.freeze({ ...baseState, steeringW: 3.0, steeringTau: 0.45 }),
+        activeScene: steeringScene3,
+      });
+      const afterTauDrag = host.querySelectorAll('[data-polish-item]');
+      expect(afterTauDrag[0]).not.toBe(initialCards[0]);
+      for (const idx of [1, 2, 3, 4, 5, 7]) {
+        expect(afterTauDrag[idx]).toBe(initialCards[idx]);
+      }
+
+      handle.destroy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('SIGMA-V45: A-55 branches cleanly for hf_eager 3-call schedule and A-03 labels off-view fallback as Illustrative', () => {
+    // Part A: A-55 hf_eager
+    const eager = computeA55PassConditionalAudit({
+      scale: '3b',
+      tCurr: 10,
+      drafterMode: 'hf_zero_lora',
+      schedule: 'hf_eager',
+    });
+    expect(eager.schedule).toBe('hf_eager');
+    expect(eager.lanes.map((l) => l.callIndex)).toEqual([1, 2, 3]);
+    expect(eager.lanes.map((l) => l.maskKind)).toEqual(['M1', 'M2', 'M1']);
+    expect(eager.lanes[0].kvLifecycleLabel).toContain('k_pend=0');
+    expect(eager.lanes[0].kvLifecycleLabel).toContain('3 NFE/round');
+    expect(eager.lanes[0].kvLifecycleLabel).not.toContain('+1 pending bonus KV');
+
+    // Part B: A-03 illustrative fallback vs live scene
+    const fallbackA03 = computeA03ComplementStrip({ scale: '3b' });
+    expect(fallbackA03.isIllustrativeFallback).toBe(true);
+    expect(fallbackA03.allIdentitiesVerified).toBe(true);
+
+    const liveA03 = computeA03ComplementStrip({
+      scale: '3b',
+      liveNormFallback: { ec16dNorm: 0.85, ec3dNorm: 0.52, zt16dNorm: 1.4, zt3dNorm: 0.61, basisMode: 'trajectory' },
+    });
+    expect(liveA03.isIllustrativeFallback).toBe(false);
+
+    const harness = createMockDomHarness();
+    harness.stubGlobalDocument();
+    harness.stubGlobalWindow();
+    try {
+      const a55Card = renderA55PassConditionalAuditCard(eager);
+      const a55Text = harness.collectAllTextAndLabels(a55Card as unknown as MockDomNode).join(' | ');
+      expect(a55Text).toContain('HF EAGER · 3 NFE (k_pend=0)');
+      expect(a55Text).toContain('Call 1 Eager Bonus (M1)');
+      expect(a55Text).toContain("Call 2 Draft (M2, 1..L')");
+      expect(a55Text).toContain("Call 3 Verify (M1, 0..L'-1)");
+      expect(a55Text).not.toContain('M_III_A');
+      expect(findForbiddenSigmaString(a55Text)).toBeNull();
+
+      const fallbackCard = renderA03ComplementStripCard(fallbackA03);
+      const fallbackText = harness.collectAllTextAndLabels(fallbackCard as unknown as MockDomNode).join(' | ');
+      expect(fallbackText).toContain('ILLUSTRATIVE · STRICTLY 2D');
+      expect(fallbackText).toContain('Illustrative sample decomposition');
+      expect(fallbackText).not.toContain('shown live');
+      expect(findForbiddenSigmaString(fallbackText)).toBeNull();
+
+      const liveCard = renderA03ComplementStripCard(liveA03);
+      const liveText = harness.collectAllTextAndLabels(liveCard as unknown as MockDomNode).join(' | ');
+      expect(liveText).toContain('shown live');
+      expect(findForbiddenSigmaString(liveText)).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

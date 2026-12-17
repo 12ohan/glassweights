@@ -2617,3 +2617,181 @@ it('preflights the final KV layer and preserves raw slab identity on rejection/s
     numSteps:1, sampler:'U1_ddpm', stepNoises:[new Float64Array(1)] })).toThrow();
   expect(kv).toEqual(before);
 });
+
+describe('Math-parity regressions (SIGMA-V25, V26, V39, V40)', () => {
+  it('SIGMA-V25: defaults Mode D drawOrder to seeded Fisher-Yates for unbiased runningLDiff while keeping stratum-indexed diffDraws and < 1e-14 parity', async () => {
+    const promptTokenIds = [10, 11, 12, 13];
+    const candidateTokenIds = [14, 15, 16, 17, 18];
+    const kDiff = 64;
+    const ascending = Array.from({ length: kDiff }, (_, i) => i);
+
+    let clockDefault = 0;
+    const progressDefault = new Map<number, number>();
+    const coopDefault = await runModeDCooperative({
+      weights: W_C1,
+      promptTokenIds,
+      candidateTokenIds,
+      kappaFb: 1,
+      kDiff,
+      kRec: 4,
+      seed: 202601,
+      sliceBudgetMs: 1,
+      now: () => (clockDefault += 5),
+      yieldTurn: () => Promise.resolve(),
+      onProgress: (p) => {
+        if (p.phase === 'diffusion' && !progressDefault.has(p.completedDiffDraws)) {
+          progressDefault.set(p.completedDiffDraws, p.runningLDiff);
+        }
+      },
+    });
+
+    let clockAscending = 0;
+    const progressAscending = new Map<number, number>();
+    const coopAscending = await runModeDCooperative({
+      weights: W_C1,
+      promptTokenIds,
+      candidateTokenIds,
+      kappaFb: 1,
+      kDiff,
+      kRec: 4,
+      seed: 202601,
+      drawOrderPermutation: ascending,
+      sliceBudgetMs: 1,
+      now: () => (clockAscending += 5),
+      yieldTurn: () => Promise.resolve(),
+      onProgress: (p) => {
+        if (p.phase === 'diffusion' && !progressAscending.has(p.completedDiffDraws)) {
+          progressAscending.set(p.completedDiffDraws, p.runningLDiff);
+        }
+      },
+    });
+
+    // Final lDiff and nelbo remain invariant to < 1e-14 vs. explicit ascending strata.
+    const relLDiff =
+      Math.abs(coopDefault.lDiff - coopAscending.lDiff) / Math.max(1.0, Math.abs(coopAscending.lDiff));
+    const relNelbo =
+      Math.abs(coopDefault.nelbo - coopAscending.nelbo) / Math.max(1.0, Math.abs(coopAscending.nelbo));
+    expect(relLDiff).toBeLessThan(1e-14);
+    expect(relNelbo).toBeLessThan(1e-14);
+
+    // diffDraws stays strictly indexed by stratumIndex (0..kDiff-1) with monotone t_k and exact A-60 drilldown.
+    expect(coopDefault.diffDraws).toHaveLength(kDiff);
+    for (let k = 0; k < kDiff; k++) {
+      expect(coopDefault.diffDraws[k].drawIndex).toBe(k);
+      expect(coopDefault.diffDraws[k].integrand).toBe(coopAscending.diffDraws[k].integrand);
+      if (k > 0) {
+        expect(coopDefault.diffDraws[k].t).toBeGreaterThan(coopDefault.diffDraws[k - 1].t);
+      }
+    }
+    const drill7 = SigmaBarrel.reconstructModeDDiffDrawState(
+      { weights: W_C1, promptTokenIds, candidateTokenIds, kappaFb: 1, kDiff, kRec: 4, seed: 202601 },
+      7,
+      0,
+    );
+    expect(Math.abs(drill7.integrand - coopDefault.diffDraws[7].integrand)).toBeLessThan(1e-12);
+
+    // Mid-run runningLDiff is non-degenerate early (unlike ascending ~0) and closer to final lDiff at 50% progress.
+    expect(progressAscending.get(4)!).toBeLessThan(1e-6);
+    expect(progressDefault.get(8)!).toBeGreaterThan(1.0);
+    const errDefaultHalf = Math.abs(progressDefault.get(32)! - coopDefault.lDiff);
+    const errAscendingHalf = Math.abs(progressAscending.get(32)! - coopAscending.lDiff);
+    expect(errDefaultHalf).toBeLessThan(errAscendingHalf);
+  });
+
+  it('SIGMA-V26: passes absolute T + i unconditional positions at T >= 16,384 for both November and December HF policies while keeping [0..L\'-1] for packed M3', () => {
+    const T = 16384;
+    const kvLong = createKvCacheSlab(W_C1, T + 8);
+    const seedKv = createKvCacheSlab(W_C1, 8);
+    encodeCleanTokensToKvCache([10, 11, 12, 13], seedKv, W_C1);
+    for (let l = 0; l < kvLong.numLayers; l++) {
+      for (let pos = 0; pos < T; pos++) {
+        const src = (pos & 3) * kvLong.kvDim;
+        kvLong.keys[l].set(seedKv.keys[l].subarray(src, src + kvLong.kvDim), pos * kvLong.kvDim);
+        kvLong.values[l].set(seedKv.values[l].subarray(src, src + kvLong.kvDim), pos * kvLong.kvDim);
+      }
+    }
+    for (let pos = 0; pos < T; pos++) {
+      kvLong.tokenIds[pos] = 10 + (pos & 3);
+      kvLong.positionIds[pos] = pos;
+    }
+    kvLong.materializedLen = T;
+    kvLong.committedLen = T;
+
+    const evalModeAU = (policy: SigmaBarrel.SigmaExecutionPolicy, uncondPositionOffset?: number) =>
+      runModeAWindow({
+        weights: W_C1,
+        kvCache: cloneKvCacheSlab(kvLong),
+        policy,
+        blockSize: 4,
+        commitStride: 4,
+        guidanceScale: 2.0,
+        numSteps: 1,
+        seed: 4242,
+        uncondPositionOffset,
+      }).steps[0].eUncond;
+
+    const novDefault = evalModeAU(SIGMA_POLICY_HF_SHIPPED);
+    const novAtT = evalModeAU(SIGMA_POLICY_HF_SHIPPED, T);
+    const novAt0 = evalModeAU(SIGMA_POLICY_HF_SHIPPED, 0);
+    expect(novDefault).toEqual(novAtT);
+    expect(novDefault).not.toEqual(novAt0);
+
+    const aPrimeNovDefault = SigmaBarrel.runModeAPrimeWindow({
+      weights: W_C1,
+      kvCache: cloneKvCacheSlab(kvLong),
+      policy: SIGMA_POLICY_HF_SHIPPED,
+      blockSize: 4,
+      commitStride: 4,
+      guidanceScale: 2.0,
+      numPhases: 1,
+      seed: 4242,
+    }).steps[0].eUncond;
+    const aPrimeNovAtT = SigmaBarrel.runModeAPrimeWindow({
+      weights: W_C1,
+      kvCache: cloneKvCacheSlab(kvLong),
+      policy: SIGMA_POLICY_HF_SHIPPED,
+      blockSize: 4,
+      commitStride: 4,
+      guidanceScale: 2.0,
+      numPhases: 1,
+      seed: 4242,
+      uncondPositionOffset: T,
+    }).steps[0].eUncond;
+    expect(aPrimeNovDefault).toEqual(aPrimeNovAtT);
+
+    const paperDefault = evalModeAU(SIGMA_DEFAULT_POLICY_PAPER_OPTIMAL);
+    const paperAt0 = evalModeAU(SIGMA_DEFAULT_POLICY_PAPER_OPTIMAL, 0);
+    expect(paperDefault).toEqual(paperAt0);
+  });
+
+  it('SIGMA-V39 & V40: rejects invalid Mode D scheduleKind with RangeError and documents dtype="auto" + mps float64 caveats in S21/S23', async () => {
+    const badKind = 'bernstein' as unknown as SigmaBarrel.SigmaScheduleKind;
+    expect(() =>
+      runModeDSync({
+        weights: W_C1,
+        promptTokenIds: [10, 11],
+        candidateTokenIds: [12, 13],
+        kDiff: 4,
+        kRec: 2,
+        scheduleKind: badKind,
+      }),
+    ).toThrow(RangeError);
+    await expect(
+      runModeDCooperative({
+        weights: W_C1,
+        promptTokenIds: [10, 11],
+        candidateTokenIds: [12, 13],
+        kDiff: 4,
+        kRec: 2,
+        scheduleKind: badKind,
+      }),
+    ).rejects.toThrow(RangeError);
+
+    const s21 = SigmaBarrel.getSigmaLedgerEntry('S21');
+    const s23 = SigmaBarrel.getSigmaLedgerEntry('S23');
+    expect(s21.hfBehavior).toContain('dtype="auto"');
+    expect(s21.hfBehavior).toContain('"torch_dtype": "bfloat16"');
+    expect(s23.hfBehavior).toContain('torch.float64');
+    expect(s23.hfBehavior).toContain('mps');
+  });
+});

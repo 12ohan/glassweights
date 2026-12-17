@@ -93,6 +93,7 @@ import {
   SIGMA_MAX_OVERLAY_CELL_NUM_NODES,
   SIGMA_STANDALONE_MODEL_META,
   type SigmaDrawerPolishPlugin,
+  type SigmaGuidedTourHook,
   type SigmaLawfulProbeId,
 } from '../src/sigma/app/types';
 import {
@@ -3646,8 +3647,8 @@ describe('Issue #20: A-16 disk drag RAF coalescing, clamped no-ops, and unchange
       bus.dispatch('pointerup', pointFor(3.4, 0.7));
       w.flushRaf();
 
-      // Dramatically coalesced: <= 2 atlas uploads & <= 2 disk writes (NOT 21!), and ZERO A-37 rebuilds since tau stayed 0.7!
-      expect(diskWrites).toBeLessThanOrEqual(2);
+      // Dramatically coalesced: <= 2 atlas uploads & <= 3 disk writes (pointerdown + coalesced move + optional release scale refit, NOT 21!), and ZERO A-37 rebuilds since tau stayed 0.7!
+      expect(diskWrites).toBeLessThanOrEqual(3);
       expect(quadWrites).toBe(0);
       expect(debug.getSnapshot().atlasUploadCount - atlasBeforeRay).toBeLessThanOrEqual(2);
       expect(atlasUploads).toBeLessThanOrEqual(4);
@@ -3669,7 +3670,7 @@ describe('Issue #20: A-16 disk drag RAF coalescing, clamped no-ops, and unchange
       w.flushRaf();
       bus.dispatch('pointerup', pointFor(3.2, 0.5));
       w.flushRaf();
-      expect(diskWrites).toBeLessThanOrEqual(2);
+      expect(diskWrites).toBeLessThanOrEqual(3);
       expect(quadWrites).toBeLessThanOrEqual(2);
       expect(quadWrites).toBeGreaterThanOrEqual(1);
       expect(debug.getSnapshot().atlasUploadCount - atlasBeforeDiag).toBeLessThanOrEqual(2);
@@ -3706,6 +3707,461 @@ describe('Issue #20: A-16 disk drag RAF coalescing, clamped no-ops, and unchange
       expect(debug.getSnapshot().atlasUploadCount).toBe(atlasBeforeNoop);
 
       app.destroy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe('UI-Charts audit fixes (SIGMA-REG02, SIGMA-V18, SIGMA-V35, SIGMA-V37, SIGMA-V38, SIGMA-V45)', () => {
+  function attachWindowEventBus(winObj: Record<string, unknown>) {
+    const map = new Map<string, Set<(...args: unknown[]) => void>>();
+    winObj.addEventListener = (type: string, fn: (...args: unknown[]) => void) => {
+      let set = map.get(type);
+      if (!set) {
+        set = new Set();
+        map.set(type, set);
+      }
+      set.add(fn);
+    };
+    winObj.removeEventListener = (type: string, fn: (...args: unknown[]) => void) => {
+      map.get(type)?.delete(fn);
+    };
+    const dispatch = (type: string, payload: Record<string, unknown> = {}) => {
+      const set = map.get(type);
+      if (!set) return;
+      for (const fn of Array.from(set)) fn({ type, preventDefault: () => {}, ...payload });
+    };
+    return { dispatch };
+  }
+
+  it('SIGMA-REG02(a/b): View 5 masks renders rewound prefix history and scrubs truncate fractional indices', () => {
+    const h = createMockDomHarness();
+    h.stubGlobalDocument();
+    const w = h.stubGlobalWindow();
+    try {
+      const host = h.makeNode('div');
+      const app = createSigmaSpatialApp(host as unknown as HTMLElement, {
+        initialView: 'masks',
+        initialMode: 'A',
+      });
+      const debug = app.getDebugHandle();
+      const stepFwd = h.findByTestId(host, 'sigma-dock-step-forward')!;
+      const winSlider = h.findByTestId(host, 'sigma-clock-window-slider')!;
+      const stepSlider = h.findByTestId(host, 'sigma-clock-step-slider')!;
+      const stage2d = h.findByTestId(host, 'sigma-2d-stage')!;
+
+      // Advance to Window 2
+      stepFwd.click();
+      const liveLen = debug.getSession().getActiveBranch().kvCache.committedLen;
+      expect(debug.getSession().getActiveBranch().windowIndex).toBe(2);
+      expect(stage2d.innerHTML).toContain(`Live KV T=${liveLen}`);
+
+      // Scrub with fractional index 1.9 -> Math.trunc(1.9) === 1 and View 5 reflects W1 prefix (< liveLen)
+      winSlider.value = '1.9';
+      winSlider.dispatchEvent('input', { target: winSlider });
+      const winVal = h.findByTestId(host, 'sigma-clock-window-value')!;
+      expect(winVal.textContent).toBe('W1/2');
+      expect(stage2d.innerHTML).not.toContain(`Live KV T=${liveLen}`);
+      expect(stage2d.innerHTML).toContain(`Live KV T=${liveLen - 4}`);
+
+      // Fractional step scrub truncates cleanly
+      stepSlider.value = '1.7';
+      stepSlider.dispatchEvent('input', { target: stepSlider });
+      expect(h.findByTestId(host, 'sigma-clock-step-value')!.textContent).toContain('S1/');
+
+      // Return to W2 restores live prefix
+      winSlider.value = '2';
+      winSlider.dispatchEvent('input', { target: winSlider });
+      expect(stage2d.innerHTML).toContain(`Live KV T=${liveLen}`);
+
+      app.destroy();
+      void w;
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('SIGMA-REG02(c/d): cross-mode A->B replays prior Mode A window at S0 & steps forward past frontier, and post-A Mode D disables winSlider & btnStepBack at MC1', async () => {
+    const h = createMockDomHarness();
+    h.stubGlobalDocument();
+    h.stubGlobalWindow();
+    try {
+      const host = h.makeNode('div');
+      const app = createSigmaSpatialApp(host as unknown as HTMLElement, {
+        initialView: 'masks',
+        initialMode: 'A',
+      });
+      const debug = app.getDebugHandle();
+      const winSlider = h.findByTestId(host, 'sigma-clock-window-slider')!;
+      const stepSlider = h.findByTestId(host, 'sigma-clock-step-slider')!;
+      const stepBack = h.findByTestId(host, 'sigma-dock-step-back')!;
+      const stepFwd = h.findByTestId(host, 'sigma-dock-step-forward')!;
+      const prefixVal = h.findByTestId(host, 'sigma-clock-prefix-value')!;
+
+      // Mode A Window 1 committedLen (prompt 6 + 4 = 10), then fork to Mode B via CoW fork (same KV, windowIndex=1)
+      const modeABranchId = debug.getSession().getActiveBranch().branchId;
+      const modeALen = debug.getSession().getActiveBranch().kvCache.committedLen;
+      debug.getSession().forkBranch(modeABranchId, 'A-to-B', { mode: 'B', activate: true });
+      debug.getSession().stepModeB();
+      debug.getSession().stepModeB();
+      debug.setView('masks');
+
+      expect(debug.getSession().getActiveBranch().mode).toBe('B');
+      expect(debug.getSession().getActiveBranch().windowIndex).toBe(1);
+      expect(debug.getSession().getActiveBranch().lastModeBTrace?.steps.length).toBe(2);
+      expect(winSlider.disabled).toBe(true);
+
+      // Scrub Mode B back to S0/2 -> MUST keep prior Mode A window committedLen (NOT drop back to 6!)
+      stepSlider.value = '0';
+      stepSlider.dispatchEvent('input', { target: stepSlider });
+      expect(prefixVal.textContent).toContain(`T_curr ${modeALen}`);
+      expect(stepBack.disabled).toBe(true);
+      expect(h.findByTestId(host, 'sigma-clock-step-value')!.textContent).toContain('S0/2 · g=0.00');
+
+      // Scrub back to S2/2 frontier and click Step Forward -> MUST advance to S3/3 (NOT jump back to S0/2!)
+      stepSlider.value = '2';
+      stepSlider.dispatchEvent('input', { target: stepSlider });
+      stepFwd.click();
+      expect(debug.getSession().getActiveBranch().lastModeBTrace?.steps.length).toBe(3);
+      expect(h.findByTestId(host, 'sigma-clock-step-value')!.textContent).toContain('S3/3');
+
+      // Post-Mode-A Mode D: fork Mode A branch to Mode D with windowIndex=1 and run Mode D
+      debug.getSession().forkBranch(modeABranchId, 'A-to-D', { mode: 'D', activate: true });
+      debug.setView('mode_d');
+      await debug.runModeDAsync({ lCand: 8, sliceBudgetMs: 100 });
+      const drawCount = debug.getSession().getActiveBranch().lastModeDResult!.diffDraws.length;
+      expect(debug.getSession().getActiveBranch().windowIndex).toBe(1);
+      expect(winSlider.disabled).toBe(true);
+
+      // Scrub to MC1/N -> btnStepBack MUST be disabled even though windowIndex === 1
+      stepSlider.value = '0';
+      stepSlider.dispatchEvent('input', { target: stepSlider });
+      expect(h.findByTestId(host, 'sigma-clock-step-value')!.textContent).toContain(`MC1/${drawCount}`);
+      expect(stepBack.disabled).toBe(true);
+
+      // Scrub to MCN/N and attempt window scrub -> MUST be ignored in Mode D (stays MCN/N)
+      stepSlider.value = String(drawCount - 1);
+      stepSlider.dispatchEvent('input', { target: stepSlider });
+      winSlider.disabled = false;
+      winSlider.value = '0';
+      winSlider.dispatchEvent('input', { target: winSlider });
+      expect(h.findByTestId(host, 'sigma-clock-step-value')!.textContent).toContain(`MC${drawCount}/${drawCount}`);
+
+      app.destroy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('SIGMA-V18: customTourHook goToTourBeat and tour-act click cancel an in-flight Mode D run', async () => {
+    const h = createMockDomHarness();
+    h.stubGlobalDocument();
+    h.stubGlobalWindow();
+    try {
+      const host = h.makeNode('div');
+      const app = createSigmaSpatialApp(host as unknown as HTMLElement, {
+        initialView: 'mode_d',
+        initialMode: 'D',
+      });
+      const debug = app.getDebugHandle();
+      let hookActive = false;
+      let curBeat = 0;
+      const makeBeatSnap = (beatIndex: number) => ({
+        beatIndex,
+        totalBeats: 20,
+        actId: 'act1_macro' as const,
+        actIndex: 0,
+        title: `Beat ${beatIndex + 1}`,
+        summary: 'Tour beat summary',
+        targetView: 'macro' as const,
+        coord: null,
+      });
+      const hook: SigmaGuidedTourHook = {
+        start: (beatIndex = 0) => {
+          hookActive = true;
+          curBeat = beatIndex;
+          return makeBeatSnap(curBeat);
+        },
+        goToBeat: (beatIndex) => {
+          hookActive = true;
+          curBeat = beatIndex;
+          return makeBeatSnap(curBeat);
+        },
+        nextBeat: () => {
+          curBeat = Math.min(19, curBeat + 1);
+          return makeBeatSnap(curBeat);
+        },
+        prevBeat: () => {
+          curBeat = Math.max(0, curBeat - 1);
+          return makeBeatSnap(curBeat);
+        },
+        exit: () => {
+          hookActive = false;
+        },
+        isActive: () => hookActive,
+        getBeatIndex: () => curBeat,
+        getBeatCount: () => 20,
+        getCurrentBeat: () => (hookActive ? makeBeatSnap(curBeat) : null),
+      };
+      debug.registerGuidedTourController(hook);
+
+      // Start Mode D cooperatively and immediately call goToTourBeat via customTourHook
+      const run1 = debug.runModeDAsync({ lCand: 8, sliceBudgetMs: 1 });
+      const genBefore1 = debug.getSession().currentRequestGenId();
+      expect(debug.getState().modeDRunning).toBe(true);
+      debug.goToTourBeat(2);
+      expect(debug.getState().modeDRunning).toBe(false);
+      expect(debug.getSession().currentRequestGenId()).toBeGreaterThan(genBefore1);
+      await run1;
+
+      // Also verify tour-act jump button cancels in-flight Mode D via customTourHook
+      debug.exitTour();
+      debug.setView('mode_d');
+      const run2 = debug.runModeDAsync({ lCand: 8, sliceBudgetMs: 1 });
+      const genBefore2 = debug.getSession().currentRequestGenId();
+      expect(debug.getState().modeDRunning).toBe(true);
+      const actBtn = h.findByTestId(host, 'sigma-tour-act-act2_representation')!;
+      actBtn.click();
+      expect(debug.getState().modeDRunning).toBe(false);
+      expect(debug.getSession().currentRequestGenId()).toBeGreaterThan(genBefore2);
+      await run2;
+
+      app.destroy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('SIGMA-V35: Free-Explore steeringTimeGrid and masksInspectedHead do not bleed into Tour Beats and restore on exit', () => {
+    const h = createMockDomHarness();
+    h.stubGlobalDocument();
+    h.stubGlobalWindow();
+    try {
+      const host = h.makeNode('div');
+      const app = createSigmaSpatialApp(host as unknown as HTMLElement, { initialView: 'steering' });
+      const debug = app.getDebugHandle();
+
+      const isGridActive = (html: string, gridId: string): boolean => {
+        const start = html.indexOf(`data-grid="${gridId}"`);
+        if (start < 0) return false;
+        const end = html.indexOf('</g>', start);
+        return html.slice(start, end).includes('stroke="#B8CFE3"');
+      };
+
+      // Mutate Free-Explore steering time grid to G1_uniform_t
+      const quadHost = h.findByTestId(host, 'sigma-view3-a37-host')!;
+      const g1Btn = h.makeNode('button');
+      g1Btn.setAttribute('data-action', 'select-time-grid');
+      g1Btn.setAttribute('data-grid', 'G1_uniform_t');
+      g1Btn.closest = (sel: string) => (sel.includes('select-time-grid') ? g1Btn : null);
+      quadHost.dispatchEvent('click', { target: g1Btn });
+      expect(isGridActive(quadHost.innerHTML, 'G1_uniform_t')).toBe(true);
+
+      // Mutate Free-Explore masks inspected head to Head 2
+      debug.setView('masks');
+      const stage2d = h.findByTestId(host, 'sigma-2d-stage')!;
+      const headBtn = h.makeNode('button');
+      headBtn.setAttribute('data-action', 'select-head');
+      headBtn.setAttribute('data-head', '2');
+      headBtn.closest = (sel: string) => (sel.includes('data-action') ? headBtn : null);
+      stage2d.dispatchEvent('click', { target: headBtn });
+      expect(stage2d.innerHTML).toContain('class="sigma-c2d-btn is-active" data-action="select-head" data-head="2"');
+
+      // Enter Tour Beat 11 (steering) -> MUST reset time grid to canonical G2_uniform_gamma
+      debug.startTour(10);
+      expect(debug.getState().activeView).toBe('steering');
+      expect(isGridActive(quadHost.innerHTML, 'G2_uniform_gamma')).toBe(true);
+      expect(isGridActive(quadHost.innerHTML, 'G1_uniform_t')).toBe(false);
+
+      // Jump to Tour Beat 15 (masks) -> MUST reset inspected head to Head 0
+      debug.goToTourBeat(14);
+      expect(debug.getState().activeView).toBe('masks');
+      expect(stage2d.innerHTML).toContain('class="sigma-c2d-btn is-active" data-action="select-head" data-head="0"');
+
+      // Exit Tour -> restores Free-Explore Head 2 and G1_uniform_t
+      debug.exitTour();
+      expect(debug.getState().activeView).toBe('masks');
+      expect(stage2d.innerHTML).toContain('class="sigma-c2d-btn is-active" data-action="select-head" data-head="2"');
+      debug.setView('steering');
+      expect(isGridActive(quadHost.innerHTML, 'G1_uniform_t')).toBe(true);
+
+      app.destroy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('SIGMA-V37: A-16 anchors pxPerUnit during active pointer drag and restores dynamic scale on release; pointer range sliders coalesce to RAF', () => {
+    const h = createMockDomHarness();
+    h.stubGlobalDocument();
+    const w = h.stubGlobalWindow();
+    const bus = attachWindowEventBus(w.winObj);
+    try {
+      // Part A: A-16 anchored pxPerUnit across drag
+      const session = createSigmaSession({ modelScale: '3b', mode: 'A' });
+      session.stepModeA({ numSteps: 3, guidanceScale: 1.2 });
+      const scene = buildSigmaSpatialScene('steering', session, {
+        subtab: 'cfg',
+        w: 1.2,
+        tau: 0.9,
+        samplerKind: 'U2_ddim',
+      });
+      const diskCtx = extractSteeringDisk2DContext(scene)!;
+      const model = buildSteeringDisk2DModel(diskCtx);
+      const container = h.makeNode('div');
+      const mockSvg = h.makeNode('svg');
+      mockSvg.dataset.testid = 'sigma-a16-disk-svg';
+      mockSvg.clientWidth = 310;
+      mockSvg.clientHeight = 184;
+      container.querySelector = (sel: string) => (sel.includes('sigma-a16-disk-svg') ? mockSvg : null);
+
+      const handle = renderView3SteeringDisk2D(container as unknown as HTMLElement, diskCtx);
+      const readScale = () => Number(container.innerHTML.match(/data-scale="([^"]+)"/)![1]);
+      const readCx = () => Number(container.innerHTML.match(/data-cx="([^"]+)"/)![1]);
+      const readCy = () => Number(container.innerHTML.match(/data-cy="([^"]+)"/)![1]);
+      const initialScale = readScale();
+
+      const ptFor = (tw: number, tt: number) => {
+        const s = readScale();
+        const lu = (tw - 1.0) / tt;
+        const lv = 1.0 / tt - 1.0;
+        const x2d = model.disk.eCond2D[0] + lu * model.disk.rayU2D[0] + lv * model.disk.rayV2D[0];
+        const y2d = model.disk.eCond2D[1] + lu * model.disk.rayU2D[1] + lv * model.disk.rayV2D[1];
+        return { clientX: readCx() + x2d * s, clientY: readCy() - y2d * s };
+      };
+
+      container.dispatchEvent('pointerdown', { target: mockSvg, ...ptFor(1.4, 0.85) });
+      expect(readScale()).toBeCloseTo(initialScale, 6);
+
+      bus.dispatch('pointermove', ptFor(3.8, 0.3));
+      w.flushRaf();
+      // Mid-drag scale MUST remain bit-for-bit anchored to initialScale!
+      expect(readScale()).toBeCloseTo(initialScale, 6);
+
+      // On pointerup, dynamic scale restores to accommodate the larger steered norm
+      bus.dispatch('pointerup', ptFor(3.8, 0.3));
+      const releasedScale = readScale();
+      expect(releasedScale).toBeLessThanOrEqual(initialScale);
+      handle.destroy();
+
+      // Part B: Pointer-driven range sliders (w, A-06, A-45) coalesce 15 rapid inputs into 1 RAF rebuild
+      const host = h.makeNode('div');
+      const app = createSigmaSpatialApp(host as unknown as HTMLElement, { initialView: 'steering' });
+      const debug = app.getDebugHandle();
+      w.flushRaf();
+
+      const wSlider = h.findByTestId(host, 'sigma-ctrl-w')!;
+      const sceneBeforeW = debug.getActiveScene();
+      wSlider.dispatchEvent('pointerdown', { target: wSlider });
+      for (let i = 1; i <= 15; i += 1) {
+        wSlider.value = String(1.5 + i * 0.1);
+        wSlider.dispatchEvent('input', { target: wSlider });
+      }
+      // State updates immediately, but expensive 3D scene rebuild is deferred until RAF!
+      expect(debug.getState().steeringW).toBeCloseTo(3.0, 5);
+      expect(debug.getActiveScene()).toBe(sceneBeforeW);
+      expect(w.getQueuedRafCount()).toBe(1);
+      w.flushRaf();
+      expect(debug.getActiveScene()).not.toBe(sceneBeforeW);
+      const vdAfterW = debug.getActiveScene()?.viewData;
+      expect(vdAfterW?.kind).toBe('steering');
+      if (vdAfterW?.kind === 'steering') {
+        expect(vdAfterW.guidanceScale).toBeCloseTo(3.0, 5);
+      }
+      bus.dispatch('pointerup');
+
+      // A-06 slider pointer-drag coalescing on View 2
+      debug.setRepresentationStage('geometry');
+      w.flushRaf();
+      const a06Slider = h.findByTestId(host, 'sigma-ctrl-a06-drag')!;
+      const sceneBeforeA06 = debug.getActiveScene();
+      a06Slider.dispatchEvent('pointerdown', { target: a06Slider });
+      for (let i = 1; i <= 10; i += 1) {
+        a06Slider.value = String(i * 0.08);
+        a06Slider.dispatchEvent('input', { target: a06Slider });
+      }
+      expect(debug.getActiveScene()).toBe(sceneBeforeA06);
+      w.flushRaf();
+      expect(debug.getActiveScene()).not.toBe(sceneBeforeA06);
+      bus.dispatch('pointerup');
+
+      app.destroy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('SIGMA-V38: Reset Camera at rest queues 0 RAF frames and off-Macro X-Ray toggle skips 3D scene rebuild', () => {
+    const h = createMockDomHarness();
+    h.stubGlobalDocument();
+    const w = h.stubGlobalWindow();
+    try {
+      const host = h.makeNode('div');
+      const app = createSigmaSpatialApp(host as unknown as HTMLElement, { initialView: 'macro' });
+      const debug = app.getDebugHandle();
+      w.flushRaf();
+      expect(debug.rafActive).toBe(false);
+      expect(w.getQueuedRafCount()).toBe(0);
+
+      // Reset Camera while already at rest -> 0 RAF frames queued!
+      debug.resetCamera();
+      expect(debug.rafActive).toBe(false);
+      expect(w.getQueuedRafCount()).toBe(0);
+
+      // Off-Macro X-Ray toggle via Polish A-61 does NOT rebuild View 2 3D scene
+      debug.setView('representation');
+      w.flushRaf();
+      debug.openDrawer(true, 'polish');
+      const sceneBefore = debug.getActiveScene();
+      const a61Btn = h.findByTestId(host, 'sigma-polish-a61-toggle')!;
+      a61Btn.click();
+      expect(debug.getActiveScene()).toBe(sceneBefore);
+      expect(w.getQueuedRafCount()).toBe(0);
+
+      app.destroy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('SIGMA-V45: timelineDock resets dismissedStateNotice after midSessionGuardNotice clears to null', () => {
+    const h = createMockDomHarness();
+    h.stubGlobalDocument();
+    h.stubGlobalWindow();
+    try {
+      const host = h.makeNode('div');
+      const session = createSigmaSession({ modelScale: '3b', mode: 'A' });
+      const dock = createSigmaTimelineDock(host as unknown as HTMLElement, {
+        onScrubWindow: () => {},
+        onScrubStep: () => {},
+        onStepBack: () => {},
+        onStepForward: () => {},
+        onForkBranch: () => {},
+        onSwitchBranch: () => {},
+        onEvictBranch: () => {},
+        onResetSession: () => {},
+      });
+      const base = buildTimelineDockStateFromSession(session);
+      const notice = 'KV cache full. Inspect history or reset.';
+
+      dock.update({ ...base, midSessionGuardNotice: notice });
+      const banner = h.findByTestId(host, 'sigma-mid-session-switch-banner')!;
+      expect(banner.hidden).toBe(false);
+
+      // Dismiss banner
+      h.findByTestId(host, 'sigma-switch-dismiss')!.click();
+      expect(banner.hidden).toBe(true);
+
+      // Clear notice to null -> resets dismissedStateNotice
+      dock.update({ ...base, midSessionGuardNotice: null });
+      expect(banner.hidden).toBe(true);
+
+      // Re-trigger the exact same notice string -> MUST display again!
+      dock.update({ ...base, midSessionGuardNotice: notice });
+      expect(banner.hidden).toBe(false);
+
+      dock.destroy();
     } finally {
       vi.unstubAllGlobals();
     }

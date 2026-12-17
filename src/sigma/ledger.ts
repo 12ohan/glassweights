@@ -341,9 +341,9 @@ export const SIGMA_LEDGER_ENTRIES: readonly SigmaLedgerEntry[] = Object.freeze([
     paperBehavior:
       'Appendix C states MS-SUSReg stores all continuous auxiliary parameters (E, schedule, endpoints, A_z, A_c, A_t) in FP32.',
     hfBehavior:
-      'All 42/42 safetensors shards store only 3 aux tensors (E, increment_values, endpoint_values = 2,097,186 params) in F32 while storing A_z, A_c, A_t in BF16 (upcast at Layer-0 forward), AND README quickstart calls .to(torch.bfloat16) on the whole module, downcasting those 3 F32 tensors before runtime upcast.',
+      'All 42/42 safetensors shards store only 3 aux tensors (E, increment_values, endpoint_values = 2,097,186 params) in F32 while storing A_z, A_c, A_t in BF16 (upcast at Layer-0 forward); both AutoModel.from_pretrained(..., dtype="auto") (via config.json "torch_dtype": "bfloat16") and the README quickstart .to(torch.bfloat16) cast downcast those 3 F32 tensors to BF16 before runtime upcast.',
     texCitation: 'arxiv.tex App. C:1495',
-    hfCitation: '42/42 safetensors headers; modeling:473, 477, 481; README.md',
+    hfCitation: '42/42 safetensors headers; config.json ("torch_dtype": "bfloat16"); modeling:473, 477, 481; README.md',
     uiBadge: 'HF BUG E · DTYPE SPLIT',
     impact:
       'Reconciled explicitly in the Multi-Precision Stratigraphy Matrix; warns callers against whole-module BF16 casts that truncate FP32 sphere anchors and schedule endpoints.',
@@ -371,9 +371,9 @@ export const SIGMA_LEDGER_ENTRIES: readonly SigmaLedgerEntry[] = Object.freeze([
     paperBehavior:
       'Requires valid DeepSeek-V3 YaRN rotary frequencies and finite Llama-4 query temperature scaling across all context positions.',
     hfBehavior:
-      'December: Source includes rotary initialization repair; compatibility depends on device, loader and Transformers release. November: Under transformers 5.x (e.g., 5.23.0), rope_scaling / llama_4_scaling_beta compatibility breaks and emits non-finite / not-a-number activations; shipped trust_remote_code requires transformers >= 4.55 and < 5.',
+      'December: Source includes rotary initialization repair; compatibility depends on device, loader and Transformers release. November: Under transformers 5.x (e.g., 5.23.0), rope_scaling / llama_4_scaling_beta compatibility breaks and emits non-finite / not-a-number activations; shipped trust_remote_code requires transformers >= 4.55 and < 5. Both revisions allocate torch.float64 schedule/latent tensors (gamma_bounds, gamma_grid, z) directly on input_ids.device, raising TypeError on Apple Silicon mps.',
     texCitation: 'Not applicable (serving ecosystem dependency)',
-    hfCitation: 'configuration_nemotron_labs_sigma.py:8-11, 78-80; donvito/notebooks PR #77',
+    hfCitation: 'configuration_nemotron_labs_sigma.py:8-11, 78-80; modeling_nemotron_labs_sigma.py:449, 884, 914; donvito/notebooks PR #77',
     uiBadge: 'SECONDARY · BUG G CAVEAT',
     impact:
       'Documented strictly as a secondary serving caveat in the Research Drawer ledger without treating third-party notebooks as canonical spec.',

@@ -225,6 +225,25 @@ function getCoResidentWeightsForScale(scale: SigmaModelScale): SigmaWeights {
   return scale === '8b' ? co.c2 : co.c1;
 }
 
+const MAX_POLISH_MEMO_ENTRIES = 64;
+function setBoundedMemo<V>(cache: Map<string, V>, key: string, value: V): V {
+  if (cache.size >= MAX_POLISH_MEMO_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) {
+      cache.delete(oldestKey);
+    }
+  }
+  cache.set(key, value);
+  return value;
+}
+
+const a35MemoCache = new Map<string, SigmaA35UShiftProbeResult>();
+const a26MemoCache = new Map<string, SigmaA26A27ComputeTableResult>();
+const a55MemoCache = new Map<string, SigmaA55PassConditionalAuditResult>();
+const a39MemoCache = new Map<string, SigmaA39ResidualSignalGaugeResult>();
+const a22MemoCache = new Map<string, SigmaA22Layer0ZeroInitResult>();
+const a03FallbackMemoCache = new Map<string, SigmaA03ComplementStripResult>();
+
 function makePolishCardHeader(
   rank: number,
   code: string,
@@ -1020,6 +1039,12 @@ export function computeA35UShiftProbe(
   const prefixLen = Math.max(2, Math.min(16, Math.trunc(options?.prefixLen ?? 6)));
   const blockSize = Math.max(2, Math.min(8, Math.trunc(options?.blockSize ?? 4)));
 
+  const memoKey = `${scale}|${beta}|${origMaxPos}|${positions.join(',')}|${prefixLen}|${blockSize}`;
+  const cached = a35MemoCache.get(memoKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+
   const hQ = cfg.numAttentionHeads;
   const hKv = cfg.numKeyValueHeads;
   const dH = cfg.headDim;
@@ -1217,15 +1242,19 @@ export function computeA35UShiftProbe(
     relocationBreaksBakedKv: relocationMaxAbsDelta > 1e-4,
   });
 
-  return Object.freeze({
-    scale,
-    beta,
-    origMaxPos,
-    positionSamples: Object.freeze(positionSamples),
-    allLt16384ExactUnity,
-    allGe16384BreakInvariance,
-    permutationCheck,
-  });
+  return setBoundedMemo(
+    a35MemoCache,
+    memoKey,
+    Object.freeze({
+      scale,
+      beta,
+      origMaxPos,
+      positionSamples: Object.freeze(positionSamples),
+      allLt16384ExactUnity,
+      allGe16384BreakInvariance,
+      permutationCheck,
+    }),
+  );
 }
 
 export function renderA35UShiftProbeCard(res: SigmaA35UShiftProbeResult): HTMLElement {
@@ -1538,23 +1567,33 @@ export function computeA26A27ComputeTable(
   const prodPrefixLen = Math.max(0, Math.trunc(options?.prodPrefixLen ?? 2048));
   const prodCommitRows = Math.max(1, Math.trunc(options?.prodCommitRows ?? prodCfg.blockSize));
 
-  return Object.freeze({
-    scale,
-    mini: buildA26A27SpecTable({
-      regime: 'mini',
+  const memoKey = `${scale}|${miniPromptLen}|${miniPrefixLen}|${miniCommitRows}|${prodPromptLen}|${prodPrefixLen}|${prodCommitRows}`;
+  const cached = a26MemoCache.get(memoKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  return setBoundedMemo(
+    a26MemoCache,
+    memoKey,
+    Object.freeze({
       scale,
-      promptLen: miniPromptLen,
-      cachedPrefixLen: miniPrefixLen,
-      commitRows: miniCommitRows,
+      mini: buildA26A27SpecTable({
+        regime: 'mini',
+        scale,
+        promptLen: miniPromptLen,
+        cachedPrefixLen: miniPrefixLen,
+        commitRows: miniCommitRows,
+      }),
+      prod: buildA26A27SpecTable({
+        regime: 'prod',
+        scale,
+        promptLen: prodPromptLen,
+        cachedPrefixLen: prodPrefixLen,
+        commitRows: prodCommitRows,
+      }),
     }),
-    prod: buildA26A27SpecTable({
-      regime: 'prod',
-      scale,
-      promptLen: prodPromptLen,
-      cachedPrefixLen: prodPrefixLen,
-      commitRows: prodCommitRows,
-    }),
-  });
+  );
 }
 
 export interface SigmaA26A27CardOptions {
@@ -1674,7 +1713,7 @@ export type SigmaA55LaneId =
 
 export interface SigmaA55PassConditionalLane {
   readonly id: SigmaA55LaneId;
-  readonly callIndex: 1 | 2;
+  readonly callIndex: 1 | 2 | 3;
   readonly title: string;
   readonly rowRangeLabel: string;
   readonly rowCount: number;
@@ -1737,6 +1776,12 @@ export function computeA55PassConditionalAudit(
   const drafterMode: SigmaModeCDrafterMode = options?.drafterMode ?? 'paper_lora';
   const schedule: SigmaModeCSchedule = options?.schedule ?? 'III-A';
 
+  const memoKey = `${scale}|${tCurr}|${blockSize}|${drafterMode}|${schedule}`;
+  const cached = a55MemoCache.get(memoKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+
   const pairParity = computeModeCPairParity(tCurr, blockSize);
   const row0All10OpsLive = SIGMA_LAYER_NL_OPERATORS.every((op) => op.statusModeCRow0 === 'LIVE');
 
@@ -1745,34 +1790,47 @@ export function computeA55PassConditionalAudit(
   const verifyPairs = blockSize * tCurr + (blockSize * (blockSize + 1)) / 2;
 
   const isPaperLora = drafterMode === 'paper_lora';
+  const isHfEager = schedule === 'hf_eager';
 
   const laneRow0: SigmaA55PassConditionalLane = Object.freeze({
     id: 'call1_row0_bonus',
     callIndex: 1,
-    title: 'Call 1 · Row 0 (y_bonus)',
-    rowRangeLabel: 'Row 0 (1 clean row)',
+    title: isHfEager ? 'Call 1 · Eager Bonus (M1, k_pend=0)' : 'Call 1 · Row 0 (y_bonus)',
+    rowRangeLabel: isHfEager ? 'Call 1 (1 clean bonus row)' : 'Row 0 (1 clean row)',
     rowCount: 1,
-    maskKind: 'M_III_A',
+    maskKind: isHfEager ? 'M1' : 'M_III_A',
     streamBranch: 'R',
-    inputSpec: 'Clean discrete token y_bonus via embed_tokens U',
+    inputSpec: isHfEager
+      ? 'Eager standalone clean token y_bonus via M1 (k_pend=0, 3 NFE/round)'
+      : 'Clean discrete token y_bonus via embed_tokens U',
     qvLoraActive: false,
     qvLoraLabel: 'LoRA OFF',
     layerNlLive: true,
     layerNlStatusLabel: 'Layer-N_L LIVE (10/10 ops — NOT prunable)',
-    readoutHead: 'ar_head (v_star[0] & a=0 bonus wire)',
-    kvLifecycleLabel: `Materializes +1 pending bonus KV (T_hist=${tHist} -> T_curr=${tCurr})`,
+    readoutHead: isHfEager
+      ? 'ar_head (v_star[0] & eager bonus flush)'
+      : 'ar_head (v_star[0] & a=0 bonus wire)',
+    kvLifecycleLabel: isHfEager
+      ? `Eager Call-1 KV write (k_pend=0, T_hist=${tHist} -> T_curr=${tCurr}, 3 NFE/round)`
+      : `Materializes +1 pending bonus KV (T_hist=${tHist} -> T_curr=${tCurr})`,
     attentionPairs: row0Pairs,
   });
 
   const laneDraft: SigmaA55PassConditionalLane = Object.freeze({
     id: 'call1_rows_1_to_lprime_draft',
-    callIndex: 1,
-    title: `Call 1 · Rows 1..${blockSize} (Draft)`,
-    rowRangeLabel: `Rows 1..L' (${blockSize} noisy rows)`,
+    callIndex: isHfEager ? 2 : 1,
+    title: isHfEager
+      ? `Call 2 · Rows 1..${blockSize} (M2 Draft)`
+      : `Call 1 · Rows 1..${blockSize} (Draft)`,
+    rowRangeLabel: isHfEager
+      ? `Call 2 (L'=${blockSize} noisy rows)`
+      : `Rows 1..L' (${blockSize} noisy rows)`,
     rowCount: blockSize,
-    maskKind: 'M_III_A',
+    maskKind: isHfEager ? 'M2' : 'M_III_A',
     streamBranch: 'C',
-    inputSpec: '1-step z_1 ~ N(0, I) at gamma_1, e_fb=0, w=1, tau=1',
+    inputSpec: isHfEager
+      ? '1-step z_1 ~ N(0, I) at gamma_1, e_fb=0, w=1, tau=1 (separate M2 Call 2)'
+      : '1-step z_1 ~ N(0, I) at gamma_1, e_fb=0, w=1, tau=1',
     qvLoraActive: isPaperLora,
     qvLoraLabel: isPaperLora ? `Q,V LoRA ON (r=${miniCfg.drafterLoraRank} mini / 128 prod)` : 'HF Zero-LoRA (OFF)',
     layerNlLive: true,
@@ -1786,40 +1844,52 @@ export function computeA55PassConditionalAudit(
 
   const laneVerify: SigmaA55PassConditionalLane = Object.freeze({
     id: 'call2_rows_0_to_lprime_minus_1_verify',
-    callIndex: 2,
-    title: `Call 2 · Rows 0..${blockSize - 1} (Verify)`,
-    rowRangeLabel: `Rows 0..L'-1 (${blockSize} clean rows)`,
+    callIndex: isHfEager ? 3 : 2,
+    title: isHfEager
+      ? `Call 3 · Rows 0..${blockSize - 1} (M1 Verify)`
+      : `Call 2 · Rows 0..${blockSize - 1} (Verify)`,
+    rowRangeLabel: isHfEager
+      ? `Call 3 (L'=${blockSize} clean rows)`
+      : `Rows 0..L'-1 (${blockSize} clean rows)`,
     rowCount: blockSize,
     maskKind: 'M1',
     streamBranch: 'R',
-    inputSpec: `M1 causal verify over ${blockSize} drafted IDs`,
+    inputSpec: isHfEager
+      ? `M1 causal verify over ${blockSize} drafted IDs (Call 3 of 3 NFE/round)`
+      : `M1 causal verify over ${blockSize} drafted IDs`,
     qvLoraActive: false,
     qvLoraLabel: 'LoRA OFF (exact AR verifier)',
     layerNlLive: true,
     layerNlStatusLabel: 'Layer-N_L LIVE (10/10 ops)',
     readoutHead: 'ar_head (v_star[1..L\'])',
-    kvLifecycleLabel: "Retains +a accepted / evicts L'-a rejected (NEVER +(a+1))",
+    kvLifecycleLabel: isHfEager
+      ? "Retains +a accepted / evicts L'-a rejected (eager bonus flushed in Call 1; k_pend=0)"
+      : "Retains +a accepted / evicts L'-a rejected (NEVER +(a+1))",
     attentionPairs: verifyPairs,
   });
 
   const lanes = Object.freeze([laneRow0, laneDraft, laneVerify] as const);
 
-  return Object.freeze({
-    scale,
-    tCurr,
-    tHist,
-    blockSize,
-    drafterMode,
-    schedule,
-    lanes,
-    pairParity,
-    totalActiveRows: laneRow0.rowCount + laneDraft.rowCount + laneVerify.rowCount,
-    call1PairsMatchParity: laneRow0.attentionPairs + laneDraft.attentionPairs === pairParity.iiiACall1Pairs,
-    call2PairsMatchParity: laneVerify.attentionPairs === pairParity.iiiACall2Pairs,
-    row0All10OpsLive,
-    prodDrafterHeadSharePct: prodMetrics.drafterHeadSharePct,
-    specExtrapBadge: `SPEC EXTRAP: ${formatSigmaFixed(prodMetrics.drafterHeadSharePct, 2)}% W_out,2^draft`,
-  });
+  return setBoundedMemo(
+    a55MemoCache,
+    memoKey,
+    Object.freeze({
+      scale,
+      tCurr,
+      tHist,
+      blockSize,
+      drafterMode,
+      schedule,
+      lanes,
+      pairParity,
+      totalActiveRows: laneRow0.rowCount + laneDraft.rowCount + laneVerify.rowCount,
+      call1PairsMatchParity: laneRow0.attentionPairs + laneDraft.attentionPairs === pairParity.iiiACall1Pairs,
+      call2PairsMatchParity: laneVerify.attentionPairs === pairParity.iiiACall2Pairs,
+      row0All10OpsLive,
+      prodDrafterHeadSharePct: prodMetrics.drafterHeadSharePct,
+      specExtrapBadge: `SPEC EXTRAP: ${formatSigmaFixed(prodMetrics.drafterHeadSharePct, 2)}% W_out,2^draft`,
+    }),
+  );
 }
 
 export function renderA55PassConditionalAuditCard(
@@ -1830,12 +1900,18 @@ export function renderA55PassConditionalAuditCard(
   card.dataset.polishRank = '4';
   card.dataset.testid = 'sigma-polish-card-a55';
 
+  const isHfEager = res.schedule === 'hf_eager';
   card.appendChild(
     makePolishCardHeader(
       4,
       'A-55',
       'Pass-Conditional Mode C Audit',
-      res.pairParity.exactParity ? 'III-A === III-B PARITY' : 'PARITY CHECK',
+      isHfEager
+        ? 'HF EAGER · 3 NFE (k_pend=0)'
+        : res.pairParity.exactParity
+          ? 'III-A === III-B PARITY'
+          : 'PARITY CHECK',
+      !isHfEager,
     ),
   );
 
@@ -1843,7 +1919,10 @@ export function renderA55PassConditionalAuditCard(
   const table = makeEl('table', 'sigma-drawer-table');
   const thead = makeEl('thead');
   const headRow = makeEl('tr');
-  for (const h of ['Attribute', 'Call 1 Row 0', "Call 1 Rows 1..L'", "Call 2 Rows 0..L'-1"]) {
+  const headers = isHfEager
+    ? ['Attribute', 'Call 1 Eager Bonus (M1)', "Call 2 Draft (M2, 1..L')", "Call 3 Verify (M1, 0..L'-1)"]
+    : ['Attribute', 'Call 1 Row 0', "Call 1 Rows 1..L'", "Call 2 Rows 0..L'-1"];
+  for (const h of headers) {
     headRow.appendChild(makeEl('th', undefined, h));
   }
   thead.appendChild(headRow);
@@ -1851,11 +1930,11 @@ export function renderA55PassConditionalAuditCard(
   const [l0, l1, l2] = res.lanes;
   const rows: readonly [string, string, string, string, boolean][] = [
     ['Stream / Mask', `R (${l0.maskKind})`, `C (${l1.maskKind})`, `R (${l2.maskKind})`, false],
-    ['Input', 'y_bonus (clean)', 'z_1 @ gamma_1, e_fb=0', 'Drafted IDs (M1)', false],
+    ['Input', isHfEager ? 'y_bonus (eager M1)' : 'y_bonus (clean)', 'z_1 @ gamma_1, e_fb=0', 'Drafted IDs (M1)', false],
     ['Q,V LoRA', l0.qvLoraLabel, l1.qvLoraLabel, l2.qvLoraLabel, true],
     ['Layer-N_L', 'LIVE (ar_head!)', 'LIVE', 'LIVE (ar_head)', true],
     ['Readout Head', 'ar_head', res.drafterMode === 'paper_lora' ? 'W_out,2^draft' : 'diffusion_head', 'ar_head', false],
-    ['KV Outcome', '+1 y_bonus KV', '0 KV write', "+a / L'-a evict", false],
+    ['KV Outcome', isHfEager ? '+1 eager KV (k_pend=0)' : '+1 y_bonus KV', '0 KV write', "+a / L'-a evict", false],
     ['Attn Pairs', formatInt(l0.attentionPairs), formatInt(l1.attentionPairs), formatInt(l2.attentionPairs), false],
   ];
 
@@ -1879,7 +1958,9 @@ export function renderA55PassConditionalAuditCard(
     makeEl(
       'p',
       'sigma-drawer-note',
-      `Round work parity (T_curr=${res.tCurr}, L'=${res.blockSize}): ${res.totalActiveRows} active rows (2L'+1), ${formatInt(res.pairParity.iiiATotalPairs)} total pairs (${res.specExtrapBadge}; S11/S15/S27).`,
+      isHfEager
+        ? `HF eager 3-call schedule (T_curr=${res.tCurr}, L'=${res.blockSize}): 3 NFE/round (M1 eager bonus k_pend=0 + M2 draft + M1 verify), ${res.totalActiveRows} active rows (2L'+1), ${formatInt(res.pairParity.iiiATotalPairs)} total pairs (${res.specExtrapBadge}; S11/S15/S27).`
+        : `Round work parity (T_curr=${res.tCurr}, L'=${res.blockSize}): ${res.totalActiveRows} active rows (2L'+1), ${formatInt(res.pairParity.iiiATotalPairs)} total pairs (${res.specExtrapBadge}; S11/S15/S27).`,
     ),
   );
 
@@ -1954,6 +2035,12 @@ export function computeA39ResidualSignalGauge(
   const candidateLen = Math.max(1, Math.trunc(options?.candidateLen ?? 8));
   const latentDim = Math.max(1, Math.trunc(options?.latentDim ?? 16));
 
+  const memoKey = `${activeScale}|${activePresetId}|${candidateLen}|${latentDim}`;
+  const cached = a39MemoCache.get(memoKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+
   const presets: SigmaA39PresetEntry[] = [];
   let maxAlpha1Sq = 0.0;
   let maxUnitPowerErr = 0.0;
@@ -1999,17 +2086,21 @@ export function computeA39ResidualSignalGauge(
     );
   }
 
-  return Object.freeze({
-    activeScale,
-    activePresetId,
-    candidateLen,
-    latentDim,
-    presets: Object.freeze(presets),
-    maxAlpha1Sq,
-    allDeltaVarNonNegative,
-    allLPriorNonNegative,
-    maxUnitPowerErr,
-  });
+  return setBoundedMemo(
+    a39MemoCache,
+    memoKey,
+    Object.freeze({
+      activeScale,
+      activePresetId,
+      candidateLen,
+      latentDim,
+      presets: Object.freeze(presets),
+      maxAlpha1Sq,
+      allDeltaVarNonNegative,
+      allLPriorNonNegative,
+      maxUnitPowerErr,
+    }),
+  );
 }
 
 /** Pure Node-testable SVG string renderer for `A-39` Residual Signal Gauge. */
@@ -2247,6 +2338,14 @@ export function computeA22Layer0ZeroInitCheck(
       ? options.gamma
       : weights.gammaBounds[1];
 
+  const memoKey = !options?.weights ? `${scale}|${seqLen}|${gamma}` : null;
+  if (memoKey !== null) {
+    const cached = a22MemoCache.get(memoKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+  }
+
   const prng = createSigmaPrng(deriveSigmaSeed(weights.seed, 'a22_zero_init_check', scale, seqLen));
   const z0 = new Float64Array(seqLen * dE);
   prng.fillGaussianF64(z0, 1.0);
@@ -2282,7 +2381,7 @@ export function computeA22Layer0ZeroInitCheck(
     if (diff > nonZeroContrastMaxAbsDiff) nonZeroContrastMaxAbsDiff = diff;
   }
 
-  return Object.freeze({
+  const result = Object.freeze({
     scale: weights.scale,
     seqLen,
     hiddenSize: cfg.hiddenSize,
@@ -2298,6 +2397,7 @@ export function computeA22Layer0ZeroInitCheck(
     acMatrixIsLive: nonZeroContrastMaxAbsDiff > 1e-4,
     maxAbsWeirDelta: resScTrue.maxAbsWeirDelta,
   });
+  return memoKey !== null ? setBoundedMemo(a22MemoCache, memoKey, result) : result;
 }
 
 export function renderA22Layer0ZeroInitCard(res: SigmaA22Layer0ZeroInitResult): HTMLElement {
@@ -2407,6 +2507,8 @@ export interface SigmaA03ComplementStripOptions {
 export interface SigmaA03ComplementStripResult {
   /** Hard §12 guarantee: strictly 2D orthogonal complement energy strip — ZERO twin 3D spheres. */
   readonly isStrictly2D: true;
+  /** True when computed from illustrative sample vectors off Views 2/3 rather than live scene vectors/norms. */
+  readonly isIllustrativeFallback: boolean;
   readonly scale: SigmaModelScale;
   readonly basisMode: SigmaBasisMode;
   readonly ec: SigmaA03VectorDecomposition;
@@ -2527,6 +2629,7 @@ export function computeA03ComplementStrip(
     const zt = decomposeFromLiveNorms('z_t', 'z_t (Noisy Latent)', 'R^16 ambient', fb.zt16dNorm, fb.zt3dNorm);
     return Object.freeze({
       isStrictly2D: true,
+      isIllustrativeFallback: false,
       scale,
       basisMode,
       ec,
@@ -2544,6 +2647,18 @@ export function computeA03ComplementStrip(
     options?.gamma !== undefined && Number.isFinite(options.gamma)
       ? options.gamma
       : 0.5 * (weights.gammaBounds[0] + weights.gammaBounds[1]);
+
+  const isIllustrativeFallback = !(options?.eC && options?.zT);
+  const fallbackMemoKey =
+    !options?.eC && !options?.zT && !options?.basis
+      ? `${scale}|${basisMode}|${gamma.toFixed(9)}`
+      : null;
+  if (fallbackMemoKey !== null) {
+    const cached = a03FallbackMemoCache.get(fallbackMemoKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+  }
 
   let eC: SigmaVectorLike;
   let zT: SigmaVectorLike;
@@ -2598,8 +2713,9 @@ export function computeA03ComplementStrip(
   const ec = decompose16DVectorPythagorean('e_c', 'e_c (Expectation)', 'B^16 hull', eC, basis);
   const zt = decompose16DVectorPythagorean('z_t', 'z_t (Noisy Latent)', 'R^16 ambient', zT, basis);
 
-  return Object.freeze({
-    isStrictly2D: true,
+  const result = Object.freeze({
+    isStrictly2D: true as const,
+    isIllustrativeFallback,
     scale,
     basisMode: basis.mode,
     ec,
@@ -2609,6 +2725,7 @@ export function computeA03ComplementStrip(
     rmsProjectedRadius: RMS_PROJECTED_RADIUS_16D,
     allIdentitiesVerified: ec.pythagoreanVerified && zt.pythagoreanVerified,
   });
+  return fallbackMemoKey !== null ? setBoundedMemo(a03FallbackMemoCache, fallbackMemoKey, result) : result;
 }
 
 /** Pure Node-testable SVG string renderer for `A-03` strictly-2D Orthogonal Complement Strip. */
@@ -2803,7 +2920,10 @@ export function renderA03ComplementStripCard(res: SigmaA03ComplementStripResult)
       7,
       'A-03',
       '2D Orthogonal Complement Strip',
-      'STRICTLY 2D · ZERO TWIN SPHERES',
+      res.isIllustrativeFallback
+        ? 'ILLUSTRATIVE · STRICTLY 2D'
+        : 'STRICTLY 2D · ZERO TWIN SPHERES',
+      !res.isIllustrativeFallback,
     ),
   );
 
@@ -2839,7 +2959,9 @@ export function renderA03ComplementStripCard(res: SigmaA03ComplementStripResult)
     makeEl(
       'p',
       'sigma-drawer-note',
-      'Exact FP64 Pythagorean identity ||x||_2^2 = ||Q_3^T x||_2^2 + ||x_perp||_2^2 shown live beside 18.75% isotropic reference (never hardcoded 81.25% loss; zero twin 3D spheres).',
+      res.isIllustrativeFallback
+        ? 'Illustrative sample decomposition (switch to View 2 or 3 for live scene e_c/z_t) verifying exact FP64 Pythagorean identity ||x||_2^2 = ||Q_3^T x||_2^2 + ||x_perp||_2^2 beside 18.75% isotropic reference (zero twin 3D spheres).'
+        : 'Exact FP64 Pythagorean identity ||x||_2^2 = ||Q_3^T x||_2^2 + ||x_perp||_2^2 shown live beside 18.75% isotropic reference (never hardcoded 81.25% loss; zero twin 3D spheres).',
     ),
   );
 
@@ -3035,119 +3157,8 @@ export function renderA61XRayToggleCard(
 }
 
 // ============================================================================
-// CONTEXT EXTRACTION & MAIN MOUNT (`renderTier2DrawerPolish` + PLUGIN FACTORY)
+// MAIN MOUNT (`renderTier2DrawerPolish` + PLUGIN FACTORY)
 // ============================================================================
-
-interface ExtractedPolishInputs {
-  readonly a38: SigmaA38SignFlipPlaneData;
-  readonly a35: SigmaA35UShiftProbeResult;
-  readonly a26: SigmaA26A27ComputeTableResult;
-  readonly a55: SigmaA55PassConditionalAuditResult;
-  readonly a39: SigmaA39ResidualSignalGaugeResult;
-  readonly a22: SigmaA22Layer0ZeroInitResult;
-  readonly a03: SigmaA03ComplementStripResult;
-  readonly xrayEnabled: boolean;
-}
-
-function extractPolishInputsFromContext(
-  ctx: SigmaDrawerPolishContext,
-  cachedXRayEnabled: boolean,
-  explicitXRayEnabled?: boolean,
-): ExtractedPolishInputs {
-  const scale = ctx.state.modelScale;
-  const scene = ctx.activeScene;
-  const bounds = SIGMA_MINI_CONFIGS[scale].defaultGammaBounds;
-
-  // 1. A-38 active (dGamma, tau)
-  let dGammaCurr = -(bounds[1] - bounds[0]) / 4.0;
-  let tauCurr = ctx.state.steeringTau;
-  let sampler: SigmaSamplerKind = ctx.state.steeringSampler;
-  if (scene?.viewData.kind === 'steering') {
-    const dg = scene.viewData.gammaS - scene.viewData.gammaT;
-    if (Number.isFinite(dg) && dg < 0) {
-      dGammaCurr = dg;
-    }
-    tauCurr = scene.viewData.scoreTemp;
-    sampler = scene.viewData.samplerKind;
-  }
-  const a38 = computeA38SignFlipPlaneData({ dGammaCurr, tauCurr, sampler });
-
-  // 2. A-35 RoPE U-Shift & Prefix Permutation
-  const a35 = computeA35UShiftProbe({ scale });
-
-  // 3. A-26/27 Phase-0 & 4-State Compute Table
-  const liveMiniPrefix = Math.max(8, ctx.coord.kvMaterializedLen || 32);
-  const a26 = computeA26A27ComputeTable({
-    scale,
-    miniPrefixLen: liveMiniPrefix,
-    miniCommitRows: Math.max(1, ctx.state.commitStrideS),
-  });
-
-  // 4. A-55 Pass-Conditional Mode C Audit
-  const a55 = computeA55PassConditionalAudit({
-    scale,
-    tCurr: Math.max(1, ctx.coord.committedLen || 8),
-    drafterMode: ctx.state.policy.modeCDrafter,
-    schedule: ctx.state.policy.modeCSchedule,
-  });
-
-  // 5. A-39 Endpoint Residual Signal Gauge
-  const a39 = computeA39ResidualSignalGauge({
-    activeScale: scale,
-    candidateLen: ctx.state.modeDLCand,
-  });
-
-  // 6. A-22 Layer-0 Zero-Init Self-Conditioning Check
-  const a22 = computeA22Layer0ZeroInitCheck({ scale });
-
-  // 7. A-03 Strictly 2D Orthogonal Complement Strip
-  let a03: SigmaA03ComplementStripResult;
-  if (scene?.viewData.kind === 'steering') {
-    const alphaT = alphaFromGammaFp64(scene.viewData.gammaT);
-    const zT = new Float64Array(scene.viewData.cone.zOverAlpha.length);
-    for (let i = 0; i < zT.length; i += 1) {
-      zT[i] = scene.viewData.cone.zOverAlpha[i]! * alphaT;
-    }
-    a03 = computeA03ComplementStrip({
-      scale,
-      basisMode: scene.viewData.basis.mode,
-      eC: scene.viewData.cone.eCond,
-      zT,
-      basis: scene.viewData.basis,
-    });
-  } else if (scene?.viewData.kind === 'representation') {
-    a03 = computeA03ComplementStrip({
-      scale,
-      liveNormFallback: {
-        ec16dNorm: scene.viewData.projectedEc.exact16dNorm,
-        ec3dNorm: scene.viewData.projectedEc.projected3dNorm,
-        zt16dNorm: scene.viewData.projectedZt.exact16dNorm,
-        zt3dNorm: scene.viewData.projectedZt.projected3dNorm,
-        basisMode: scene.viewData.basis.mode,
-      },
-    });
-  } else {
-    a03 = computeA03ComplementStrip({
-      scale,
-      basisMode: ctx.state.representationBasisMode,
-      gamma: Number.isFinite(ctx.coord.gamma) ? ctx.coord.gamma : undefined,
-    });
-  }
-
-  // 8. A-61 X-Ray Precision Tint initial enabled state (respects host state off-Macro too!)
-  const ctxXRay = (ctx as SigmaDrawerPolishContext & { readonly macroShowXRayTint?: boolean })
-    .macroShowXRayTint;
-  const resolvedExplicitXRay =
-    explicitXRayEnabled !== undefined ? explicitXRayEnabled : ctxXRay;
-  const xrayEnabled =
-    resolvedExplicitXRay !== undefined
-      ? Boolean(resolvedExplicitXRay)
-      : scene?.viewData.kind === 'macro'
-        ? scene.viewData.showXRayPrecisionTint
-        : cachedXRayEnabled;
-
-  return { a38, a35, a26, a55, a39, a22, a03, xrayEnabled };
-}
 
 /**
  * Mounts all 8 Tier-2 Late-Wave Drawer Polish instruments in exact §11.2 priority order
@@ -3177,62 +3188,231 @@ export function renderTier2DrawerPolish(
   root.dataset.testid = 'sigma-polish-stack';
   root.dataset.zone = 'late_wave_polish';
 
+  const banner = makeEl('div', 'sigma-lawful-banner');
+  banner.dataset.testid = 'sigma-polish-banner';
+  banner.append(
+    makeEl('span', 'sigma-lawful-pill', 'SIGMA6 TIER-2 POLISH · C-7 UNLOCKED'),
+    makeEl(
+      'p',
+      'sigma-lawful-sub',
+      'Eight late-wave editorial diagnostics unlocked after Views 1-4 passed Qualitative Visual Gates 1 & 2 (Audit §11.2).',
+    ),
+  );
+  root.appendChild(banner);
+
+  const mountedCards: (HTMLElement | null)[] = [null, null, null, null, null, null, null, null];
+  const mountedCardKeys: (string | null)[] = [null, null, null, null, null, null, null, null];
+  let currentToggleCallback: ((enabled: boolean) => void) | undefined =
+    callbacks?.onToggleXRayPrecisionTint ?? ctx.onToggleXRayPrecisionTint;
+  let lastActiveView: SigmaViewId = ctx.state.activeView;
+  let lastTourActive = Boolean(ctx.state.tourActive);
+
   const renderIntoRoot = (
     nextCtx: SigmaDrawerPolishContext,
     nextCallbacks?: SigmaDrawerPolishCallbacks,
   ): void => {
-    root.innerHTML = '';
-
     const resolvedToggle =
       nextCallbacks?.onToggleXRayPrecisionTint ??
       callbacks?.onToggleXRayPrecisionTint ??
       nextCtx.onToggleXRayPrecisionTint;
+    currentToggleCallback = resolvedToggle;
+
     const explicitXRay =
       nextCallbacks?.xrayEnabled !== undefined
         ? nextCallbacks.xrayEnabled
         : callbacks?.xrayEnabled;
 
-    const inputs = extractPolishInputsFromContext(nextCtx, trackedXRayEnabled, explicitXRay);
-    trackedXRayEnabled = inputs.xrayEnabled;
+    const scale = nextCtx.state.modelScale;
+    const scene = nextCtx.activeScene;
+    const bounds = SIGMA_MINI_CONFIGS[scale].defaultGammaBounds;
 
-    const banner = makeEl('div', 'sigma-lawful-banner');
-    banner.dataset.testid = 'sigma-polish-banner';
-    banner.append(
-      makeEl('span', 'sigma-lawful-pill', 'SIGMA6 TIER-2 POLISH · C-7 UNLOCKED'),
-      makeEl(
-        'p',
-        'sigma-lawful-sub',
-        'Eight late-wave editorial diagnostics unlocked after Views 1-4 passed Qualitative Visual Gates 1 & 2 (Audit §11.2).',
-      ),
-    );
-    root.appendChild(banner);
+    // 1. A-38 key
+    let dGammaCurr = -(bounds[1] - bounds[0]) / 4.0;
+    let tauCurr = nextCtx.state.steeringTau;
+    let sampler: SigmaSamplerKind = nextCtx.state.steeringSampler;
+    if (scene?.viewData.kind === 'steering') {
+      const dg = scene.viewData.gammaS - scene.viewData.gammaT;
+      if (Number.isFinite(dg) && dg < 0) {
+        dGammaCurr = dg;
+      }
+      tauCurr = scene.viewData.scoreTemp;
+      sampler = scene.viewData.samplerKind;
+    }
+    const k0 = `a38|${dGammaCurr.toFixed(9)}|${tauCurr.toFixed(9)}|${sampler}`;
 
-    // Mount all 8 Tier-2 items in strict §11.2 priority order 1..8
-    root.append(
-      renderA38SignFlipPlaneCard(inputs.a38),
-      renderA35UShiftProbeCard(inputs.a35),
-      renderA26A27ComputeTableCard(inputs.a26, {
-        initialRegime: trackedA26Regime,
-        onRegimeChange: (nextRegime) => {
-          trackedA26Regime = nextRegime;
+    // 2. A-35 key (scale-only)
+    const k1 = `a35|${scale}`;
+
+    // 3. A-26/27 key
+    const liveMiniPrefix = Math.max(8, nextCtx.coord.kvMaterializedLen || 32);
+    const miniCommitRows = Math.max(1, nextCtx.state.commitStrideS);
+    const k2 = `a26|${scale}|${liveMiniPrefix}|${miniCommitRows}`;
+
+    // 4. A-55 key
+    const tCurr = Math.max(1, nextCtx.coord.committedLen || 8);
+    const modeCDrafter = nextCtx.state.policy.modeCDrafter;
+    const modeCSchedule = nextCtx.state.policy.modeCSchedule;
+    const k3 = `a55|${scale}|${tCurr}|${modeCDrafter}|${modeCSchedule}`;
+
+    // 5. A-39 key
+    const candidateLen = nextCtx.state.modeDLCand;
+    const k4 = `a39|${scale}|${candidateLen}`;
+
+    // 6. A-22 key (scale-only)
+    const k5 = `a22|${scale}`;
+
+    // 7. A-03 key (fast 16D projection or memoized off-view fallback)
+    let a03: SigmaA03ComplementStripResult;
+    if (scene?.viewData.kind === 'steering') {
+      const alphaT = alphaFromGammaFp64(scene.viewData.gammaT);
+      const zT = new Float64Array(scene.viewData.cone.zOverAlpha.length);
+      for (let i = 0; i < zT.length; i += 1) {
+        zT[i] = scene.viewData.cone.zOverAlpha[i]! * alphaT;
+      }
+      a03 = computeA03ComplementStrip({
+        scale,
+        basisMode: scene.viewData.basis.mode,
+        eC: scene.viewData.cone.eCond,
+        zT,
+        basis: scene.viewData.basis,
+      });
+    } else if (scene?.viewData.kind === 'representation') {
+      a03 = computeA03ComplementStrip({
+        scale,
+        liveNormFallback: {
+          ec16dNorm: scene.viewData.projectedEc.exact16dNorm,
+          ec3dNorm: scene.viewData.projectedEc.projected3dNorm,
+          zt16dNorm: scene.viewData.projectedZt.exact16dNorm,
+          zt3dNorm: scene.viewData.projectedZt.projected3dNorm,
+          basisMode: scene.viewData.basis.mode,
         },
-      }),
-      renderA55PassConditionalAuditCard(inputs.a55),
-      renderA39ResidualSignalGaugeCard(inputs.a39),
-      renderA22Layer0ZeroInitCard(inputs.a22),
-      renderA03ComplementStripCard(inputs.a03),
-      renderA61XRayToggleCard(
-        {
-          enabled: trackedXRayEnabled,
-          activeView: nextCtx.state.activeView,
-          disabled: nextCtx.state.tourActive,
-          onToggleXRayPrecisionTint: (enabled) => {
-            trackedXRayEnabled = enabled;
-            resolvedToggle?.(enabled);
-          },
-        },
-      ),
-    );
+      });
+    } else {
+      a03 = computeA03ComplementStrip({
+        scale,
+        basisMode: nextCtx.state.representationBasisMode,
+        gamma: Number.isFinite(nextCtx.coord.gamma) ? nextCtx.coord.gamma : undefined,
+      });
+    }
+    const k6 = `a03|${a03.scale}|${a03.basisMode}|${a03.isIllustrativeFallback ? '1' : '0'}|${a03.ec.totalNorm16D.toFixed(9)}|${a03.ec.projectedNorm3D.toFixed(9)}|${a03.zt.totalNorm16D.toFixed(9)}|${a03.zt.projectedNorm3D.toFixed(9)}`;
+
+    // 8. A-61 key
+    const ctxXRay = (nextCtx as SigmaDrawerPolishContext & { readonly macroShowXRayTint?: boolean })
+      .macroShowXRayTint;
+    const resolvedExplicitXRay =
+      explicitXRay !== undefined ? explicitXRay : ctxXRay;
+    const xrayEnabled =
+      resolvedExplicitXRay !== undefined
+        ? Boolean(resolvedExplicitXRay)
+        : scene?.viewData.kind === 'macro'
+          ? scene.viewData.showXRayPrecisionTint
+          : trackedXRayEnabled;
+    trackedXRayEnabled = xrayEnabled;
+    lastActiveView = nextCtx.state.activeView;
+    lastTourActive = Boolean(nextCtx.state.tourActive);
+    const k7 = `a61|${xrayEnabled ? '1' : '0'}|${lastActiveView}|${lastTourActive ? '1' : '0'}`;
+
+    const nextKeys = [k0, k1, k2, k3, k4, k5, k6, k7] as const;
+    const isInitialMount = mountedCards[0] === null;
+    let anyChanged = false;
+    for (let i = 0; i < 8; i += 1) {
+      if (mountedCards[i] === null || mountedCardKeys[i] !== nextKeys[i]) {
+        anyChanged = true;
+        break;
+      }
+    }
+    if (!anyChanged) {
+      return;
+    }
+
+    const buildCardAt = (idx: number): HTMLElement => {
+      switch (idx) {
+        case 0:
+          return renderA38SignFlipPlaneCard(
+            computeA38SignFlipPlaneData({ dGammaCurr, tauCurr, sampler }),
+          );
+        case 1:
+          return renderA35UShiftProbeCard(computeA35UShiftProbe({ scale }));
+        case 2:
+          return renderA26A27ComputeTableCard(
+            computeA26A27ComputeTable({
+              scale,
+              miniPrefixLen: liveMiniPrefix,
+              miniCommitRows,
+            }),
+            {
+              initialRegime: trackedA26Regime,
+              onRegimeChange: (nextRegime) => {
+                trackedA26Regime = nextRegime;
+              },
+            },
+          );
+        case 3:
+          return renderA55PassConditionalAuditCard(
+            computeA55PassConditionalAudit({
+              scale,
+              tCurr,
+              drafterMode: modeCDrafter,
+              schedule: modeCSchedule,
+            }),
+          );
+        case 4:
+          return renderA39ResidualSignalGaugeCard(
+            computeA39ResidualSignalGauge({
+              activeScale: scale,
+              candidateLen,
+            }),
+          );
+        case 5:
+          return renderA22Layer0ZeroInitCard(computeA22Layer0ZeroInitCheck({ scale }));
+        case 6:
+          return renderA03ComplementStripCard(a03);
+        default:
+          return renderA61XRayToggleCard({
+            enabled: trackedXRayEnabled,
+            activeView: lastActiveView,
+            disabled: lastTourActive,
+            onToggleXRayPrecisionTint: (enabled) => {
+              trackedXRayEnabled = enabled;
+              mountedCardKeys[7] = `a61|${enabled ? '1' : '0'}|${lastActiveView}|${lastTourActive ? '1' : '0'}`;
+              currentToggleCallback?.(enabled);
+            },
+          });
+      }
+    };
+
+    if (isInitialMount) {
+      for (let i = 0; i < 8; i += 1) {
+        const card = buildCardAt(i);
+        mountedCards[i] = card;
+        mountedCardKeys[i] = nextKeys[i]!;
+        root.appendChild(card);
+      }
+      return;
+    }
+
+    const canReplaceInPlace = typeof root.replaceChild === 'function';
+    for (let i = 0; i < 8; i += 1) {
+      if (mountedCardKeys[i] === nextKeys[i] && mountedCards[i] !== null) {
+        continue;
+      }
+      const nextCard = buildCardAt(i);
+      const prevCard = mountedCards[i];
+      mountedCards[i] = nextCard;
+      mountedCardKeys[i] = nextKeys[i]!;
+      if (canReplaceInPlace && prevCard !== null) {
+        root.replaceChild(nextCard, prevCard);
+      }
+    }
+    if (!canReplaceInPlace) {
+      root.innerHTML = '';
+      root.appendChild(banner);
+      for (let i = 0; i < 8; i += 1) {
+        if (mountedCards[i] !== null) {
+          root.appendChild(mountedCards[i]!);
+        }
+      }
+    }
   };
 
   container.innerHTML = '';
@@ -3246,6 +3426,10 @@ export function renderTier2DrawerPolish(
       renderIntoRoot(nextCtx, nextCallbacks);
     },
     destroy(): void {
+      for (let i = 0; i < 8; i += 1) {
+        mountedCards[i] = null;
+        mountedCardKeys[i] = null;
+      }
       root.innerHTML = '';
       root.remove();
     },

@@ -140,6 +140,10 @@ Output written to `tests/fixtures/` (reproduced deterministically with **`0 B` d
   14. **`A-68` Tangent-Projected Repulsion + Mandatory Unit-Sphere Retraction** (`| ||e_v||_2 - 1 | <= 1e-6`).
   15. **Deterministic CoW CRN Branching, Mid-Session Switch Immutability & `4L` Chunked-vs.-Unchunked Equivalence**.
 
+Upstream HF checkpoint & device caveats when running offline verification against real NVIDIA Sigma repos (`S21`, `S23`):
+- **`dtype="auto"` BF16 truncation (`S21`):** All 14 `config.json` files set `"torch_dtype": "bfloat16"`, so `AutoModel.from_pretrained(..., dtype="auto")` (like a manual `.to(torch.bfloat16)` cast) downcasts the 3 on-disk `F32` auxiliary tensors (`replaid_embedding_matrix.matrix`, `noise_schedule.increment_values`, `gamma_bounds.endpoint_values`) to `BF16` at load time; load in `torch.float32` (or restore those 3 `F32` tensors from safetensors) for unquantized FP32 anchor/schedule parity.
+- **Apple Silicon `mps` `float64` incompatibility (`S23`):** Upstream `modeling_nemotron_labs_sigma.py` allocates `torch.float64` tensors (`gamma_bounds`, `gamma_grid`, `z`) directly on `input_ids.device`, raising `TypeError: Cannot convert a MPS Tensor to float64 dtype` on `mps`; execute upstream HF model checks on `cpu` (or `cuda`).
+
 ### Verify All Fixtures in Node
 
 ```bash

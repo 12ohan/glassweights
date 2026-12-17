@@ -2226,3 +2226,22 @@ it('hits all physical sampler legends from the default camera through real proje
     expect(scene.pickBoxes.filter(b=>b.partId===id).length).toBeGreaterThan(1);
   }
 });
+
+it('V38: Views 3 and 4 omit dead RG32F atlas regions while preserving tested telemetry slices', () => {
+  const s = makeSession({ prefill: true });
+  s.stepModeA({ numSteps: 3, guidanceScale: 2 });
+  const steer = buildSigmaSteeringScene(s, { subtab: 'cfg' });
+  const steerIds = new Set(steer.atlasAudit.regions.map((r) => r.id));
+  expect(steerIds.has('a14_cone_vectors')).toBe(false);
+  expect(steerIds.has('a41_crn_u1_track')).toBe(false);
+  expect(steerIds.has('a41_crn_u2_track')).toBe(false);
+  expect(steerIds.has('a41_crn_u3_track')).toBe(false);
+  expect(steerIds.has('a17_row_counts')).toBe(true);
+
+  const form = buildSigmaFormationScene(s, { zAxisMode: 'trajectory', showParadigmCompare: true });
+  const formIds = new Set(form.atlasAudit.regions.map((r) => r.id));
+  expect(formIds.has('formation_stabilization_pstar')).toBe(false);
+  expect(formIds.has('formation_traj_proj_q1')).toBe(true);
+  expect(formIds.has('formation_stability_ec_norm')).toBe(true);
+  expect(formIds.has('formation_braid_probs')).toBe(true);
+});

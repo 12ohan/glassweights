@@ -1655,17 +1655,6 @@ function buildReadoutStage(ctx: StageBuildContext): void {
     cellGrid: ecStripGrid,
   });
 
-  // Pack compact A-11 norms comparison table into the 128x128 RG32F atlas (nonlinear vs linear ray norms)
-  const a11NormGrid = new Float32Array(a11Curve.length * 2);
-  for (let i = 0; i < a11Curve.length; i += 1) {
-    a11NormGrid[i] = a11Curve[i]!.nonlinearNorm;
-    a11NormGrid[a11Curve.length + i] = Math.min(3.5, a11Curve[i]!.linearRayNorm);
-  }
-  atlasPacker.packScalarGrid('readout_a11_norms', a11Curve.length, 2, a11NormGrid, null, 1, {
-    slotIndex: state.slotIndex,
-    fixedScale: 0.5,
-  });
-
   // Mini unit-ball showcase floating above Plinth D
   const ballOrigin = READOUT_MINI_BALL_ORIGIN;
   const ballScale = READOUT_MINI_BALL_SCALE;
@@ -2699,7 +2688,6 @@ function buildGeometryStage(ctx: StageBuildContext): void {
   // (ZERO radial S^2 re-normalization! Top-K <= 12 optical focus)
   // -------------------------------------------------------------------------
   const ecWorld = toWorldOnSphere(origin, S, projectedEc.projected3D);
-  const topKAnchorData = new Float32Array(projectedAnchors.length * dE);
 
   for (let i = 0; i < projectedAnchors.length; i += 1) {
     const anchor = projectedAnchors[i]!;
@@ -2707,12 +2695,6 @@ function buildGeometryStage(ctx: StageBuildContext): void {
     const prob = anchor.prob ?? 0;
     const isArgmax = i === 0;
     const partId = `repr_sphere_anchor_${i}`;
-
-    // Copy true 16D unit-sphere anchor into atlas slice
-    const eBase = tokId * dE;
-    for (let j = 0; j < dE; j += 1) {
-      topKAnchorData[i * dE + j] = weights.eTilde[eBase + j]!;
-    }
 
     // Strictly linear projection Q_3^T E_tilde_v (||projected3D|| <= 1.0, NEVER radially pushed to S^2!)
     const aWorld = toWorldOnSphere(origin, S, anchor.projected3D);
@@ -2765,18 +2747,6 @@ function buildGeometryStage(ctx: StageBuildContext): void {
           { label: 'Live rho_3', value: `${formatPct(anchor.retainedEnergyRho3)} (ref 18.75%)` },
         ],
       },
-    );
-  }
-
-  if (projectedAnchors.length > 0) {
-    atlasPacker.packScalarGrid(
-      'geom_topk_anchors',
-      dE,
-      projectedAnchors.length,
-      topKAnchorData,
-      null,
-      0,
-      { slotIndex: state.slotIndex },
     );
   }
 
@@ -3051,19 +3021,6 @@ function buildGeometryStage(ctx: StageBuildContext): void {
   // -------------------------------------------------------------------------
   if (a68Probe !== null && a68Summary !== null) {
     const overlayCount = Math.min(A68_PROBE_MAX_OVERLAY_ARROWS, a68Probe.vocabCount);
-    const a68AtlasData = new Float32Array(Math.min(16, a68Probe.vocabCount) * dE);
-    for (let i = 0; i < Math.min(16, a68Probe.vocabCount) * dE; i += 1) {
-      a68AtlasData[i] = a68Probe.finalPoints[i]!;
-    }
-    atlasPacker.packScalarGrid(
-      'geom_a68_constellation',
-      dE,
-      Math.min(16, a68Probe.vocabCount),
-      a68AtlasData,
-      null,
-      0,
-      { slotIndex: state.slotIndex },
-    );
 
     const arrowColor =
       a68Summary.regKind === 'ms_susreg'

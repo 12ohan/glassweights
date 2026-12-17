@@ -1431,6 +1431,20 @@ export function buildSigmaMacroScene(
         extraTags: { adaln: 0, fixed_dq: 4096, fixed_dkv: 1024 },
       });
       pickBoxes.push(packSigmaPickBoxFromFrame(focusSheetFrame, focusPick));
+      const { gridCols: _fc, gridRows: _fr, ...focusBodyPick } = focusPick;
+      const focusBodyMinZ = -(spineDepth * 0.5 + 0.36);
+      const focusBodyMaxZ = focusSheetFrame.center[2] - 0.12;
+      pickBoxes.push(
+        packSigmaPickBoxFromAabb(
+          0,
+          cy,
+          0.5 * (focusBodyMinZ + focusBodyMaxZ),
+          focusBayW,
+          hy * 0.86,
+          Math.max(0.2, focusBodyMaxZ - focusBodyMinZ),
+          focusBodyPick,
+        ),
+      );
       registerPickMeta({
         partId: SIGMA_MACRO_PART_IDS.focusLayer,
         viewId: 'macro',
@@ -1559,6 +1573,20 @@ export function buildSigmaMacroScene(
         extraTags: { clickable_ablation: true, is_penultimate: true },
       });
       pickBoxes.push(packSigmaPickBoxFromFrame(penultSheetFrame, penultPick));
+      const { gridCols: _pc, gridRows: _pr, ...penultBodyPick } = penultPick;
+      const penultBodyMinZ = -(spineDepth * 0.5 + 0.09);
+      const penultBodyMaxZ = penultSheetFrame.center[2] - 0.08;
+      pickBoxes.push(
+        packSigmaPickBoxFromAabb(
+          0,
+          cy,
+          0.5 * (penultBodyMinZ + penultBodyMaxZ),
+          spineW + 0.15,
+          0.44,
+          Math.max(0.2, penultBodyMaxZ - penultBodyMinZ),
+          penultBodyPick,
+        ),
+      );
       registerPickMeta({
         partId: SIGMA_MACRO_PART_IDS.layerNMinus1,
         viewId: 'macro',
@@ -1818,6 +1846,20 @@ export function buildSigmaMacroScene(
         },
       });
       pickBoxes.push(packSigmaPickBoxFromFrame(capSheetFrame, capPick));
+      const { gridCols: _cc, gridRows: _cr, ...capBodyPick } = capPick;
+      const capBodyMinZ = -capD * 0.45;
+      const capBodyMaxZ = capSheetFrame.center[2] - 0.08;
+      pickBoxes.push(
+        packSigmaPickBoxFromAabb(
+          0,
+          cy - 0.01,
+          0.5 * (capBodyMinZ + capBodyMaxZ),
+          capW,
+          0.98,
+          Math.max(0.2, capBodyMaxZ - capBodyMinZ),
+          capBodyPick,
+        ),
+      );
       registerPickMeta({
         partId: SIGMA_MACRO_PART_IDS.layerNLCap,
         viewId: 'macro',

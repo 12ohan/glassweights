@@ -1,10 +1,10 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { cross3, dot3, sub3 } from '../src/render/camera';
+import { buildCameraSnapshot, cross3, dot3, fitPerspectiveToBounds, makeViewportMetrics, sub3 } from '../src/render/camera';
 import {
-  arcPoints, GLASS, GLASS_STRIDE, icosphereMesh, manifoldInstances, ringMesh, sectorMesh,
-  slabInstance, slabMesh, type GlassMesh,
+  arcPoints, GLASS, GLASS_STRIDE, GlassManifoldPass, icosphereMesh, manifoldInstances, ringMesh, sectorMesh,
+  slabInstance, slabMesh, type GlassManifold, type GlassMesh,
 } from '../src/render/glassPasses';
 import type { Vec3 } from '../src/render/primitives';
 
@@ -113,5 +113,108 @@ describe('instanced glass', () => {
     walk(resolve('src/main.ts'));
     expect(visited.size).toBeGreaterThan(10);
     expect([...visited].filter(p => /glass(Camera|Passes)\.ts$/.test(p))).toEqual([]);
+  });
+
+  it('reuses RGBA32F instance table storage via texSubImage2D on orbit and reallocates only when row count changes', () => {
+    const texImage2DCalls: Array<{ internalFormat: number; width: number; height: number }> = [];
+    const texSubImage2DCalls: Array<{ xoffset: number; yoffset: number; width: number; height: number }> = [];
+    const gl = {
+      VERTEX_SHADER: 0x8b31, FRAGMENT_SHADER: 0x8b30, COMPILE_STATUS: 0x8b81, LINK_STATUS: 0x8b82,
+      ARRAY_BUFFER: 0x8892, ELEMENT_ARRAY_BUFFER: 0x8893, STATIC_DRAW: 0x88e4,
+      TEXTURE_2D: 0x0de1, TEXTURE_MIN_FILTER: 0x2801, TEXTURE_MAG_FILTER: 0x2800,
+      TEXTURE_WRAP_S: 0x2802, TEXTURE_WRAP_T: 0x2803, NEAREST: 0x2600, CLAMP_TO_EDGE: 0x812f,
+      TEXTURE0: 0x84c0, TEXTURE1: 0x84c1, RG: 0x8227, RG32F: 0x8230, RGBA: 0x1908, RGBA32F: 0x8814,
+      FLOAT: 0x1406, UNSIGNED_SHORT: 0x1403, TRIANGLES: 0x0004,
+      DEPTH_TEST: 0x0b71, BLEND: 0x0be2, SRC_ALPHA: 0x0302, ONE_MINUS_SRC_ALPHA: 0x0303,
+      CULL_FACE: 0x0b44, FRONT: 0x0404, BACK: 0x0405,
+      isContextLost: () => false,
+      createShader: () => ({}),
+      shaderSource() {},
+      compileShader() {},
+      getShaderParameter: () => true,
+      getShaderInfoLog: () => '',
+      deleteShader() {},
+      createProgram: () => ({}),
+      attachShader() {},
+      linkProgram() {},
+      getProgramParameter: () => true,
+      getProgramInfoLog: () => '',
+      deleteProgram() {},
+      getUniformLocation: () => ({}),
+      useProgram() {},
+      createVertexArray: () => ({}),
+      bindVertexArray() {},
+      deleteVertexArray() {},
+      createBuffer: () => ({}),
+      bindBuffer() {},
+      bufferData() {},
+      deleteBuffer() {},
+      enableVertexAttribArray() {},
+      vertexAttribPointer() {},
+      createTexture: () => ({}),
+      activeTexture() {},
+      bindTexture() {},
+      texParameteri() {},
+      deleteTexture() {},
+      texImage2D(_t: number, _lvl: number, internalFormat: number, width: number, height: number) {
+        texImage2DCalls.push({ internalFormat, width, height });
+      },
+      texSubImage2D(_t: number, _lvl: number, xoffset: number, yoffset: number, width: number, height: number) {
+        texSubImage2DCalls.push({ xoffset, yoffset, width, height });
+      },
+      uniform1i() {},
+      uniform1f() {},
+      uniform3f() {},
+      uniformMatrix4fv() {},
+      enable() {},
+      disable() {},
+      depthMask() {},
+      blendFunc() {},
+      cullFace() {},
+      drawElementsInstanced() {},
+    } as unknown as WebGL2RenderingContext;
+
+    const pass = new GlassManifoldPass(gl);
+    const bounds = { min: [-2, -2, -2] as Vec3, max: [2, 2, 2] as Vec3 };
+    const metrics = makeViewportMetrics(0, 0, 800, 600, 1, 0, 0);
+    const camAt = (az: number) =>
+      buildCameraSnapshot(fitPerspectiveToBounds(bounds, az, 20, 800, 600), bounds, metrics);
+
+    const twoSpheres: readonly GlassManifold[] = [
+      { kind: 'sphere', center: [0, 0, 0], radius: 1.0, tint: GLASS.ice, signal: 0.5, radial: 0.4 },
+      { kind: 'sphere', center: [0.5, 0, 0], radius: 0.1, tint: GLASS.teal, signal: 0.8 },
+    ];
+    pass.upload(twoSpheres);
+    texImage2DCalls.length = 0;
+    texSubImage2DCalls.length = 0;
+
+    // 1st draw allocates the RGBA32F table (1 shell => 2 rows + 1 ball => 3 rows total)
+    pass.draw(camAt(-30));
+    expect(texImage2DCalls).toEqual([{ internalFormat: 0x8814, width: GLASS_STRIDE / 4, height: 3 }]);
+    expect(texSubImage2DCalls).toHaveLength(0);
+
+    // 2nd & 3rd orbit draws reuse table storage via texSubImage2D (0 new texImage2D allocations)
+    pass.draw(camAt(-10));
+    pass.draw(camAt(25));
+    expect(texImage2DCalls).toHaveLength(1);
+    expect(texSubImage2DCalls).toEqual([
+      { xoffset: 0, yoffset: 0, width: GLASS_STRIDE / 4, height: 3 },
+      { xoffset: 0, yoffset: 0, width: GLASS_STRIDE / 4, height: 3 },
+    ]);
+
+    // Changing row count reallocates cleanly via texImage2D, then subsequent orbit uses texSubImage2D again
+    pass.upload([
+      ...twoSpheres,
+      { kind: 'sphere', center: [-0.5, 0, 0], radius: 0.1, tint: GLASS.coral, signal: 0.9 },
+    ]);
+    pass.draw(camAt(25));
+    expect(texImage2DCalls).toHaveLength(2);
+    expect(texImage2DCalls[1]).toEqual({ internalFormat: 0x8814, width: GLASS_STRIDE / 4, height: 4 });
+    pass.draw(camAt(50));
+    expect(texImage2DCalls).toHaveLength(2);
+    expect(texSubImage2DCalls).toHaveLength(3);
+    expect(texSubImage2DCalls[2]).toEqual({ xoffset: 0, yoffset: 0, width: GLASS_STRIDE / 4, height: 4 });
+
+    pass.dispose();
   });
 });

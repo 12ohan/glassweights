@@ -592,13 +592,21 @@ function validateAndCopyTokenIds(
 function validateDrawOrderPermutation(
   perm: readonly number[] | undefined,
   kDiff: number,
+  baseSeed: number,
 ): Int32Array {
   if (perm === undefined) {
-    const identity = new Int32Array(kDiff);
+    const order = new Int32Array(kDiff);
     for (let k = 0; k < kDiff; k++) {
-      identity[k] = k;
+      order[k] = k;
     }
-    return identity;
+    const shufflePrng = createSigmaPrng(deriveSigmaSeed(baseSeed, 'modeD_draw_order', kDiff));
+    for (let i = kDiff - 1; i > 0; i--) {
+      const j = Math.floor(shufflePrng.nextFloat64() * (i + 1));
+      const tmp = order[i];
+      order[i] = order[j];
+      order[j] = tmp;
+    }
+    return order;
   }
   if (perm.length !== kDiff) {
     throw new RangeError(
@@ -875,6 +883,11 @@ function resolveModeDConfig(
   );
 
   const scheduleKind: SigmaScheduleKind = opts.scheduleKind ?? 'projected_bernstein';
+  if (scheduleKind !== 'projected_bernstein' && scheduleKind !== 'legacy_mlp') {
+    throw new RangeError(
+      `Invalid scheduleKind "${String(scheduleKind)}": expected "projected_bernstein" or "legacy_mlp".`,
+    );
+  }
   const gammaBounds = opts.gammaBounds ?? weights.gammaBounds;
   const gamma0 = gammaBounds[0];
   const gamma1 = gammaBounds[1];
@@ -892,7 +905,9 @@ function resolveModeDConfig(
     );
   }
 
-  const drawOrder = validateDrawOrderPermutation(opts.drawOrderPermutation, kDiff);
+  const baseSeed =
+    opts.seed ?? deriveSigmaSeed(weights.seed, 'modeD', candidateLen, promptLen);
+  const drawOrder = validateDrawOrderPermutation(opts.drawOrderPermutation, kDiff, baseSeed);
 
   if (opts.stratifiedOffsetU !== undefined) {
     if (
@@ -936,8 +951,6 @@ function resolveModeDConfig(
     }
   }
 
-  const baseSeed =
-    opts.seed ?? deriveSigmaSeed(weights.seed, 'modeD', candidateLen, promptLen);
   const disableOutputPrior =
     opts.disableOutputPrior ?? opts.policy?.disableOutputPrior ?? false;
   const prunePrefillLayerNL = opts.policy?.pruneLayerNL ?? true;

@@ -4128,7 +4128,10 @@ export function buildSteeringDisk2DModel(
   });
 }
 
-function buildSteeringDiskGeometryMetrics(model: SigmaSteeringDisk2DModel): {
+function buildSteeringDiskGeometryMetrics(
+  model: SigmaSteeringDisk2DModel,
+  lockedMaxRadius?: number | null,
+): {
   readonly svgW: number;
   readonly svgH: number;
   readonly cx: number;
@@ -4144,7 +4147,13 @@ function buildSteeringDiskGeometryMetrics(model: SigmaSteeringDisk2DModel): {
   const uTip = Math.hypot(eX + disk.rayU2D[0], eY + disk.rayU2D[1]);
   const vTip = Math.hypot(eX + disk.rayV2D[0], eY + disk.rayV2D[1]);
   const maxExtent = Math.max(1.25, rSec * 1.15, Math.hypot(hX, hY) * 1.12, uTip * 1.15, vTip * 1.15);
-  const maxRadius = clamp(maxExtent, 1.35, model.rClip * 1.15);
+  const maxRadius =
+    lockedMaxRadius !== undefined &&
+    lockedMaxRadius !== null &&
+    Number.isFinite(lockedMaxRadius) &&
+    lockedMaxRadius > 0
+      ? lockedMaxRadius
+      : clamp(maxExtent, 1.35, model.rClip * 1.15);
   const svgW = 310;
   const svgH = 184;
   const cx = svgW / 2;
@@ -4274,9 +4283,12 @@ function resolveSteeringDiskLabels(
   return placed;
 }
 
-export function buildSteeringDisk2DMarkup(model: SigmaSteeringDisk2DModel): string {
+export function buildSteeringDisk2DMarkup(
+  model: SigmaSteeringDisk2DModel,
+  lockedMaxRadius?: number | null,
+): string {
   const { disk, canInvert2D, rank, rSec, dPerp, rClip, w, tau, wMax, tauMin } = model;
-  const geom = buildSteeringDiskGeometryMetrics(model);
+  const geom = buildSteeringDiskGeometryMetrics(model, lockedMaxRadius);
   const { svgW, svgH, cx, cy, pxPerUnit, maxRadius } = geom;
 
   const toSx = (x: number): number => cx + x * pxPerUnit;
@@ -4676,6 +4688,7 @@ export function renderView3SteeringDisk2D(
   let dragging = false;
   let isDisposed = false;
   let dragRafId: number | null = null;
+  let dragAnchorMaxRadius: number | null = null;
   let pendingClientPoint: { x: number; y: number } | null = null;
   let lastCommittedValid = ctx.lastInversion ? ctx.lastInversion.valid : true;
   let lastCommittedReason: string | null = ctx.lastInversion?.reason ?? null;
@@ -4705,7 +4718,7 @@ export function renderView3SteeringDisk2D(
     const rect = svg.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
 
-    const geom = buildSteeringDiskGeometryMetrics(currentModel);
+    const geom = buildSteeringDiskGeometryMetrics(currentModel, dragAnchorMaxRadius);
     const sx = ((clientX - rect.left) / rect.width) * geom.svgW;
     const sy = ((clientY - rect.top) / rect.height) * geom.svgH;
     const x2D = (sx - geom.cx) / geom.pxPerUnit;
@@ -4727,7 +4740,7 @@ export function renderView3SteeringDisk2D(
         cone: undefined,
         lastInversion: inv,
       });
-      markup = buildSteeringDisk2DMarkup(currentModel);
+      markup = buildSteeringDisk2DMarkup(currentModel, dragAnchorMaxRadius);
       container.innerHTML = markup;
       return;
     }
@@ -4762,7 +4775,7 @@ export function renderView3SteeringDisk2D(
       cone: undefined,
       lastInversion: inv,
     });
-    markup = buildSteeringDisk2DMarkup(currentModel);
+    markup = buildSteeringDisk2DMarkup(currentModel, dragAnchorMaxRadius);
     container.innerHTML = markup;
     callbacks.onBoundaryClampNotice?.(clampMsg);
     callbacks.onSteeringDrag?.(inv.guidanceScale, inv.scoreTemp, inv);
@@ -4809,8 +4822,17 @@ export function renderView3SteeringDisk2D(
     if (!dragging) return;
     flushPendingDragSample();
     dragging = false;
+    const prevAnchorMaxRadius = dragAnchorMaxRadius;
+    dragAnchorMaxRadius = null;
     detachDragListeners();
     if (!isDisposed) {
+      if (prevAnchorMaxRadius !== null) {
+        const dynamicMaxRadius = buildSteeringDiskGeometryMetrics(currentModel).maxRadius;
+        if (Math.abs(dynamicMaxRadius - prevAnchorMaxRadius) > 1e-4) {
+          markup = buildSteeringDisk2DMarkup(currentModel);
+          container.innerHTML = markup;
+        }
+      }
       callbacks.onSteeringDragEnd?.();
     }
   };
@@ -4821,6 +4843,7 @@ export function renderView3SteeringDisk2D(
     if (!target?.closest('[data-testid="sigma-a16-disk-svg"]')) return;
     ev.preventDefault();
     dragging = true;
+    dragAnchorMaxRadius = buildSteeringDiskGeometryMetrics(currentModel).maxRadius;
     pendingClientPoint = null;
     cancelPendingDragFrame();
     invertAtClientPoint(ev.clientX, ev.clientY);
@@ -4835,6 +4858,7 @@ export function renderView3SteeringDisk2D(
   const destroy = (): void => {
     isDisposed = true;
     dragging = false;
+    dragAnchorMaxRadius = null;
     pendingClientPoint = null;
     cancelPendingDragFrame();
     detachDragListeners();

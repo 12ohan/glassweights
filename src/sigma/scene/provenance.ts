@@ -2416,6 +2416,15 @@ function countNonFiniteArray(
   return bad;
 }
 
+function countNonFiniteScalar(val: number | undefined, label: string, errors: string[]): number {
+  if (val === undefined) return 0;
+  if (!Number.isFinite(val)) {
+    errors.push(`Non-finite float (${String(val)}) in ${label}`);
+    return 1;
+  }
+  return 0;
+}
+
 function countNonFiniteVec3(v: Vec3, label: string, errors: string[]): number {
   let bad = 0;
   for (let i = 0; i < 3; i += 1) {
@@ -2423,6 +2432,87 @@ function countNonFiniteVec3(v: Vec3, label: string, errors: string[]): number {
   }
   if (bad > 0) {
     errors.push(`Non-finite Vec3 in ${label}`);
+  }
+  return bad;
+}
+
+function countNonFiniteGlassManifold(
+  item: NonNullable<SigmaSpatialScene['glass']>[number],
+  idx: number,
+  viewId: string,
+  errors: string[],
+): number {
+  const prefix = `${viewId}.glass[${idx}]`;
+  let bad = 0;
+  bad += countNonFiniteVec3(item.tint, `${prefix}.tint`, errors);
+  bad += countNonFiniteScalar(item.signal, `${prefix}.signal`, errors);
+  bad += countNonFiniteScalar(item.opacity, `${prefix}.opacity`, errors);
+  bad += countNonFiniteScalar(item.frost, `${prefix}.frost`, errors);
+  bad += countNonFiniteScalar(item.radial, `${prefix}.radial`, errors);
+  if (item.kind === 'sphere') {
+    bad += countNonFiniteVec3(item.center, `${prefix}.center`, errors);
+    bad += countNonFiniteScalar(item.radius, `${prefix}.radius`, errors);
+  } else if (item.kind === 'tube') {
+    bad += countNonFiniteScalar(item.radius, `${prefix}.radius`, errors);
+    for (let p = 0; p < item.points.length; p += 1) {
+      bad += countNonFiniteVec3(item.points[p]!, `${prefix}.points[${p}]`, errors);
+    }
+  } else if (item.kind === 'frustum') {
+    bad += countNonFiniteVec3(item.start, `${prefix}.start`, errors);
+    bad += countNonFiniteVec3(item.end, `${prefix}.end`, errors);
+    bad += countNonFiniteScalar(item.radius, `${prefix}.radius`, errors);
+    bad += countNonFiniteScalar(item.endRadius, `${prefix}.endRadius`, errors);
+  } else if (item.kind === 'sector') {
+    bad += countNonFiniteVec3(item.apex, `${prefix}.apex`, errors);
+    bad += countNonFiniteScalar(item.thickness, `${prefix}.thickness`, errors);
+    for (let r = 0; r < item.rim.length; r += 1) {
+      bad += countNonFiniteVec3(item.rim[r]!, `${prefix}.rim[${r}]`, errors);
+    }
+  } else {
+    // Defensively scan runtime slab/bead shapes if attached to scene.glass.
+    const extra = item as unknown as Record<string, unknown>;
+    if (Array.isArray(extra.center) && extra.center.length === 3) {
+      bad += countNonFiniteArray(extra.center as number[], `${prefix}.center`, errors);
+    }
+    if (Array.isArray(extra.extent) && extra.extent.length === 3) {
+      bad += countNonFiniteArray(extra.extent as number[], `${prefix}.extent`, errors);
+    }
+    if (typeof extra.radius === 'number') {
+      bad += countNonFiniteScalar(extra.radius, `${prefix}.radius`, errors);
+    }
+    if (typeof extra.valueScale === 'number') {
+      bad += countNonFiniteScalar(extra.valueScale, `${prefix}.valueScale`, errors);
+    }
+    if (Array.isArray(extra.texRect)) {
+      bad += countNonFiniteArray(extra.texRect as number[], `${prefix}.texRect`, errors);
+    }
+    if (Array.isArray(extra.reveal)) {
+      bad += countNonFiniteArray(extra.reveal as number[], `${prefix}.reveal`, errors);
+    }
+    if (Array.isArray(extra.axes)) {
+      for (let a = 0; a < extra.axes.length; a += 1) {
+        const ax = extra.axes[a];
+        if (Array.isArray(ax) && ax.length === 3) {
+          bad += countNonFiniteArray(ax as number[], `${prefix}.axes[${a}]`, errors);
+        }
+      }
+    }
+  }
+  return bad;
+}
+
+function countNonFiniteStudioFloor(
+  floor: NonNullable<SigmaSpatialScene['floor']>,
+  viewId: string,
+  errors: string[],
+): number {
+  const prefix = `${viewId}.floor`;
+  let bad = 0;
+  bad += countNonFiniteScalar(floor.y, `${prefix}.y`, errors);
+  bad += countNonFiniteScalar(floor.radius, `${prefix}.radius`, errors);
+  bad += countNonFiniteScalar(floor.spacing, `${prefix}.spacing`, errors);
+  for (let i = 0; i < floor.contacts.length; i += 1) {
+    bad += countNonFiniteArray(floor.contacts[i]!, `${prefix}.contacts[${i}]`, errors);
   }
   return bad;
 }
@@ -2563,6 +2653,19 @@ export function validateSigmaSceneGeometry(
       `${scene.viewId}.cameraPreset.targetOffset`,
       errors,
     );
+  }
+  if (scene.glass !== undefined) {
+    for (let i = 0; i < scene.glass.length; i += 1) {
+      nonFiniteFloatCount += countNonFiniteGlassManifold(
+        scene.glass[i]!,
+        i,
+        scene.viewId,
+        errors,
+      );
+    }
+  }
+  if (scene.floor !== undefined) {
+    nonFiniteFloatCount += countNonFiniteStudioFloor(scene.floor, scene.viewId, errors);
   }
 
   if (scene.solids.length < scene.solidCount * SOLID_INSTANCE_FLOATS) {

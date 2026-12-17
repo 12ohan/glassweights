@@ -1373,7 +1373,6 @@ export function buildSigmaFormationScene(
   const activeElevValues = new Float32Array(atlasRows * blockSize);
   const trajProjAtlasValues = new Float32Array(atlasRows * blockSize);
   const stabEcAtlasValues = new Float32Array(atlasRows * blockSize);
-  const pStarAtlasValues = new Float32Array(atlasRows * blockSize);
 
   for (let r = 0; r < atlasRows; r += 1) {
     const k = atlasStepIndices[r]!;
@@ -1385,7 +1384,6 @@ export function buildSigmaFormationScene(
       trajProjAtlasValues[dstIdx] = projVal;
       stabEcAtlasValues[dstIdx] = ecVal;
       activeElevValues[dstIdx] = zAxisMode === 'trajectory' ? projVal : ecVal;
-      pStarAtlasValues[dstIdx] = measurements.pStarGrid[srcIdx]!;
     }
   }
 
@@ -1439,16 +1437,6 @@ export function buildSigmaFormationScene(
     braidCols,
     atlasRows,
     braidAtlasValues,
-    null,
-    1,
-    { fixedScale: 1.0 },
-  );
-
-  atlasPacker.packScalarGrid(
-    'formation_stabilization_pstar',
-    blockSize,
-    atlasRows,
-    pStarAtlasValues,
     null,
     1,
     { fixedScale: 1.0 },

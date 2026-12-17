@@ -865,18 +865,13 @@ function prefillBranchInPlace(
 ): void {
   const cfg = weights.config;
   const capacity = branch.kvCache.capacity;
-  if (tokenList.length > capacity) {
-    throw new RangeError(
-      `Prompt length (${tokenList.length}) exceeds branch KV slab capacity (${capacity}).`,
-    );
-  }
 
-  if (
-    resetExisting ||
-    branch.kvCache.materializedLen > 0 ||
-    branch.kvCache.committedLen > 0 ||
-    branch.committedTokens.length > 0
-  ) {
+  if (resetExisting) {
+    if (tokenList.length > capacity) {
+      throw new RangeError(
+        `Prompt length (${tokenList.length}) exceeds branch KV slab capacity (${capacity}).`,
+      );
+    }
     branch.kvCache = createKvCacheSlab(weights, capacity, {
       branchId: branch.branchId,
       weightHash: weights.weightHash,
@@ -893,11 +888,23 @@ function prefillBranchInPlace(
     branch.lastModeCRound = undefined;
     branch.lastModeDResult = undefined;
     branch.replayLog.length = 0;
+    branch.promptTokenIds = [...tokenList];
+  } else {
+    const startSlot = branch.kvCache.materializedLen;
+    if (startSlot + tokenList.length > capacity) {
+      throw new RangeError(
+        `Prompt length (${startSlot + tokenList.length}) exceeds branch KV slab capacity (${capacity}).`,
+      );
+    }
+    if (startSlot === 0) {
+      branch.promptTokenIds = [...tokenList];
+    } else if (branch.replayLog.length === 0) {
+      branch.promptTokenIds = [...branch.promptTokenIds, ...tokenList];
+    }
   }
 
-  branch.promptTokenIds = [...tokenList];
-
   if (tokenList.length > 0) {
+    const startSlot = branch.kvCache.materializedLen;
     const enc = encodeCleanTokensToKvCache(tokenList, branch.kvCache, weights, {
       pruneLayerNL: branch.policy.pruneLayerNL,
       keepLastRowLive: true,
@@ -915,17 +922,18 @@ function prefillBranchInPlace(
 
     for (let i = 0; i < tokenList.length; i++) {
       const tok = tokenList[i];
+      const slotIndex = startSlot + i;
       branch.committedTokens.push(tok);
-      const norms = computeSlotKvLayerNLNorms(branch.kvCache, i, true);
+      const norms = computeSlotKvLayerNLNorms(branch.kvCache, slotIndex, true);
       pushTailRailEntry(branch.kvTailRail, {
-        slotIndex: i,
+        slotIndex,
         tokenId: tok,
         tokenText: defaultDecodeToken(tok),
         sourceMode: branch.mode,
         origin: 'prompt',
         materialized: true,
         kPend: 0,
-        windowIndex: 0,
+        windowIndex: branch.windowIndex,
         layerNLKeyNorm: norms.keyNorm,
         layerNLValNorm: norms.valNorm,
       });
@@ -2990,7 +2998,7 @@ export class SigmaSession {
     });
   }
 
-  private publish(staged: SigmaSession, target?: SigmaBranchState): void {
+  private publish(staged: SigmaSession, target?: SigmaBranchState, cancelRequests = true): void {
     for (const b of staged.branches.values()) {
       if (b.isFaultBranch || this.branches.get(b.branchId) === b) continue;
       if (!['3b','8b'].includes(b.modelScale) || !['A','A_prime','B','C','D'].includes(b.mode) ||
@@ -3015,6 +3023,9 @@ export class SigmaSession {
     this._activeBranchId = staged._activeBranchId;
     this._nextBranchSeq = staged._nextBranchSeq;
     this._nextCreatedOrder = staged._nextCreatedOrder;
+    if (cancelRequests) {
+      this.cancelActiveRequests();
+    }
   }
 
   constructor(opts?: SigmaSessionOptions) {
@@ -3097,7 +3108,13 @@ export class SigmaSession {
     this._activeBranchId = initialBranchId;
 
     if (opts?.promptTokenIds !== undefined && opts.promptTokenIds.length > 0) {
-      this.prefillPrompt(opts.promptTokenIds, { branchId: initialBranchId, resetExisting: true });
+      const validTokens = validateTokenArray(
+        opts.promptTokenIds,
+        weightsForScale.config.vocabSize,
+        'promptTokenIds',
+      );
+      prefillBranchInPlace(initialBranch, validTokens, weightsForScale, true);
+      initialBranch.lastInvariantReport = assertSpecInvariants(initialBranch, weightsForScale);
     } else {
       initialBranch.lastInvariantReport = assertSpecInvariants(initialBranch, weightsForScale);
     }
@@ -3243,6 +3260,9 @@ export class SigmaSession {
           this._activeBranchId = firstRemaining;
         }
       }
+    }
+    if (!this.staging) {
+      this.cancelActiveRequests();
     }
     return true;
   }
@@ -3454,7 +3474,12 @@ export class SigmaSession {
       weights.config.vocabSize,
       'promptTokenIds',
     );
-    prefillBranchInPlace(branch, validTokens, weights, opts?.resetExisting !== false);
+    const resetExisting = opts?.resetExisting !== false;
+    if (!resetExisting) {
+      this.flushPendingBonusToKv(branch, weights, branch.policy);
+      this.flushPendingModeACleanToKv(branch, weights, branch.policy);
+    }
+    prefillBranchInPlace(branch, validTokens, weights, resetExisting);
     branch.lastInvariantReport = assertSpecInvariants(branch, weights);
     return branch;
   }
@@ -3480,14 +3505,6 @@ export class SigmaSession {
     options?: SigmaConfigSwitchOptions,
   ): SigmaBranchState {
     const branch = this.resolveBranchOrThrow(options?.branchId);
-    if (!this.staging) {
-      const target = resolution === 'cow_fork' ? undefined : branch;
-      const staged = this.stage(target, resolution === 'clean_reset');
-      const result = staged.requestConfigSwitch(change, resolution, options);
-      this.publish(staged, target);
-      this.cancelActiveRequests();
-      return this.resolveBranchOrThrow(result.branchId);
-    }
     const hasAnyChangeKey =
       change.modelScale !== undefined ||
       change.mode !== undefined ||
@@ -3496,9 +3513,18 @@ export class SigmaSession {
       change.modeCDrafter !== undefined ||
       change.trajectorySource !== undefined ||
       (change.policy !== undefined && Object.keys(change.policy).length > 0);
+    const isFaultCleanReset = branch.isFaultBranch && resolution === 'clean_reset';
 
-    if (!hasAnyChangeKey) {
+    if (!hasAnyChangeKey && !isFaultCleanReset && !(this.staging && resolution === 'clean_reset')) {
       return branch;
+    }
+
+    if (!this.staging) {
+      const target = resolution === 'cow_fork' ? undefined : branch;
+      const staged = this.stage(target, resolution === 'clean_reset');
+      const result = staged.requestConfigSwitch(change, resolution, options);
+      this.publish(staged, target);
+      return this.resolveBranchOrThrow(result.branchId);
     }
 
     const nextScale: SigmaModelScale = change.modelScale ?? branch.modelScale;
@@ -4326,10 +4352,15 @@ export class SigmaSession {
     b.lastCoord = buildBranchCoord(b, inputs.weights, {
       mode: 'D', gamma: result.gamma0, streamBranch: 'C', slotIndex: Math.max(0,result.candidateLen-1),
     });
-    b.replayLog.push({ kind:'modeD', opts:saved });
+    const lastAction = b.replayLog[b.replayLog.length - 1];
+    if (lastAction !== undefined && lastAction.kind === 'modeD') {
+      b.replayLog[b.replayLog.length - 1] = { kind: 'modeD', opts: saved };
+    } else {
+      b.replayLog.push({ kind: 'modeD', opts: saved });
+    }
     const invariantReport = assertSpecInvariants(b, inputs.weights);
     b.lastInvariantReport = invariantReport;
-    if (!this.staging) this.publish(staged, branch);
+    if (!this.staging) this.publish(staged, branch, false);
     return Object.freeze({ branch, result, invariantReport, cancelled: false });
   }
 

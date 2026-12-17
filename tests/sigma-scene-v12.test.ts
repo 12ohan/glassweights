@@ -1975,3 +1975,106 @@ it('distinguishes dock terminal latents and MAP logits from the last denoising t
   expect(v.zt16dNorm).toBeCloseTo(Math.hypot(...t.finalZT.subarray(0,16)),10);
   expect(v.argmaxTokenId).toBe(t.terminalReadout.argmaxTokenIds[0]);
 });
+
+describe('Render-3D hardening regressions (V38, V41, V42)', () => {
+  it('V41: validateSigmaSceneGeometry rejects NaN/Infinity in scene.glass and scene.floor', () => {
+    const s = makeSession({ prefill: true });
+    s.stepModeA({ numSteps: 2, guidanceScale: 1.5 });
+    const cleanGeom = buildSigmaRepresentationScene(s, { stage: 'geometry' });
+    expect(validateSigmaSceneGeometry(cleanGeom).ok).toBe(true);
+
+    const badGlass = validateSigmaSceneGeometry({
+      ...cleanGeom,
+      glass: [
+        ...(cleanGeom.glass ?? []),
+        { kind: 'sphere', center: [Number.NaN, 0, 0], radius: 0.1, tint: [0, 0.5, 0.5], signal: 0.5 },
+      ],
+    });
+    expect(badGlass.ok).toBe(false);
+    expect(badGlass.stats.nonFiniteFloatCount).toBeGreaterThanOrEqual(1);
+
+    const badTube = validateSigmaSceneGeometry({
+      ...cleanGeom,
+      glass: [
+        ...(cleanGeom.glass ?? []),
+        {
+          kind: 'tube',
+          points: [[0, 0, 0], [0, Number.POSITIVE_INFINITY, 0]],
+          radius: 0.02,
+          tint: [0, 0.5, 0.5],
+          signal: 0.5,
+        },
+      ],
+    });
+    expect(badTube.ok).toBe(false);
+    expect(badTube.stats.nonFiniteFloatCount).toBeGreaterThanOrEqual(1);
+
+    const badFloor = validateSigmaSceneGeometry({
+      ...cleanGeom,
+      floor: { y: Number.NaN, radius: Number.POSITIVE_INFINITY, contacts: [[0, Number.NaN, 1, 1]] },
+    });
+    expect(badFloor.ok).toBe(false);
+    expect(badFloor.stats.nonFiniteFloatCount).toBe(3);
+  });
+
+  it('V42: View 1 elevated top-deck raycasts hit Layer-N_L Cap, Focus, and Penultimate while front-sheet cell picking stays exact', () => {
+    const s = makeSession({ prefill: true });
+    s.stepModeA({ numSteps: 2, guidanceScale: 1.5 });
+    const scene = buildSigmaMacroScene(s, { focusLayerIndex: 13 });
+    expect(validateSigmaSceneGeometry(scene).ok).toBe(true);
+
+    const metrics = makeViewportMetrics(0, 0, 1440, 900, 1, 0, 0);
+    const pose = fitPerspectiveToBounds(
+      scene.bounds,
+      scene.cameraPreset.azimuthDeg,
+      scene.cameraPreset.elevationDeg,
+      metrics.innerWidth,
+      metrics.innerHeight,
+    );
+    const camSnap = buildCameraSnapshot(pose, scene.bounds, metrics);
+
+    const capBox = scene.pickBoxes.find((pb) => pb.partId === SIGMA_MACRO_PART_IDS.layerNLCap)!;
+    const focusBox = scene.pickBoxes.find((pb) => pb.partId === SIGMA_MACRO_PART_IDS.focusLayer)!;
+    const penultBox = scene.pickBoxes.find((pb) => pb.partId === SIGMA_MACRO_PART_IDS.layerNMinus1)!;
+
+    for (const [partId, topPt] of [
+      [SIGMA_MACRO_PART_IDS.layerNLCap, [0, capBox.frame!.center[1] + 0.44, 0] as Vec3],
+      [SIGMA_MACRO_PART_IDS.focusLayer, [0, focusBox.frame!.center[1] + 0.45, 0] as Vec3],
+      [SIGMA_MACRO_PART_IDS.layerNMinus1, [0, penultBox.frame!.center[1] + 0.18, 0] as Vec3],
+    ] as const) {
+      const proj = projectWorldToClientCss(topPt, camSnap);
+      expect(proj.visible).toBe(true);
+      const hit = pickMacroBay(clientPointToRay(proj.x, proj.y, camSnap), scene.pickBoxes, []);
+      expect(hit?.partId).toBe(partId);
+      const decoded = pickHitToSigmaCell(hit, scene)!;
+      expect(decoded.partId).toBe(partId);
+      expect(decoded.row).toBeNull();
+      expect(decoded.col).toBeNull();
+    }
+
+    // Front-face framed sheet picking still hits the framed PickBox first and decodes exact (row, col)
+    const capFrontHit = pickMacroBay(makeRayAtPickBox(capBox, { row: 0, col: 7, clearance: 0.2 }), scene.pickBoxes, []);
+    const capFrontDecoded = pickHitToSigmaCell(capFrontHit, scene)!;
+    expect(capFrontDecoded.partId).toBe(SIGMA_MACRO_PART_IDS.layerNLCap);
+    expect([capFrontDecoded.row, capFrontDecoded.col]).toEqual([0, 7]);
+  });
+
+  it('V38: View 2 omits dead RG32F atlas slices and keeps atlasContentKey unchanged on A-68 toggle', () => {
+    const s = makeSession({ prefill: true });
+    s.stepModeA({ numSteps: 2, guidanceScale: 1.5 });
+
+    const readout = buildSigmaRepresentationScene(s, { stage: 'readout', showA11Proof: true });
+    expect(readout.atlasAudit.regions.some((r) => r.id === 'readout_a11_norms')).toBe(false);
+
+    const geomMs = buildSigmaRepresentationScene(s, { stage: 'geometry', a68RegKind: 'ms_susreg' });
+    const geomSus = buildSigmaRepresentationScene(s, { stage: 'geometry', a68RegKind: 'susreg' });
+    const geomZero = buildSigmaRepresentationScene(s, { stage: 'geometry', a68RegKind: 'zero_reg' });
+
+    for (const sc of [geomMs, geomSus, geomZero]) {
+      expect(sc.atlasAudit.regions.some((r) => r.id === 'geom_topk_anchors')).toBe(false);
+      expect(sc.atlasAudit.regions.some((r) => r.id === 'geom_a68_constellation')).toBe(false);
+    }
+    expect(geomSus.atlasContentKey).toBe(geomMs.atlasContentKey);
+    expect(geomZero.atlasContentKey).toBe(geomMs.atlasContentKey);
+  });
+});

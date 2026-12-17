@@ -512,6 +512,7 @@ export class GlassManifoldPass {
   private items: Instance[] = [];
   private order?: Vec3;
   private packed = new Float32Array(0);
+  private tableRows = 0;
   private batches: { shape: number; first: number; size: number; surface: 'back' | 'front' | 'both' }[] = [];
   drawCallsLastFrame = 0;
 
@@ -577,7 +578,12 @@ export class GlassManifoldPass {
       else this.batches.push({ shape, first: i, size: 1, surface });
     });
     const gl = this.gl;
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, GLASS_STRIDE / 4, sorted.length, 0, gl.RGBA, gl.FLOAT, this.packed);
+    if (sorted.length > 0 && sorted.length === this.tableRows && typeof gl.texSubImage2D === 'function') {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, GLASS_STRIDE / 4, sorted.length, gl.RGBA, gl.FLOAT, this.packed);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, GLASS_STRIDE / 4, sorted.length, 0, gl.RGBA, gl.FLOAT, this.packed);
+      this.tableRows = sorted.length;
+    }
   }
 
   draw(camera: CameraSnapshot, pulse = -1): void {
@@ -625,6 +631,7 @@ export class GlassManifoldPass {
   }
 
   dispose(): void {
+    this.tableRows = 0;
     this.resources.dispose();
   }
 }

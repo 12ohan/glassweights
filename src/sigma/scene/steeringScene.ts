@@ -2035,16 +2035,6 @@ export function buildSigmaSteeringScene(
     slotIndex,
   });
 
-  // Pack structured telemetry slices into the `128x64` atlas (`0` collisions, binary `G in {0.0, 1.0}`)
-  const coneTelemetryData = new Float32Array(dE * 4);
-  for (let j = 0; j < dE; j += 1) {
-    coneTelemetryData[j] = cone.eCond[j]!;
-    coneTelemetryData[dE + j] = cone.rayU[j]!;
-    coneTelemetryData[2 * dE + j] = cone.rayV[j]!;
-    coneTelemetryData[3 * dE + j] = cone.eHat[j]!;
-  }
-  atlasPacker.packScalarGrid('a14_cone_vectors', dE, 4, coneTelemetryData, null, 0, { slotIndex });
-
   const a17TableData = new Float32Array([
     a17RowsUnguided, a17RowsUnguided,
     a17RowsEmbCfgSc, a17RowsEmbCfgSc,
@@ -2056,22 +2046,6 @@ export function buildSigmaSteeringScene(
     fixedScale: 1.0 / Math.max(1, a17RowsPrenormLtEmbCfgSc),
     slotIndex,
   });
-
-  // Pack `A-41` CRN trajectory vectors (`U1`, `U2`, `U3`) into the `128x64` atlas
-  const packTrackAtlas = (regionId: string, vecs: readonly Float64Array[]): void => {
-    const rows = Math.max(1, vecs.length);
-    const data = new Float32Array(rows * dE);
-    for (let r = 0; r < vecs.length; r += 1) {
-      const v = vecs[r]!;
-      for (let j = 0; j < dE; j += 1) {
-        data[r * dE + j] = v[j]!;
-      }
-    }
-    atlasPacker.packScalarGrid(regionId, dE, rows, data, null, 0, { slotIndex });
-  };
-  packTrackAtlas('a41_crn_u1_track', crnData.u1Raw16D);
-  packTrackAtlas('a41_crn_u2_track', crnData.u2Raw16D);
-  packTrackAtlas('a41_crn_u3_track', crnData.u3Raw16D);
 
   // Subtle elevated architectural plinths for `A-15` 3-Plate Assembly (`Y = 0.24`, `Z ~ 3.55`)
   const plateY = 0.24;

@@ -3042,7 +3042,7 @@ function computeModeAWindow(opts: SigmaModeAWindowOptions): SigmaModeATraceResul
   const useSelfCond = opts.useSelfCond ?? true;
   const windowIndex = assertNonNegativeInt(opts.windowIndex ?? 0, 'windowIndex');
   const uncondPosOffset = assertNonNegativeInt(opts.uncondPositionOffset ??
-    (policy.hfRevision === 'december' ? kvCache.materializedLen + (opts.pendingCleanTokenIds?.length ?? 0) : 0), 'uncondPositionOffset');
+    (!policy.usePackedM3 ? kvCache.materializedLen + (opts.pendingCleanTokenIds?.length ?? 0) : 0), 'uncondPositionOffset');
   const topKCount = assertPositiveInt(opts.topK ?? 8, 'topK');
 
   const prng: SigmaPrng =
@@ -3424,7 +3424,7 @@ function computeModeAPrimeWindow(
 
   const windowIndex = assertNonNegativeInt(opts.windowIndex ?? 0, 'windowIndex');
   const uncondPosOffset = assertNonNegativeInt(opts.uncondPositionOffset ??
-    (policy.hfRevision === 'december' ? kvCache.materializedLen + (opts.pendingCleanTokenIds?.length ?? 0) : 0), 'uncondPositionOffset');
+    (!policy.usePackedM3 ? kvCache.materializedLen + (opts.pendingCleanTokenIds?.length ?? 0) : 0), 'uncondPositionOffset');
   const topKCount = assertPositiveInt(opts.topK ?? 8, 'topK');
 
   const prng: SigmaPrng =
