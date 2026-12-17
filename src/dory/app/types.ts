@@ -110,7 +110,8 @@ export type DoryPromptPresetId =
   | 'reasoning_12'
   | 'tool_call_10'
   | 'long_eviction_16'
-  | 'short_probe_6';
+  | 'short_probe_6'
+  | 'custom';
 
 export interface DoryPromptPreset {
   readonly id: DoryPromptPresetId;
@@ -374,6 +375,7 @@ export interface DoryTimelineDockState {
   readonly canStepBack: boolean;
   readonly canStepForward: boolean;
   readonly canExecuteStep: boolean;
+  readonly stepBlockReason: string | null;
   readonly haltReason: DoryHaltReason | null;
   readonly isHistoricalCursor: boolean;
   readonly isPlaying: boolean;
@@ -444,7 +446,7 @@ export interface DoryIdleRafScheduler {
 export interface DoryAtlasUploadTracker {
   getLastAtlasKey(): string | null;
   getUploadCount(): number;
-  shouldUpload(atlasKey: string | null): boolean;
+  shouldUpload(atlasKey: string | null, upload?: () => void): boolean;
   reset(): void;
 }
 

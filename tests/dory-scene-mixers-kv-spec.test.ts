@@ -2053,6 +2053,7 @@ describe('Gate 4 DR21 Real Raycast Picking — pickMacroBay -> pickHitToDoryCell
     const specScene = buildDorySelfSpecScene(specSession, {
       selectedAttentionLayerIdx: 16,
       recordId: specRec.recordId,
+      selectedVerifyOffset: 0, // Exercise the two-row draft plate, not the target-only bonus.
     });
 
     // Contract A 5-group bank picking (`input`, `loop1`, `loops2..4`, `output_deep`, `output_shallow`)
@@ -2109,6 +2110,7 @@ describe('Gate 4 DR21 Real Raycast Picking — pickMacroBay -> pickHitToDoryCell
       const withPop = buildDorySelfSpecScene(specSession, {
         selectedAttentionLayerIdx: 16,
         recordId: specRec.recordId,
+        selectedVerifyOffset: 0,
         hoveredCell: picked.cell,
       });
       expect(withPop.activeCellPopover, `Missing popover for ${target.partId}`).not.toBeNull();
@@ -2436,4 +2438,46 @@ describe('Gate 4 Provenance & Isolation Guards — DR20 Tamper Controls, Untouch
     expect(pickSrc).toMatch(/readonly\s+kvHeadIndex\?:\s*0\s*\|\s*1;/);
     expect(pickSrc.toLowerCase()).not.toContain('dory');
   });
+});
+
+it('B6: discloses forced EOS substitution and source badges without touching standard sessions', async () => {
+  const { DORY_PROMPT_PRESETS } = await import('../src/dory/app/types');
+  const s = createDorySession({ initialBranch: {
+    promptTokens: DORY_PROMPT_PRESETS[0]!.tokens, kLoops: 4, seed: 179,
+  } });
+  const before = s.getSnapshot();
+  const scene = buildDorySelfSpecScene(s, { previewSampling: { temperature: 1, topK: 0, topP: 1 } });
+  expect(scene.provenanceBadges.map(b => b.label).join(' ')).toMatch(/Counterfactual.*EOS #2.*#62/);
+  expect(scene.provenanceBadges.some(b => /Source session.*96 banks/.test(b.label))).toBe(true);
+  expect(s.getSnapshot()).toEqual(before);
+  s.step();
+  const bonus = buildDorySelfSpecScene(s, { selectedVerifyOffset: 4, previewSampling: { temperature: .7 } });
+  expect(bonus.selfSpecMetadata!.positionBars[4]!.isBonusSlot).toBe(true);
+  expect(bonus.atlasRegions.find(r => r.id === 'spec_prob_comparison')).toMatchObject({ rows: 1 });
+  expect(bonus.pickBoxes.some(p => p.partId === 'spec_pos_bar_4_q')).toBe(false);
+  const plate = bonus.pickBoxes.find(p => p.partId === 'spec_prob_comparison')!;
+  expect(plate.gridRows).toBe(1);
+  const cell = pickHitToDoryCell(pickMacroBay(makeDirectRayAtBox(plate, 0, 0, 4), [plate], []), 'self_spec')!;
+  const pop = buildDorySelfSpecScene(s, { selectedVerifyOffset: 4, previewSampling: { temperature: .7 }, hoveredCell: cell });
+  expect(pop.activeCellPopover).toMatchObject({ badge: 'TARGET ONLY', tensorLabel: 'Deep Target p (k=4 · output_deep)' });
+});
+
+it('B6: deep-only final token and short live verify have no invented draft or fifth position', () => {
+  for (const length of [31, 29]) {
+    const promptTokens = Array.from({ length }, (_, i) => 6 + (7 * i) % 55);
+    const s = createDorySession({ initialBranch: {
+      promptTokens, executionMode: 'self_spec', sampling: { temperature: 0 },
+    } });
+    const preview = buildDorySelfSpecScene(s);
+    expect(preview.provenanceBadges.some(b => b.label.includes('prefix 27/' + length))).toBe(true);
+    s.step();
+    const scene = buildDorySelfSpecScene(s, { selectedVerifyOffset: 4 });
+    const meta = scene.selfSpecMetadata!;
+    expect(meta.isSynthesizedPreview).toBe(false);
+    expect(meta.selectedVerifyOffset).toBe(31 - length);
+    expect(meta.positionBars).toHaveLength(32 - length);
+    expect(meta.positionBars.at(-1)!.proposalProb).toBeNull();
+    expect(scene.atlasRegions.find(r => r.id === 'spec_prob_comparison')).toMatchObject({ rows: 1 });
+    expect(scene.pickBoxes.some(b => b.partId === 'spec_pos_bar_' + (31 - length) + '_q')).toBe(false);
+  }
 });

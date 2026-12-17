@@ -837,3 +837,25 @@ describe('Dory1.0-4B DorySession — Bounded <= 12 MiB Stress (k=4 & k=8), DR18,
     expect(session.measureMemory()).toEqual(memBefore);
   });
 });
+
+it('B4: admits projected ownership within combined cap and rejects impossible and pinned mutations atomically', () => {
+  const tiny = createDorySession({ autoStartInitialBranch: false, bounds: { maxSessionRetainedBytes: 1 } });
+  expect(() => tiny.startBranch()).toThrow(/capacity/i);
+  expect(tiny.getSnapshot().branches).toHaveLength(0);
+  const one = createDorySession({ bounds: { maxBranches: 1 }, initialBranch: { kLoops: 4 } });
+  const snap = one.getSnapshot();
+  expect(() => one.forkBranch('r0')).toThrow(/capacity/i);
+  expect(() => one.reset({ kLoops: 1e9 })).toThrow(/capacity/i);
+  expect(one.getSnapshot()).toEqual(snap);
+  for (const maxCheckpointPoolBytes of [0, 3 * 2 ** 20]) {
+    const s = createDorySession({ bounds: { maxSessionRetainedBytes: 2 * 2 ** 20, maxCheckpointPoolBytes } });
+    for (const kLoops of [4, 8, 15, 4, 8, 4, 8]) {
+      const r = s.startBranch({ kLoops, promptTokens: [1, 10, 4] });
+      expect(s.getActiveBranch()?.branchId).toBe(r.branchId);
+      expect(s.measureMemory()).toMatchObject({ withinCheckpointPoolBudget: true,
+        withinTotalBudgetWithWeights: true, nonAliasedSlabsVerified: true });
+      for (const b of s.listBranches())
+        expect(s.listBranchRecords(b.branchId).map(x => x.recordId)).toEqual(b.recordIds);
+    }
+  }
+});

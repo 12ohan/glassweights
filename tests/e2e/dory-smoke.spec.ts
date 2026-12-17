@@ -1,3 +1,6 @@
+import { createDorySession } from '../../src/dory/session';
+import { DORY_PROMPT_PRESETS } from '../../src/dory/app/types';
+import { buildDorySpatialScene } from '../../src/dory/scene/index';
 import { expect, test, type Page } from '@playwright/test';
 import { PAGES_BASE_PATH, PAGES_BASE_URL, ROOT_BASE_URL } from '../../playwright.config';
 import type { DorySpatialDebugHandle, DorySpatialDebugSnapshot } from '../../src/dory/app/types';
@@ -752,4 +755,227 @@ test('Dory sphere detail follows the live layer and clears on reset', async ({ p
   await waitForDorySettled(page);
   await expect(legend).toBeHidden();
   expect((await getDoryDebug(page)).glErrorCount).toBe(0);
+});
+
+async function restore(page: Page, failShader = false) {
+  await page.evaluate(async (fail) => {
+    const canvas = document.querySelector<HTMLCanvasElement>('[data-testid=dory-webgl-canvas]')!;
+    const gl = canvas.getContext('webgl2')!;
+    const ext = gl.getExtension('WEBGL_lose_context')!;
+    const compile = gl.createShader;
+    if (fail) gl.createShader = () => null;
+    await new Promise<void>((resolve) => {
+      canvas.addEventListener('webglcontextlost', () => setTimeout(() => ext.restoreContext(), 100), { once: true });
+      canvas.addEventListener('webglcontextrestored', () => resolve(), { once: true });
+      ext.loseContext();
+    });
+    gl.createShader = compile;
+  }, failShader);
+  await waitFrames(page, 3);
+}
+
+for (const base of [ROOT_BASE_URL + '/', PAGES_BASE_URL]) {
+  test('B1: first entry, focused and deferred glass restoration with retry ' + base, async ({ page }) => {
+    const guards = attachRuntimeGuards(page);
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.goto(base + 'dory/', { waitUntil: 'networkidle' });
+    const canvas = page.getByTestId('dory-webgl-canvas');
+    const fallback = page.getByTestId('dory-webgl-fallback');
+    await restore(page);
+    await page.getByTestId('dory-view-tab-hypersphere').click();
+    await waitForDorySettled(page);
+    await assertCanvasNonBlank(canvas, 'cold sphere');
+    const full = await canvas.screenshot();
+    await page.getByTestId('dory-sphere-detail').click();
+    await waitForDorySettled(page);
+    const detail = await canvas.screenshot();
+    expect(detail.equals(full)).toBe(false);
+    await restore(page);
+    expect((await canvas.screenshot()).equals(detail)).toBe(true);
+    await page.getByTestId('dory-view-tab-gqa_rope').click();
+    await waitForDorySettled(page);
+    const before = (await getDoryDebug(page)).atlasUploadCount;
+    await restore(page);
+    expect((await getDoryDebug(page)).atlasUploadCount).toBe(before + 1);
+    await page.getByTestId('dory-view-tab-hypersphere').click();
+    await waitForDorySettled(page);
+    expect((await canvas.screenshot()).equals(full)).toBe(true);
+    await restore(page, true);
+    await expect(fallback).toBeVisible();
+    await fallback.getByRole('button', { name: /retry/i }).click();
+    await waitForDorySettled(page);
+    await expect(fallback).toBeHidden();
+    expect((await canvas.screenshot()).equals(full)).toBe(true);
+    expect((await getDoryDebug(page)).glErrorCount).toBe(0);
+    guards.assertClean();
+  });
+}
+
+test('B4: branch selection and Reset restore prompt identity, not generated length', async ({ page }) => {
+  await page.goto(ROOT_BASE_URL + '/dory/', { waitUntil: 'networkidle' });
+  const preset = page.getByTestId('dory-dock-prompt-select');
+  await preset.selectOption('short_probe_6');
+  expect((await getDoryDebug(page)).committedLen).toBe(7);
+  await page.getByTestId('dory-dock-branch-select').selectOption('b0');
+  await expect(preset).toHaveValue('reasoning_12');
+  await page.getByTestId('dory-dock-reset-session').click();
+  expect((await getDoryDebug(page)).committedLen).toBe(13);
+});
+
+// Capture the matrix actually submitted, not one refitted from test assumptions.
+async function captureView(page: Page) {
+  await page.addInitScript(() => {
+    const prototype = WebGL2RenderingContext.prototype;
+    const original = prototype.uniformMatrix4fv;
+    prototype.uniformMatrix4fv = function(location, transpose, value, ...rest) {
+      (window as Window & { doryMatrix?: number[] }).doryMatrix = Array.from(value);
+      return original.call(this, location, transpose, value, ...rest);
+    };
+  });
+}
+
+async function viewMatrix(page: Page) {
+  return page.evaluate(() => (window as Window & { doryMatrix?: number[] }).doryMatrix!);
+}
+
+test('B5: mid-flight Escape restores submitted matrix, keyboard navigation and idle state', async ({ page }) => {
+  await captureView(page);
+  await page.goto(ROOT_BASE_URL + '/dory/', { waitUntil: 'networkidle' });
+  const tab = page.getByTestId('dory-view-tab-gqa_rope');
+  await tab.focus();
+  await page.keyboard.press('ArrowRight');
+  await waitForDorySettled(page);
+  expect((await getDoryDebug(page)).viewMode).toBe('swiglu');
+  await page.mouse.move(350, 300);
+  await page.mouse.down();
+  await page.mouse.move(385, 310);
+  await page.mouse.up();
+  await waitForDorySettled(page);
+  const free = await viewMatrix(page);
+  expect(free).toHaveLength(16);
+  for (const ms of [40, 550]) {
+    await page.getByTestId('dory-tour-launch-btn').click();
+    await page.waitForTimeout(ms);
+    await page.keyboard.press('Escape');
+    await waitForDorySettled(page);
+    expect(await viewMatrix(page)).toEqual(free);
+    expect((await getDoryDebug(page)).rafActive).toBe(false);
+  }
+});
+
+for (const [width, height, deviceScaleFactor] of [[1440, 900, 1], [1280, 330, 1], [1280, 330, 2]]) {
+  test.describe('B5: viewport ' + [width, height, deviceScaleFactor].join('/'), () => {
+    test.use({ viewport: { width, height }, deviceScaleFactor, reducedMotion: 'reduce' });
+    test('backing, label metrics and ray centers agree across seven views', async ({ page }) => {
+      await captureView(page);
+      await page.goto(PAGES_BASE_URL + 'dory/', { waitUntil: 'networkidle' });
+      const canvas = page.getByTestId('dory-webgl-canvas');
+      const session = createDorySession({ initialBranch: { promptTokens: DORY_PROMPT_PRESETS[0].tokens } });
+      session.step();
+      const targets = ['bookend_embeddings', 'span_vec_a', 'gqa_q_pre', 'swiglu_product',
+        'per_loop_attn_probs', 'spec_verify_attn_probs', 'bookend_ckpt_bf16'];
+      for (const [i, view] of ALL_DORY_VIEWS.entries()) {
+        await page.evaluate(v => window.__dorySpatialDebug!.setView(v), view);
+        await waitFrames(page, 2);
+        const { x, y, w, h, bw, bh } = await canvas.evaluate((c: HTMLCanvasElement) => {
+          const r = c.getBoundingClientRect();
+          return { x: r.left, y: r.top, w: r.width, h: r.height, bw: c.width, bh: c.height };
+        });
+        expect([bw, bh]).toEqual([Math.round(w * deviceScaleFactor), Math.round(h * deviceScaleFactor)]);
+        expect(await page.locator('.dory-ov-svg').getAttribute('viewBox')).toBe('0 0 ' + w + ' ' + h);
+        const scene = buildDorySpatialScene(session, view, {});
+        const box = scene.pickBoxes.find(pb => pb.partId === targets[i])!;
+        const point = [...box.min.map((v, j) => (v + box.max[j]) / 2), 1];
+        const m = await viewMatrix(page);
+        const clip = [0, 1, 2, 3].map(j => point.reduce((v, n, k) => v + n * m[4 * k + j], 0));
+        const uploadsBeforeHover = (await getDoryDebug(page)).atlasUploadCount;
+        await page.mouse.move(x + (1 + clip[0] / clip[3]) * w / 2, y + (1 - clip[1] / clip[3]) * h / 2);
+        await expect(page.getByTestId('dory-inspector-cell-slot')).toContainText(targets[i]);
+        const popover = page.getByTestId('dory-cell-popover');
+        await expect(popover).toBeVisible();
+        const popStats = await popover.evaluate((el: HTMLElement) => ({
+          overflowX: el.scrollWidth - el.clientWidth,
+          text: el.textContent ?? '',
+        }));
+        expect(popStats.overflowX).toBeLessThanOrEqual(1);
+        expect(popStats.text).not.toContain('stage=');
+        expect((await getDoryDebug(page)).atlasUploadCount).toBe(uploadsBeforeHover);
+        // First chart after Macro must be laid out before measuring labels.
+        if (view === 'hypersphere') {
+          const charts = page.locator('.dory-chart-card svg');
+          await expect(charts).toHaveCount(2);
+          const collisions = await charts.evaluateAll(svgs => svgs.flatMap(svg => {
+            const frame = svg.getBoundingClientRect();
+            const labels = Array.from(svg.querySelectorAll('text'), el => el.getBoundingClientRect());
+            return labels.filter((a, i) => a.width <= 0 || a.left < frame.left || a.right > frame.right ||
+              a.top < frame.top || a.bottom > frame.bottom || labels.slice(0, i).some(b =>
+                Math.min(a.right, b.right) > Math.max(a.left, b.left) &&
+                Math.min(a.bottom, b.bottom) > Math.max(a.top, b.top)));
+          }));
+          expect(collisions).toEqual([]);
+        }
+      }
+      // Pin last target (bookend_ckpt_bf16) before entering Tour, then verify Tour exit preserves it (P1-1).
+      const boxLast = buildDorySpatialScene(session, 'bookends', {}).pickBoxes.find(pb => pb.partId === 'bookend_ckpt_bf16')!;
+      const ptLast = [...boxLast.min.map((v, j) => (v + boxLast.max[j]) / 2), 1];
+      const rLast = await canvas.evaluate((c: HTMLCanvasElement) => {
+        const r = c.getBoundingClientRect();
+        return { x: r.left, y: r.top, w: r.width, h: r.height };
+      });
+      const mLast = await viewMatrix(page);
+      const clLast = [0, 1, 2, 3].map(j => ptLast.reduce((v, n, k) => v + n * mLast[4 * k + j], 0));
+      await page.mouse.click(rLast.x + (1 + clLast[0] / clLast[3]) * rLast.w / 2, rLast.y + (1 - clLast[1] / clLast[3]) * rLast.h / 2);
+      await page.mouse.move(4, 4);
+      await expect(page.getByTestId('dory-inspector-cell-slot')).toContainText('bookend_ckpt_bf16');
+      await page.getByTestId('dory-tour-launch-btn').click();
+      await expect(page.getByTestId('dory-tour-next-btn')).toBeInViewport();
+      await page.getByTestId('dory-tour-next-btn').click();
+      await page.getByTestId('dory-tour-exit-btn').click();
+      await expect(page.getByTestId('dory-inspector-cell-slot')).toContainText('bookend_ckpt_bf16');
+      expect((await getDoryDebug(page)).glErrorCount).toBe(0);
+    });
+  });
+}
+
+test('B9: only physical changes upload RG32F; hover, head, burst reveal, reset and restore stay truthful', async ({ page }) => {
+  const guards = attachRuntimeGuards(page);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto(ROOT_BASE_URL + '/dory/', { waitUntil: 'networkidle' });
+  const canvas = page.getByTestId('dory-webgl-canvas');
+  const view = async (mode: DorySpatialViewMode) => {
+    await page.getByTestId('dory-view-tab-' + mode).click();
+    await waitForDorySettled(page);
+  };
+  await view('gqa_rope');
+  const original = await canvas.screenshot();
+  const uploads = (await getDoryDebug(page)).atlasUploadCount;
+  for (const h of [1, 7, 0]) {
+    await page.getByRole('button', { name: 'Q' + h, exact: true }).click();
+    await waitForDorySettled(page);
+    expect((await getDoryDebug(page)).atlasUploadCount).toBe(uploads);
+  }
+  expect((await canvas.screenshot()).equals(original)).toBe(true);
+  await page.evaluate(() => window.__dorySpatialDebug!.updateFocus({ gqaLayerIdx: 22 }));
+  await waitForDorySettled(page);
+  expect((await getDoryDebug(page)).atlasUploadCount).toBe(uploads + 1);
+  const changed = await canvas.screenshot();
+  expect(changed.equals(original)).toBe(false);
+  await restore(page);
+  await waitForDorySettled(page);
+  expect((await getDoryDebug(page)).atlasUploadCount).toBe(uploads + 2);
+  expect((await canvas.screenshot()).equals(changed)).toBe(true);
+  await view('swiglu');
+  const before = (await getDoryDebug(page)).atlasUploadCount;
+  const slider = page.getByTestId('dory-swiglu-reveal-slider');
+  await slider.evaluate((el: HTMLInputElement) => {
+    for (let i = 0; i <= 20; i++) {
+      el.value = String(i / 20);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  });
+  await waitForDorySettled(page);
+  await expect(slider).toHaveValue('1');
+  expect((await getDoryDebug(page)).atlasUploadCount).toBe(before);
+  expect((await getDoryDebug(page)).glErrorCount).toBe(0);
+  guards.assertClean();
 });

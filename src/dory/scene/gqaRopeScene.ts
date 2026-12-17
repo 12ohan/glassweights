@@ -47,7 +47,6 @@ import {
   RIBBON_COLOR_PERIWINKLE,
   RIBBON_KIND_ARROW_POS_X,
   type DimensionCaliper,
-  type KvDepthTickAnchor,
   type LandmarkAnchor,
   type Vec3,
 } from '../../render/primitives';
@@ -1026,7 +1025,7 @@ export function buildDoryGqaRopeScene(
   const aabbs: AABB[] = [];
   const overlayAnchors: DoryOverlayAnchor[] = [];
   const landmarks: LandmarkAnchor[] = [];
-  const kvDepthTicks: KvDepthTickAnchor[] = [];
+  const kvDepthTicks: DorySpatialScene['kvDepthTicks'][number][] = [];
   const calipers: DimensionCaliper[] = [];
   const activeCellGrids: ActiveSheetCellGrid[] = [];
   const sheetsByPartId = new Map<string, PlacedGqaSheet>();
@@ -1737,7 +1736,7 @@ export function buildDoryGqaRopeScene(
     const tickWorld = computeSheetCellWorldPos(activeProbSheet.grid, ki, 0, 0.5);
     kvDepthTicks.push(
       Object.freeze({
-        token: absPos,
+        axisRole: 'key', token: absPos,
         world: Object.freeze([tickWorld[0], tickWorld[1] + 0.08, tickWorld[2] - 0.24] as const),
       }),
     );
@@ -1796,13 +1795,14 @@ export function buildDoryGqaRopeScene(
     includeActiveGrid: false,
   });
 
+  const gateScaleZ = Math.max(4.55, 2.2 + seqEz / 2 + 0.65);
   const sheetSGateRaw = registerSheet({
     partId: 'gqa_s_gate_raw',
     tensorKey: 's_gate',
     label: 'Raw s_gate (init 0.0177)',
     cx: 14.8,
     cy: 0,
-    cz: 4.55,
+    cz: gateScaleZ + 0.65,
     ex: ex64,
     ey: sheetH,
     ez: stripEz,
@@ -1827,7 +1827,7 @@ export function buildDoryGqaRopeScene(
     label: `Effective s_gate^2 (g_0=${g0Labels.g0Label}, DR3)`,
     cx: 14.8,
     cy: 0,
-    cz: 5.2,
+    cz: gateScaleZ,
     ex: ex64,
     ey: sheetH,
     ez: stripEz,
@@ -2177,7 +2177,7 @@ export function buildDoryGqaRopeScene(
   );
   flatFlow.addPolylineXZ(
     [
-      { x: sheetSGateRaw.frame.center[0], z: sheetSGateRaw.frame.center[2] - stripEz * 0.5 - 0.04 },
+      { x: sheetSGateEffSq.frame.center[0], z: sheetSGateEffSq.frame.center[2] - stripEz * 0.5 - 0.04 },
       { x: sheetGateValues.frame.center[0], z: sheetGateValues.frame.center[2] + seqEz * 0.5 + 0.08 },
     ],
     flowY,
@@ -2187,13 +2187,13 @@ export function buildDoryGqaRopeScene(
   );
   flatFlow.addPolylineXZ(
     [
-      { x: sheetSGateEffSq.frame.center[0], z: sheetSGateEffSq.frame.center[2] - stripEz * 0.5 - 0.04 },
-      { x: sheetSGateRaw.frame.center[0], z: sheetSGateRaw.frame.center[2] + stripEz * 0.5 + 0.04 },
+      { x: sheetSGateRaw.frame.center[0], z: sheetSGateRaw.frame.center[2] - stripEz * 0.5 - 0.04 },
+      { x: sheetSGateEffSq.frame.center[0], z: sheetSGateEffSq.frame.center[2] + stripEz * 0.5 + 0.04 },
     ],
     flowY,
     0.08,
     DORY_FLOW_COLORS.anchorGold,
-    false,
+    true,
   );
 
   // Context & Gate -> Gated Context -> attn_sub_norm -> o_proj -> NLERP output
@@ -2538,16 +2538,18 @@ export function buildDoryGqaRopeScene(
   ];
 
   // Active cell popover
-  const activeCellPopover = buildGqaHoveredPopover(
-    options.hoveredCell,
-    sheetsByPartId,
-    attnTrace,
-    layerWeights,
-    metadata,
-    config,
-    tokenLabels,
-    kvColLabels,
-  );
+  const resolvePopover = (cell: DoryPickIdentity): CellPopoverSpec | null =>
+    buildGqaHoveredPopover(
+      cell,
+      sheetsByPartId,
+      attnTrace,
+      layerWeights,
+      metadata,
+      config,
+      tokenLabels,
+      kvColLabels,
+    );
+  const activeCellPopover = options.hoveredCell ? resolvePopover(options.hoveredCell) : null;
 
   const stageBoundaryAabb = computeBoundsFromPoints(
     [
@@ -2613,6 +2615,7 @@ export function buildDoryGqaRopeScene(
     calipers: Object.freeze(calipers),
     activeCellGrids: Object.freeze(activeCellGrids),
     activeCellPopover,
+    resolvePopover,
     gqaRopeMetadata: metadata,
   });
 

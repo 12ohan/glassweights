@@ -56,6 +56,7 @@ function createBank(
   bankKind: DoryKvBankKind,
   loopSlot: number,
   config: DoryMiniConfig,
+  writerLimit = 0,
 ): DoryKvBank {
   const attentionKind: DoryAttentionKind | null = layerSpec.attentionKind;
   if (attentionKind === null) {
@@ -74,6 +75,7 @@ function createBank(
   writerLoopTag.fill(-1);
 
   return {
+    writerLimit,
     bankSlotId,
     physicalLayerIdx: layerSpec.physicalLayerIdx,
     pairedLayerIdx: layerSpec.pairedLayerIdx,
@@ -94,6 +96,7 @@ function createBank(
 
 function cloneBank(bank: DoryKvBank): DoryKvBank {
   return {
+    writerLimit: bank.writerLimit,
     bankSlotId: bank.bankSlotId,
     physicalLayerIdx: bank.physicalLayerIdx,
     pairedLayerIdx: bank.pairedLayerIdx,
@@ -170,7 +173,7 @@ export function createDoryKvCache(options: DoryKvCacheCreateOptions): DoryKvCach
     const loopMap = new Map<number, DoryKvBank>();
     for (let i = 0; i < recurrentSpecs.length; i += 1) {
       const spec = recurrentSpecs[i];
-      const bank = createBank(nextSlotId, spec, 'recurrent', loopSlot, config);
+      const bank = createBank(nextSlotId, spec, 'recurrent', loopSlot, config, mode === 'last_loop' ? kLoops : loopSlot);
       nextSlotId += 1;
       loopMap.set(spec.physicalLayerIdx, bank);
       allBanks.push(bank);
@@ -273,6 +276,73 @@ export function cloneDoryKvCache(cache: DoryKvCache): DoryKvCache {
   };
 }
 
+// Only the next visible prefix is a replay invariant. Cold replay may leave
+// different inactive ring slots than a verified, rewound speculative cycle.
+// Rollback on *failure*, unlike a logical rewind, preserves every physical byte.
+const staging = new WeakSet<DoryKvCache>();
+
+// Keep one packed before-image rather than cloning an entire cache graph for
+// every token. Stage calls nest inside the same synchronous transaction. This
+// journal is scratch only, never a retained checkpoint or a published slab.
+export function transactKv<T>(live: DoryKvCache, run: (cache: DoryKvCache) => T, preview = false): T {
+  if (staging.has(live)) return run(live);
+  let words = 0;
+  for (const b of live.allBanks) words += 1 + 2 * (b.k.length + b.capacity);
+  const floats = new Float32Array(words);
+  const ints = new Int32Array(floats.buffer);
+  const committedLen = live.committedLen;
+  const chunks = [...live.chunkSizes];
+  let at = 0;
+  for (const b of live.allBanks) {
+    ints[at++] = b.logicalLen;
+    floats.set(b.k, at); at += b.k.length;
+    floats.set(b.v, at); at += b.v.length;
+    ints.set(b.absPosTag, at); at += b.capacity;
+    ints.set(b.writerLoopTag, at); at += b.capacity;
+  }
+  staging.add(live);
+  let keep = false;
+  try {
+    const result = run(live);
+    keep = !preview;
+    return result;
+  } finally {
+    staging.delete(live);
+    if (!keep) {
+      at = 0;
+      for (const b of live.allBanks) {
+        b.logicalLen = ints[at++];
+        b.k.set(floats.subarray(at, at + b.k.length)); at += b.k.length;
+        b.v.set(floats.subarray(at, at + b.v.length)); at += b.v.length;
+        b.absPosTag.set(ints.subarray(at, at + b.capacity)); at += b.capacity;
+        b.writerLoopTag.set(ints.subarray(at, at + b.capacity)); at += b.capacity;
+      }
+      live.committedLen = committedLen;
+      live.chunkSizes.splice(0, live.chunkSizes.length, ...chunks);
+    }
+  }
+}
+
+function validateWriter(bank: DoryKvBank, writer: number): void {
+  if (!Number.isInteger(writer) || writer > 0x7fffffff ||
+      (bank.bankKind === 'recurrent' ? writer < bank.loopSlot || writer > bank.writerLimit : writer !== 0)) {
+    throw new RangeError('Invalid writer loop for ' + bank.bankKind);
+  }
+}
+
+export function validateKvRange(bank: DoryKvBank, start: number, length: number, write: boolean): void {
+  if (start > bank.logicalLen || (write && start !== bank.logicalLen) ||
+      (bank.windowSize === null && start + length > bank.capacity)) {
+    throw new RangeError('Non-contiguous or oversized KV access on bank ' + bank.bankSlotId);
+  }
+  const first = bank.windowSize === null ? 0 : Math.max(0, start - bank.windowSize + 1);
+  for (let p = first; p < start; ++p) {
+    const slot = slotIndexForPos(bank, p);
+    if (bank.absPosTag[slot] !== p) throw new RangeError('Stale KV slot at ' + p);
+    validateWriter(bank, bank.writerLoopTag[slot]);
+  }
+}
+
 export function getDoryInputBank(cache: DoryKvCache, physicalLayerIdx: number): DoryKvBank {
   const bank = cache.inputBanks.get(physicalLayerIdx);
   if (!bank) {
@@ -355,6 +425,7 @@ export function buildTransientKvWorkspace(
   chunkLen: number,
   currentWriterLoop: number,
 ): DoryTransientKvWorkspace {
+  validateWriter(bank, currentWriterLoop);
   if (!Number.isInteger(chunkLen) || chunkLen < 1) {
     throw new RangeError(`chunkLen must be an integer >= 1; got ${chunkLen}.`);
   }
@@ -408,6 +479,7 @@ export function buildTransientKvWorkspace(
       );
     }
     const writer = bank.writerLoopTag[slot];
+    validateWriter(bank, writer);
     if (writer < 0) {
       throw new Error(
         `Corrupted writerLoopTag=${writer} at ring slot ${slot} (absPos=${absPos}) on bankSlotId=${bank.bankSlotId}.`,
@@ -475,9 +547,7 @@ export function commitChunkToKvBank(
       `Non-contiguous KV commit on bankSlotId=${bank.bankSlotId} (p=${bank.physicalLayerIdx}): startPos=${startPos} !== bank.logicalLen=${bank.logicalLen}.`,
     );
   }
-  if (!Number.isInteger(writerLoop) || writerLoop < 0) {
-    throw new RangeError(`writerLoop must be a non-negative integer; got ${writerLoop}.`);
-  }
+  validateWriter(bank, writerLoop);
   const kvDim = bank.kvDim;
   const expectedElems = chunkLen * kvDim;
   if (currentK.length !== expectedElems || currentV.length !== expectedElems) {

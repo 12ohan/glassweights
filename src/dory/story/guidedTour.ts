@@ -518,7 +518,7 @@ export const DORY_TOUR_BEATS: readonly DoryTourBeatSpec[] = Object.freeze([
     takeaway:
       'Before every loop t=1..k, the fixed Prelude anchor x is re-injected via literal u_t = N(s_{t-1} + x) (including u_1 = N(2x)); all trajectory metrics stay strictly in 8D and counterfactual Coda probes mutate zero KV entries.',
     narrative:
-      'Tracking {x, u_1, s_1, ..., u_4, s_4} across k=4 shows literal loop-entry anchor injection u_t = N(s_{t-1} + x) and explicit post-loop normalization s_t = N(F_theta(u_t)) (DR8, DR12). The Exploratory 2D PCA inset projects 8D unit vectors (projected norms <= 1) while all numeric cosines, displacements, and anchor angles are computed strictly in 8D. The read-only Diagnostic Counterfactual Coda evaluates s_1 against committed historical Deep Coda KV (writeKv=false) without mutating any cache slot.',
+      'The trajectory ends at P55; the inspected NLERP is P16 at loop 4. Tracking {x, u_1, s_1, ..., u_4, s_4} across k=4 shows literal loop-entry anchor injection u_t = N(s_{t-1} + x) and explicit post-loop normalization s_t = N(F_theta(u_t)) (DR8, DR12). The Exploratory 2D PCA inset projects 8D unit vectors (projected norms <= 1) while all numeric cosines, displacements, and anchor angles are computed strictly in 8D. The read-only Diagnostic Counterfactual Coda evaluates s_1 against committed historical Deep Coda KV (writeKv=false) without mutating any cache slot.',
     equation: 'u_t = N_d(s_{t-1} + x),  s_t = N_d(F_theta(u_t)),   ||J_N(s+x)||_2 = 1 / sqrt(4 cos^2(theta/2) + eps)',
     epistemicNote:
       `${DORY_EXPLORATORY_PCA_BADGE}; ${DORY_ANCHOR_MAP_CAVEAT_BADGE}; ${DORY_COUNTERFACTUAL_CODA_BADGE}.`,
@@ -730,9 +730,9 @@ export const DORY_TOUR_BEATS: readonly DoryTourBeatSpec[] = Object.freeze([
     title: '0 B Diff Production 4-Checkpoint Readouts (BF16 / MXFP8 / NVFP4 / Q5_K_M)',
     subtitle: '219 unquantized BF16 bookend & nGPT scale tensors vs. 288 quantized linear matrices — zero fake quant toggles',
     takeaway:
-      'All three HF safetensors checkpoints reconcile to exact 0 B diff against LFS sizes: 288 linear projections quantize while all 219 bookends & nGPT scales remain unquantized BF16 on disk (F32 in GGUF).',
+      'All three HF safetensors checkpoints reconcile to exact 0 B diff against LFS sizes: the reduced-precision releases quantize 288 projections. All four files store 217 scales and 2 bookends in BF16.',
     narrative:
-      'Returning to View 7 highlights the strictly read-only production checkpoint ledger reconciled directly from HTTP Range safetensors JSON headers (0 B weight payloads downloaded): BF16 (7.951 GB, 507 tensors), MXFP8-PTQ (4.751 GB, 795 tensors, released config.json observer="mse" exact 2-candidate E8M0 search, DR15), NVFP4-QAD (3.202 GB, 1,083 tensors), and GGUF Q5_K_M (3.673 GB, F32 1D scales, DR14) — all governed by OpenMDW-1.1 (DR16).',
+      'Returning to View 7 highlights the strictly read-only production checkpoint ledger reconciled directly from safetensors JSON headers and the GGUF directory: BF16 (7.951 GB, 507 tensors), MXFP8-PTQ (4.751 GB, 795 tensors, released config.json observer="mse" exact 2-candidate E8M0 search, DR15), NVFP4-QAD (3.202 GB, 1,083 tensors), and GGUF Q5_K_M (3.673 GB, 507 tensors, BF16 1D scales, DR14) — all governed by OpenMDW-1.1 (DR16).',
     equation: 'file_bytes = 8 + header_json_bytes + payload_bytes   (0 B diff across BF16, MXFP8, NVFP4)',
     epistemicNote:
       'Strictly read-only metadata (zero fake quantization toggles): browser miniature always executes D5 Float32Array-storage / binary64-accumulation FP32 reference math.',
@@ -2396,7 +2396,7 @@ export function createDoryGuidedTour(options: DoryTourOptions = {}): DoryGuidedT
       restoreState?: DoryFreeExploreRestoreState | null,
       initialBeatIndex = 0,
     ): DoryTourState {
-      if (restoreState !== undefined) {
+      if (status !== 'active' && restoreState !== undefined) {
         savedRestoreState = cloneRestoreState(restoreState);
       } else if (status !== 'active') {
         savedRestoreState = null;

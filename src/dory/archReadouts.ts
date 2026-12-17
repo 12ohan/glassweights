@@ -239,11 +239,11 @@ const CHECKPOINT_EXTRA_META: Readonly<Record<DoryCheckpointFormatId, CheckpointE
         'Read-only W4A16 ModelOpt QAD (group_size=16, 288 packed U8 2xFP4 + 288 F8_E4M3 + 288 F32 weight_scale_2; 2.48x smaller on disk vs. BF16; targeted for Blackwell/DGX Spark FP4 bandwidth savings).',
     }),
     q5_k_m: Object.freeze({
-      unquantizedBf16Bytes: null,
-      quantizedPayloadBytes: null,
+      unquantizedBf16Bytes: 1_344_430_080,
+      quantizedPayloadBytes: 2_011_299_840 + 309_657_600,
       discrepancyRefs: Object.freeze(['DR11', 'DR14', 'DR16'] as const),
       dgxSparkReadoutNote:
-        'Read-only GGUF Q5_K_M QAD (llama.cpp PR #30306 stores 217 1D nGPT scale tensors as F32 via conversion/dory.py; caps n_loops <= 4 and disables KV context shift per DR11).',
+        'Read-only GGUF Q5_K_M QAD (217 BF16 scale vectors on disk; llama.cpp PR #30306 caps n_loops <= 4 and disables KV context shift per DR11).',
     }),
   });
 
@@ -260,27 +260,23 @@ export function buildDoryCheckpointReadouts(): readonly DoryCheckpointFormatRead
     const spec = DORY_CHECKPOINT_FORMATS[i]!;
     const extra = CHECKPOINT_EXTRA_META[spec.id];
 
-    const isSafetensors = spec.headerJsonBytes !== null && spec.payloadBytes !== null;
-    const safetensorsContainerExact: boolean | null = isSafetensors
-      ? 8 + spec.headerJsonBytes! + spec.payloadBytes! === spec.totalFileBytes
+    const safetensorsContainerExact = spec.container === 'safetensors'
+      ? spec.headerJsonBytes !== null && spec.dataOffsetBytes === 8 + spec.headerJsonBytes &&
+        spec.payloadBytes !== null && spec.dataOffsetBytes + spec.payloadBytes === spec.totalFileBytes
       : null;
-
-    const payloadSplitExact =
-      isSafetensors &&
-      extra.unquantizedBf16Bytes !== null &&
-      extra.quantizedPayloadBytes !== null
-        ? extra.unquantizedBf16Bytes + extra.quantizedPayloadBytes === spec.payloadBytes
-        : false;
-
-    const zeroDiffVerified =
-      isSafetensors &&
-      spec.diffBytes === 0 &&
-      safetensorsContainerExact === true &&
-      payloadSplitExact;
+    const payloadSplitExact = extra.unquantizedBf16Bytes !== null && extra.quantizedPayloadBytes !== null &&
+      extra.unquantizedBf16Bytes + extra.quantizedPayloadBytes === spec.payloadBytes;
+    const diffBytes = spec.payloadBytes === null ? null :
+      spec.totalFileBytes - spec.dataOffsetBytes - spec.payloadBytes;
+    const zeroDiffVerified = diffBytes === 0 && spec.diffBytes === diffBytes && payloadSplitExact &&
+      (spec.container === 'gguf-v3'
+        ? spec.headerJsonBytes === null && spec.dataOffsetBytes % 32 === 0
+        : safetensorsContainerExact === true);
 
     rows.push(
       Object.freeze({
         ...spec,
+        diffBytes,
         shortSha: spec.pinnedCommitSha.slice(0, 8),
         payloadFormatted:
           spec.payloadBytes !== null ? formatDoryDualBytes(spec.payloadBytes) : null,
@@ -372,7 +368,7 @@ export function buildDoryBf16StageBreakdown(): readonly DoryStageParamBreakdownR
       tensorCount: 1,
       parameters: PROD_LOGIT_SCALE_PARAMS,
       quantizedInMxfp8Nvfp4: false,
-      quantNote: 'BF16 on disk in safetensors; FP32 at runtime across all 3 runtimes (F32 in GGUF Q5_K_M, DR14).',
+      quantNote: 'BF16 on disk in both safetensors and GGUF Q5_K_M; runtime arithmetic is separate (DR14).',
     }),
     makeStageBreakdownRow({
       id: 'input_prelude',
@@ -418,7 +414,7 @@ export function buildDoryBf16StageBreakdown(): readonly DoryStageParamBreakdownR
       tensorCount: 217,
       parameters: totalNgptScaleParams,
       quantizedInMxfp8Nvfp4: false,
-      quantNote: 'Never quantized: BF16 on disk in safetensors, upcast to FP32 at runtime in vLLM/llama.cpp (F32 in GGUF, DR14).',
+      quantNote: 'BF16 on disk in safetensors and GGUF; vLLM/llama.cpp use FP32 for these scales (DR14).',
       isSubtotal: true,
     }),
     makeStageBreakdownRow({
@@ -889,7 +885,7 @@ const TBPTL_SCHEMATIC_READOUT: DoryTbptlSchematicReadout = Object.freeze({
   rlvrAlpha: 0.3,
   stages: PRETRAINING_STAGES,
   epistemicCaveat:
-    'Strictly READ-ONLY · NO GRADIENTS architectural concept summary from arXiv:2611.03998 (§3–§5). Zero backpropagation, zero optimizer updates, zero RLVR training loops, and zero fake quantization toggles exist in this visualizer.',
+    'Strictly READ-ONLY · NO GRADIENTS architectural concept summary from arXiv:2611.03998 (§§3–4 training; §5 quantization). Zero backpropagation, zero optimizer updates, zero RLVR training loops, and zero fake quantization toggles exist in this visualizer.',
 });
 
 /**
@@ -921,7 +917,7 @@ const PAPER_RESULTS_READOUTS: readonly DoryPaperResultReadout[] = Object.freeze(
     badge: DORY_PAPER_RESULTS_BADGE,
     metricLabel: 'Agentic Output-Token Compression at Deeper Loops',
     reportedValue: '0.40x–0.77x generated output tokens on agentic benchmarks at higher k.',
-    provenance: 'arXiv:2611.03998 §4.2 & Audit §6.1',
+    provenance: 'arXiv:2611.03998 §4.4 & Audit §6.1',
     caveat:
       'Paper-level trained behavior that can partially offset per-token compute scaling (4 + 5k) / 9; do NOT equate depth multipliers directly with wall-clock latency or claim shortening on miniature weights.',
     discrepancyRefs: Object.freeze(['DR11'] as const),
@@ -944,7 +940,7 @@ const PAPER_RESULTS_READOUTS: readonly DoryPaperResultReadout[] = Object.freeze(
       'BF16 7.404 GiB (7.951 GB) -> MXFP8-PTQ 4.424 GiB (4.751 GB) -> Q5_K_M-QAD 3.421 GiB (3.673 GB) -> NVFP4-QAD 2.983 GiB (3.202 GB).',
     provenance: 'HF Collection nvidia/nemotron-labs-dory HTTP Range headers (Audit §2.1, §3.2, DR14–DR16)',
     caveat:
-      'All 219 unquantized tensors (untied bookends + 217 nGPT scales) stay BF16 on disk in safetensors (upcast to FP32 at runtime; F32 in GGUF). Strictly read-only metadata — zero fake browser quantization toggles.',
+      'All 219 unquantized tensors (untied bookends + 217 nGPT scales) stay BF16 on disk in all four releases. Runtime precision is separate. Strictly read-only metadata — zero fake browser quantization toggles.',
     discrepancyRefs: Object.freeze(['DR14', 'DR15', 'DR16'] as const),
   }),
   Object.freeze({

@@ -58,7 +58,6 @@ import {
   RIBBON_KIND_ARROW_POS_X,
   RIBBON_KIND_ARROW_POS_Y,
   type DimensionCaliper,
-  type KvDepthTickAnchor,
   type LandmarkAnchor,
   type Vec3,
 } from '../../render/primitives';
@@ -534,7 +533,7 @@ export function buildDoryMacroScene(
   const landmarks: LandmarkAnchor[] = [];
   const overlayAnchors: DoryOverlayAnchor[] = [];
   const calipers: DimensionCaliper[] = [];
-  const kvDepthTicks: KvDepthTickAnchor[] = [];
+  const kvDepthTicks: DorySpatialScene['kvDepthTicks'][number][] = [];
   const boundsPoints: Vec3[] = [];
   const placedSheets: PlacedSheetRecord[] = [];
 
@@ -1890,6 +1889,7 @@ export function buildDoryMacroScene(
       }
       // Loop column tick at top of recurrent bank column
       kvDepthTicks.push({
+        axisRole: 'loop',
         token: t,
         world: [bx, CORE_TOP_Y + 0.85, 0.25],
       });
@@ -1902,6 +1902,7 @@ export function buildDoryMacroScene(
       nextBankSlotId += 1;
     }
     kvDepthTicks.push({
+      axisRole: 'loop',
       token: kLoops,
       world: [bx, CORE_TOP_Y + 0.85, 0.25],
     });
@@ -2328,42 +2329,45 @@ export function buildDoryMacroScene(
   }
 
   // Contextual Cell Popover when hovering a live 8-channel sheet cell
-  let activeCellPopover: CellPopoverSpec | null = null;
-  if (hoveredCell !== null && hoveredCell.col !== null && hoveredCell.row !== null) {
-    const matched = placedSheets.find(
-      (ps) =>
-        ps.id === hoveredCell.partId ||
-        (ps.tensorKey === hoveredCell.tensorKey &&
-          (hoveredCell.loopIteration === null || hoveredCell.loopIteration === ps.loopIteration)),
-    );
-    if (matched !== undefined) {
-      const col = Math.max(0, Math.min(matched.cols - 1, hoveredCell.col));
-      const row = Math.max(0, Math.min(matched.rows - 1, hoveredCell.row));
-      const val = matched.values[row * matched.cols + col] ?? 0;
-      const rowTag = matched.rowLabels[row] ?? `r${row}`;
-      const cellWorld = computeSheetCellWorldPos(
-        {
-          originWorld: matched.frame.center,
-          extent: matched.frame.extent,
-          axisU: matched.frame.axisU,
-          axisN: matched.frame.axisN,
-          cols: matched.cols,
-          rows: matched.rows,
-        },
-        col,
-        row,
-        0.5,
+  const resolvePopover = (hoveredCell: DoryPickIdentity): CellPopoverSpec | null => {
+    if (hoveredCell !== null && hoveredCell.col !== null && hoveredCell.row !== null) {
+      const matched = placedSheets.find(
+        (ps) =>
+          ps.id === hoveredCell.partId ||
+          (ps.tensorKey === hoveredCell.tensorKey &&
+            (hoveredCell.loopIteration === null || hoveredCell.loopIteration === ps.loopIteration)),
       );
-      activeCellPopover = Object.freeze({
-        world: cellWorld,
-        tensorLabel: matched.label,
-        coordLabel: `${rowTag} · ch ${col} (pos ${lastCommittedPos})`,
-        badge: `ID ${shortWeightId}`,
-        equation: matched.formula,
-        valueText: `= ${formatFloatSigned(val)}`,
-      });
+      if (matched !== undefined) {
+        const col = Math.max(0, Math.min(matched.cols - 1, hoveredCell.col));
+        const row = Math.max(0, Math.min(matched.rows - 1, hoveredCell.row));
+        const val = matched.values[row * matched.cols + col] ?? 0;
+        const rowTag = matched.rowLabels[row] ?? `r${row}`;
+        const cellWorld = computeSheetCellWorldPos(
+          {
+            originWorld: matched.frame.center,
+            extent: matched.frame.extent,
+            axisU: matched.frame.axisU,
+            axisN: matched.frame.axisN,
+            cols: matched.cols,
+            rows: matched.rows,
+          },
+          col,
+          row,
+          0.5,
+        );
+        return Object.freeze({
+          world: cellWorld,
+          tensorLabel: matched.label,
+          coordLabel: `${rowTag} · ch ${col} (pos ${lastCommittedPos})`,
+          badge: `ID ${shortWeightId}`,
+          equation: matched.formula,
+          valueText: `= ${formatFloatSigned(val)}`,
+        });
+      }
     }
-  }
+    return null;
+  };
+  const activeCellPopover = hoveredCell ? resolvePopover(hoveredCell) : null;
 
   // Finalize Atlas & Buffers
   const atlasExtraTag = `${displayMode}:k${kLoops}:${kvCacheMode}:${executionMode}:${record.recordId}`;
@@ -2445,6 +2449,7 @@ export function buildDoryMacroScene(
     calipers: Object.freeze(calipers),
     activeCellGrids: Object.freeze(activeCellGrids),
     activeCellPopover,
+    resolvePopover,
     macroMetadata,
   });
 

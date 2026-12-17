@@ -1817,7 +1817,13 @@ describe('spatialOverlay.ts contracts (<= 64 cell-num cap, <= 24 axis headers & 
       const specForB = resolveActiveDoryPopoverSpec(sceneBakedA, cellB, cellA);
       expect(specForB).not.toBeNull();
       expect(specForB).not.toBe(sceneBakedA.activeCellPopover);
-      expect(specForB!.tensorLabel).toBe(cellB.tensorKey ?? cellB.partId);
+      expect(specForB).toEqual(buildDorySpatialScene(session, 'gqa_rope', {
+        ...DEFAULT_DORY_SPATIAL_FOCUS_STATE, gqaLayerIdx: 16, hoveredCell: cellB,
+      }).activeCellPopover);
+      expect(specForB!.tensorLabel).toContain('GQA Softmax');
+      const fallback = resolveActiveDoryPopoverSpec({ ...sceneBakedA, resolvePopover: undefined }, cellB, cellA);
+      expect(fallback!.tensorLabel).toBe(cellB.tensorKey ?? cellB.partId);
+      expect(fallback!.equation).not.toBe(cellB.semanticTag);
       expect(resolveActiveDoryPopoverSpec(sceneBakedA, null, cellA)).toBeNull();
       // Even without explicit bakedPopoverCell, mismatch on cellB & null hover are caught cleanly
       const specForBNoHint = resolveActiveDoryPopoverSpec(sceneBakedA, cellB);
@@ -1862,7 +1868,7 @@ describe('spatialOverlay.ts contracts (<= 64 cell-num cap, <= 24 axis headers & 
       });
       expect(sB.popoverVisible).toBe(true);
       expect(popoverEl.style.display).toBe('flex');
-      expect(popoverEl.children[0]!.children[0]!.textContent).toBe(cellB.tensorKey ?? cellB.partId);
+      expect(popoverEl.children[0]!.children[0]!.textContent).toBe(specForB!.tensorLabel);
       expect(popoverEl.children[0]!.children[0]!.textContent).not.toBe(bakedLabelA);
 
       // (c) Pointer leaves canvas (`hoveredCell: null`) while `selectedPartId` remains set -> hides cleanly!
@@ -2672,5 +2678,141 @@ describe('Static architectural isolation & clean-room guardrails across all src/
     }
 
     expect(missingClasses).toEqual([]);
+  });
+});
+
+it('B1: commits atlas residency only on success and requires a fresh upload on restore', () => {
+  const tracker = createAtlasUploadTracker();
+  const fail = () => { throw new Error('upload interrupted'); };
+  expect(() => tracker.shouldUpload('A', fail)).toThrow(/interrupted/);
+  expect(tracker.getUploadCount()).toBe(0);
+  for (const generation of [1, 2]) {
+    tracker.reset();
+    expect(tracker.shouldUpload('A', () => {})).toBe(true);
+    expect(tracker.shouldUpload('A', fail)).toBe(false);
+    expect(tracker.getUploadCount()).toBe(generation);
+  }
+});
+
+it('B4: dock tracks exact preset, original partition and real rollover availability', () => {
+  const a = DORY_PROMPT_PRESETS[0], b = DORY_PROMPT_PRESETS[3];
+  const s = createDorySession({ bounds: { maxRecords: 2, maxCheckpointPoolBytes: 0 },
+    initialBranch: { promptTokens: a.tokens, prefillChunkSizes: [4, 8], kvCacheMode: 'last_loop' } });
+  expect(buildDoryTimelineDockState(s).canExecuteStep).toBe(true);
+  expect(s.step().committedLen).toBe(13);
+  const r = s.startBranch({ promptTokens: b.tokens });
+  expect(buildDoryTimelineDockState(s).promptPresetId).toBe(b.id);
+  s.setActiveBranch('b0');
+  expect(buildDoryTimelineDockState(s).promptPresetId).toBe(a.id);
+  expect(s.getActiveBranch()?.prefillChunkSizes).toEqual([4, 8]);
+  s.startBranch({ promptTokens: [...a.tokens.slice(0, -1), 18] });
+  expect(buildDoryTimelineDockState(s).promptPresetId).toBe('custom');
+  expect(s.getBranch(r.branchId)).toBeNull();
+});
+
+it('B7: all scenes resolve exact unprimed cell operands and suppress stale/hidden targets', () => {
+  const s = createSampleSession({ kLoops: 4, steps: 0 });
+  for (const { id } of DORY_SPATIAL_VIEW_MODES) {
+    const base = buildDorySpatialScene(s, id, DEFAULT_DORY_SPATIAL_FOCUS_STATE);
+    const box = base.pickBoxes.find(b => b.frame && b.gridRows && b.gridCols)!;
+    expect(box, id).toBeDefined();
+    const cell = pickHitToDoryCell({ ...box, point: box.frame!.center, hitRow: 0, hitCol: 0, t: 1, isFascia: false }, id)!;
+    const primed = buildDorySpatialScene(s, id, { ...DEFAULT_DORY_SPATIAL_FOCUS_STATE, hoveredCell: cell });
+    expect(primed.activeCellPopover, id).not.toBeNull();
+    expect(resolveActiveDoryPopoverSpec(base, cell), id).toEqual(primed.activeCellPopover);
+    expect(resolveActiveDoryPopoverSpec(base, null)).toBeNull();
+    expect(resolveActiveDoryPopoverSpec(base, { ...cell, partId: 'gone' })).toBeNull();
+    if (id === 'hypersphere') {
+      for (const partId of ['span_vec_a', 'span_vec_b', 'span_nlerp_out']) {
+        const node = base.pickBoxes.find(b => b.partId === partId)!;
+        const hit = pickHitToDoryCell({ ...node, point: node.min, t: 1, isFascia: false }, id)!;
+        const spec = resolveActiveDoryPopoverSpec(base, hit)!;
+        expect(spec.tensorLabel).toContain('NLERP');
+        expect(spec.equation).not.toContain('vec=');
+        spec.world.forEach((coord, axis) => expect(coord).toBeCloseTo((node.min[axis]! + node.max[axis]!) / 2, 6));
+      }
+    }
+  }
+  const macro = buildDorySpatialScene(s, 'macro', DEFAULT_DORY_SPATIAL_FOCUS_STATE);
+  expect(macro.kvDepthTicks.every(t => t.axisRole === 'loop')).toBe(true);
+  const kv = buildDorySpatialScene(s, 'kv_compare', DEFAULT_DORY_SPATIAL_FOCUS_STATE);
+  expect(kv.kvDepthTicks.some(t => t.token === 8 && t.axisRole === 'swaWindow')).toBe(true);
+});
+
+it('B8: renders the actual active depth once and attributes the SWA polygon to last_loop', () => {
+  for (const activeKLoops of [1, 2, 3, 4, 6, 8] as const) {
+    const { productionKvScaling: rows } = buildDoryArchReadouts({ activeKLoops, activeKvCacheMode: 'per_loop' });
+    for (const activeKvCacheMode of ['last_loop', 'per_loop'] as const) {
+      const chart = renderProductionKvScalingSvg({ activeKLoops, activeKvCacheMode, rows });
+      const depth = activeKvCacheMode === 'last_loop' ? 1 : activeKLoops;
+      expect(chart.svgMarkup.match(/data-active="true"/g)).toHaveLength(1);
+      expect(chart.svgMarkup).toContain('data-depth="' + depth + '" data-active="true"');
+      expect(chart.ariaLabel).toContain('last_loop SWA');
+      expect(chart.svgMarkup.match(new RegExp('data-depth="' + activeKLoops + '"', 'g'))).toHaveLength(1);
+    }
+  }
+});
+
+it('B8: PCA caveat-only changes invalidate the memoized caption, not a stable scene', () => {
+  const harness = createMockDomHarness();
+  harness.stubGlobalDocument();
+  try {
+    const host = harness.makeNode('div');
+    const panel = createDoryChartsPanel(host as unknown as HTMLElement);
+    const s = createSampleSession({ kLoops: 4, steps: 1 });
+    const readouts = buildDoryArchReadouts({ activeKLoops: 4, activeKvCacheMode: 'per_loop' });
+    for (const loop of [0, 1, 2, 0]) {
+      const scene = buildDorySpatialScene(s, 'hypersphere', {
+        ...DEFAULT_DORY_SPATIAL_FOCUS_STATE,
+        includeCounterfactualCoda: loop !== 0, counterfactualLoop: loop || 1,
+      });
+      harness.resetCounts();
+      panel.renderForScene(scene, readouts);
+      const added = harness.getCreateElementCount();
+      expect(added).toBeGreaterThan(0);
+      panel.renderForScene(scene, readouts);
+      expect(harness.getCreateElementCount()).toBe(added);
+    }
+    panel.dispose();
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it('B9: marks real flow directions, empty reductions and distinct physical-vs-semantic residency', async () => {
+  const { doryAtlasResidencyKey } = await import('../src/dory/app/spatialApp');
+  const s = createSampleSession({ kLoops: 4, steps: 1 });
+  const scene = (mode: DorySpatialViewMode, selectedQHead = 0, gqaLayerIdx = 16) =>
+    buildDorySpatialScene(s, mode, { ...DEFAULT_DORY_SPATIAL_FOCUS_STATE,
+      swigluAccumReveal: 0, selectedQHead, gqaLayerIdx });
+  const arrows = (mode: DorySpatialViewMode) =>
+    Array.from(scene(mode).ribbonData.filter((_, i) => i % 12 === 6));
+  expect(arrows('bookends')).toContain(1);
+  expect(arrows('kv_compare')).toEqual(expect.arrayContaining([1, 6]));
+  expect(scene('swiglu').callouts.some(c => c.body.includes('empty sum'))).toBe(true);
+  const a = scene('gqa_rope');
+  const b = scene('gqa_rope', 7);
+  expect(a.atlasKey).not.toBe(b.atlasKey);
+  expect(a.valueAtlas!.data).toEqual(b.valueAtlas!.data);
+  expect(doryAtlasResidencyKey(a)).toBe(doryAtlasResidencyKey(b));
+  expect(doryAtlasResidencyKey(a)).not.toBe(doryAtlasResidencyKey(scene('gqa_rope', 7, 22)));
+});
+
+describe('Dory polish regressions (View 6 SVG tag band + bank legend, non-finite swigluAccumReveal)', () => {
+  it('renders hidden 8-bank strip legend items and keeps ACC/BON tags above greedy bars', async () => {
+    const { renderSelfSpecProbsSvg } = await import('../src/dory/app/charts');
+    const { createDorySession } = await import('../src/dory/session');
+    const { buildDorySpatialScene } = await import('../src/dory/scene');
+    const sess = createDorySession({ initialBranch: { executionMode: 'self_spec' } });
+    sess.step();
+    const scene = buildDorySpatialScene(sess, 'self_spec', {});
+    const res = renderSelfSpecProbsSvg(scene.selfSpecMetadata!, { width: 392, height: 252 });
+    expect(res.svgMarkup).toContain('In 8');
+    expect(res.svgMarkup).toContain('Deep 8');
+    expect(res.svgMarkup).toContain('Shal 8');
+  });
+
+  it('rejects non-finite swigluAccumReveal in validateDoryFocusPatch', async () => {
+    const { validateDoryFocusPatch } = await import('../src/dory/app/spatialApp');
+    expect(() => validateDoryFocusPatch({ swigluAccumReveal: NaN })).toThrow(RangeError);
+    expect(() => validateDoryFocusPatch({ swigluAccumReveal: Infinity })).toThrow(RangeError);
   });
 });

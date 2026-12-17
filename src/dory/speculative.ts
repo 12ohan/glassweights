@@ -45,7 +45,7 @@ import {
   runDoryOutputCoda,
   runDoryRecurrentPass,
 } from './forward';
-import { createDoryKvCache, rewindDoryKvCache } from './kvCache';
+import { createDoryKvCache, rewindDoryKvCache, transactKv, validateKvRange } from './kvCache';
 import {
   anchorMapJacobianNorm,
   argmaxIndex,
@@ -319,7 +319,7 @@ export function logitsToSamplingProbsFloat64(
   let hasFinite = false;
   for (let i = 0; i < length; i += 1) {
     const v = scaledLogits[offset + i];
-    if (Number.isNaN(v) || v === Infinity) {
+    if (v !== -Infinity && !Number.isFinite(v)) {
       throw new DorySpecSupportInvariantError(
         'INVALID_DISTRIBUTION',
         `Invalid scaled logit at index ${offset + i}: ${String(v)}.`,
@@ -1355,6 +1355,23 @@ function mergePerPositionSublayerTraces(
  *   - Transaction-local `O(1)` SWA rollback (`cap_swa = 16`, `absPosTag`) via `rewindDoryKvCache`.
  */
 export function runDorySelfSpecCycle(input: DorySelfSpecCycleInput): DorySelfSpecCycleResult {
+  const live = input.kvCache;
+  assertContractAKvCache(live, input.params.config);
+  for (const bank of live.allBanks) validateKvRange(bank, live.committedLen, 1, true);
+  // Stage generator advances too. Only nextFloat64 is consumed by this sampler;
+  // commit that precise draw count after all acceptance/catch-up/trace work.
+  const staged = input.prng?.clone();
+  let draws = 0;
+  const result = transactKv(live, kvCache => executeCycle({
+    ...input, kvCache, prng: staged && {
+      ...staged, nextFloat64() { draws++; return staged.nextFloat64(); },
+    },
+  }));
+  for (let i = 0; i < draws; ++i) input.prng!.nextFloat64();
+  return result;
+}
+
+function executeCycle(input: DorySelfSpecCycleInput): DorySelfSpecCycleResult {
   const { kvCache, pendingToken, params } = input;
   const config = params.config;
   const vocabSize = config.vocabSize;

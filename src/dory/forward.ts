@@ -21,6 +21,8 @@
 import { runDoryAttentionSublayer } from './attention';
 import {
   createDoryKvCache,
+  transactKv,
+  validateKvRange,
   getDoryInputBank,
   getDoryOutputBank,
   getDoryRecurrentBank,
@@ -158,6 +160,11 @@ function pushTracedRecord(
  * Raw embeddings enter Layer 0 directly without pre-normalization (`DR5`).
  */
 export function runDoryInputPrelude(input: DoryStagePreludeInput): DoryStagePreludeResult {
+  if (input.writeKv === false) return executeInputPrelude(input);
+  return transactKv(input.kvCache, kvCache => executeInputPrelude({ ...input, kvCache }));
+}
+
+function executeInputPrelude(input: DoryStagePreludeInput): DoryStagePreludeResult {
   const { tokens, startPos, params, kvCache } = input;
   const config = params.config;
   const seqLen = tokens.length;
@@ -198,7 +205,9 @@ export function runDoryInputPrelude(input: DoryStagePreludeInput): DoryStagePrel
   const forwardStepId = input.forwardStepId ?? 0;
   const sessionBranchId = input.sessionBranchId ?? 'b0';
   const role: DoryCacheRole = input.role ?? 'standard';
-  const kLoopsForCoord = input.kLoopsForCoord ?? kvCache.kLoops;
+  const kLoopsForCoord = validateDoryRecurrentLoops(input.kLoopsForCoord ?? kvCache.kLoops);
+  if (kLoopsForCoord !== kvCache.kLoops) throw new RangeError('Prelude depth mismatch.');
+  kvCache.inputBanks.forEach(b => validateKvRange(b, startPos, seqLen, writeKv));
   const headAbsTokenPos = startPos + seqLen - 1;
 
   const executedSublayers: DoryExecutedSublayerRecord[] = [];
@@ -285,6 +294,11 @@ export function runDoryInputPrelude(input: DoryStagePreludeInput): DoryStagePrel
 export function runDoryRecurrentPass(
   input: DoryStageRecurrentPassInput,
 ): DoryStageRecurrentPassResult {
+  if (input.writeKv === false) return executeRecurrentPass(input);
+  return transactKv(input.kvCache, kvCache => executeRecurrentPass({ ...input, kvCache }));
+}
+
+function executeRecurrentPass(input: DoryStageRecurrentPassInput): DoryStageRecurrentPassResult {
   const {
     prevState,
     xAnchor,
@@ -327,6 +341,13 @@ export function runDoryRecurrentPass(
   const sessionBranchId = input.sessionBranchId ?? 'b0';
   const role: DoryCacheRole = input.role ?? 'standard';
   const headAbsTokenPos = startPos + seqLen - 1;
+
+  if (validateDoryRecurrentLoops(kLoops) !== kvCache.kLoops ||
+      (writeKv && kvCache.mode === 'last_loop' && loopIteration !== kLoops)) {
+    throw new RangeError('Invalid recurrent depth or non-final last_loop writer.');
+  }
+  kvCache.recurrentBanks[kvCache.mode === 'last_loop' ? 0 : loopIteration - 1]
+    .forEach(b => validateKvRange(b, startPos, seqLen, writeKv));
 
   // Literal u_t = N_d(s_{t-1} + x), including u_1 = N_d(2x) (DR8)
   const uEntry = loopEntryAnchorInject(prevState, xAnchor, seqLen, d, config.l2NormEps);
@@ -487,6 +508,11 @@ export function runDoryLmHead(
  * `writeKv = false` for read-only View 2 Diagnostic Counterfactual logit-lens evaluation.
  */
 export function runDoryOutputCoda(input: DoryStageCodaInput): DoryStageCodaResult {
+  if (input.writeKv === false) return executeOutputCoda(input);
+  return transactKv(input.kvCache, kvCache => executeOutputCoda({ ...input, kvCache }));
+}
+
+function executeOutputCoda(input: DoryStageCodaInput): DoryStageCodaResult {
   const { state, seqLen, startPos, kLoops, params, kvCache } = input;
   validateDoryRecurrentLoops(kLoops);
   const config = params.config;
@@ -521,6 +547,15 @@ export function runDoryOutputCoda(input: DoryStageCodaInput): DoryStageCodaResul
   const executedSublayers: DoryExecutedSublayerRecord[] = [];
   let h: Float32Array = state;
 
+  const shallow = codaKind === 'output_shallow';
+  if ((!shallow && codaKind !== 'output_deep') ||
+      (kLoops !== kvCache.kLoops && !(shallow && kLoops === 1 && kvCache.kLoops === 4 &&
+        kvCache.mode === 'per_loop' && kvCache.includeShallowCoda))) {
+    throw new RangeError('Coda role/depth mismatch.');
+  }
+  const banks = shallow ? kvCache.outputShallowBanks : kvCache.outputDeepBanks;
+  if (!banks) throw new RangeError('Shallow coda banks unavailable.');
+  banks.forEach(b => validateKvRange(b, startPos, seqLen, writeKv));
   const codaStart = config.nInputLayers + config.nRecurrentLayers;
   for (let p = codaStart; p < config.numHiddenLayers; p += 1) {
     const layer = params.layers[p];
@@ -605,6 +640,12 @@ export function runDoryOutputCoda(input: DoryStageCodaInput): DoryStageCodaResul
  * and `DR8` (literal `u_1 = N(2x)` and post-loop `s_t = N(F_theta(u_t))`).
  */
 export function runDoryForwardChunk(input: DoryForwardChunkInput): DoryForwardChunkResult {
+  const live = input.kvCache;
+  if (!live || input.writeKv === false) return executeChunk(input);
+  return transactKv(live, () => executeChunk(input));
+}
+
+function executeChunk(input: DoryForwardChunkInput): DoryForwardChunkResult {
   const { params } = input;
   const config = params.config;
   const seqLen = input.tokens.length;
@@ -683,6 +724,11 @@ export function runDoryForwardChunk(input: DoryForwardChunkInput): DoryForwardCh
 
   const ropeTables = input.ropeTables ?? buildDoryDualRopeTables(config);
   const forwardStepId = input.forwardStepId ?? kvCache.chunkSizes.length;
+
+  for (const b of kvCache.allBanks) {
+    if (b.bankKind === 'input' || b.bankKind === 'recurrent' || b.bankKind === codaKind)
+      validateKvRange(b, startPos, seqLen, writeKv);
+  }
 
   // Stage 1: Input Prelude (physical 0..15)
   const prelude = runDoryInputPrelude({

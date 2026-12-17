@@ -573,10 +573,19 @@ describe('Gate 5 archReadouts.ts — 0 B Diff 4-Checkpoint Constants & BF16 Stag
     expect(gguf!.shortSha).toBe('df53755c');
     expect(gguf!.totalFileBytes).toBe(3_673_288_864);
     expect(gguf!.headerJsonBytes).toBeNull();
-    expect(gguf!.payloadBytes).toBeNull();
-    expect(gguf!.payloadFormatted).toBeNull();
     expect(gguf!.safetensorsContainerExact).toBeNull();
-    expect(gguf!.zeroDiffVerified).toBe(false);
+    expect(gguf!.container).toBe('gguf-v3');
+    expect(gguf!.tensorCount).toBe(507);
+    expect(gguf!.unquantizedBf16TensorCount).toBe(217 + 2);
+    expect(gguf!.unquantizedBf16Bytes).toBe(1_344_430_080);
+    expect(gguf!.quantizedPayloadBytes).toBe(2_011_299_840 + 309_657_600);
+    expect(gguf!.dataOffsetBytes).toBe(7_901_344);
+    expect(gguf!.payloadBytes).toBe(3_665_387_520);
+    expect(gguf!.payloadFormatted).toEqual(formatDoryDualBytes(3_665_387_520));
+    expect(gguf!.dataOffsetBytes + gguf!.payloadBytes!).toBe(gguf!.totalFileBytes);
+    expect(gguf!.diffBytes).toBe(0);
+    expect(gguf!.zeroDiffVerified).toBe(true);
+    expect(gguf!.scaleStorageNote).toContain('BF16');
     expect(gguf!.discrepancyRefs).toContain('DR11');
     expect(gguf!.discrepancyRefs).toContain('DR14');
     expect(gguf!.license).toBe('OpenMDW-1.1');
@@ -2203,4 +2212,14 @@ describe('Gate 5 D4 Architectural Boundary Isolation & Clean-Room Static Guard',
     expect(pickSrc).toMatch(/readonly\s+kvHeadIndex\?:\s*0\s*\|\s*1;/);
     expect(pickSrc.toLowerCase()).not.toContain('dory');
   });
+});
+
+it('B5: re-entry changes beats without overwriting the original free pose', () => {
+  const tour = createDoryGuidedTour();
+  const save: DoryFreeExploreRestoreState = { viewMode: 'swiglu', focus: DEFAULT_DORY_SPATIAL_FOCUS_STATE,
+    activeRecordId: 'r1', activeBranchId: 'b0', cameraPose: null };
+  tour.start(save);
+  tour.start({ ...save, viewMode: 'macro' }, 6);
+  expect(tour.getState().beatIndex).toBe(6);
+  expect(tour.exit()).toEqual(save);
 });

@@ -43,6 +43,7 @@ import type {
   DoryProductionKvScalingRow,
   DoryTbptlSchematicReadout,
 } from '../story/types';
+import { computeProductionKvBytesBf16 } from '../spec';
 import { DORY_NLERP_MARKER } from '../types';
 import type {
   DoryAnalyticalChartsPanelHandle,
@@ -104,7 +105,11 @@ function f1(v: number): string {
 }
 
 function f2(v: number): string {
-  return safeNum(v).toFixed(2);
+  return metric(v, 2);
+}
+
+function metric(value: number, digits: number): string {
+  return Number.isFinite(value) ? value.toFixed(digits) : '—';
 }
 
 function escXml(raw: string): string {
@@ -231,7 +236,7 @@ export function renderSpanningSubspaceSvg(
     `<circle cx="${cx}" cy="${cy}" r="${f1(radius)}" fill="${PALETTE.bgSurface}" stroke="${PALETTE.axis}" stroke-width="1" stroke-dasharray="3 2.5"/>`,
     `<line x1="${f1(cx - radius - 8)}" y1="${cy}" x2="${f1(cx + radius + 10)}" y2="${cy}" stroke="${PALETTE.grid}" stroke-width="1"/>`,
     `<line x1="${cx}" y1="${f1(cy - radius - 8)}" x2="${cx}" y2="${f1(cy + radius + 8)}" stroke="${PALETTE.grid}" stroke-width="1"/>`,
-    `<text x="${f1(cx + radius + 3)}" y="${f1(cy + 11)}" font-family="${FONT_MONO}" font-size="8" fill="${PALETTE.inkMuted}">e1</text>`,
+    `<text x="${f1(cx + radius + 3)}" y="${f1(cy - 5)}" font-family="${FONT_MONO}" font-size="8" fill="${PALETTE.inkMuted}">e1</text>`,
     `<text x="${f1(cx + 4)}" y="${f1(cy - radius - 2)}" font-family="${FONT_MONO}" font-size="8" fill="${PALETTE.inkMuted}">e2</text>`,
   );
 
@@ -278,8 +283,8 @@ export function renderSpanningSubspaceSvg(
 
   // Left-panel footer summary metrics
   parts.push(
-    `<text x="12" y="${height - 19}" font-family="${FONT_MONO}" font-size="8.5" fill="${PALETTE.inkSecondary}">ω=${safeNum(data.omegaDegrees).toFixed(1)}° · cos=${safeNum(data.cosineAB).toFixed(3)}</text>`,
-    `<text x="12" y="${height - 8}" font-family="${FONT_MONO}" font-size="8.5" fill="${PALETTE.specOxide}">‖x_next − Π‖=${safeNum(data.outOfPlaneNorm).toFixed(4)} (per-ch)</text>`,
+    `<text x="12" y="${height - 19}" font-family="${FONT_MONO}" font-size="8.5" fill="${PALETTE.inkSecondary}">ω=${metric(data.omegaDegrees, 1)}° · cos=${metric(data.cosineAB, 3)}</text>`,
+    `<text x="12" y="${height - 8}" font-family="${FONT_MONO}" font-size="8.5" fill="${PALETTE.specOxide}">‖x_next − Π‖=${metric(data.outOfPlaneNorm, 4)} (per-ch)</text>`,
   );
 
   // Right panel: 8-channel effective |alpha_hat_c| bar strip (highlighting > 1.0 extrapolation)
@@ -323,8 +328,8 @@ export function renderSpanningSubspaceSvg(
 
   const title = data.diagramTitle || 'Exact 2D Spanning-Subspace NLERP — span(a, b)';
   const ariaLabel =
-    `${title}. Exact angle omega ${safeNum(data.omegaDegrees).toFixed(1)} degrees, ` +
-    `out-of-plane norm ${safeNum(data.outOfPlaneNorm).toFixed(4)}, ` +
+    `${title}. Exact angle omega ${metric(data.omegaDegrees, 1)} degrees, ` +
+    `out-of-plane norm ${metric(data.outOfPlaneNorm, 4)}, ` +
     `max effective alpha ${f2(data.maxEffectiveAlpha)}.`;
 
   const extrapNote =
@@ -342,7 +347,7 @@ export function renderSpanningSubspaceSvg(
     svgMarkup: wrapSvg(width, height, ariaLabel, 'spanning_subspace', parts.join('')),
     epistemicCaveats: Object.freeze([
       `${DORY_ANTI_SLERP_PLAQUE} (${DORY_NLERP_MARKER}).`,
-      `Exact 2D orthonormal span(a, b): per-channel rates induce out-of-plane component ||x_next - Pi|| = ${safeNum(data.outOfPlaneNorm).toFixed(4)}. ${extrapNote}`,
+      `Exact 2D orthonormal span(a, b): per-channel rates induce out-of-plane component ||x_next - Pi|| = ${metric(data.outOfPlaneNorm, 4)}. ${extrapNote}`,
     ]),
   });
 }
@@ -452,7 +457,7 @@ export function renderExploratoryPcaSvg(
     `<line x1="${leftPanelW}" y1="34" x2="${leftPanelW}" y2="${height - 10}" stroke="${PALETTE.grid}" stroke-width="1"/>`,
     `<text x="${rightX}" y="42" font-family="${FONT_MONO}" font-size="8.3" font-weight="700" fill="${PALETTE.ink}">Exact 8D Loop Metrics</text>`,
     `<rect x="${rightX}" y="47" width="${rightW}" height="15" rx="2" fill="${PALETTE.bgSubtle}"/>`,
-    `<text x="${rightX + 3}" y="58" font-family="${FONT_MONO}" font-size="7.8" font-weight="700" fill="${PALETTE.inkSecondary}">t  ‖s‖   cos(x)  θ°    J_N</text>`,
+    `<text x="${rightX + 3}" y="58" font-family="${FONT_MONO}" font-size="7.8" font-weight="700" fill="${PALETTE.inkSecondary}">t  ‖sₜ‖  cosₜ  θₜ₋₁°  J_N</text>`,
   );
 
   // Local 120-deg anchor-map Jacobian caveat box (always clamped inside SVG height)
@@ -476,9 +481,9 @@ export function renderExploratoryPcaSvg(
     const ry = rowStartY + i * rowStepY;
     const isSel = m.loopIteration === metadata.selectedLoopIteration;
     const isLocalContract = m.entryAnchorJacobian.isLocalContractiveRegime;
-    const thetaDeg = safeNum(m.entryAnchorJacobian.angleDegrees);
-    const jac = safeNum(m.entryAnchorJacobian.epsStabilizedJacobianNorm);
-    const jacStr = jac >= 100 ? jac.toFixed(0) : jac.toFixed(2);
+    const thetaDeg = m.entryAnchorJacobian.angleDegrees;
+    const jac = m.entryAnchorJacobian.epsStabilizedJacobianNorm;
+    const jacStr = metric(jac, jac >= 100 ? 0 : 2);
 
     if (isSel) {
       parts.push(
@@ -487,8 +492,8 @@ export function renderExploratoryPcaSvg(
     }
     const rowColor = isSel ? PALETTE.specOxide : PALETTE.ink;
     const rowLine =
-      `t${m.loopIteration} ${safeNum(m.sNorm).toFixed(3)} ${fmtSigned(m.anchorCosine, 2)} ` +
-      `${thetaDeg.toFixed(0).padStart(3, ' ')}° ${jacStr.padStart(5, ' ')}`;
+      `t${m.loopIteration} ${metric(m.sNorm, 3)} ${fmtSigned(m.anchorCosine, 2)} ` +
+      `${metric(thetaDeg, 0).padStart(3, ' ')}° ${jacStr.padStart(5, ' ')}`;
 
     parts.push(
       `<text x="${rightX + 3}" y="${ry}" font-family="${FONT_MONO}" font-size="7.8" font-weight="${isSel ? '700' : '500'}" fill="${rowColor}">${escXml(rowLine)}</text>`,
@@ -509,12 +514,13 @@ export function renderExploratoryPcaSvg(
     `${metadata.loopMetrics8d.length} recurrent loops plotted.`;
 
   const caveats: string[] = [
+    'Exit cosine compares sₜ to x. Entry angle and J_N refer to sₜ₋₁ before anchor reinjection.',
     DORY_EXPLORATORY_PCA_BADGE,
     DORY_ANCHOR_MAP_CAVEAT_BADGE,
   ];
   if (metadata.counterfactualCoda !== null) {
     caveats.push(
-      `${metadata.counterfactualCoda.badge} (read-only historical Deep Coda KV; KL=${safeNum(metadata.counterfactualCoda.klFromFinalLoopNats).toFixed(4)} nats).`,
+      `${metadata.counterfactualCoda.badge} (read-only historical Deep Coda KV; KL=${metric(metadata.counterfactualCoda.klFromFinalLoopNats, 4)} nats).`,
     );
   }
 
@@ -579,7 +585,7 @@ export function renderDualRopePhasorsSvg(
       `<rect x="${f1(x0)}" y="${cardTop}" width="${f1(cardW)}" height="${f1(cardH)}" rx="5" ` +
         `fill="${isSel ? accentBg : PALETTE.bgSurface}" stroke="${isSel ? accentColor : PALETTE.border}" stroke-width="${isSel ? '1.5' : '0.9'}"/>`,
       `<text x="${f1(cx)}" y="${cardTop + 13}" text-anchor="middle" font-family="${FONT_MONO}" font-size="8.2" font-weight="700" fill="${isSel ? accentColor : PALETTE.ink}">P${p.planeIdx} (c${p.planeIdx},c${p.planeIdx + 4})</text>`,
-      `<text x="${f1(cx)}" y="${cardTop + 23}" text-anchor="middle" font-family="${FONT_MONO}" font-size="7.4" fill="${PALETTE.inkMuted}">ω=${safeNum(p.invFreq).toFixed(3)}</text>`,
+      `<text x="${f1(cx)}" y="${cardTop + 23}" text-anchor="middle" font-family="${FONT_MONO}" font-size="7.4" fill="${PALETTE.inkMuted}">ω=${metric(p.invFreq, 3)}</text>`,
       `<circle cx="${f1(cx)}" cy="${f1(cy)}" r="${f1(dialR)}" fill="${PALETTE.bgCard}" stroke="${PALETTE.axis}" stroke-width="0.9"/>`,
       `<line x1="${f1(cx - dialR)}" y1="${f1(cy)}" x2="${f1(cx + dialR)}" y2="${f1(cy)}" stroke="${PALETTE.grid}" stroke-width="0.7"/>`,
       `<line x1="${f1(cx)}" y1="${f1(cy - dialR)}" x2="${f1(cx)}" y2="${f1(cy + dialR)}" stroke="${PALETTE.grid}" stroke-width="0.7"/>`,
@@ -612,12 +618,12 @@ export function renderDualRopePhasorsSvg(
     drawPairVec(p.kRotPair, PALETTE.recurrentTeal, 1.8, false);
 
     // Relative phase angle wedge Delta phi = (qPos - kPos) * invFreq
-    const dPhiDeg = ((safeNum(p.deltaAngleRad) * 180) / Math.PI) % 360;
+    const dPhiDeg = ((p.deltaAngleRad * 180) / Math.PI) % 360;
     const periodStr =
-      p.periodTokens >= 100 ? `${p.periodTokens.toFixed(0)}t` : `${p.periodTokens.toFixed(1)}t`;
+      p.periodTokens >= 100 ? `${metric(p.periodTokens, 0)}t` : `${metric(p.periodTokens, 1)}t`;
     const footY = cardTop + cardH - 18;
     parts.push(
-      `<text x="${f1(cx)}" y="${f1(footY)}" text-anchor="middle" font-family="${FONT_MONO}" font-size="7.6" font-weight="600" fill="${PALETTE.codaAmber}">Δφ=${dPhiDeg.toFixed(0)}°</text>`,
+      `<text x="${f1(cx)}" y="${f1(footY)}" text-anchor="middle" font-family="${FONT_MONO}" font-size="7.6" font-weight="600" fill="${PALETTE.codaAmber}">Δφ=${metric(dPhiDeg, 0)}°</text>`,
       `<text x="${f1(cx)}" y="${f1(footY + 11)}" text-anchor="middle" font-family="${FONT_MONO}" font-size="7.3" fill="${PALETTE.inkMuted}">T=${periodStr}</text>`,
     );
   }
@@ -688,7 +694,12 @@ export function renderProductionKvScalingSvg(
   const maxLog2S = 18;
   const BYTES_PER_MIB = 1_048_576;
   const minLog10MiB = Math.log10(0.1);
-  const maxLog10MiB = Math.log10(65_536);
+  const series = [...new Set([1, 2, 4, 8, activeK])].sort((a, b) => a - b);
+  const colorFor = (k: number) => k === 1 ? PALETTE.swaCyan : k === 2 ? PALETTE.recurrentTeal
+    : k === 4 ? PALETTE.preludeIndigo : k === 8 ? PALETTE.codaAmber : PALETTE.specOxide;
+  const activeDepth = input.activeKvCacheMode === 'last_loop' ? 1 : activeK;
+  const total = (s: number, k: number) => computeProductionKvBytesBf16(s, k, 'per_loop').totalBytes;
+  const maxLog10MiB = Math.log10(Math.max(65_536, total(262_144, activeK) / BYTES_PER_MIB * 1.08));
 
   const xOfS = (s: number): number => {
     const l2 = Math.log2(Math.max(1, safeNum(s, 1)));
@@ -761,47 +772,17 @@ export function renderProductionKvScalingSvg(
       `<polygon points="${swaAreaPts.join(' ')}" fill="${PALETTE.swaCyan}" fill-opacity="0.11"/>`,
     );
 
-    const buildCurve = (
-      getter: (row: DoryProductionKvScalingRow) => number,
-      color: string,
-      strokeWidth: number,
-      dashed: boolean,
-    ): void => {
-      const pts: string[] = [];
-      for (let i = 0; i < rows.length; i += 1) {
-        const r = rows[i]!;
-        pts.push(`${f1(xOfS(r.seqLen))},${f1(yOfBytes(getter(r)))}`);
-      }
+    for (const k of series) {
+      const active = k === activeDepth;
+      const color = colorFor(k);
+      const points = rows.map(r => `${f1(xOfS(r.seqLen))},${f1(yOfBytes(total(r.seqLen, k)))}`);
+      const end = rows[rows.length - 1]!.seqLen;
       parts.push(
-        `<polyline points="${pts.join(' ')}" fill="none" stroke="${color}" stroke-width="${strokeWidth}"` +
-          `${dashed ? ' stroke-dasharray="4 2.5"' : ''} stroke-linecap="round" stroke-linejoin="round"/>`,
+        `<polyline data-depth="${k}" data-active="${active}" points="${points.join(' ')}" fill="none" stroke="${color}" stroke-width="${active ? 2.6 : 1.4}"` +
+          `${k === 8 ? ' stroke-dasharray="4 2.5"' : ''} stroke-linecap="round" stroke-linejoin="round"/>`,
+        `<circle cx="${f1(xOfS(end))}" cy="${f1(yOfBytes(total(end, k)))}" r="2.8" fill="${color}" stroke="#FFFFFF" stroke-width="0.8"/>`,
       );
-      const lastRow = rows[rows.length - 1]!;
-      const lx = xOfS(lastRow.seqLen);
-      const ly = yOfBytes(getter(lastRow));
-      parts.push(`<circle cx="${f1(lx)}" cy="${f1(ly)}" r="2.8" fill="${color}" stroke="#FFFFFF" stroke-width="0.8"/>`);
-    };
-
-    const isLastActive = input.activeKvCacheMode === 'last_loop' || activeK === 1;
-    buildCurve((r) => r.lastLoopPoint.totalBytes, PALETTE.swaCyan, isLastActive ? 2.5 : 1.7, false);
-    buildCurve(
-      (r) => r.perLoopK2Point.totalBytes,
-      PALETTE.recurrentTeal,
-      !isLastActive && activeK === 2 ? 2.5 : 1.6,
-      false,
-    );
-    buildCurve(
-      (r) => r.perLoopK4Point.totalBytes,
-      PALETTE.preludeIndigo,
-      !isLastActive && activeK === 4 ? 2.6 : 1.7,
-      false,
-    );
-    buildCurve(
-      (r) => r.perLoopK8Point.totalBytes,
-      PALETTE.codaAmber,
-      !isLastActive && activeK >= 6 ? 2.4 : 1.3,
-      true,
-    );
+    }
   }
 
   // Knee annotation pill at S=1,024
@@ -820,29 +801,21 @@ export function renderProductionKvScalingSvg(
     );
   }
 
-  // Bottom legend with exact 256K figures
-  const lastRow = rows.length > 0 ? rows[rows.length - 1]! : null;
-  const llEnd = lastRow ? formatBytesAdaptive(lastRow.lastLoopPoint.totalBytes) : '9.11 GiB';
-  const k2End = lastRow ? formatBytesAdaptive(lastRow.perLoopK2Point.totalBytes) : '14.16 GiB';
-  const k4End = lastRow ? formatBytesAdaptive(lastRow.perLoopK4Point.totalBytes) : '24.28 GiB';
-  const k8End = lastRow ? formatBytesAdaptive(lastRow.perLoopK8Point.totalBytes) : '44.52 GiB';
-
-  const legY = height - 13;
-  parts.push(
-    `<rect x="10" y="${legY - 6}" width="8" height="3" fill="${PALETTE.swaCyan}"/>`,
-    `<text x="21" y="${legY - 2}" font-family="${FONT_MONO}" font-size="7.3" fill="${PALETTE.ink}">last/k1 ${llEnd}</text>`,
-    `<rect x="106" y="${legY - 6}" width="8" height="3" fill="${PALETTE.recurrentTeal}"/>`,
-    `<text x="117" y="${legY - 2}" font-family="${FONT_MONO}" font-size="7.3" fill="${PALETTE.ink}">k2 ${k2End}</text>`,
-    `<rect x="194" y="${legY - 6}" width="8" height="3" fill="${PALETTE.preludeIndigo}"/>`,
-    `<text x="205" y="${legY - 2}" font-family="${FONT_MONO}" font-size="7.3" fill="${PALETTE.ink}">k4 ${k4End}</text>`,
-    `<rect x="286" y="${legY - 6}" width="8" height="3" fill="${PALETTE.codaAmber}"/>`,
-    `<text x="297" y="${legY - 2}" font-family="${FONT_MONO}" font-size="7.3" fill="${PALETTE.ink}">k8 ${k8End}</text>`,
-  );
+  // Keep the shared k=1/last_loop curve unique and reserve two legend lanes.
+  for (const [i, k] of series.entries()) {
+    const x = 10 + i % 3 * ((width - 20) / 3);
+    const y = height - 17 + Math.floor(i / 3) * 11;
+    const label = `${k === 1 ? 'last/k1' : 'k' + k} ${formatBytesAdaptive(total(262_144, k))}`;
+    parts.push(
+      `<rect x="${f1(x)}" y="${y - 5}" width="7" height="3" fill="${colorFor(k)}"/>`,
+      `<text x="${f1(x + 9)}" y="${y}" font-family="${FONT_MONO}" font-weight="${k === activeDepth ? 700 : 500}" font-size="7.3" fill="${PALETTE.ink}">${escXml(label)}</text>`,
+    );
+  }
 
   const title = 'Production BF16 Logical KV Scaling (1 -> 256K)';
   const ariaLabel =
     `${title}. Active mode ${input.activeKvCacheMode}, k=${activeK}, ` +
-    `S-invariant per_loop/last_loop ratio ${activeRatio.toFixed(3)}x, S=1,024 4x SWA knee.`;
+    `256K: ${formatBytesAdaptive(total(262_144, activeDepth))}. Fill: last_loop SWA only. S-invariant per_loop/last_loop ratio ${activeRatio.toFixed(3)}x, S=1,024 4x SWA knee.`;
 
   return Object.freeze({
     kind: 'kv_scaling_256k',
@@ -853,6 +826,7 @@ export function renderProductionKvScalingSvg(
     height,
     svgMarkup: wrapSvg(width, height, ariaLabel, 'kv_scaling_256k', parts.join('')),
     epistemicCaveats: Object.freeze([
+      'Fill: last_loop SWA only. The baseline is also per_loop at k=1.',
       'Production B=1 BF16 logical retained KV (4,096 B/tok/layer, visible min(S, W) slots); excludes paged-attention fragmentation and transient workspace.',
       `Exact S-Invariance Theorem: 3:1 SWA:Full in every stage locks KV_per_loop / KV_last_loop = (4+5k)/9 = ${activeRatio.toFixed(3)}x across every S in [1, 256K].`,
       'DR17: For k >= 2, last_loop trades (4+5k)/9 memory savings for prefill-partition dependence (chunk boundaries alter historical KV provenance).',
@@ -887,41 +861,57 @@ export function renderSelfSpecProbsSvg(
   );
 
   // 104-Bank Contract A Ownership Strip (8 Input + 20 L1 + 60 L2-4 + 8 Deep + 8 Shallow)
-  const bankStripY = 33;
+  const bankStripY = 31;
   const bankStripW = width - 16;
-  const segments: readonly { readonly n: number; readonly label: string; readonly color: string }[] = [
-    { n: metadata.inputBankCount, label: 'In 8', color: PALETTE.preludeIndigo },
-    { n: metadata.loop1SharedBankCount, label: 'L1 20 (Reused)', color: PALETTE.recurrentTeal },
-    { n: metadata.loops2To4VerifierBankCount, label: 'L2-4 60 (Deep)', color: PALETTE.fullIndigo },
-    { n: metadata.outputDeepBankCount, label: 'Deep 8', color: PALETTE.codaAmber },
-    { n: metadata.outputShallowBankCount, label: 'Shal 8', color: PALETTE.specOxide },
+  const segments: readonly { readonly n: number; readonly label: string; readonly shortLabel: string; readonly color: string }[] = [
+    { n: metadata.inputBankCount, label: 'In 8', shortLabel: `In ${metadata.inputBankCount}`, color: PALETTE.preludeIndigo },
+    { n: metadata.loop1SharedBankCount, label: 'L1 20 (Reused)', shortLabel: `L1 ${metadata.loop1SharedBankCount}`, color: PALETTE.recurrentTeal },
+    { n: metadata.loops2To4VerifierBankCount, label: 'L2-4 60 (Deep)', shortLabel: `L2-4 ${metadata.loops2To4VerifierBankCount}`, color: PALETTE.fullIndigo },
+    { n: metadata.outputDeepBankCount, label: 'Deep 8', shortLabel: `Deep ${metadata.outputDeepBankCount}`, color: PALETTE.codaAmber },
+    { n: metadata.outputShallowBankCount, label: 'Shal 8', shortLabel: `Shal ${metadata.outputShallowBankCount}`, color: PALETTE.specOxide },
   ];
   let curX = 8;
+  const hiddenLegendSegs: { readonly label: string; readonly color: string }[] = [];
   for (let i = 0; i < segments.length; i += 1) {
     const seg = segments[i]!;
     const segW = (seg.n / metadata.totalBankCount) * bankStripW;
     parts.push(
-      `<rect x="${f1(curX)}" y="${bankStripY}" width="${f1(Math.max(1, segW - 1))}" height="14" rx="2" fill="${seg.color}"/>`,
+      `<rect x="${f1(curX)}" y="${bankStripY}" width="${f1(Math.max(1, segW - 1))}" height="12" rx="2" fill="${seg.color}"/>`,
     );
     if (segW >= 30) {
       parts.push(
-        `<text x="${f1(curX + segW * 0.5)}" y="${bankStripY + 10}" text-anchor="middle" font-family="${FONT_MONO}" font-size="7.2" font-weight="700" fill="#FFFFFF">${seg.label}</text>`,
+        `<text x="${f1(curX + segW * 0.5)}" y="${bankStripY + 9}" text-anchor="middle" font-family="${FONT_MONO}" font-size="7.0" font-weight="700" fill="#FFFFFF">${seg.label}</text>`,
       );
+    } else {
+      hiddenLegendSegs.push({ label: seg.shortLabel, color: seg.color });
     }
     curX += segW;
   }
+  if (hiddenLegendSegs.length > 0) {
+    const legY = bankStripY + 19;
+    let legX = 10;
+    for (const item of hiddenLegendSegs) {
+      parts.push(
+        `<rect x="${f1(legX)}" y="${legY - 5.5}" width="6" height="6" rx="1" fill="${item.color}"/>`,
+        `<text x="${f1(legX + 8)}" y="${legY}" font-family="${FONT_MONO}" font-size="6.9" fill="${PALETTE.inkSecondary}">${item.label}</text>`,
+      );
+      legX += 8 + item.label.length * 4.5 + 10;
+    }
+  }
 
-  // Left panel: per-position grouped (q_j, p_j) bars
+  // Left panel: per-position grouped (q_j, p_j) bars with dedicated 13px top status-tag band
   const barAreaX = 14;
-  const barAreaY = 64;
+  const barAreaY = 66;
   const barAreaW = leftW - 20;
   const barAreaH = height - barAreaY - 56;
+  const tagBandH = 13;
+  const barPlotH = Math.max(20, barAreaH - tagBandH);
   const bars = metadata.positionBars;
   const nBars = Math.max(1, bars.length);
   const groupW = barAreaW / nBars;
 
   parts.push(
-    `<text x="${barAreaX}" y="58" font-family="${FONT_MONO}" font-size="8" font-weight="700" fill="${PALETTE.ink}">Draft q_j (k=1) vs. Target p_j (k=4)</text>`,
+    `<text x="${barAreaX}" y="61" font-family="${FONT_MONO}" font-size="7.8" font-weight="700" fill="${PALETTE.ink}">${summary.draftCount ? 'Draft q vs target p · mode if no q' : 'Deep target mode only (k=4)'}</text>`,
     `<line x1="${barAreaX}" y1="${barAreaY + barAreaH}" x2="${barAreaX + barAreaW}" y2="${barAreaY + barAreaH}" stroke="${PALETTE.axis}" stroke-width="1"/>`,
   );
 
@@ -940,8 +930,8 @@ export function renderSelfSpecProbsSvg(
     const bw = Math.max(6, Math.min(14, (groupW - 10) * 0.44));
     const qVal = Math.max(0, safeNum(b.proposalProb ?? 0));
     const pVal = Math.max(0, safeNum(b.targetProb ?? 0));
-    const qH = (qVal / maxProb) * barAreaH;
-    const pH = (pVal / maxProb) * barAreaH;
+    const qH = (qVal / maxProb) * barPlotH;
+    const pH = (pVal / maxProb) * barPlotH;
 
     if (isSel) {
       parts.push(
@@ -964,14 +954,14 @@ export function renderSelfSpecProbsSvg(
 
     // Threshold marker r * q[d] when stochastic test ran
     if (b.uniformVariate !== null && b.proposalProb !== null) {
-      const rqH = ((b.uniformVariate * qVal) / maxProb) * barAreaH;
+      const rqH = ((b.uniformVariate * qVal) / maxProb) * barPlotH;
       const ty = barAreaY + barAreaH - rqH;
       parts.push(
         `<line x1="${f1(qx - 1)}" y1="${f1(ty)}" x2="${f1(px + bw + 1)}" y2="${f1(ty)}" stroke="${PALETTE.specOxide}" stroke-width="1.2" stroke-dasharray="2 1.5"/>`,
       );
     }
 
-    const statusTag = b.isBonusSlot
+    const statusTag = !summary.draftCount ? 'DEEP' : b.isBonusSlot
       ? 'BON'
       : b.accepted === true
         ? 'ACC'
@@ -998,8 +988,8 @@ export function renderSelfSpecProbsSvg(
   const rightX = leftW + 6;
   const rightW = Math.max(96, width - rightX - 10);
   parts.push(
-    `<line x1="${leftW}" y1="52" x2="${leftW}" y2="${height - 40}" stroke="${PALETTE.grid}" stroke-width="1"/>`,
-    `<text x="${rightX}" y="58" font-family="${FONT_MONO}" font-size="8" font-weight="700" fill="${PALETTE.ink}">Binary64 Residual p_res</text>`,
+    `<line x1="${leftW}" y1="55" x2="${leftW}" y2="${height - 40}" stroke="${PALETTE.grid}" stroke-width="1"/>`,
+    `<text x="${rightX}" y="61" font-family="${FONT_MONO}" font-size="7.8" font-weight="700" fill="${PALETTE.ink}">${summary.draftCount ? 'Binary64 Residual p_res' : 'No draft'}</text>`,
   );
 
   if (metadata.residualTopTokens.length > 0) {
@@ -1027,9 +1017,9 @@ export function renderSelfSpecProbsSvg(
     parts.push(
       `<rect x="${rightX}" y="70" width="${rightW}" height="62" rx="4" fill="${PALETTE.nlerpBg}" stroke="#A3DEC2" stroke-width="0.8"/>`,
       `<text x="${rightX + 6}" y="86" font-family="${FONT_MONO}" font-size="7.8" font-weight="700" fill="${PALETTE.nlerpEmerald}">No Residual Needed</text>`,
-      `<text x="${rightX + 6}" y="99" font-family="${FONT_SANS}" font-size="8" fill="${PALETTE.inkSecondary}">Accepted ${summary.acceptedDraftCount}/${summary.draftCount} drafts.</text>`,
+      `<text x="${rightX + 6}" y="99" font-family="${FONT_SANS}" font-size="8" fill="${PALETTE.inkSecondary}">${summary.draftCount ? `Accepted ${summary.acceptedDraftCount}/${summary.draftCount} drafts.` : 'Deep-only tail.'}</text>`,
       `<text x="${rightX + 6}" y="112" font-family="${FONT_SANS}" font-size="8" fill="${PALETTE.inkSecondary}">Shal Coda catch-up: ${metadata.shallowCodaCatchupExecuted ? '1-tok' : '0'}</text>`,
-      `<text x="${rightX + 6}" y="124" font-family="${FONT_MONO}" font-size="7.2" fill="${PALETTE.inkMuted}">${escXml(metadata.divisionFreeBinary64Rule)}</text>`,
+      `<text x="${rightX + 6}" y="124" font-family="${FONT_MONO}" font-size="7.2" fill="${PALETTE.inkMuted}">${summary.draftCount ? escXml(metadata.divisionFreeBinary64Rule) : ''}</text>`,
     );
   }
 
@@ -1062,7 +1052,7 @@ export function renderSelfSpecProbsSvg(
     );
   }
   parts.push(
-    `<text x="12" y="${height - 8}" font-family="${FONT_MONO}" font-size="7.4" fill="${PALETTE.inkMuted}">Acc ${summary.acceptedDraftCount}/${summary.draftCount} · Reused ${summary.reusedActivationPositions} · Rolled back ${metadata.rolledBackPositions} · Rule: ${escXml(metadata.divisionFreeBinary64Rule)}</text>`,
+    `<text x="12" y="${height - 8}" font-family="${FONT_MONO}" font-size="7.4" fill="${PALETTE.inkMuted}">Acc ${summary.acceptedDraftCount}/${summary.draftCount} · Reused ${summary.reusedActivationPositions} · Rolled back ${metadata.rolledBackPositions} · Rule: ${summary.draftCount ? escXml(metadata.divisionFreeBinary64Rule) : ''}</text>`,
   );
 
   const title = 'Self-Speculative Acceptance (q_j vs. p_j) & Binary64 Residual';
@@ -1099,7 +1089,7 @@ export function renderTbptlSchematicSvg(
   dims?: DorySvgChartDimensions,
 ): DorySvgChartRenderResult {
   const width = clampDim(dims?.width, 392, 260, 1200);
-  const height = clampDim(dims?.height, 246, 180, 900);
+  const height = clampDim(dims?.height, 246, 228, 900);
 
   const parts: string[] = [];
 
@@ -1178,7 +1168,7 @@ export function renderTbptlSchematicSvg(
   const chipY = 128;
   parts.push(
     `<rect x="12" y="${chipY}" width="${width - 24}" height="17" rx="3" fill="${PALETTE.bgSurface}" stroke="${PALETTE.border}" stroke-width="0.7"/>`,
-    `<text x="18" y="${chipY + 11}" font-family="${FONT_MONO}" font-size="7.6" fill="${PALETTE.inkSecondary}">ELR rank override: ${schematic.elrRankOverride} · GRPO RLVR curriculum: ${schematic.rlvrDifficultyRatio} (α=${schematic.rlvrAlpha}) · 0 fake quant toggles</text>`,
+    `<text x="18" y="${chipY + 11}" font-family="${FONT_MONO}" font-size="7.6" fill="${PALETTE.inkSecondary}">ELR rank ${metric(schematic.elrRankOverride, 1)} · RLVR ${escXml(schematic.rlvrDifficultyRatio)} (α=${metric(schematic.rlvrAlpha, 1)}) · 0 fake quant toggles</text>`,
   );
 
   // Lower strip: 5-Stage Training Timeline
@@ -1205,7 +1195,7 @@ export function renderTbptlSchematicSvg(
   }
 
   parts.push(
-    `<text x="12" y="${height - 5}" font-family="${FONT_MONO}" font-size="7.2" fill="${PALETTE.readonlySlate}">Strictly conceptual metadata from arXiv:2611.03998 — zero training loops or optimizer state in browser.</text>`,
+    `<text x="12" y="${height - 5}" font-family="${FONT_MONO}" font-size="7.2" fill="${PALETTE.readonlySlate}">arXiv:2611.03998 · No training or optimizer state in the browser.</text>`,
   );
 
   const title = 'TBPTL Depth-1 Stop-Gradient & 5-Stage Training Schematic';
@@ -1295,6 +1285,33 @@ export function buildChartsForDoryScene(
   return Object.freeze(out);
 }
 
+// Measure mounted text using the actual browser font. Keep all labels (including
+// short-viewport captions); stagger crowded trajectory labels in adjacent lanes.
+function fitChartLabels(host: HTMLElement): void {
+  const svg = host.querySelector?.('svg');
+  if (!svg || !svg.viewBox) return;
+  const { width, height } = svg.viewBox.baseVal;
+  const labels = Array.from(svg.querySelectorAll('text'), el => ({ el, box: el.getBBox() }));
+  const occupied: { x: number; y: number; w: number; h: number }[] = [];
+  for (const { el, box } of labels) {
+    if (!box.width || !box.height) continue;
+    const w = Math.min(box.width, width - 8);
+    const x = Math.min(Math.max(box.x, 4), width - 4 - w);
+    const h = box.height;
+    if (w < box.width) {
+      el.setAttribute('textLength', String(w));
+      el.setAttribute('lengthAdjust', 'spacingAndGlyphs');
+    }
+    for (const lane of [0, -1, 1, -2, 2, -3, 3]) {
+      const y = Math.min(Math.max(2, box.y + lane * (h + 2)), height - h - 2);
+      if (occupied.some(r => x < r.x + r.w && x + w > r.x && y < r.y + r.h && y + h > r.y)) continue;
+      occupied.push({ x, y, w, h });
+      if (x !== box.x || y !== box.y) el.setAttribute('transform', `translate(${x - box.x},${y - box.y})`);
+      break;
+    }
+  }
+}
+
 /**
  * Mounts the responsive editorial 2D `<svg>` analytical charts panel into `host`.
  */
@@ -1311,6 +1328,7 @@ export function createDoryChartsPanel(host: HTMLElement): DoryAnalyticalChartsPa
   let disposed = false;
 
   const clear = (): void => {
+    if (root.hidden && renderedKinds.length === 0 && lastRenderSignature === '') return;
     root.innerHTML = '';
     root.hidden = true;
     renderedKinds = Object.freeze([]);
@@ -1330,9 +1348,8 @@ export function createDoryChartsPanel(host: HTMLElement): DoryAnalyticalChartsPa
         return renderedKinds;
       }
 
-      const signature = charts
-        .map((c) => `${c.kind}|${c.title}|${c.badge ?? ''}|${c.svgMarkup.length}|${c.svgMarkup}`)
-        .join('||');
+      const signature = JSON.stringify(charts.map(c =>
+        [c.kind, c.title, c.badge, c.svgMarkup, c.epistemicCaveats]));
       if (signature === lastRenderSignature) {
         root.hidden = false;
         return renderedKinds;
@@ -1386,6 +1403,7 @@ export function createDoryChartsPanel(host: HTMLElement): DoryAnalyticalChartsPa
         }
 
         root.appendChild(card);
+        fitChartLabels(svgWrap);
       }
 
       renderedKinds = Object.freeze(kinds);

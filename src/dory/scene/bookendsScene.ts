@@ -47,6 +47,7 @@ import {
   RIBBON_COLOR_EMERALD,
   RIBBON_COLOR_PERIWINKLE,
   RIBBON_KIND_ARROW_POS_X,
+  RIBBON_KIND_ARROW_NEG_X,
   type DimensionCaliper,
   type LandmarkAnchor,
 } from '../../render/primitives';
@@ -332,7 +333,7 @@ interface PlacedBookendSheet {
 
 function buildBookendsHoveredPopover(
   hovered: DoryPickIdentity | null | undefined,
-  ctx: DoryResolvedSessionContext,
+  ctx: Pick<DoryResolvedSessionContext, 'kLoops' | 'kvCacheMode' | 'executionMode'>,
   sheetsByPartId: ReadonlyMap<string, PlacedBookendSheet>,
   checkpointRows: readonly DoryCheckpointFormatReadoutRow[],
   checkpointCenters: ReadonlyMap<DoryCheckpointFormatId, readonly [number, number, number]>,
@@ -376,7 +377,7 @@ function buildBookendsHoveredPopover(
       equation:
         row.safetensorsContainerExact === true
           ? `8 + ${row.headerJsonBytes!.toLocaleString('en-US')} hdr + ${row.payloadBytes!.toLocaleString('en-US')} payload = ${row.totalFileBytes.toLocaleString('en-US')} B`
-          : `${row.quantScheme} · ${row.totalFileBytes.toLocaleString('en-US')} B`,
+          : `GGUF v3: ${row.dataOffsetBytes.toLocaleString('en-US')} aligned prefix + ${row.payloadBytes!.toLocaleString('en-US')} payload = ${row.totalFileBytes.toLocaleString('en-US')} B`,
       valueText: row.totalFormatted.dualLabel,
     });
   }
@@ -596,17 +597,18 @@ export function buildDoryBookendsScene(
   const argMaxTokenId = argmaxIndex(scaledLogitsRow, 0, vocabSize);
   const argMaxTokenText = decodeDoryToken(argMaxTokenId);
 
-  // Determine emitted / sampled next token at `selectedTokenPos`
-  let sampledTokenId: number | null = null;
-  if (selectedTokenPos === ctx.record.committedLen - 1) {
-    sampledTokenId =
-      ctx.record.pendingToken ??
-      (ctx.record.emittedTokens.length > 0
-        ? ctx.record.emittedTokens[ctx.record.emittedTokens.length - 1]!
-        : null);
-  } else if (selectedTokenPos + 1 < ctx.record.committedSequence.length) {
-    sampledTokenId = ctx.record.committedSequence[selectedTokenPos + 1]!;
-  }
+  // A prefill row predicts a supplied token even at a partition boundary.
+  // For a generated continuation, only attribute a committed successor or
+  // this exact record's pending draw. The last emission may be the input!
+  const nextPos = selectedTokenPos + 1;
+  const atBoundary = nextPos === ctx.record.committedLen;
+  const suppliedNextTokenId = atBoundary
+    ? ctx.record.pendingToken === null && ctx.record.executionMode === 'standard'
+      ? ctx.branch.promptTokens[nextPos] ?? null
+      : null
+    : ctx.record.kind !== 'spec_cycle' ? ctx.record.committedSequence[nextPos] ?? null : null;
+  const sampledTokenId = atBoundary ? ctx.record.pendingToken
+    : ctx.record.kind === 'spec_cycle' ? ctx.record.committedSequence[nextPos] ?? null : null;
   const sampledTokenText = sampledTokenId !== null ? decodeDoryToken(sampledTokenId) : null;
 
   const selectedVocabTokenId =
@@ -711,6 +713,7 @@ export function buildDoryBookendsScene(
     logitScaleRange,
     argMaxTokenId,
     argMaxTokenText,
+    suppliedNextTokenId,
     sampledTokenId,
     sampledTokenText,
     tbptlDepth: tbptlReadout.tbptlDepth,
@@ -915,6 +918,7 @@ export function buildDoryBookendsScene(
       frame,
     });
 
+    const timeRows = spec.partId === 'bookend_embed_tokens' || spec.partId === 'bookend_coda_hidden';
     const meta = encodeDoryPickMetadata({
       physicalLayerIdx: null,
       bayId: 0,
@@ -922,8 +926,8 @@ export function buildDoryBookendsScene(
       loopIteration: 0,
       partId: spec.partId,
       tensorKey: spec.tensorKey,
-      tokenIndex: selectedTokenOffset,
-      absTokenPos: selectedTokenPos,
+      ...(timeRows ? {} : { tokenIndex: selectedTokenOffset }),
+      absTokenPos: timeRows ? trace.startPos : selectedTokenPos,
       gridCols: spec.gridCols,
       gridRows: spec.gridRows,
       modelWeightId: ctx.params.modelWeightId,
@@ -1857,13 +1861,13 @@ export function buildDoryBookendsScene(
     alpha: 0.34,
   });
   ribbons.push({
-    cx: 12.82,
+    cx: (12.82 + 9.45) / 2,
     cy: 0.16,
     cz: 1.9,
     ex: 0.52,
     ey: 0.06,
     ez: 0.24,
-    kind: RIBBON_KIND_ARROW_POS_X,
+    kind: RIBBON_KIND_ARROW_NEG_X,
     colorId: RIBBON_COLOR_EMERALD,
     alpha: 0.34,
   });
@@ -1902,7 +1906,9 @@ export function buildDoryBookendsScene(
       id: 'anchor_bookend_softmax',
       label: `Binary64 Softmax -> argmax #${argMaxTokenId} "${argMaxTokenText}"`,
       sublabel:
-        sampledTokenText !== null
+        suppliedNextTokenId !== null
+          ? `Supplied next: #${suppliedNextTokenId} "${decodeDoryToken(suppliedNextTokenId)}"`
+          : sampledTokenText !== null
           ? `Sampled next: #${sampledTokenId} "${sampledTokenText}" · Top prob ${(topLogitRows[0]?.prob ?? 0).toFixed(4)}`
           : `Top prob ${(topLogitRows[0]?.prob ?? 0).toFixed(4)} · Strictly separated raw -> scaled -> prob`,
       worldPos: localToWorldOnFrame(sheetTop12Stages.frame, 0, 0.78, 0.65),
@@ -2041,7 +2047,7 @@ export function buildDoryBookendsScene(
         `MXFP8-PTQ (${formatDoryDualBytes(checkpointRows[1]!.totalFileBytes).dualLabel}, config.json MSE E8M0 search DR15), ` +
         `NVFP4-QAD (${formatDoryDualBytes(checkpointRows[2]!.totalFileBytes).dualLabel}), and ` +
         `GGUF Q5_K_M (${formatDoryDualBytes(checkpointRows[3]!.totalFileBytes).dualLabel}). ` +
-        `All 3 safetensors headers reconcile to exact 0 B diff vs. HF LFS with 219 unquantized BF16 tensors (1.252 GiB) and 288 quantized linear matrices. ` +
+        `All 3 safetensors headers reconcile to exact 0 B diff vs. HF LFS and the GGUF directory also reconciles. The quantized releases retain 219 BF16 tensors and quantize 288 linear matrices. ` +
         `Governing license: OpenMDW-1.1 (DR16).`,
       tone: 'readonly',
       worldPos: Object.freeze([12.0, maxBarHeight * 0.65, ckptZ] as const),
@@ -2062,21 +2068,24 @@ export function buildDoryBookendsScene(
   ];
 
   // Active cell popover
-  const activeCellPopover = buildBookendsHoveredPopover(
-    options.hoveredCell,
-    ctx,
-    sheetsByPartId,
-    checkpointRows,
-    checkpointCenters,
-    tbptlCenters,
-    params,
-    rawLogitsRow,
-    effLogitScale,
-    scaledLogitsRow,
-    probsRowF32,
-    metadata,
-    tokenLabels,
-  );
+  const role = { kLoops: ctx.kLoops, kvCacheMode: ctx.kvCacheMode, executionMode: ctx.executionMode };
+  const resolvePopover = (cell: DoryPickIdentity): CellPopoverSpec | null =>
+    buildBookendsHoveredPopover(
+      cell,
+      role,
+      sheetsByPartId,
+      checkpointRows,
+      checkpointCenters,
+      tbptlCenters,
+      params,
+      rawLogitsRow,
+      effLogitScale,
+      scaledLogitsRow,
+      probsRowF32,
+      metadata,
+      tokenLabels,
+    );
+  const activeCellPopover = options.hoveredCell ? resolvePopover(options.hoveredCell) : null;
 
   const stageBoundaryAabb = computeBoundsFromPoints(
     [
@@ -2138,6 +2147,7 @@ export function buildDoryBookendsScene(
     calipers: Object.freeze(calipers),
     activeCellGrids: Object.freeze(activeCellGrids),
     activeCellPopover,
+    resolvePopover,
     bookendsMetadata: metadata,
   });
 

@@ -23,7 +23,7 @@
  */
 
 import { runDoryForwardChunk, runDoryOutputCoda } from './forward';
-import { cloneDoryKvCache, createDoryKvCache, measureDoryKvCacheBytes } from './kvCache';
+import { transactKv, cloneDoryKvCache, createDoryKvCache, measureDoryKvCacheBytes } from './kvCache';
 import {
   anchorMapJacobianNorm,
   cosineSimilarity8d,
@@ -33,7 +33,7 @@ import {
 import { getDefaultDoryModelParameters, listDoryCanonicalTensors } from './parameters';
 import { createDoryPrng } from './prng';
 import { buildDoryDualRopeTables } from './rope';
-import { validateDoryRecurrentLoops } from './spec';
+import { computeMiniKvCacheBytes, validateDoryRecurrentLoops } from './spec';
 import {
   logitsToSamplingProbsFloat64,
   normalizeSamplingConfig,
@@ -52,6 +52,7 @@ import {
   DORY_SPEC_DEFAULT_GAMMA,
   DORY_SPEC_VERIFY_LOOPS,
   DorySessionImmutableConfigError,
+  DoryCapacityError,
   type DoryCheckpointLruEntryMeta,
   type DoryCheckpointLruStats,
   type DoryCounterfactualCodaResult,
@@ -99,6 +100,7 @@ interface InternalBranch {
   readonly forkReason: DorySessionForkReason;
   readonly config: DorySessionBranchConfig;
   readonly promptTokens: readonly number[];
+  readonly prefillChunkSizes: readonly number[];
   readonly committedTokens: number[];
   readonly emittedTokens: number[];
   readonly recordIds: string[];
@@ -720,10 +722,10 @@ export function createDorySession(options: DorySessionCreateOptions = {}): DoryS
   const singletonWeightBytes = sumUniqueBufferBytes(singletonWeightBuffers);
 
   // Live session state
-  const branchesById = new Map<string, InternalBranch>();
-  const recordsById = new Map<string, DorySessionRecord>();
-  const replayMetaByRecordId = new Map<string, InternalRecordReplayMeta>();
-  const checkpointPool = new Map<string, InternalCheckpointEntry>();
+  let branchesById = new Map<string, InternalBranch>();
+  let recordsById = new Map<string, DorySessionRecord>();
+  let replayMetaByRecordId = new Map<string, InternalRecordReplayMeta>();
+  let checkpointPool = new Map<string, InternalCheckpointEntry>();
 
   let activeBranchId: string | null = null;
   let activeRecordId: string | null = null;
@@ -736,6 +738,61 @@ export function createDorySession(options: DorySessionCreateOptions = {}): DoryS
   let poolHitCount = 0;
   let poolMissCount = 0;
   let poolEvictionCount = 0;
+
+  // Immutable records/checkpoint payloads are shared by candidate and live maps;
+  // the single mutable writer is journaled through admission. Retention excludes
+  // this temporary working set. Reset builds replacement maps as one transaction.
+  function transact<T>(run: () => T, writer?: string | null, preview = false): T {
+    const live = {
+      branchesById, recordsById, replayMetaByRecordId, checkpointPool,
+      activeBranchId, activeRecordId, seqCounter, branchIdCounter, recordIdCounter,
+      poolUsedBytes, poolHitCount, poolMissCount, poolEvictionCount,
+    };
+    try {
+      branchesById = new Map();
+      live.branchesById.forEach((b, id) => {
+        branchesById.set(id, {
+          ...b, recordIds: [...b.recordIds],
+          ...(writer === id ? {
+            committedTokens: [...b.committedTokens], emittedTokens: [...b.emittedTokens],
+            prng: b.prng.clone(),
+          } : {}),
+        });
+      });
+      recordsById = new Map(live.recordsById);
+      replayMetaByRecordId = new Map(live.replayMetaByRecordId);
+      checkpointPool = new Map();
+      live.checkpointPool.forEach((v, k) => checkpointPool.set(k, { ...v }));
+      const target = writer && branchesById.get(writer);
+      const apply = () => {
+        const result = run();
+        const pins = new Set<string>();
+        if (activeBranchId) {
+          pins.add(activeBranchId);
+          const owner = branchesById.get(activeBranchId)!;
+          if (owner.parentBranchId && !live.branchesById.has(activeBranchId)) pins.add(owner.parentBranchId);
+          if (live.activeBranchId && live.activeBranchId !== activeBranchId) pins.add(live.activeBranchId);
+        }
+        admit(pins, live.activeRecordId);
+        return result;
+      };
+      const result = target ? transactKv(target.kvCache, apply, preview) : apply();
+      if (!preview) return result;
+      restore();
+      return result;
+    } catch (err) {
+      restore();
+      throw err;
+    }
+
+    function restore(): void {
+      ({
+        branchesById, recordsById, replayMetaByRecordId, checkpointPool,
+        activeBranchId, activeRecordId, seqCounter, branchIdCounter, recordIdCounter,
+        poolUsedBytes, poolHitCount, poolMissCount, poolEvictionCount,
+      } = live);
+    }
+  }
 
   function nextSeq(): number {
     seqCounter += 1;
@@ -944,85 +1001,61 @@ export function createDorySession(options: DorySessionCreateOptions = {}): DoryS
     }
   }
 
-  function enforceBranchCap(pinnedBranchIds: ReadonlySet<string>): void {
-    while (branchesById.size > bounds.maxBranches) {
-      let victim: InternalBranch | null = null;
-      branchesById.forEach((b) => {
-        if (pinnedBranchIds.has(b.branchId)) {
-          return;
-        }
-        if (victim === null || b.lastActiveSeq < victim.lastActiveSeq) {
-          victim = b;
-        }
-      });
-      if (victim === null) {
-        // Fallback if all branches are pinned (e.g. maxBranches === 1): evict oldest non-active
-        branchesById.forEach((b) => {
-          if (b.branchId === activeBranchId) {
-            return;
-          }
-          if (victim === null || b.lastActiveSeq < victim.lastActiveSeq) {
-            victim = b;
-          }
-        });
+  // Each owner is independently allocated, including checkpoints and forks.
+  // Cache exact Set<ArrayBufferLike> totals for immutable backing sets only.
+  // No size estimate serves as admission proof. measureMemory remains an
+  // independent full-union audit, including cross-owner alias verification.
+  const sizes = new WeakMap<object, number>();
+  function retainedBytes(): number {
+    let total = singletonWeightBytes + poolUsedBytes;
+    for (const b of branchesById.values()) {
+      let n = sizes.get(b.kvCache);
+      if (n === undefined) {
+        n = measureDoryKvCacheBytes(b.kvCache).totalUniqueBufferBytes;
+        sizes.set(b.kvCache, n);
       }
-      if (victim === null) {
-        break;
-      }
-      evictBranchById((victim as InternalBranch).branchId);
+      total += n;
     }
+    for (const r of recordsById.values()) {
+      let n = sizes.get(r);
+      if (n === undefined) {
+        const buffers = new Set<ArrayBufferLike>();
+        collectRecordBuffers(r, buffers, buffers, singletonWeightBuffers);
+        n = sumUniqueBufferBytes(buffers);
+        sizes.set(r, n);
+      }
+      total += n;
+    }
+    return total;
   }
 
-  function enforceRecordCap(): void {
-    while (recordsById.size > bounds.maxRecords) {
-      const pinnedRecordIds = new Set<string>();
-      branchesById.forEach((b) => {
-        pinnedRecordIds.add(b.headRecordId);
-      });
-      if (activeRecordId !== null) {
-        pinnedRecordIds.add(activeRecordId);
+  function admit(pins: ReadonlySet<string>, cursor: string | null): void {
+    function evictUnpinned() {
+      let victim: InternalBranch | undefined;
+      for (const b of branchesById.values()) {
+        if (pins.has(b.branchId)) continue;
+        if (!victim || b.lastActiveSeq < victim.lastActiveSeq) victim = b;
       }
-
-      let victim: DorySessionRecord | null = null;
-      recordsById.forEach((rec) => {
-        if (pinnedRecordIds.has(rec.recordId)) {
-          return;
-        }
-        if (victim === null || rec.createdAtSeq < victim.createdAtSeq) {
-          victim = rec;
-        }
-      });
-
-      if (victim === null) {
-        // Pathological case: bounds.maxRecords < live branch count -> evict oldest non-active branch
-        let oldestBranch: InternalBranch | null = null;
-        branchesById.forEach((b) => {
-          if (b.branchId === activeBranchId) {
-            return;
-          }
-          if (oldestBranch === null || b.lastActiveSeq < oldestBranch.lastActiveSeq) {
-            oldestBranch = b;
-          }
-        });
-        if (oldestBranch === null) {
-          break;
-        }
-        evictBranchById((oldestBranch as InternalBranch).branchId);
-        continue;
-      }
-
-      const vRec = victim as DorySessionRecord;
-      recordsById.delete(vRec.recordId);
-      replayMetaByRecordId.delete(vRec.recordId);
-      purgeCheckpointsForRecord(vRec.recordId);
-
-      const owner = branchesById.get(vRec.branchId);
-      if (owner !== undefined) {
-        const idx = owner.recordIds.indexOf(vRec.recordId);
-        if (idx >= 0) {
-          owner.recordIds.splice(idx, 1);
-        }
-      }
+      if (!victim) throw new DoryCapacityError('all remaining branches are protected');
+      evictBranchById(victim.branchId);
+    }
+    while (branchesById.size > bounds.maxBranches) evictUnpinned();
+    while (retainedBytes() > bounds.maxSessionRetainedBytes && checkpointPool.size) {
+      const oldest = getCheckpointLruStats().entries[0];
+      deleteCheckpointKey(oldest.checkpointKey);
+      poolEvictionCount++;
+    }
+    const owner = activeBranchId ? branchesById.get(activeBranchId) : null;
+    while (recordsById.size > bounds.maxRecords || retainedBytes() > bounds.maxSessionRetainedBytes) {
+      const victim = Array.from(recordsById.values()).find(r =>
+        r.recordId !== cursor && r.recordId !== owner?.forkRecordId &&
+        r.recordId !== branchesById.get(r.branchId)?.headRecordId);
+      if (!victim) { evictUnpinned(); continue; }
+      const ids = branchesById.get(victim.branchId)!.recordIds;
+      ids.splice(ids.indexOf(victim.recordId), 1);
+      recordsById.delete(victim.recordId);
+      replayMetaByRecordId.delete(victim.recordId);
+      purgeCheckpointsForRecord(victim.recordId);
     }
   }
 
@@ -1043,7 +1076,6 @@ export function createDorySession(options: DorySessionCreateOptions = {}): DoryS
     if (captureCheckpoint) {
       maybeInsertCheckpoint(branch, record);
     }
-    enforceRecordCap();
   }
 
   // --------------------------------------------------------------------------
@@ -1060,6 +1092,7 @@ export function createDorySession(options: DorySessionCreateOptions = {}): DoryS
       forkReason: branch.forkReason,
       config: branch.config,
       promptTokens: copyInt32FromArrayLike(branch.promptTokens),
+      prefillChunkSizes: branch.prefillChunkSizes,
       chunkSizes: Object.freeze([...branch.kvCache.chunkSizes]),
       committedTokens: copyInt32FromArrayLike(branch.committedTokens),
       committedLen: branch.kvCache.committedLen,
@@ -1532,6 +1565,13 @@ export function createDorySession(options: DorySessionCreateOptions = {}): DoryS
       initialSampleUniform,
     } = args;
 
+    const { kLoops, kvCacheMode, includeShallowCoda } = branchConfig;
+    const needed = computeMiniKvCacheBytes(kLoops, kvCacheMode, includeShallowCoda, config);
+    if (!Number.isSafeInteger(kLoops) || kLoops > 0x7fffffff ||
+        needed.totalAllocatedBytes + singletonWeightBytes > bounds.maxSessionRetainedBytes ||
+        kLoops * config.hiddenSize * 8 > bounds.maxSessionRetainedBytes) {
+      throw new DoryCapacityError('requested depth cannot fit in the retained byte budget');
+    }
     validateExplicitUniform(initialSampleUniform, 'initialSampleUniform');
     const chunks = validatePrefillChunkSizes(
       prefillChunkSizes,
@@ -1574,6 +1614,7 @@ export function createDorySession(options: DorySessionCreateOptions = {}): DoryS
         forkReason,
         config: branchConfig,
         promptTokens: Object.freeze([...promptTokens]),
+        prefillChunkSizes: Object.freeze([...chunks]),
         committedTokens: committedArr,
         emittedTokens: emittedArr,
         recordIds: [],
@@ -1638,12 +1679,6 @@ export function createDorySession(options: DorySessionCreateOptions = {}): DoryS
       };
 
       registerRecord(branch, record, replayMeta, true);
-      const pinned = new Set<string>([branchId]);
-      if (parentBranchId !== null) {
-        pinned.add(parentBranchId);
-      }
-      enforceBranchCap(pinned);
-      enforceRecordCap();
       return record;
     }
 
@@ -1663,6 +1698,7 @@ export function createDorySession(options: DorySessionCreateOptions = {}): DoryS
       forkReason,
       config: branchConfig,
       promptTokens: Object.freeze([...promptTokens]),
+      prefillChunkSizes: Object.freeze([...chunks]),
       committedTokens: [],
       emittedTokens: [],
       recordIds: [],
@@ -1698,12 +1734,6 @@ export function createDorySession(options: DorySessionCreateOptions = {}): DoryS
       );
     }
 
-    const pinned = new Set<string>([branchId]);
-    if (parentBranchId !== null) {
-      pinned.add(parentBranchId);
-    }
-    enforceBranchCap(pinned);
-    enforceRecordCap();
     return lastRecord!;
   }
 
@@ -1716,8 +1746,22 @@ export function createDorySession(options: DorySessionCreateOptions = {}): DoryS
     return branch !== undefined ? buildBranchSnapshot(branch) : null;
   }
 
+  // Object.freeze cannot seal a typed array's elements. Never lend the
+  // replay-owned views through *any* public read or mutation return value.
+  function snapshotRecord(r: DorySessionRecord): DorySessionRecord {
+    return Object.freeze({
+      ...r, inputTokens: r.inputTokens.slice(), emittedTokens: r.emittedTokens.slice(),
+      committedSequence: r.committedSequence.slice(), lastTokenScaledLogits: r.lastTokenScaledLogits.slice(),
+      lastTokenProbs: r.lastTokenProbs.slice(), lastTokenXAnchor: r.lastTokenXAnchor.slice(),
+      lastTokenLoopEntryStates: Object.freeze(r.lastTokenLoopEntryStates.map(copyFloat32)),
+      lastTokenLoopExitStates: Object.freeze(r.lastTokenLoopExitStates.map(copyFloat32)),
+      specSummary: cloneSpecSummary(r.specSummary),
+    });
+  }
+
   function getRecord(recordId: string): DorySessionRecord | null {
-    return recordsById.get(recordId) ?? null;
+    const r = recordsById.get(recordId);
+    return r ? snapshotRecord(r) : null;
   }
 
   function getActiveBranch(): DorySessionBranchSnapshot | null {
@@ -1750,7 +1794,7 @@ export function createDorySession(options: DorySessionCreateOptions = {}): DoryS
     for (let i = 0; i < branch.recordIds.length; i += 1) {
       const rec = recordsById.get(branch.recordIds[i]);
       if (rec !== undefined) {
-        out.push(rec);
+        out.push(snapshotRecord(rec));
       }
     }
     return Object.freeze(out);
@@ -1913,6 +1957,7 @@ export function createDorySession(options: DorySessionCreateOptions = {}): DoryS
       forkReason: 'cursor_fork',
       config: sourceBranch.config,
       promptTokens: Object.freeze([...sourceBranch.promptTokens]),
+      prefillChunkSizes: sourceBranch.prefillChunkSizes,
       committedTokens: Array.from(sourceRecord.committedSequence),
       emittedTokens: [...sourceMeta.branchEmittedSnapshot],
       recordIds: [],
@@ -1983,8 +2028,6 @@ export function createDorySession(options: DorySessionCreateOptions = {}): DoryS
             true,
             appendOptions.sampleUniform,
           );
-          enforceBranchCap(new Set([targetBranch.branchId, activeBranch.branchId]));
-          enforceRecordCap();
           return record;
         } catch (err) {
           if (targetBranch.recordIds.length === 0) {
@@ -2014,13 +2057,18 @@ export function createDorySession(options: DorySessionCreateOptions = {}): DoryS
     );
   }
 
+  function pendingFromLogits(r: DorySessionRecord, branch: InternalBranch, rng: DoryPrng): number {
+    const { sampling } = branch.config;
+    const probs = logitsToSamplingProbsFloat64(r.lastTokenScaledLogits, 0, config.vocabSize, sampling);
+    return sampleFromFilteredProbs(probs, sampling, rng, undefined);
+  }
+
   function step(stepOptions: DorySessionStepOptions = {}): DorySessionRecord {
     validateExplicitUniform(stepOptions.sampleUniform, 'sampleUniform');
     validateSpecExplicitVariates(stepOptions.specExplicitVariates);
 
     let targetBranch: InternalBranch;
     let parentRecordId: string;
-    let sourceBranchToPin: string | null = null;
     let provisionalBranchId: string | null = null;
 
     if (stepOptions.branchId !== undefined) {
@@ -2065,12 +2113,7 @@ export function createDorySession(options: DorySessionCreateOptions = {}): DoryS
               `Missing replay metadata for record '${activeRecord.recordId}'.`,
             );
           }
-          const previewTok = sampleFromFilteredProbs(
-            activeRecord.lastTokenProbs,
-            activeBranch.config.sampling,
-            activeMeta.postStepPrng.clone(),
-            undefined,
-          );
+          const previewTok = pendingFromLogits(activeRecord, activeBranch, activeMeta.postStepPrng.clone());
           if (isEosToken(previewTok)) {
             throw new RangeError(
               `Cannot copy-on-step from record '${activeRecord.recordId}': sampled pending token is EOS (${previewTok}).`,
@@ -2080,7 +2123,6 @@ export function createDorySession(options: DorySessionCreateOptions = {}): DoryS
         // Non-aliased copy-on-step fork leaving original branch strictly immutable (DR18/DR19)
         targetBranch = createCopyOnStepBranchFromRecord(activeBranch, activeRecord);
         parentRecordId = activeRecord.recordId;
-        sourceBranchToPin = activeBranch.branchId;
         provisionalBranchId = targetBranch.branchId;
       } else {
         targetBranch = activeBranch;
@@ -2116,12 +2158,7 @@ export function createDorySession(options: DorySessionCreateOptions = {}): DoryS
               `Cannot step branch '${targetBranch.branchId}': pendingToken is null and parent record is missing.`,
             );
           }
-          tokenToConsume = sampleFromFilteredProbs(
-            headRec.lastTokenProbs,
-            targetBranch.config.sampling,
-            targetBranch.prng,
-            undefined,
-          );
+          tokenToConsume = pendingFromLogits(headRec, targetBranch, targetBranch.prng);
           if (isEosToken(tokenToConsume)) {
             throw new RangeError(
               `Cannot step branch '${targetBranch.branchId}': sampled pending token is EOS (${tokenToConsume}).`,
@@ -2145,10 +2182,6 @@ export function createDorySession(options: DorySessionCreateOptions = {}): DoryS
       throw err;
     }
 
-    if (sourceBranchToPin !== null) {
-      enforceBranchCap(new Set([targetBranch.branchId, sourceBranchToPin]));
-      enforceRecordCap();
-    }
     return resultRecord;
   }
 
@@ -2220,6 +2253,7 @@ export function createDorySession(options: DorySessionCreateOptions = {}): DoryS
       forkReason: 'cursor_fork',
       config: targetConfig,
       promptTokens: Object.freeze([...sourceBranch.promptTokens]),
+      prefillChunkSizes: sourceBranch.prefillChunkSizes,
       committedTokens: committedArr,
       emittedTokens: emittedArr,
       recordIds: [],
@@ -2286,8 +2320,6 @@ export function createDorySession(options: DorySessionCreateOptions = {}): DoryS
     };
 
     registerRecord(newBranch, forkedRecord, forkedReplayMeta, true);
-    enforceBranchCap(new Set([branchId, sourceBranch.branchId]));
-    enforceRecordCap();
     return forkedRecord;
   }
 
@@ -2308,7 +2340,8 @@ export function createDorySession(options: DorySessionCreateOptions = {}): DoryS
     return createFreshPrefilledBranch({
       label: switchOptions.label,
       promptTokens: sourceBranch.promptTokens,
-      prefillChunkSizes: switchOptions.prefillChunkSizes,
+      prefillChunkSizes: switchOptions.prefillChunkSizes ??
+        (targetConfig.executionMode === 'standard' ? sourceBranch.prefillChunkSizes : undefined),
       branchConfig: targetConfig,
       parentBranchId: sourceBranch.branchId,
       forkRecordId: sourceBranch.headRecordId,
@@ -2581,6 +2614,15 @@ export function createDorySession(options: DorySessionCreateOptions = {}): DoryS
     return null;
   }
 
+  function advance(opts: DorySessionStepOptions = {}, preview = false): DorySessionRecord {
+    return transact(() => {
+      if (opts.forkSampling && activeRecordId) {
+        forkBranch(activeRecordId, { sampling: opts.forkSampling });
+      }
+      return snapshotRecord(step(opts));
+    }, opts.branchId ?? activeBranchId, preview);
+  }
+
   const session: DorySession = {
     params,
     ropeTables,
@@ -2593,23 +2635,36 @@ export function createDorySession(options: DorySessionCreateOptions = {}): DoryS
     listBranches,
     listBranchRecords,
     setActiveBranch,
-    seekRecord,
-    startBranch,
-    appendChunk,
-    step,
-    forkBranch,
-    switchDepthOrPolicy,
+    seekRecord: id => snapshotRecord(seekRecord(id)),
+    startBranch: opts => transact(() => snapshotRecord(startBranch(opts))),
+    appendChunk: (tokens, opts) => transact(
+      () => snapshotRecord(appendChunk(tokens, opts)), opts?.branchId ?? activeBranchId),
+    step: advance,
+    stepBlockReason(opts) {
+      try {
+        advance(opts, true);
+        return null;
+      } catch (error) {
+        if (error instanceof RangeError) return error.message;
+        throw error;
+      }
+    },
+    forkBranch: (id, opts) => transact(() => snapshotRecord(forkBranch(id, opts))),
+    switchDepthOrPolicy: opts => transact(() => snapshotRecord(switchDepthOrPolicy(opts))),
     assertCompatibleBranchConfig,
     reconstructKvCacheAtRecord,
     reconstructStepTrace,
     evaluateCounterfactualIntermediateCoda,
     getCheckpointLruStats,
     measureMemory,
-    reset,
+    reset: opts => transact(() => {
+      const r = reset(opts);
+      return r && snapshotRecord(r);
+    }),
   };
 
   if (autoStartInitialBranch) {
-    startBranch(initialBranchTemplate);
+    session.startBranch(initialBranchTemplate);
   }
 
   return session;

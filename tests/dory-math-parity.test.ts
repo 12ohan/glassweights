@@ -1407,3 +1407,15 @@ describe('Dory1.0-4B Backbone — Independent PyTorch 2.15.0 Parity & DORY1 Gate
     expect(getDoryInputBank(evictCache, 0).absPosTag[15]).toBe(-1);
   });
 });
+
+import { softmaxFloat64 } from '../src/dory/ngptMath';
+
+it('B2: handles subnormal temperatures, ties and masks without reciprocal overflow', () => {
+  for (const t of [0, Number.MIN_VALUE, 1e-310, 1e-307, .05, 1]) {
+    expect([...softmaxFloat64([0, -Infinity, 26, 26], 1, 3, t)])
+      .toEqual(t ? [0, .5, .5] : [0, 1, 0]);
+  }
+  expect([...softmaxFloat64([-Infinity])]).toEqual([0]);
+  for (const bad of [NaN, Infinity]) expect(() => softmaxFloat64([0, bad])).toThrow();
+  expect(() => softmaxFloat64([1], -.5, 1)).toThrow();
+});

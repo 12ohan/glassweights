@@ -141,7 +141,7 @@ export function buildDoryTimelineDockState(
   session: DorySession,
   opts: BuildDoryTimelineDockStateOptions = {},
 ): DoryTimelineDockState {
-  const promptPresetId = opts.promptPresetId ?? DORY_DEFAULT_PROMPT_PRESET_ID;
+
   const isPlaying = opts.isPlaying === true;
   const tourActive = opts.tourActive === true;
 
@@ -155,6 +155,11 @@ export function buildDoryTimelineDockState(
   const activeBranch =
     activeRecord !== null ? session.getBranch(activeRecord.branchId) : session.getActiveBranch();
 
+  const matches = activeBranch && DORY_PROMPT_PRESETS.filter(p =>
+    p.tokens.length === activeBranch.promptTokens.length &&
+    p.tokens.every((id, i) => id === activeBranch.promptTokens[i]));
+  const promptPresetId = matches ? (matches.length === 1 ? matches[0].id : 'custom')
+    : opts.promptPresetId ?? DORY_DEFAULT_PROMPT_PRESET_ID;
   const activeBranchId = activeBranch?.branchId ?? null;
   const activeRecordId = activeRecord?.recordId ?? null;
   const activeRecordKind = activeRecord?.kind ?? null;
@@ -189,9 +194,6 @@ export function buildDoryTimelineDockState(
   const haltReason = isHistoricalCursor
     ? (activeRecord?.haltReason ?? null)
     : (activeBranch?.haltReason ?? null);
-  const cursorPendingToken = isHistoricalCursor
-    ? (activeRecord?.pendingToken ?? null)
-    : (activeBranch?.pendingToken ?? null);
 
   const memoryAudit = session.measureMemory();
 
@@ -199,14 +201,12 @@ export function buildDoryTimelineDockState(
   const canStepForward =
     !tourActive && totalRecordsInBranch > 0 && currentStepIndex < totalRecordsInBranch - 1;
 
-  const hasRecordBudget = memoryAudit.recordCount < session.bounds.maxRecords;
-  const canExecuteStep =
-    !tourActive &&
-    activeBranch !== null &&
-    hasRecordBudget &&
-    haltReason === null &&
-    cursorPendingToken !== null &&
-    committedLen < maxSeqLen;
+  const policy = activeBranch?.config.sampling;
+  const changed = policy && (policy.temperature !== sampling.temperature ||
+    policy.topK !== sampling.topK || policy.topP !== sampling.topP);
+  const eligible = !tourActive && !!activeBranch && !haltReason && committedLen < maxSeqLen;
+  const stepBlockReason = eligible ? session.stepBlockReason(changed ? { forkSampling: sampling } : {}) : null;
+  const canExecuteStep = eligible && !stepBlockReason;
 
   const allBranches = session.listBranches();
   const branches: DoryTimelineBranchSummary[] = allBranches.map((b) =>
@@ -246,6 +246,7 @@ export function buildDoryTimelineDockState(
     canStepBack,
     canStepForward,
     canExecuteStep,
+    stepBlockReason,
     haltReason,
     isHistoricalCursor,
     isPlaying,
@@ -476,6 +477,10 @@ export function createDoryTimelineDock(
     opt.title = preset.description;
     promptSelect.appendChild(opt);
   }
+  const custom = makeEl('option', '', 'Custom');
+  custom.value = 'custom';
+  custom.disabled = true;
+  promptSelect.appendChild(custom);
   promptSelect.value = DORY_DEFAULT_PROMPT_PRESET_ID;
   promptSelect.addEventListener('change', () => {
     const nextId = promptSelect.value as DoryPromptPresetId;
@@ -696,6 +701,7 @@ export function createDoryTimelineDock(
     const histSuffix = state.isHistoricalCursor ? ' · Hist' : '';
     stepReadout.textContent = `Step ${displayCur} / ${state.totalRecordsInBranch}${histSuffix}`;
 
+    executeBtn.title = state.stepBlockReason ?? 'Execute next step';
     executeBtn.disabled = state.tourActive || !state.canExecuteStep;
     executeBtn.textContent = isSpec
       ? state.haltReason
@@ -742,7 +748,7 @@ export function createDoryTimelineDock(
     const capLabel = formatMiB(audit.maxSessionRetainedBytes, 2);
     const lruLabel = formatMiB(audit.checkpointPoolBytes, 2);
     memoryPill.textContent =
-      `${usedLabel} / ${capLabel} · ${audit.branchCount} br · ${audit.recordCount} rec · LRU ${lruLabel}/3.00 MiB`;
+      `${usedLabel} / ${capLabel} · ${audit.branchCount} br · ${audit.recordCount} rec · LRU ${lruLabel}/${formatMiB(audit.maxCheckpointPoolBytes, 2)}`;
     memoryPill.classList.toggle(
       'is-over-budget',
       !audit.withinTotalBudgetWithWeights || !audit.withinCheckpointPoolBudget,
