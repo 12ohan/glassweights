@@ -150,6 +150,7 @@ import {
 } from './scene/spine';
 import {
   MacroControls,
+  hasCutaway,
   queryControlsElements,
   shouldDeferGlobalShortcut,
   type CrossBayNeighbor,
@@ -844,6 +845,14 @@ function boot(): void {
   const activeDecodeSessionOrNull = (): HybridDecodeSession | null =>
     state.executionMode === 'ar_decode' ? activeDecodeSession() : null;
 
+  // Sessions are immutable snapshots. Navigation (even between branches
+  // sharing a step), reset and decode all replace the identity.
+  let staged: { source: HybridDecodeSession; id: number } | null = null;
+  const candidate = (session: HybridDecodeSession | null) => {
+    if (staged && staged.source !== session) staged = null;
+    return staged?.id ?? null;
+  };
+  const fullExecution = () => state.executionMode === 'ar_decode' ? null : activeHybridExecution();
   const activeHybridExecution = (): HybridExecutionResult =>
     getOrRunHybridExecution(hybridModel, hybridCache, {
       tokenIds: defaultTokenIdsForLength(state.tokens),
@@ -1028,7 +1037,8 @@ function boot(): void {
         hoveredPart: state.hoveredPart,
         activeCell: outputHoveredCell ?? state.outputActiveCell,
         isArDecode: payload.isArDecode,
-        selectedCandidateTokenId: parseOutputCandidatePartId(state.selectedPart),
+        metadata: { candidateMode: payload.isArDecode && state.tokens < activeDecodeSession().maxTokens ? 'stage' : 'inspect' },
+        selectedCandidateTokenId: candidate(activeDecodeSessionOrNull()),
       });
     }
     if (state.mode === 'cutaway_mamba') {
@@ -1279,12 +1289,14 @@ function boot(): void {
   };
 
   const syncUi = () => {
+    const session = activeDecodeSessionOrNull();
     controls.sync(
       state,
       currentCutawayScene,
       manualCameraOverride,
-      activeHybridExecution(),
-      activeDecodeSessionOrNull(),
+      fullExecution(),
+      session,
+      candidate(session),
     );
     memoryDrawer.sync(state.memoryChartOpen, state.precision, state.memoryProbeTokens);
     if (state.mode !== 'tower') {
@@ -1864,9 +1876,9 @@ function boot(): void {
   };
 
   const inspectInternals = (kind: BayKind, bayId?: number) => {
+    if (bayId !== undefined && !hasCutaway(bayId)) return;
     if (kind === 'M') {
-      const bay = bayId ? NEMOTRON_SPEC.bays[bayId - 1] : null;
-      state.mambaBayId = bay?.feeder ? 42 : 1;
+      state.mambaBayId = bayId === 42 ? 42 : 1;
       selectMode('cutaway_mamba');
     } else if (kind === 'E') {
       state.moeBayId = bayId === 52 ? 52 : 2;
@@ -2048,6 +2060,8 @@ function boot(): void {
     triggerFastWave = false,
   ) => {
     markTourExploring();
+    staged = null;
+    state.selectedPart = state.hoveredPart = null;
     const result = applyDecodeActionToActiveSession(
       decodeSessions,
       state.tourActive,
@@ -2572,6 +2586,7 @@ function boot(): void {
       markTourExploring();
       const payload = activeOutputPayload();
       const clamped = Math.max(0, Math.min(payload.tokenLabels.length - 1, tokenIdx));
+      staged = null;
       state.outputFocusToken = clamped;
       outputHoveredCell = null;
       const topCand = payload.lmHead.topKByToken[clamped]?.[0]?.tokenId ?? 0;
@@ -2585,15 +2600,8 @@ function boot(): void {
       markDirtyAndSchedule(true);
     },
     onNavigateAdjacentBay: (neighbor: CrossBayNeighbor) => {
-      if (neighbor.mode === 'cutaway_mamba') {
-        const bay = NEMOTRON_SPEC.bays[neighbor.bayId - 1];
-        state.mambaBayId = neighbor.bayId === 42 || bay?.feeder ? 42 : 1;
-      } else if (neighbor.mode === 'cutaway_moe') {
-        state.moeBayId = neighbor.bayId === 52 ? 52 : 2;
-      } else if (neighbor.mode === 'cutaway_gqa') {
-        state.gqaBayId = neighbor.bayId === 43 ? 43 : 6;
-      }
-      selectMode(neighbor.mode);
+      if (neighbor.kind === 'embedding' || neighbor.kind === 'output') selectMode(neighbor.mode);
+      else inspectInternals(neighbor.kind, neighbor.bayId);
     },
     onReplaySpineWave: () => {
       if (state.mode !== 'tower') {
@@ -2612,7 +2620,7 @@ function boot(): void {
       const toggled = toggleSpineWavePlaybackPause(spineWaveClock, state.reducedMotion);
       applySpineWaveStateToScene(toggled);
       spineWaveLastTickMs = toggled.paused ? null : performance.now();
-      controls.syncSpineWaveHud(state, activeHybridExecution(), activeDecodeSessionOrNull());
+      controls.syncSpineWaveHud(state, fullExecution(), activeDecodeSessionOrNull());
       scheduleDraw();
     },
     onDismissSpineWaveHud: () => {
@@ -2924,8 +2932,19 @@ function boot(): void {
       }
       markDirtyAndSchedule(true);
     },
-    onDecodeStepToken: (tokenId: number) =>
-      applyActiveDecodeAction({ type: 'step_token', tokenId }, true),
+    onStageCandidate: (id, source) => {
+      if (source !== activeDecodeSessionOrNull()) return;
+      state.outputFocusToken = getActiveDecodeStep(source).tokens - 1;
+      staged = { id, source };
+      state.outputActiveCell = outputHoveredCell = state.selectedPart = null;
+      markDirtyAndSchedule(true);
+    },
+    onDecodeStepToken: (tokenId, source) => {
+      if (source === activeDecodeSessionOrNull() &&
+          tokenId === (candidate(source) ?? getActiveDecodeStep(source).greedyNextToken.tokenId)) {
+        applyActiveDecodeAction({ type: 'step_token', tokenId }, true);
+      }
+    },
     onDecodeStepGreedy: () => applyActiveDecodeAction({ type: 'step_greedy' }, true),
     onDecodeNavStep: (stepIndex: number) =>
       applyActiveDecodeAction({ type: 'nav_step', stepIndex }, false),
@@ -3205,7 +3224,7 @@ function boot(): void {
         controls.syncStepperProgressOnly(stepperProgressToSync);
       }
       if (spineWaveHudDirty) {
-        controls.syncSpineWaveHud(state, activeHybridExecution(), activeDecodeSessionOrNull());
+        controls.syncSpineWaveHud(state, fullExecution(), activeDecodeSessionOrNull());
       }
     }
     if (stepperStageAdvanced && state.stepperAutoFollow && !manualCameraOverride && canAnimate) {
@@ -3777,37 +3796,21 @@ function boot(): void {
         const payload = activeOutputPayload();
         const focusTok = clampedOutputFocusToken(payload.tokenLabels.length);
         const candId = parseOutputCandidatePartId(hit?.partId);
-        if (candId !== null && state.executionMode === 'ar_decode') {
-          markTourExploring();
-          const result = applyDecodeActionToActiveSession(
-            decodeSessions,
-            state.tourActive,
-            state.tourBeat,
-            hybridModel,
-            state.precision,
-            { type: 'step_token', tokenId: candId },
-          );
-          decodeSessions = result.store;
-          const activeStep = getActiveDecodeStep(result.session);
-          state.tokens = activeStep.totalTokens;
-          state.embeddingFocusToken = Math.max(0, activeStep.tokens - 1);
-          state.outputFocusToken = Math.max(0, activeStep.tokens - 1);
-          state.selectedPart = `output-cand-${candId}`;
-          state.hoveredPart = state.selectedPart;
-          state.outputActiveCell = null;
-          outputHoveredCell = null;
-        } else {
-          const hitPart = hit?.partId ?? null;
-          const hitCell = hit ? pickHitToOutputCell(hit, focusTok) : null;
-          if (hitPart !== null || hitCell !== null) markTourExploring();
-          if (hitCell?.tokenIndex !== undefined) {
-            state.outputFocusToken = Math.max(0, Math.min(payload.tokenLabels.length - 1, hitCell.tokenIndex));
-          }
-          state.selectedPart = hitPart;
-          state.hoveredPart = hitPart;
-          state.outputActiveCell = hitCell;
-          outputHoveredCell = hitCell;
+        const source = activeDecodeSessionOrNull();
+        if (source && candId !== null && focusTok === payload.tokenLabels.length - 1 && state.tokens < source.maxTokens) {
+          staged = { source, id: candId };
         }
+        const hitPart = hit?.partId ?? null;
+        const hitCell = hit ? pickHitToOutputCell(hit, focusTok) : null;
+        if (hitPart !== null || hitCell !== null) markTourExploring();
+        if (hitCell?.tokenIndex !== undefined) {
+          if (focusTok !== hitCell.tokenIndex) staged = null;
+          state.outputFocusToken = Math.max(0, Math.min(payload.tokenLabels.length - 1, hitCell.tokenIndex));
+        }
+        state.selectedPart = hitPart;
+        state.hoveredPart = hitPart;
+        state.outputActiveCell = hitCell;
+        outputHoveredCell = hitCell;
       } else if (state.mode === 'cutaway_gqa') {
         const hitPart =
           hit?.headIndex !== undefined ? `q-head-${hit.headIndex}` : hit?.partId ?? null;

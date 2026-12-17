@@ -31,6 +31,7 @@ import {
   getActiveDecodeBranch,
   getActiveDecodeStep,
   type HybridDecodeSession,
+  type HybridIncrementalStepResult,
 } from '../math/incrementalDecode';
 import { MAMBA_STEPPER_STEPS } from '../math/mambaSim';
 import {
@@ -99,6 +100,18 @@ export interface CrossBayNeighbor {
   readonly shortLabel: string;
   /** Full descriptive label for active breadcrumb pill & tooltip, e.g. "Bay 01 Mamba-2". */
   readonly label: string;
+}
+
+type Stream = HybridExecutionResult | HybridIncrementalStepResult;
+
+function streamTokens(stream: Stream) {
+  return 'newTokenLabels' in stream
+    ? { ids: stream.newTokenIds, labels: stream.newTokenLabels, offset: stream.prefixTokens }
+    : { ids: stream.tokenIds, labels: stream.tokenLabels, offset: 0 };
+}
+
+export function hasCutaway(id: number) {
+  return [0, 1, 2, 6, 42, 43, 52, 53].includes(id);
 }
 
 export interface CrossBayNeighbors {
@@ -253,7 +266,8 @@ export interface ControlsCallbacks {
   onGqaClearCell: () => void;
   onToggleAutoFollow: () => void;
   onSelectExecutionMode: (mode: ExecutionMode) => void;
-  onDecodeStepToken: (tokenId: number) => void;
+  onStageCandidate?: (tokenId: number, source: HybridDecodeSession) => void;
+  onDecodeStepToken: (tokenId: number, source: HybridDecodeSession) => void;
   onDecodeStepGreedy: () => void;
   onDecodeNavStep: (stepIndex: number) => void;
   onDecodeSwitchBranch: (branchId: string) => void;
@@ -741,7 +755,6 @@ export class MacroControls {
   private lastEditorialKey = '';
   private boundaryInspectToken: number | null = null;
   private selectedCandidateTokenId: number | null = null;
-  private lastDecodeStepId = '';
   private tocCompactUserOverride: boolean | null = null;
   private isSidebarTopCompact = false;
   private lastSyncedState: SceneState | null = null;
@@ -1029,21 +1042,17 @@ export class MacroControls {
     autoFollowManualPaused = false,
     activeExecution: HybridExecutionResult | null = null,
     decodeSession: HybridDecodeSession | null = null,
+    candidate: number | null = null,
   ): void {
+    if (this.lastSyncedDecodeSession !== decodeSession) {
+      this.boundaryInspectToken = null;
+      this.lastEditorialKey = '';
+    }
     this.lastSyncedState = state;
+    this.selectedCandidateTokenId = candidate;
     this.lastSyncedCutaway = activeCutaway;
     this.lastSyncedExecution = activeExecution;
     this.lastSyncedDecodeSession = decodeSession;
-    if (decodeSession) {
-      const activeStep = getActiveDecodeStep(decodeSession);
-      if (activeStep.stepExecutionId !== this.lastDecodeStepId) {
-        this.lastDecodeStepId = activeStep.stepExecutionId;
-        this.selectedCandidateTokenId = activeStep.greedyNextToken.tokenId;
-      }
-    } else {
-      this.lastDecodeStepId = '';
-      this.selectedCandidateTokenId = null;
-    }
     if (this.boundaryInspectToken !== null && this.boundaryInspectToken >= state.tokens) {
       this.boundaryInspectToken = state.tokens - 1;
     }
@@ -2160,22 +2169,11 @@ export class MacroControls {
         false,
         this.lastSyncedExecution,
         this.lastSyncedDecodeSession,
+        this.selectedCandidateTokenId,
       );
     }
   }
 
-  private setSelectedCandidateToken(tokenId: number): void {
-    this.selectedCandidateTokenId = tokenId;
-    if (this.lastSyncedState) {
-      this.sync(
-        this.lastSyncedState,
-        this.lastSyncedCutaway,
-        false,
-        this.lastSyncedExecution,
-        this.lastSyncedDecodeSession,
-      );
-    }
-  }
 
   /**
    * Lightweight interactive Cached Incremental AR Decode session panel (Gate B).
@@ -2347,7 +2345,7 @@ export class MacroControls {
 
     const predHead = document.createElement('div');
     predHead.className = 'ar-pred-head';
-    predHead.textContent = `Predicted Next Token at t${prov.tokenRange[1]} (Not Yet Inserted):`;
+    predHead.textContent = `Predicted Next Token at t${step.totalTokens} (Not Yet Inserted):`;
     card.appendChild(predHead);
 
     const candList = document.createElement('div');
@@ -2359,10 +2357,11 @@ export class MacroControls {
       const row = document.createElement('button');
       row.type = 'button';
       row.className = `ar-cand-row${isSelected ? ' is-selected' : ''}`;
+      row.disabled = !canStepMore;
       row.dataset.decodeCandidate = String(pred.tokenId);
       row.setAttribute('aria-pressed', String(isSelected));
       row.title = `Select synthetic candidate "${pred.label}" (vocab #${pred.tokenId}) for insertion`;
-      row.addEventListener('click', () => this.setSelectedCandidateToken(pred.tokenId));
+      row.addEventListener('click', () => this.cb.onStageCandidate?.(pred.tokenId, session));
 
       const rankEl = document.createElement('span');
       rankEl.className = i === 0 ? 'ar-cand-rank is-greedy' : 'ar-cand-rank';
@@ -2405,7 +2404,7 @@ export class MacroControls {
     insertBtn.title = isHistoricalStep
       ? `Fork a new branch from step ${session.activeStepIndex + 1} with "${stagedPred.label}" (preserves prior branch)`
       : `Insert "${stagedPred.label}" at position t${step.totalTokens} and run 1 cached incremental step`;
-    insertBtn.addEventListener('click', () => this.cb.onDecodeStepToken(stagedPred.tokenId));
+    insertBtn.addEventListener('click', () => this.cb.onDecodeStepToken(stagedPred.tokenId, session));
 
     const greedyBtn = document.createElement('button');
     greedyBtn.type = 'button';
@@ -2496,24 +2495,24 @@ export class MacroControls {
     return card;
   }
 
-  private buildEmbeddingNumericalCard(exec: HybridExecutionResult): HTMLDivElement {
+  private buildNumericalCard(exec: Stream, embedding: boolean): HTMLDivElement {
     const T = exec.tokens;
-    const tok = Math.max(0, Math.min(T - 1, this.boundaryInspectToken ?? T - 1));
-    const tokId = exec.tokenIds[tok];
-    const tokLabel = exec.tokenLabels[tok] ?? `t${tok}`;
-
+    const { ids, labels, offset } = streamTokens(exec);
+    const tok = Math.min(T - 1, this.boundaryInspectToken ?? T - 1);
+    const position = `t${offset + tok} "${labels[tok]}"`;
     const card = document.createElement('div');
     card.className = 'ed-flow-card';
-    card.dataset.testid = 'embedding-flow-card';
-
+    card.dataset.testid = embedding ? 'embedding-flow-card' : 'output-flow-card';
     const head = document.createElement('div');
     head.className = 'ed-flow-head';
     const title = document.createElement('span');
     title.className = 'ed-flow-title';
-    title.textContent = `Live Mini Embedding · t${tok} "${tokLabel}" (id ${tokId})`;
+    title.textContent = embedding
+      ? `Live Mini Embedding · ${position} (id ${ids[tok]})`
+      : `Final RMSNorm & LM Head · ${position}`;
     const tag = document.createElement('span');
     tag.className = 'ed-flow-tag';
-    tag.textContent = 'NoPE · X₀';
+    tag.textContent = embedding ? 'NoPE · X₀' : `ε=${formatEpsLabel(exec.finalNorm.eps)}`;
     head.append(title, tag);
 
     const tokStrip = document.createElement('div');
@@ -2522,11 +2521,12 @@ export class MacroControls {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = `ed-flow-tok-btn${i === tok ? ' is-active' : ''}`;
-      btn.textContent = `t${i} ${exec.tokenLabels[i] ?? ''}`.trim();
+      btn.textContent = `t${offset + i} ${labels[i]}`;
       btn.addEventListener('click', () => this.setBoundaryInspectToken(i));
       tokStrip.appendChild(btn);
     }
 
+    if (!embedding) return this.buildOutputNumericalCard(exec, tok, card, head, tokStrip);
     const vecGrid = document.createElement('div');
     vecGrid.className = 'ed-flow-vec-grid';
     let sumSq = 0;
@@ -2548,7 +2548,7 @@ export class MacroControls {
 
     const meta = document.createElement('div');
     meta.className = 'ed-flow-meta';
-    meta.textContent = `RMS(X₀[:, t${tok}]) = ${rms.toFixed(3)} · → Bay 01 Mamba-2 Input X (bit-exact)`;
+    meta.textContent = `RMS(X₀[:, t${offset + tok}]) = ${rms.toFixed(3)} · → Bay 01 Mamba-2 Input X (bit-exact)`;
 
     const note = document.createElement('div');
     note.className = 'ed-flow-note';
@@ -2567,42 +2567,13 @@ export class MacroControls {
     return card;
   }
 
-  private buildOutputNumericalCard(exec: HybridExecutionResult): HTMLDivElement {
-    const T = exec.tokens;
-    const tok = Math.max(0, Math.min(T - 1, this.boundaryInspectToken ?? T - 1));
-    const tokLabel = exec.tokenLabels[tok] ?? `t${tok}`;
+  private buildOutputNumericalCard(exec: Stream, tok: number, card: HTMLDivElement, head: HTMLDivElement, tokStrip: HTMLDivElement) {
     const fn = exec.finalNorm;
-    const preds = exec.lmHead.topKByToken[tok] ?? [];
+    const preds = exec.lmHead.topKByToken[tok];
     const maxProb = Math.max(0.05, preds[0]?.prob ?? 0.25);
-
-    const card = document.createElement('div');
-    card.className = 'ed-flow-card';
-    card.dataset.testid = 'output-flow-card';
-
-    const head = document.createElement('div');
-    head.className = 'ed-flow-head';
-    const title = document.createElement('span');
-    title.className = 'ed-flow-title';
-    title.textContent = `Final RMSNorm & LM Head · t${tok} "${tokLabel}"`;
-    const tag = document.createElement('span');
-    tag.className = 'ed-flow-tag';
-    tag.textContent = `ε=${formatEpsLabel(fn.eps)}`;
-    head.append(title, tag);
-
-    const tokStrip = document.createElement('div');
-    tokStrip.className = 'ed-flow-tok-strip';
-    for (let i = 0; i < T; i++) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `ed-flow-tok-btn${i === tok ? ' is-active' : ''}`;
-      btn.textContent = `t${i} ${exec.tokenLabels[i] ?? ''}`.trim();
-      btn.addEventListener('click', () => this.setBoundaryInspectToken(i));
-      tokStrip.appendChild(btn);
-    }
-
     const meta = document.createElement('div');
     meta.className = 'ed-flow-meta';
-    meta.textContent = `← Bay 52 Final MoE Y (bit-exact) · rms_final = ${fn.rms[tok].toFixed(3)} · Top-5 Next Tokens:`;
+    meta.textContent = `← Bay 52 Final MoE Y (bit-exact) · rms_final = ${fn.rms[tok].toFixed(6)} · Top-5 Next Tokens:`;
 
     const predList = document.createElement('div');
     predList.className = 'ed-flow-pred-list';
@@ -2628,7 +2599,7 @@ export class MacroControls {
 
       const prob = document.createElement('span');
       prob.className = 'ed-flow-pred-prob';
-      prob.textContent = `${(pred.prob * 100).toFixed(1)}%`;
+      prob.textContent = `${(pred.prob * 100).toFixed(2)}%`;
 
       row.append(word, track, logit, prob);
       predList.appendChild(row);
@@ -2671,6 +2642,7 @@ export class MacroControls {
       );
     }
 
+    const stream = decodeSession ? getActiveDecodeStep(decodeSession) : activeExecution;
     if (bayId !== null) {
       const bay = this.spec.bays[bayId - 1];
       if (bay) {
@@ -2706,15 +2678,13 @@ export class MacroControls {
           extraSpecs.push(SHARED_EXPERT_NOTE);
         }
 
-        if (activeExecution) {
-          const sum = activeExecution.baySummaries[bay.id - 1];
-          const lastT = activeExecution.tokens - 1;
-          if (sum) {
-            const tokLabel = activeExecution.tokenLabels[lastT] ?? `t${lastT}`;
-            extraSpecs.push(
-              `Unified mini stream (t${lastT} "${tokLabel}"): RMS ${sum.rmsIn[lastT].toFixed(2)} → Δ ${sum.rmsDelta[lastT].toFixed(2)} → ${sum.rmsOut[lastT].toFixed(2)}`,
-            );
-          }
+        if (stream) {
+          const sum = stream.baySummaries[bay.id - 1];
+          const j = stream.tokens - 1;
+          const { labels, offset } = streamTokens(stream);
+          extraSpecs.push(
+            `Unified mini stream (t${offset + j} "${labels[j]}"): RMS ${sum.rmsIn[j].toFixed(3)} → Δ ${sum.rmsDelta[j].toFixed(3)} → ${sum.rmsOut[j].toFixed(3)}`,
+          );
         }
 
         const header = document.createElement('div');
@@ -2756,7 +2726,7 @@ export class MacroControls {
         inspectBtn.addEventListener('click', () => {
           this.cb.onInspectInternals(bay.kind, bay.id);
         });
-        actions.appendChild(inspectBtn);
+        if (hasCutaway(bay.id)) actions.appendChild(inspectBtn);
 
         panel.append(header, sub, p, list, actions);
         return;
@@ -2790,10 +2760,8 @@ export class MacroControls {
     }
 
     panel.append(header, p);
-    if (activeExecution && section === 'embedding') {
-      panel.appendChild(this.buildEmbeddingNumericalCard(activeExecution));
-    } else if (activeExecution && section === 'output') {
-      panel.appendChild(this.buildOutputNumericalCard(activeExecution));
+    if (stream && (section === 'embedding' || section === 'output')) {
+      panel.appendChild(this.buildNumericalCard(stream, section === 'embedding'));
     }
     panel.appendChild(list);
 
@@ -2894,25 +2862,25 @@ export class MacroControls {
     nav.dataset.testid = 'cutaway-breadcrumb';
     nav.setAttribute('aria-label', 'Cross-bay continuity');
 
-    if (neighbors.prev) {
-      const prevNode = neighbors.prev;
-      const prevBtn = document.createElement('button');
-      prevBtn.type = 'button';
-      prevBtn.className = 'cutaway-breadcrumb-btn';
-      prevBtn.dataset.breadcrumbDir = 'prev';
-      prevBtn.dataset.breadcrumbBay = String(prevNode.bayId);
-      const rmsSuffix = fmtRmsSuffix(prevNode);
-      prevBtn.textContent = `← ${prevNode.shortLabel}${rmsSuffix}`;
-      prevBtn.title = `Jump upstream to ${prevNode.label}${rmsSuffix}`;
-      prevBtn.addEventListener('click', () => this.navigateToCrossBayNeighbor(prevNode));
-      nav.appendChild(prevBtn);
-
-      const sep = document.createElement('span');
-      sep.className = 'cutaway-breadcrumb-sep';
-      sep.setAttribute('aria-hidden', 'true');
-      sep.textContent = '·';
-      nav.appendChild(sep);
-    }
+    const appendNeighbor = (node: CrossBayNeighbor, dir: 'prev' | 'next') => {
+      const label = node.shortLabel + fmtRmsSuffix(node);
+      if (!hasCutaway(node.bayId)) {
+        const summary = document.createElement('span');
+        summary.textContent = label;
+        nav.appendChild(summary);
+        return;
+      }
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cutaway-breadcrumb-btn';
+      btn.dataset.breadcrumbDir = dir;
+      btn.dataset.breadcrumbBay = String(node.bayId);
+      btn.textContent = dir === 'prev' ? '← ' + label : label + ' →';
+      btn.title = node.label;
+      btn.addEventListener('click', () => this.navigateToCrossBayNeighbor(node));
+      nav.appendChild(btn);
+    };
+    if (neighbors.prev) appendNeighbor(neighbors.prev, 'prev');
 
     const currSpan = document.createElement('span');
     currSpan.className = 'cutaway-breadcrumb-current';
@@ -2924,25 +2892,7 @@ export class MacroControls {
     }
     nav.appendChild(currSpan);
 
-    if (neighbors.next) {
-      const nextNode = neighbors.next;
-      const sep = document.createElement('span');
-      sep.className = 'cutaway-breadcrumb-sep';
-      sep.setAttribute('aria-hidden', 'true');
-      sep.textContent = '·';
-      nav.appendChild(sep);
-
-      const nextBtn = document.createElement('button');
-      nextBtn.type = 'button';
-      nextBtn.className = 'cutaway-breadcrumb-btn';
-      nextBtn.dataset.breadcrumbDir = 'next';
-      nextBtn.dataset.breadcrumbBay = String(nextNode.bayId);
-      const rmsSuffix = fmtRmsSuffix(nextNode);
-      nextBtn.textContent = `${nextNode.shortLabel}${rmsSuffix} →`;
-      nextBtn.title = `Jump downstream to ${nextNode.label}${rmsSuffix}`;
-      nextBtn.addEventListener('click', () => this.navigateToCrossBayNeighbor(nextNode));
-      nav.appendChild(nextBtn);
-    }
+    if (neighbors.next) appendNeighbor(neighbors.next, 'next');
 
     return nav;
   }
@@ -3302,7 +3252,7 @@ export class MacroControls {
         : 'Deterministic miniature Mamba-2 sim (d=8, 16H/8G, dₕ=4, dₛ=4; Float32, rounded). Sequence decks grow with T while the 4-tap Conv1D buffer and Hₜ₋₁ ⇄ Hₜ pedestal stay fixed.';
 
       specs = [
-        ...(activeExecution
+        ...(activeExecution || decodeSession
           ? [
               isFeeder
                 ? 'Unified 52-layer stream: Residual Y feeds Bay 43 GQA Input X bit-exact'
@@ -3330,7 +3280,7 @@ export class MacroControls {
         `Runs a deterministic miniature MoE simulator (d=8, 128 routed top-6, d_exp=4, d_shared=8 = 2×, ×2.5; Float32 storage, rounded outputs). For token t${absFTok} "${tokLabel}", RMSNorm forks in parallel into the sparse 128-expert bank (non-gated ReLU², no gate_proj) and the always-on 2× shared expert.`;
 
       specs = [
-        ...(activeExecution
+        ...(activeExecution || decodeSession
           ? [
               state.moeBayId === 52
                 ? 'Unified 52-layer stream: Final Residual Y → Final RMSNorm (ε=1e−5) → Untied LM Head'
@@ -3352,7 +3302,7 @@ export class MacroControls {
         `Thirty-two query heads (Group 0: Q00–Q15 → KV₀; Group 1: Q16–Q31 → KV₁) drive a deterministic miniature simulator with Float32 tensor storage and rounded outputs (d=8, dₕ=4, NoPE, ε=${gqaEps}). Hover or click any cell for rounded numerical explanations.`;
 
       specs = [
-        ...(activeExecution
+        ...(activeExecution || decodeSession
           ? [
               state.gqaBayId === 43
                 ? `Unified 52-layer stream: Input X = Bay 42 Mamba-2 Feeder Residual Y bit-exact (ε=${gqaEps})`

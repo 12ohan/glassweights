@@ -2,7 +2,13 @@ import { expect, test, type Locator, type Page } from '@playwright/test';
 import { PAGES_BASE_PATH, PAGES_BASE_URL, ROOT_BASE_URL } from '../../playwright.config';
 import { assertCanvasNonBlank, waitFrames } from './helpers';
 
+import { createDefaultHybridModel } from '../../src/math/hybridFlow';
+import { createDecodeSession, getActiveDecodeStep } from '../../src/math/incrementalDecode';
+import { buildOutputCutaway } from '../../src/scene/outputCutaway';
+import { localToWorldOnFrame } from '../../src/render/sheetFrame';
+
 interface WebGL2Telemetry {
+  vp?: number[];
   hasWebGL2: boolean;
   glErrors: number[];
   totalDrawCalls: number;
@@ -122,6 +128,11 @@ async function installWebGL2Telemetry(page: Page): Promise<void> {
         return ctx;
       }
       wrappedContexts.add(gl);
+      const matrix = gl.uniformMatrix4fv.bind(gl);
+      gl.uniformMatrix4fv = (location, transpose, data, ...args) => {
+        telemetry.vp = Array.from(data);
+        matrix(location, transpose, data, ...args);
+      };
 
       const shaderSources = new WeakMap<WebGLShader, string>();
       const programShaders = new WeakMap<WebGLProgram, WebGLShader[]>();
@@ -1144,3 +1155,51 @@ test.describe('Nemotron 3 Nano v1.0 · WebGL2 & UI Hardening Smoke Suite', () =>
     guard.assertClean();
   });
 });
+
+async function openNano(page: Page, width = 1440, height = 900, reduce = true) {
+  await page.setViewportSize({width, height});
+  await page.emulateMedia({reducedMotion: reduce ? 'reduce' : 'no-preference'});
+  await installWebGL2Telemetry(page);
+  await page.goto(ROOT_BASE_URL);
+  await page.locator('#tour-toggle-btn').click();
+}
+
+async function pickWorld(page: Page, [x, y, z]: readonly number[]) {
+  const m = (await getTelemetry(page)).vp!;
+  const clip = (i: number) => m[i]*x + m[i+4]*y + m[i+8]*z + m[i+12];
+  const rect = (await page.locator('#gl-canvas').boundingBox())!;
+  await page.mouse.click(rect.x + rect.width*(1 + clip(0)/clip(3))/2,
+    rect.y + rect.height*(1 - clip(1)/clip(3))/2);
+  await waitFrames(page, 2);
+}
+
+for (const [width,height] of [[1440,900],[1280,330]]) {
+  test(`Nano output picks stage only the live distribution at ${width}`, async ({page}) => {
+    await openNano(page, width, height);
+    await page.locator('#exec-mode-decode').click();
+    await page.locator('[data-mode="cutaway_output"]').click();
+    await waitFrames(page, 3);
+    const model = createDefaultHybridModel();
+    const step = getActiveDecodeStep(createDecodeSession(model, {promptTokenIds:[0,1,2,3]}));
+    const boxes = (focusToken: number) => buildOutputCutaway({
+      model, residualIn:step.residualStreams[52], finalNorm:step.finalNorm, lmHead:step.lmHead,
+      tokenLabels:step.newTokenLabels, focusToken, precision:'bf16', selectedPart:null,
+      hoveredPart:null, isArDecode:true,
+    }).solidPickBoxes;
+    const row = boxes(3).find(b => b.partId === 'residual-in')!.frame!;
+    const bar = (t: number, rank: number) => boxes(t).find(
+      b => b.partId === 'output-cand-' + step.lmHead.topKByToken[t][rank].tokenId)!.frame!.center;
+    await pickWorld(page, localToWorldOnFrame(row, 0, 0.5, -0.375));
+    await expect(page.locator('#gqa-math-dock')).toContainText('t0');
+    await pickWorld(page, bar(0,0));
+    await expect(page.locator('#token-value')).toHaveText('4 / 16 (AR)');
+    await expect(page.locator('#gqa-math-dock')).toContainText('memory');
+    await pickWorld(page, localToWorldOnFrame(row, 0, 0.5, 0.375));
+    await pickWorld(page, bar(3,1));
+    await expect(page.locator('#token-value')).toHaveText('4 / 16 (AR)');
+    const insert = page.getByTestId('ar-insert-selected');
+    await expect(insert).toContainText('growing');
+    await insert.click();
+    await expect(page.locator('.ar-seq-chip').last()).toContainText('t4 growing');
+  });
+}
