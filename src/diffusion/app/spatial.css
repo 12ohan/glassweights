@@ -2301,19 +2301,29 @@ body {
     display: none;
   }
 
-  .df-top-actions {
-    flex-wrap: wrap;
-    gap: 5px;
-  }
-}
-
-@media (max-width: 1250px) {
   .df-view-tab .df-wide {
     display: none;
   }
 
   .df-view-tab .df-compact {
     display: inline;
+  }
+
+  .df-top-actions {
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+}
+
+@media (max-height: 450px) {
+  .df-timeline-dock {
+    padding: 3px 12px 4px;
+    gap: 3px;
+    max-height: 76px;
+  }
+
+  .df-timeline-lanes {
+    max-height: 46px;
   }
 }
 
@@ -2645,9 +2655,16 @@ body {
 @container df-stage (max-height: 144px) and (min-width: 600px) {
   .df-tour-hud {
     width: min(540px, 48%);
+    padding: 2px 5px;
+    gap: 2px 6px;
     display: grid;
     grid-template-columns: minmax(220px, 1fr) minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .df-tour-act-btn {
+    padding: 2px 4px;
+    line-height: 1.15;
   }
 
   .df-tour-body {
@@ -2656,6 +2673,12 @@ body {
 
   .df-tour-footer {
     grid-area: 2 / 1;
+  }
+
+  .df-tour-footer .df-btn {
+    height: 22px;
+    padding: 0 7px;
+    font-size: 10.5px;
   }
 }
 
