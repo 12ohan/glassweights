@@ -332,6 +332,8 @@ export interface TwoTowerSessionBranch {
   readonly label: string;
   readonly parentBranchId: string | null;
   readonly forkPointRecordId: string | null;
+  readonly forkPointRecordIndex: number | null;
+  /** Local address while the fork ancestor is retained. */
   readonly forkPointIndex: number | null;
   readonly createdAtSeq: number;
   readonly lastActiveSeq: number;
@@ -862,10 +864,12 @@ function enforceSessionBounds(params: {
       trimmedRecords.length > bounds.maxRecords
         ? Object.freeze(trimmedRecords.slice(0, bounds.maxRecords))
         : trimmedRecords;
+    const forkCursor = finalRecords.findIndex(r => r.identity.recordId === active.forkPointRecordId);
     const finalCursor = Math.min(newCursor, finalRecords.length - 1);
     branches[activeIdx] = Object.freeze({
       ...active,
       records: finalRecords,
+      forkPointIndex: forkCursor < 0 ? null : forkCursor,
       cursorIndex: finalCursor,
     });
     break;
@@ -953,9 +957,10 @@ function commitAppendedRecord(
     const forkedRecords = Object.freeze([...forkPrefix, newRecord]);
     const forkedBranch: TwoTowerSessionBranch = Object.freeze({
       branchId: targetBranchId,
-      label: `Branch ${nextBranchOrdinal - 1} (from ${sourceBranch.branchId}@${sourceBranch.cursorIndex})`,
+      label: `Branch ${nextBranchOrdinal - 1} (from ${sourceBranch.branchId}@${target.sourceRecord.identity.recordIndex})`,
       parentBranchId: sourceBranch.branchId,
       forkPointRecordId: target.sourceRecord.identity.recordId,
+      forkPointRecordIndex: target.sourceRecord.identity.recordIndex,
       forkPointIndex: sourceBranch.cursorIndex,
       createdAtSeq: nextSeq,
       lastActiveSeq: nextSeq,
@@ -1246,6 +1251,7 @@ export function createTwoTowerSession(
     label: options?.initialBranchLabel ?? 'Main',
     parentBranchId: null,
     forkPointRecordId: null,
+    forkPointRecordIndex: null,
     forkPointIndex: null,
     createdAtSeq: 0,
     lastActiveSeq: 0,
@@ -2249,6 +2255,7 @@ export function forkTwoTowerSessionBranch(
     label: options?.label ?? `Branch ${ordinal}`,
     parentBranchId: sourceBranch.branchId,
     forkPointRecordId: forkRecord.identity.recordId,
+    forkPointRecordIndex: forkRecord.identity.recordIndex,
     forkPointIndex: fromCursorIndex,
     createdAtSeq: nextSeq,
     lastActiveSeq: nextSeq,

@@ -692,7 +692,10 @@ export interface TwoTowerTimelineBranchEntry {
   readonly cursorIndex: number;
   readonly isAtTail: boolean;
   readonly parentBranchId: string | null;
+  readonly currentRecordIndex: number;
   readonly forkPointRecordId: string | null;
+  readonly forkPointRecordIndex: number | null;
+  /** Local address while the fork ancestor is retained. */
   readonly forkPointIndex: number | null;
   readonly activeLifecyclePhase: TwoTowerSessionLifecyclePhase;
   readonly tailLifecyclePhase: TwoTowerSessionLifecyclePhase;
@@ -2126,6 +2129,8 @@ export function buildTwoTowerTimelineModel(session: TwoTowerSession): TwoTowerTi
         isAtTail: b.cursorIndex === b.records.length - 1,
         parentBranchId: b.parentBranchId,
         forkPointRecordId: b.forkPointRecordId,
+        currentRecordIndex: curRec.identity.recordIndex,
+        forkPointRecordIndex: b.forkPointRecordIndex,
         forkPointIndex: b.forkPointIndex,
         activeLifecyclePhase: curRec.lifecyclePhase,
         tailLifecyclePhase: tailRec.lifecyclePhase,

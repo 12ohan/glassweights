@@ -1032,7 +1032,7 @@ export function mountTwoTowerDiagnosticWorkbench(
       const rec = getActiveRecord(session);
       setStatus(
         'info',
-        `Rewound to #${branch.cursorIndex} (${rec.kind}) on ${branch.branchId}. Stepping here will non-destructively auto-fork.`,
+        `Rewound to #${rec.identity.recordIndex} (${rec.kind}) on ${branch.branchId}. Stepping here will non-destructively auto-fork.`,
       );
     });
   });
@@ -1042,7 +1042,7 @@ export function mountTwoTowerDiagnosticWorkbench(
       session = navigateTwoTowerSessionForward(session);
       const branch = getActiveBranch(session);
       const rec = getActiveRecord(session);
-      setStatus('info', `Advanced cursor to #${branch.cursorIndex} (${rec.kind}) on ${branch.branchId}.`);
+      setStatus('info', `Advanced cursor to #${rec.identity.recordIndex} (${rec.kind}) on ${branch.branchId}.`);
     });
   });
 
@@ -1053,7 +1053,7 @@ export function mountTwoTowerDiagnosticWorkbench(
       const nextBranch = getActiveBranch(session);
       setStatus(
         'info',
-        `Forked "${nextBranch.label}" (${nextBranch.branchId}) from ${parentBranch.branchId}@#${parentBranch.cursorIndex}.`,
+        `Forked "${nextBranch.label}" (${nextBranch.branchId}) from ${parentBranch.branchId}@#${nextBranch.forkPointRecordIndex}.`,
       );
     });
   });
@@ -1065,7 +1065,7 @@ export function mountTwoTowerDiagnosticWorkbench(
       const branch = getActiveBranch(session);
       setStatus(
         'info',
-        `Switched active branch to "${branch.label}" (${branch.branchId}, cursor #${branch.cursorIndex}/${branch.records.length - 1}).`,
+        `Switched active branch to "${branch.label}" (${branch.branchId}, record #${branch.records[branch.cursorIndex].identity.recordIndex}).`,
       );
     });
   });
@@ -1395,9 +1395,9 @@ export function mountTwoTowerDiagnosticWorkbench(
   function renderHistoryList(): void {
     const branch = getActiveBranch(session);
     historyBranchInfo.textContent =
-      `${branch.label} (${branch.branchId}) · cursor #${branch.cursorIndex} / ${branch.records.length - 1}` +
+      `${branch.label} (${branch.branchId}) · record #${branch.records[branch.cursorIndex].identity.recordIndex}` +
       (branch.parentBranchId
-        ? ` · forked from ${branch.parentBranchId}@#${branch.forkPointIndex}`
+        ? ` · forked from ${branch.parentBranchId}@#${branch.forkPointRecordIndex}${branch.forkPointIndex === null ? ' (evicted)' : ''}`
         : ' · root branch');
 
     historyListContainer.textContent = '';
@@ -1415,7 +1415,7 @@ export function mountTwoTowerDiagnosticWorkbench(
       const rangeCell = `pos[${rec.identity.absoluteTokenRange[0]}..${rec.identity.absoluteTokenRange[1]}]`;
 
       row.append(
-        el('span', undefined, `#${idx}`),
+        el('span', undefined, `#${rec.identity.recordIndex}`),
         el('span', undefined, rec.kind),
         el('span', undefined, brCell),
         el('span', undefined, rangeCell),
@@ -1425,7 +1425,7 @@ export function mountTwoTowerDiagnosticWorkbench(
       row.addEventListener('click', () => {
         runSafe('History navigation failed', () => {
           session = navigateTwoTowerSession(session, idx);
-          setStatus('info', `Jumped to record #${idx} (${rec.kind}) on ${branch.branchId}.`);
+          setStatus('info', `Jumped to record #${rec.identity.recordIndex} (${rec.kind}) on ${branch.branchId}.`);
         });
       });
 
@@ -1476,7 +1476,7 @@ export function mountTwoTowerDiagnosticWorkbench(
         'span',
         'tt-badge tt-badge--cyan',
         latestCtx
-          ? `from #${latestCtx.branchCursorIndex} ${latestCtx.record.kind} (${latestCtx.execution.segments.length} seg)`
+          ? `from #${latestCtx.record.identity.recordIndex} ${latestCtx.record.kind} (${latestCtx.execution.segments.length} seg)`
           : 'none',
       ),
     );
@@ -1765,7 +1765,7 @@ export function mountTwoTowerDiagnosticWorkbench(
       const opt = el(
         'option',
         undefined,
-        `${br.label} (${br.branchId} · ${br.records.length} rec @#${br.cursorIndex})`,
+        `${br.label} (${br.branchId} · ${br.records.length} rec @#${br.records[br.cursorIndex].identity.recordIndex})`,
       );
       opt.value = br.branchId;
       branchSelect.append(opt);

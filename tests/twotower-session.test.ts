@@ -1510,3 +1510,14 @@ describe('Stage TT2 Wave 2: Immutable-by-Contract Interactive TwoTowerSession Ar
     });
   });
 });
+
+it('tracks the logical fork ancestor when trimming both original and nested forks', () => {
+  let s = createTwoTowerSession(createDefaultTwoTowerModel(), { maxRecords: 4, eosTokenIds: [] });
+  s = forkTwoTowerSessionBranch(stepTwoTowerSessionAr(stepTwoTowerSessionAr(s)));
+  for (let i = 0; i < 4; i++) s = stepTwoTowerSessionAr(s);
+  expect(getActiveBranch(s).forkPointIndex).toBeNull();
+  expect(getActiveBranch(s).forkPointRecordIndex).toBe(2);
+  s = forkTwoTowerSessionBranch(s, { fromCursorIndex: 1 });
+  expect(getActiveBranch(s).forkPointRecordIndex).toBe(4);
+  expect(getActiveBranch(s).forkPointIndex).toBe(1);
+});

@@ -2286,7 +2286,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       const opt = el(
         'option',
         undefined,
-        `${br.branchId} (#${br.cursorIndex}/${br.recordCount - 1})`,
+        `${br.branchId} (#${br.currentRecordIndex})`,
       );
       opt.value = br.branchId;
       spBranchSelect.append(opt);
@@ -3015,7 +3015,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   function renderHistoricalDenoiserBanner(view: TwoTowerSessionViewState): void {
     const dl: TwoTowerDenoiserPassLookup = view.denoiserLookup;
     const showBanner =
-      dl.isHistoricalInspection || (dl.pass !== null && !dl.matchesCurrentContextBoundary);
+      dl.isHistoricalInspection || dl.sourceIntegrityValid === false;
 
     if (!showBanner) {
       historicalDenoiserBannerEl.hidden = true;
@@ -3025,10 +3025,11 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       return;
     }
 
-    const mismatch = !dl.matchesCurrentContextBoundary;
+    const invalid = dl.sourceIntegrityValid === false;
+    const mismatch = invalid || !dl.matchesCurrentContextBoundary;
     const srcDigest = dl.sourceContextCacheDigest ? dl.sourceContextCacheDigest.slice(0, 8) : 'n/a';
     const curDigest = view.contextSnapshot.ctxState.stateDigest.slice(0, 8);
-    const badgeLabel = mismatch
+    const badgeLabel = invalid ? 'DENOISER SOURCE INTEGRITY ERROR' : mismatch
       ? 'HISTORICAL DENOISER · BOUNDARY MISMATCH'
       : 'HISTORICAL PRIOR PASS';
 
@@ -3068,7 +3069,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     );
 
     const activeBlk = view.activeBlock;
-    const conciseSummary =
+    const conciseSummary = invalid ? 'Active pass does not match its recorded execution source.' :
       activeBlk !== null && dl.sourceBlockId !== activeBlk.blockId
         ? `Block b${activeBlk.blockId} has not been denoised yet; showing prior Denoiser pass from Rec #${dl.sourceRecordIndex ?? '-'} (P=${dl.sourceContextPrefixLen ?? 'n/a'} ≠ cur P=${view.committedPrefixLen}).`
         : mismatch
@@ -3176,13 +3177,13 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         'h2',
         'sp-card-title',
         view.isHistoricalCursor
-          ? `Historical Record #${view.cursorIndex}`
-          : `Live Record #${view.cursorIndex} (configAtStep)`,
+          ? `Historical Record #${view.identity.recordIndex}`
+          : `Live Record #${view.identity.recordIndex} (configAtStep)`,
       ),
       el(
         'span',
         view.isHistoricalCursor ? 'sp-badge sp-badge--time' : 'sp-badge sp-badge--muted',
-        view.isHistoricalCursor ? `Historical Record #${view.cursorIndex}` : view.record.kind,
+        view.isHistoricalCursor ? `Historical Record #${view.identity.recordIndex}` : view.record.kind,
       ),
     );
     const cfgPills = el('div', 'sp-pill-row');
@@ -3269,7 +3270,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       addKvCell(idDl, '4. bayId / layerIdx', 'Click any Context/Denoiser bay');
       addKvCell(idDl, '5. mixerKind', '23M · 23E · 6*');
       addKvCell(idDl, '6. executionId', view.identity.recordId, true);
-      addKvCell(idDl, '7. recordId', `${view.identity.recordId} (#${view.cursorIndex})`, true);
+      addKvCell(idDl, '7. recordId', `${view.identity.recordId} (#${view.identity.recordIndex})`, true);
       addKvCell(
         idDl,
         '8. block / ref',
@@ -4867,7 +4868,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       lifecyclePhase: record.lifecyclePhase,
       committedPrefixLen: record.committedPrefixLen,
       kvCapacity: record.kvCapacity,
-      recordIndex: branch.cursorIndex,
+      recordIndex: record.identity.recordIndex,
       branchId: branch.branchId,
       glErrorCount,
       reducedMotion,
@@ -5017,7 +5018,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     if (tourActive) return;
     runSessionAction(
       () => navigateTwoTowerSession(session, cursorIndex),
-      `Navigated to record #${cursorIndex}.`,
+      `Navigated to record #${getActiveBranch(session).records[cursorIndex].identity.recordIndex}.`,
     );
   }
 

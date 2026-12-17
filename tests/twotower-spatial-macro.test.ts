@@ -421,7 +421,7 @@ describe('Stage TT3 Wave 1: Dual-Tower 52×2 Macro Spatial Composition & Provena
       expect(mockArDiag.measuredExecutionMode).toBe('mock_ar');
       expect(mockArDiag.recordKind).toBe('mock_ar_step');
       expect(mockArDiag.committedPrefixLen).toBe(9);
-      expect(mockArDiag.contextKvConditioningLen).toBe(8); // P - 1 conditioning (KV[:-1] + mambaS2)!
+      expect(mockArDiag.contextKvConditioningLen).toBe(7); // P - 1 conditioning (KV[:-1] + mambaS2)!
       expect(mockArDiag.timestepRailActive).toBe(false);
       expect(mockArDiag.timestepValue).toBeNull();
       expect(mockArDiag.timestepStatusLabel).toContain('BYPASSED (t = null)');

@@ -178,6 +178,8 @@ export interface TwoTowerDenoiserPassLookup {
    * digest and prefix length match the current record's `contextSnapshot` in the same active
    * block/mode. Strictly `false` after block commit (`P -> P+B`), mode switch, or new block init.
    */
+  /** Integrity of the active execution against its source, independent of post-step P. */
+  readonly sourceIntegrityValid: boolean | null;
   readonly matchesCurrentContextBoundary: boolean;
   /**
    * Explicit non-null warning whenever `isHistoricalInspection` is true (especially when
@@ -612,12 +614,12 @@ export function resolveTwoTowerSessionViewState(session: TwoTowerSession): TwoTo
     ? Object.freeze({
         status: 'available' as const,
         recordId: latestCtx.record.identity.recordId,
-        recordIndex: latestCtx.branchCursorIndex,
+        recordIndex: latestCtx.record.identity.recordIndex,
         execution: latestCtx.execution,
         reason:
           latestCtx.branchCursorIndex === branch.cursorIndex
-            ? `Live Context ${latestCtx.execution.operation} execution at record #${latestCtx.branchCursorIndex} (${latestCtx.execution.segments.length} segment${latestCtx.execution.segments.length === 1 ? '' : 's'}).`
-            : `Latest committed Context ${latestCtx.execution.operation} execution from record #${latestCtx.branchCursorIndex} (${latestCtx.execution.segments.length} segment${latestCtx.execution.segments.length === 1 ? '' : 's'}).`,
+            ? `Live Context ${latestCtx.execution.operation} execution at record #${latestCtx.record.identity.recordIndex} (${latestCtx.execution.segments.length} segment${latestCtx.execution.segments.length === 1 ? '' : 's'}).`
+            : `Latest committed Context ${latestCtx.execution.operation} execution from record #${latestCtx.record.identity.recordIndex} (${latestCtx.execution.segments.length} segment${latestCtx.execution.segments.length === 1 ? '' : 's'}).`,
       })
     : Object.freeze({
         status: 'pruned_unavailable' as const,
@@ -647,12 +649,39 @@ export function resolveTwoTowerSessionViewState(session: TwoTowerSession): TwoTo
       pass.mode === record.configAtStep.mode &&
       (record.activeBlock === null || record.activeBlock.blockId === pass.blockId);
 
+    const mock = record.kind === 'mock_ar_step';
+    const before = currentCtxPrefixLen - Number(mock);
+    const executedPrefix = before - Number(mock);
+    const parent = branch.records[branch.cursorIndex - 1];
+    const sourceIntegrityValid = snapshotIntegrity.valid &&
+      (!parent || (parent.identity.recordId === record.identity.parentRecordId &&
+        parent.contextSnapshot.snapshotDigest === record.identity.sourceSnapshotDigest)) &&
+      cond !== null && cond.ownerRole === 'context_tower' && cond.consumerRole === 'denoiser_tower' &&
+      cond.sourceModelId === session.model.contextModel.modelId &&
+      cond.targetModelId === session.model.denoiserModel.modelId &&
+      pass.mode === cond.mode && pass.mode === record.configAtStep.mode &&
+      pass.conditioningDigest === cond.conditioningDigest &&
+      pass.sourceStateDigest === cond.sourceStateDigest &&
+      pass.sourceStateDigest === record.identity.sourceCacheDigest &&
+      pass.blockId === cond.blockId && pass.refinementIndex === cond.refinementIndex &&
+      cond.sourceFullPrefixLen === before && cond.committedPrefixLen === executedPrefix &&
+      pass.committedPrefixLen === executedPrefix && pass.absoluteTokenStart === executedPrefix &&
+      cond.absoluteTokenStart === executedPrefix &&
+      (mock ? pass.mode === 'mock_ar' && pass.blockSize === 1 &&
+        record.contextExecution.prevStateDigest === pass.sourceStateDigest &&
+        record.identity.absoluteTokenStart === before
+        : (record.kind === 'diffusion_refinement' || record.kind === 'diffusion_confidence_commit') &&
+          pass.mode === 'mask_diffusion' && matchesCurrentContextBoundary &&
+          record.identity.blockId === pass.blockId && record.identity.refinementIndex === pass.refinementIndex &&
+          record.identity.sourceSnapshotDigest === record.contextSnapshot.snapshotDigest);
+
     denoiserLookup = Object.freeze({
+      sourceIntegrityValid,
       status: 'active_on_record' as const,
       pass,
       conditioning: cond,
       sourceRecordId: record.identity.recordId,
-      sourceRecordIndex: branch.cursorIndex,
+      sourceRecordIndex: record.identity.recordIndex,
       sourceBlockId: record.identity.blockId,
       sourceRefinementIndex: record.identity.refinementIndex,
       isHistoricalInspection: false,
@@ -680,7 +709,7 @@ export function resolveTwoTowerSessionViewState(session: TwoTowerSession): TwoTo
         priorPass = candidate.denoiserPass;
         priorCond = candidate.conditioning;
         priorRecordId = candidate.identity.recordId;
-        priorRecordIndex = idx;
+        priorRecordIndex = candidate.identity.recordIndex;
         priorBlockId = candidate.identity.blockId;
         priorRefinementIndex = candidate.identity.refinementIndex;
         priorRecordConfig = candidate.configAtStep;
@@ -716,7 +745,7 @@ export function resolveTwoTowerSessionViewState(session: TwoTowerSession): TwoTo
           ? ` (active Block b${record.activeBlock.blockId} has not been denoised yet)`
           : '';
       const boundaryMismatchDetail = !matchesCurrentContextBoundary
-        ? ` Current record #${branch.cursorIndex} (${record.kind}, mode=${record.configAtStep.mode}) is at Context P=${currentCtxPrefixLen} (cache ${shortCurDigest})${blockSwitchNote} — prior Denoiser KV/Mamba conditioning (P=${sourceContextPrefixLen}) does NOT belong to the current Context boundary.`
+        ? ` Current record #${record.identity.recordIndex} (${record.kind}, mode=${record.configAtStep.mode}) is at Context P=${currentCtxPrefixLen} (cache ${shortCurDigest})${blockSwitchNote} — prior Denoiser KV/Mamba conditioning (P=${sourceContextPrefixLen}) does NOT belong to the current Context boundary.`
         : '';
       const historicalProvenanceWarning =
         `Historical Denoiser pass inspection: showing prior ${priorPass.mode} pass from Record #${priorRecordIndex} ` +
@@ -724,6 +753,7 @@ export function resolveTwoTowerSessionViewState(session: TwoTowerSession): TwoTo
         `(cache ${shortSrcDigest}).${boundaryMismatchDetail}`;
 
       denoiserLookup = Object.freeze({
+        sourceIntegrityValid: null,
         status: 'historical_prior_record' as const,
         pass: priorPass,
         conditioning: priorCond,
@@ -738,10 +768,11 @@ export function resolveTwoTowerSessionViewState(session: TwoTowerSession): TwoTo
         matchesCurrentContextBoundary,
         historicalProvenanceWarning,
         traceOrigin: 'denoiser_scratch' as const,
-        note: `No Denoiser pass executed on record #${branch.cursorIndex} (${record.kind}); showing prior Denoiser pass from record #${priorRecordIndex} (${locTag}, ${priorPass.passExecutionId}, conditioned on Context P=${sourceContextPrefixLen}, cache ${shortSrcDigest}).`,
+        note: `No Denoiser pass executed on record #${record.identity.recordIndex} (${record.kind}); showing prior Denoiser pass from record #${priorRecordIndex} (${locTag}, ${priorPass.passExecutionId}, conditioned on Context P=${sourceContextPrefixLen}, cache ${shortSrcDigest}).`,
       });
     } else {
       denoiserLookup = Object.freeze({
+        sourceIntegrityValid: null,
         status: 'none_yet' as const,
         pass: null,
         conditioning: null,
@@ -963,7 +994,7 @@ export function resolvePickHitTowerIdentity(
     tensorRole: hit.tensorKey ?? hit.partId ?? hit.semanticTag ?? 'bay',
     traceOrigin,
     executionId,
-    absoluteTokenPosition: absPos,
+    absoluteTokenPosition: absPos === -1 ? null : absPos,
     headIndex: hit.headIndex,
     kvHeadIndex: hit.kvHeadIndex,
     groupIndex: hit.groupIndex,

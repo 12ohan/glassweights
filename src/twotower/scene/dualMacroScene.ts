@@ -1158,7 +1158,7 @@ export function buildTwoTowerMacroScene(
 
   // Conditioning KV length exposed by current Context boundary to Denoiser Tower
   const contextKvConditioningLen = isMockArMode
-    ? Math.max(0, committedPrefixLen - 1)
+    ? dl.sourceContextPrefixLen ?? Math.max(0, committedPrefixLen - 1)
     : isDiffusionMode
       ? committedPrefixLen
       : 0;
@@ -1760,7 +1760,7 @@ export function buildTwoTowerMacroScene(
         executionId: denoiserExecId,
         traceOrigin: 'denoiser_scratch',
         semanticTag: isMaskedSlot ? 'denoiser_mask_slot' : 'denoiser_block_slot',
-        absoluteTokenOffset: denoiserAbsStart + j,
+        absoluteTokenOffset: denoiserAbsStart,
         tokenIndex: j,
         tensorKey: 'active_block_tray',
       },
@@ -2437,7 +2437,7 @@ export function buildTwoTowerMacroScene(
         executionId: sharedExecId,
         traceOrigin: 'persistent_cache',
         semanticTag: 'mamba_conv',
-        absoluteTokenOffset: Math.max(0, isMockArMode ? committedPrefixLen - 2 : committedPrefixLen - 1),
+        absoluteTokenOffset: Math.max(0, isMockArMode ? contextKvConditioningLen - 1 : committedPrefixLen - 1),
         tensorKey: 'mamba_conv_linker',
         min: [BRIDGE_LEFT_X, convY - 0.11, 0.02],
         max: [BRIDGE_RIGHT_X, convY + 0.11, 0.26],
@@ -2487,14 +2487,14 @@ export function buildTwoTowerMacroScene(
         executionId: sharedExecId,
         traceOrigin: 'persistent_cache',
         semanticTag: 'mamba_ssm',
-        absoluteTokenOffset: Math.max(0, isMockArMode ? committedPrefixLen - 2 : committedPrefixLen - 1),
+        absoluteTokenOffset: Math.max(0, isMockArMode ? contextKvConditioningLen - 1 : committedPrefixLen - 1),
         tensorKey: 'mamba_ssm_linker',
         min: [BRIDGE_LEFT_X, ssmY - 0.11, 0.02],
         max: [BRIDGE_RIGHT_X, ssmY + 0.11, 0.26],
       });
 
       // Part catalog metadata
-      const seedLabel = isMockArMode ? `mambaS2 (P-1 = ${Math.max(0, committedPrefixLen - 1)})` : `S-1 boundary (P = ${committedPrefixLen})`;
+      const seedLabel = isMockArMode ? `mambaS2 (Pcond = ${contextKvConditioningLen})` : `S-1 boundary (P = ${committedPrefixLen})`;
       const denMambaCondLabel =
         isHistoricalDenoiser && dl.sourceContextPrefixLen !== null
           ? `Historical pass read H_${Math.max(0, dl.sourceContextPrefixLen - 1)} (P_cond=${dl.sourceContextPrefixLen}, Rec #${dl.sourceRecordIndex}, b${dl.sourceBlockId ?? '-'} r${dl.sourceRefinementIndex ?? '-'}) ≠ current Context P=${committedPrefixLen}`
@@ -2684,7 +2684,7 @@ export function buildTwoTowerMacroScene(
 
         // Solid populated persistent KV prefix slices `0..P-1`
         for (let p = 0; p < clampedPrefix; p++) {
-          const isMockArExcludedLast = isMockArMode && p === clampedPrefix - 1;
+          const isMockArExcludedLast = isMockArMode && p >= contextKvConditioningLen;
           const isNewest = p === clampedPrefix - 1;
           const hotSlice = (ctxActive || activeLinkerChannel === 'gqa_kv') && isNewest;
           pushSolid({
@@ -2838,7 +2838,7 @@ export function buildTwoTowerMacroScene(
                 executionId: denoiserExecId,
                 traceOrigin: 'denoiser_scratch',
                 semanticTag: 'denoiser_ephemeral_kv',
-                absoluteTokenOffset: denoiserAbsStart + j,
+                absoluteTokenOffset: denoiserAbsStart,
                 tokenIndex: j,
                 kvHeadIndex: r as 0 | 1,
                 tensorKey: r === 0 ? 'scratch_kv_0' : 'scratch_kv_1',
@@ -2909,7 +2909,7 @@ export function buildTwoTowerMacroScene(
       });
 
       const kvRangeLabel = isMockArMode
-        ? `KV[0..${Math.max(0, committedPrefixLen - 2)}] (P-1 = ${contextKvConditioningLen} tokens; excludes last token)`
+        ? (contextKvConditioningLen === 0 ? 'Empty KV prefix' : `KV[0..${contextKvConditioningLen - 1}] (Pcond = ${contextKvConditioningLen} tokens)`)
         : `KV[0..${Math.max(0, committedPrefixLen - 1)}] (P = ${committedPrefixLen} tokens)`;
       const denKvCondLabel =
         isHistoricalDenoiser && dl.sourceContextPrefixLen !== null
@@ -3808,7 +3808,7 @@ export function buildTwoTowerMacroScene(
   const modeSubtitle = isArMode
     ? `AR mode · Context Tower active (P=${committedPrefixLen}/${kvCapacity}) · Denoiser idle · ${timestepStatusLabel}`
     : isMockArMode
-      ? `Mock-AR mode · Context KV[:-1] + mambaS2 (${contextKvConditioningLen}) → Denoiser causal S=1 · ${timestepStatusLabel}`
+      ? `Mock-AR ${dl.pass ? 'execution' : 'preview'} · Context KV[:-1] + mambaS2 (${contextKvConditioningLen}) → Denoiser causal S=1 · ${timestepStatusLabel}`
       : `Mask-Diffusion · Context P=${committedPrefixLen} (${ts.blockCompletionState === 'committed_to_context' ? 'committed' : 'immutable'}) → Denoiser B=${activeBlockSize} · ${timestepStatusLabel} · ${view.lifecyclePhase}`;
 
   const slabs = solids.map((s): GlassSlab => {
