@@ -3778,3 +3778,5 @@ input:focus-visible {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+.spine-wave-hud button[hidden] { display: none; }

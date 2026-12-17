@@ -720,7 +720,7 @@ export function computeEditorialCacheKey(
           return `mr1:s2:sl${rev.activeSlot}:f${rev.isActiveSlotFinal ? 1 : 0}:b${rev.termBucket}:ps${stateSlot}:pb${stateBucket}`;
         })()
       : 'mrna';
-  return `${state.executionMode}:${decodeKey}:${tourKey}:${waveKey}:${stepPlayKey}:${moeRevealKey}:${execKey}:${boundTok}:${state.mode}:et${state.embeddingFocusToken}:ot${state.outputFocusToken}:${state.mambaBayId}:${effMambaHead}:${effMambaTok}:${state.mambaStateToken ?? 'last'}:${state.mambaTemporalPlaying ? 'tplay' : 'tpause'}:${state.moeBayId}:${effMoeTok}:${effMoeExp}:${state.moeTokenCycling ? 'mplay' : 'mpause'}:${state.gqaBayId}:${effGqaG0}:${effGqaG1}:${state.section}:${activeBayId ?? 'none'}:${state.selectedBay ?? 'none'}:${activePart ?? 'none'}:${state.selectedPart ?? 'none'}:${state.precision}:${state.tokens}`;
+  return `${state.executionMode}:${decodeKey}:${tourKey}:${waveKey}:${stepPlayKey}:${moeRevealKey}:${execKey}:${boundTok}:${state.mode}:et${state.embeddingFocusToken}:ot${state.outputFocusToken}:${state.mambaBayId}:${effMambaHead}:${effMambaTok}:${state.mambaStateToken ?? 'last'}:${state.mambaTemporalPlaying ? 'tplay' : 'tpause'}:${state.moeBayId}:${effMoeTok}:${effMoeExp}:${state.moeTokenCycling ? 'mplay' : 'mpause'}:${state.gqaBayId}:${effGqaG0}:${effGqaG1}:${activeCutaway?.gqaStats?.selectedQueryHead}:${state.section}:${activeBayId ?? 'none'}:${state.selectedBay ?? 'none'}:${activePart ?? 'none'}:${state.selectedPart ?? 'none'}:${state.precision}:${state.tokens}`;
 }
 
 interface SpineWaveHudNodes {
@@ -1099,31 +1099,29 @@ export class MacroControls {
 
     if (!usesLiveMathDock) {
       this.closeFormulaNotePopover();
+      this.els.gqaStepPlay.setAttribute('aria-pressed', 'false');
+    } else {
+      this.syncMathDock(state, activeCutaway, autoFollowManualPaused, decodeSession, activeExecution);
     }
 
     if (state.mode === 'tower') {
       this.els.floatingBadge.textContent = 'Nemotron 3 Nano 30B-A3B · 3.2B active';
     } else if (state.mode === 'cutaway_embedding') {
       this.els.floatingBadge.textContent = 'Cutaway: Embedding (NoPE) · 131,072 × 2,688 Untied';
-      this.syncMathDock(state, activeCutaway, autoFollowManualPaused, decodeSession, activeExecution);
     } else if (state.mode === 'cutaway_mamba') {
       this.els.floatingBadge.textContent =
         state.mambaBayId === 42
           ? 'Cutaway: Mamba-2 · Bay 42 Feeder (BF16 §4.2)'
           : 'Cutaway: Mamba-2 · Bay 01 (47.1 MiB fixed state)';
-      this.syncMathDock(state, activeCutaway, autoFollowManualPaused, decodeSession, activeExecution);
     } else if (state.mode === 'cutaway_moe') {
       this.els.floatingBadge.textContent =
         state.moeBayId === 52
           ? 'Cutaway: MoE 128+1 · Bay 52 Final MoE (6 Active + Shared 3,712)'
           : 'Cutaway: MoE 128+1 · Bay 02 (6 Active + Shared 3,712)';
-      this.syncMathDock(state, activeCutaway, autoFollowManualPaused, decodeSession, activeExecution);
     } else if (state.mode === 'cutaway_output') {
       this.els.floatingBadge.textContent = 'Cutaway: Output & Untied LM Head · 2,688 → 131,072';
-      this.syncMathDock(state, activeCutaway, autoFollowManualPaused, decodeSession, activeExecution);
     } else {
       this.els.floatingBadge.textContent = `Cutaway: GQA Attention · Bay ${formatBayId(state.gqaBayId)} (32Q / 2KV, NoPE)`;
-      this.syncMathDock(state, activeCutaway, autoFollowManualPaused, decodeSession, activeExecution);
     }
 
     // Sync active TOC & mini-diagram highlight
@@ -1268,6 +1266,9 @@ export class MacroControls {
 
     if (editorialKey !== this.lastEditorialKey) {
       this.lastEditorialKey = editorialKey;
+      const panel = this.els.editorialPanel;
+      const focused = document.activeElement as HTMLElement | null;
+      const restore = focused && panel.classList.contains('is-tour-mode') && panel.contains?.(focused);
       if (state.tourActive) {
         this.renderWalkthroughPanel(state, activeCutaway, activeExecution, decodeSession);
       } else if (isTower) {
@@ -1283,6 +1284,13 @@ export class MacroControls {
         );
       } else {
         this.renderCutawayEditorial(state, activePart, activeCutaway, activeExecution, decodeSession);
+      }
+      if (restore) {
+        const { testid, tourBeat } = focused.dataset;
+        const selector = testid ? `[data-testid="${testid}"]` : tourBeat ? `[data-tour-beat="${tourBeat}"]` : '#' + focused.id;
+        const target = state.tourActive && selector !== '#' && panel.querySelector<HTMLButtonElement>(selector);
+        const fallback = panel.querySelector<HTMLElement>('.tour-arrow-btn:enabled') ?? this.els.tourToggleBtn;
+        (target && !target.disabled ? target : fallback).focus();
       }
     }
 
@@ -3186,7 +3194,7 @@ export class MacroControls {
         const outCard = this.buildOutputCutawayInspector(state, activeExecution, decodeSession);
         if (outCard) panel.appendChild(outCard);
       } else if (state.mode === 'cutaway_gqa') {
-        panel.appendChild(this.buildGqaHeadSelector(state.selectedPart, state.hoveredPart));
+        panel.appendChild(this.buildGqaHeadSelector(state.selectedPart, cutaway?.gqaStats?.selectedQueryHead ?? parseQueryHeadPartId(state.hoveredPart)));
       } else if (state.mode === 'cutaway_mamba') {
         const effHead = cutaway?.mambaStats?.activeHead ?? state.mambaActiveHead;
         panel.appendChild(this.buildMambaTemporalControls(state, cutaway));
@@ -3383,7 +3391,7 @@ export class MacroControls {
     } else {
       panel.append(header, p, list);
       if (state.mode === 'cutaway_gqa') {
-        panel.appendChild(this.buildGqaHeadSelector(state.selectedPart, state.hoveredPart));
+        panel.appendChild(this.buildGqaHeadSelector(state.selectedPart, cutaway?.gqaStats?.selectedQueryHead ?? parseQueryHeadPartId(state.hoveredPart)));
       }
     }
     panel.appendChild(actions);
@@ -3513,12 +3521,12 @@ export class MacroControls {
   }
 
   /** Interactive Q00..Q31 head selector grouped into 16:1 KV banks inside GQA inspector. */
-  private buildGqaHeadSelector(selectedPart: string | null, hoveredPart: string | null): HTMLDivElement {
+  private buildGqaHeadSelector(selectedPart: string | null, head: number | null): HTMLDivElement {
     const wrap = document.createElement('div');
     wrap.className = 'qhead-selector';
     wrap.setAttribute('data-testid', 'gqa-head-selector');
 
-    const activeHead = parseQueryHeadPartId(hoveredPart ?? selectedPart);
+    const activeHead = head ?? parseQueryHeadPartId(selectedPart);
     const pinnedHead = parseQueryHeadPartId(selectedPart);
 
     const topRow = document.createElement('div');

@@ -1203,3 +1203,90 @@ for (const [width,height] of [[1440,900],[1280,330]]) {
     await expect(page.locator('.ar-seq-chip').last()).toContainText('t4 growing');
   });
 }
+
+test('Nano tour retains keyboard focus, selects Q16 and restores the macro preset', async ({page}) => {
+  await page.emulateMedia({ reducedMotion:'reduce' });
+  await page.goto(ROOT_BASE_URL);
+  const next = page.getByTestId('tour-beat-next');
+  await next.focus();
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.tour-counter')).toContainText('3 / 22');
+  await page.getByTestId('tour-beat-prev').press('Enter');
+  await expect(page.locator('.tour-counter')).toContainText('2 / 22');
+  await page.locator('[data-tour-beat="13"]').press('Enter');
+  await expect(page.locator('#gqa-formula-head')).toContainText(/Q16.*KV1/);
+  await expect(page.locator('#gqa-formula-eq')).toContainText('64');
+  await page.locator('#tour-exit-btn').press('Enter');
+  await expect(page.locator('#tour-toggle-btn')).toBeFocused();
+  await page.locator('[data-mode="tower"]').click();
+  await page.locator('.toc-btn[data-section="overview"]').click();
+  await page.locator('[data-mode="cutaway_moe"]').click();
+  await page.locator('[data-mode="tower"]').click();
+  await expect(page.locator('[data-preset="overview"]')).toHaveClass(/is-active/);
+});
+
+test('Nano tour exit cancels flights, playback and slow waves even before first draw', async ({page}) => {
+  await installWebGL2Telemetry(page);
+  await page.goto(ROOT_BASE_URL);
+  for (const beat of [16,5,19]) {
+    await page.evaluate(i => {
+      document.querySelector<HTMLButtonElement>('[data-tour-beat="'+i+'"]')!.click();
+      if (i === 19) document.getElementById('tour-exit-btn')!.click();
+    }, beat);
+    if (beat !== 19) {
+      await waitFrames(page, 2);
+      await page.locator('#tour-exit-btn').click();
+    }
+    await waitFrames(page, 3);
+    await expect(page.locator('#spine-wave-hud')).toBeHidden();
+    await expect(page.locator('#gqa-step-play')).toHaveAttribute('aria-pressed','false');
+    const before = await getTelemetry(page);
+    await page.waitForTimeout(250);
+    const after = await getTelemetry(page);
+    expect(after.vp).toEqual(before.vp);
+    expect(after.pendingRafCount).toBe(0);
+    expect(after.totalDrawCalls).toBe(before.totalDrawCalls);
+    if (beat !== 19) await page.locator('#tour-toggle-btn').click();
+  }
+  await expect(page.locator('#token-value')).toHaveText('4 / 16 (AR)');
+});
+
+async function cycleContext(page: Page) {
+  const canvas = page.locator('#gl-canvas');
+  const fallback = page.locator('#webgl-fallback');
+  const ext = await canvas.evaluateHandle((el:HTMLCanvasElement) =>
+    el.getContext('webgl2')!.getExtension('WEBGL_lose_context')!);
+  await ext.evaluate(e => e.loseContext());
+  await expect(fallback).toBeVisible();
+  await ext.evaluate(e => e.restoreContext());
+  await expect(fallback).toBeHidden();
+  await waitFrames(page, 3);
+  await assertCanvasRenderedNonBlank(canvas, 'restored context');
+}
+
+test('Nano resumes Fast, preserves paused replay and redraws idle GQA after context loss', async ({page}) => {
+  await openNano(page,1440,900,false);
+  await page.locator('#exec-mode-decode').click();
+  await page.getByTestId('ar-step-greedy').click();
+  const pause = page.getByTestId('spine-wave-hud-pause');
+  await expect(page.locator('#spine-wave-hud')).toBeVisible();
+  expect(await pause.evaluate(el => getComputedStyle(el).display)).toBe('none');
+  await pause.evaluate((el: HTMLElement) => el.click());
+  await cycleContext(page);
+  await expect(page.locator('#spine-wave-hud')).toBeHidden();
+  await page.getByTestId('ar-replay-wave-slow').click();
+  await pause.click();
+  const pct = page.getByTestId('spine-wave-hud-pct');
+  const value = await pct.innerText();
+  await cycleContext(page);
+  await expect(pause).toContainText('Resume');
+  await expect(pct).toHaveText(value);
+  await pause.click();
+  await expect(pct).not.toHaveText(value);
+  await page.locator('[data-mode="cutaway_gqa"]').click();
+  await expect.poll(async () => (await getTelemetry(page)).pendingRafCount).toBe(0);
+  await cycleContext(page);
+  await page.locator('#gqa-step-play').click();
+  await expect(page.locator('#gqa-step-play')).toHaveAttribute('aria-pressed','true');
+});

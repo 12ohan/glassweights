@@ -531,7 +531,7 @@ export function toggleSpineWavePlaybackPause(
   wave: SpineWavePlaybackState,
   reducedMotion: boolean,
 ): SpineWavePlaybackState {
-  if (reducedMotion || wave.progress === null) return wave;
+  if (reducedMotion || wave.mode !== 'instructional' || wave.progress === null) return wave;
   return {
     ...wave,
     paused: !wave.paused,

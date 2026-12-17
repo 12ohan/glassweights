@@ -715,14 +715,29 @@ function boot(): void {
     syncUi();
   };
 
+  const buildPasses = (gl: WebGL2RenderingContext) => {
+    const passes: { dispose(): void }[] = [];
+    const keep = <T extends { dispose(): void }>(pass: T): T => {
+      passes.push(pass);
+      return pass;
+    };
+    try {
+      [solidsPass, sheetsPass, linesPass, ribbonsPass, flatFlowPass] = [
+        keep(new SolidsPass(gl)), keep(new SheetsPass(gl)), keep(new LinesPass(gl)),
+        keep(new RibbonsPass(gl)), keep(new FlatFlowRibbonsPass(gl)),
+      ];
+    } catch (error) {
+      for (const pass of passes) pass.dispose();
+      throw error;
+    }
+  };
+
   try {
     device = new RenderDevice(canvas);
-    solidsPass = new SolidsPass(device.gl);
-    sheetsPass = new SheetsPass(device.gl);
-    linesPass = new LinesPass(device.gl);
-    ribbonsPass = new RibbonsPass(device.gl);
-    flatFlowPass = new FlatFlowRibbonsPass(device.gl);
+    buildPasses(device.gl);
   } catch (err) {
+    device?.dispose();
+    device = null;
     const detail = err instanceof Error ? err.message : 'WebGL2 unavailable';
     showFallbackCard(
       fallbackEl,
@@ -795,11 +810,18 @@ function boot(): void {
     scheduleDraw();
   };
 
+  let queryHead = 0;
+  const selectQueryHead = (head: number) => {
+    if (!Number.isInteger(head) || head < 0 || head > 31) return;
+    queryHead = head;
+    if (head < 16) state.gqaActiveGroup0Head = head;
+    else state.gqaActiveGroup1Head = head;
+  };
+
   const applyHeadSelectionToGroupHeads = (partId: string | null) => {
     const gqaHead = parseQueryHeadPartId(partId);
     if (gqaHead !== null) {
-      if (gqaHead < 16) state.gqaActiveGroup0Head = gqaHead;
-      else state.gqaActiveGroup1Head = gqaHead;
+      selectQueryHead(gqaHead);
       return;
     }
     const mambaHead = parseMambaHeadPartId(partId);
@@ -888,10 +910,6 @@ function boot(): void {
     return sim.topk_indices[tok * sim.topK];
   };
 
-  const activeStepperHead = (): number => {
-    const sel = parseQueryHeadPartId(state.selectedPart);
-    return sel !== null ? sel : state.gqaActiveGroup0Head;
-  };
 
   const resolveActiveGqaCell = (): GqaCellRef | null => {
     if (state.mode !== 'cutaway_gqa') return null;
@@ -901,7 +919,7 @@ function boot(): void {
       const sim = activeGqaSim();
       return stepperCellForState(
         sim,
-        activeStepperHead(),
+        queryHead,
         state.gqaStepperStep,
         state.gqaStepperSubProgress,
       );
@@ -1216,7 +1234,6 @@ function boot(): void {
           state.spineWaveProgress !== null
             ? {
                 progress: state.spineWaveProgress,
-                activeTokenIndex: Math.max(0, state.tokens - 1),
                 mode: state.spineWaveMode,
               }
             : null,
@@ -1602,12 +1619,31 @@ function boot(): void {
     );
   };
 
+  let savedSection = state.section;
+  let savedBay = state.selectedBay;
+  const saveMacro = () => {
+    savedSection = state.section;
+    savedBay = state.selectedBay;
+    state.savedMacroCamera = cloneCameraPose(state.camera);
+  };
+
+  const stopPlayback = () => {
+    cancelFly();
+    cancelPendingHover();
+    state.gqaStepperPlaying = state.mambaStepperPlaying = state.moeStepperPlaying = false;
+    state.mambaTemporalPlaying = state.moeTokenCycling = false;
+    lastStepperTickMs = lastMambaTemporalTickMs = lastMoeCycleTickMs = spineWaveLastTickMs = null;
+    lastStepperCellKey = lastAutoFollowedStepKey = '';
+  };
+
   const applyTourBeat = (beatIndex: number) => {
     const beat = getWalkthroughBeat(beatIndex);
     if (state.mode === 'tower' && beat.mode !== 'tower') {
-      state.savedMacroCamera = cloneCameraPose(state.camera);
+      saveMacro();
     }
 
+    stopPlayback();
+    staged = null;
     state.tourActive = true;
     state.tourBeat = beat.index;
     state.tourChapter = beat.chapterIndex;
@@ -1642,19 +1678,12 @@ function boot(): void {
     embeddingHoveredCell = null;
     outputHoveredCell = null;
     bookendStepIndex = beat.stepperStep ?? null;
-    lastStepperTickMs = null;
-    lastStepperCellKey = '';
-    lastMambaTemporalTickMs = null;
-    lastMoeCycleTickMs = null;
     clearSpineWave(false);
 
     if (beat.mambaBayId) state.mambaBayId = beat.mambaBayId;
     if (beat.moeBayId) state.moeBayId = beat.moeBayId;
     if (beat.gqaBayId) state.gqaBayId = beat.gqaBayId;
-    if (beat.gqaHead !== undefined) {
-      if (beat.gqaHead < 16) state.gqaActiveGroup0Head = beat.gqaHead;
-      else state.gqaActiveGroup1Head = beat.gqaHead;
-    }
+    selectQueryHead(beat.gqaHead ?? 0);
 
     state.executionMode = beat.executionMode;
     if (
@@ -1715,6 +1744,9 @@ function boot(): void {
 
   const exitTourToFreeExplore = () => {
     if (!state.tourActive && !state.tourExploring) return;
+    stopPlayback();
+    clearSpineWave(false);
+    staged = null;
     state.tourActive = false;
     state.tourExploring = false;
     if (state.executionMode === 'ar_decode') {
@@ -1735,17 +1767,14 @@ function boot(): void {
       state.outputActiveCell = null;
       embeddingHoveredCell = null;
       outputHoveredCell = null;
-      geometryDirty = true;
-      rebuildSceneIfNeeded();
     }
-    syncUi();
-    scheduleDraw();
+    markDirtyAndSchedule(true);
   };
 
   const selectMode = (nextMode: ViewMode, customPose?: CameraPose, keepTour = false) => {
     if (!keepTour) markTourExploring();
     if (state.mode === 'tower' && nextMode !== 'tower') {
-      state.savedMacroCamera = cloneCameraPose(state.camera);
+      saveMacro();
     } else if (state.mode === 'cutaway_embedding' && nextMode !== 'cutaway_embedding' && manualCameraOverride) {
       state.savedEmbedPose = cloneCameraPose(state.camera);
     } else if (state.mode === 'cutaway_output' && nextMode !== 'cutaway_output' && manualCameraOverride) {
@@ -1787,6 +1816,10 @@ function boot(): void {
       }
       lastStepperTickMs = null;
       lastStepperCellKey = '';
+    }
+    if (nextMode === 'tower' && modeChanged && !customPose) {
+      state.section = savedSection;
+      state.selectedBay = savedBay;
     }
     if (nextMode === 'cutaway_embedding') state.section = 'embedding';
     else if (nextMode === 'cutaway_mamba') state.section = 'mamba';
@@ -1942,6 +1975,9 @@ function boot(): void {
   };
 
   const resetAll = () => {
+    savedSection = 'overview';
+    savedBay = null;
+    state.savedMacroCamera = cameraPoseForSection(savedSection, currentMetrics);
     state.executionMode = 'full_sequence';
     decodeSessions = createDualDecodeSessionStore(hybridModel, 'bf16');
     state.tokens = DEFAULT_TOKENS;
@@ -1962,7 +1998,7 @@ function boot(): void {
     state.mambaAccumTermProgress = 1;
     state.gqaHoveredCell = null;
     state.gqaSelectedCell = null;
-    state.gqaActiveGroup0Head = 0;
+    selectQueryHead(0);
     state.gqaActiveGroup1Head = 16;
     state.gqaStepperActive = false;
     state.gqaStepperPlaying = false;
@@ -2616,7 +2652,7 @@ function boot(): void {
       startSpineWave(mode);
     },
     onToggleSpineWavePause: () => {
-      if (state.mode !== 'tower' || spineWaveClock.progress === null || state.reducedMotion) return;
+      if (state.mode !== 'tower' || spineWaveClock.mode !== 'instructional' || spineWaveClock.progress === null || state.reducedMotion) return;
       const toggled = toggleSpineWavePlaybackPause(spineWaveClock, state.reducedMotion);
       applySpineWaveStateToScene(toggled);
       spineWaveLastTickMs = toggled.paused ? null : performance.now();
@@ -3472,24 +3508,12 @@ function boot(): void {
   // --- WebGL Context Lost / Restored (PR-10) ---
   canvas.addEventListener('webglcontextlost', (ev) => {
     ev.preventDefault();
-    cancelFly();
-    cancelPendingHover();
+    // Keep the wave's play/pause intent. The first restored frame starts with dt=0.
+    stopPlayback();
     if (pendingRafId !== null) {
       window.cancelAnimationFrame(pendingRafId);
       pendingRafId = null;
     }
-    state.gqaStepperPlaying = false;
-    state.mambaStepperPlaying = false;
-    state.moeStepperPlaying = false;
-    state.mambaTemporalPlaying = false;
-    state.moeTokenCycling = false;
-    lastStepperTickMs = null;
-    lastMambaTemporalTickMs = null;
-    lastMoeCycleTickMs = null;
-    if (spineWaveClock.progress !== null) {
-      applySpineWaveStateToScene({ ...spineWaveClock, paused: true });
-    }
-    spineWaveLastTickMs = null;
     lastUploadedAtlasKey = '';
     lastOverlayRenderKey = '';
     if (device) device.markLost(true);
@@ -3506,21 +3530,14 @@ function boot(): void {
   canvas.addEventListener('webglcontextrestored', () => {
     if (!device) return;
     try {
-      const nextSolidsPass = new SolidsPass(device.gl);
-      const nextSheetsPass = new SheetsPass(device.gl);
-      const nextLinesPass = new LinesPass(device.gl);
-      const nextRibbonsPass = new RibbonsPass(device.gl);
-      const nextFlatFlowPass = new FlatFlowRibbonsPass(device.gl);
-      solidsPass = nextSolidsPass;
-      sheetsPass = nextSheetsPass;
-      linesPass = nextLinesPass;
-      ribbonsPass = nextRibbonsPass;
-      flatFlowPass = nextFlatFlowPass;
+      buildPasses(device.gl);
       lastUploadedAtlasKey = '';
       lastOverlayRenderKey = '';
       device.markLost(false);
       hideFallbackMessage(fallbackEl);
       geometryDirty = true;
+      rebuildSceneIfNeeded();
+      syncUi();
       drawNow();
     } catch {
       device.markLost(true);
@@ -3822,8 +3839,7 @@ function boot(): void {
         // Part 0 #1: Synchronize displayed KV group head to clicked cell's owning head (e.g. V_out/Concat Q19)
         const cellHead = inferGqaCellHead(hitCell);
         if (cellHead !== null) {
-          if (cellHead < 16) state.gqaActiveGroup0Head = cellHead;
-          else state.gqaActiveGroup1Head = cellHead;
+          selectQueryHead(cellHead);
         }
         state.selectedPart = hitPart;
         state.hoveredPart = hitPart;

@@ -393,3 +393,8 @@ describe('RC3 · Fast (0.9s) vs Instructional (5.5s) spine wave replay clock', (
     expect(reducedTick.next.progress).toBe(1.0);
   });
 });
+
+it('Fast has no pause state without an accessible resume control', () => {
+  const fast = startSpineWavePlayback('fast', false);
+  expect(toggleSpineWavePlaybackPause(fast, false)).toBe(fast);
+});
