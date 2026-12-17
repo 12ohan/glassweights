@@ -1334,7 +1334,7 @@ const BEAT_DEFINITIONS: readonly TourBeatDefinition[] = Object.freeze([
     opStep: 3,
     showSamplerPanel: false,
     showArchPanel: false,
-    highlightPartId: 'token-strip',
+    highlightPartId: 'logits',
     epistemicTag: EPISTEMIC_MINIATURE_SIMULATION,
     interactivePrompt: 'Inspect unshifted row p=2 (t10) logits before MDLM constraints apply',
     resolveTarget: (lm) => ({ branchId: lm.mainBranchId, recordIndex: lm.block0Ref0Idx }),
@@ -1378,7 +1378,7 @@ const BEAT_DEFINITIONS: readonly TourBeatDefinition[] = Object.freeze([
     opStep: 4,
     showSamplerPanel: true,
     showArchPanel: false,
-    highlightPartId: 'token-strip',
+    highlightPartId: 'probs',
     epistemicTag: EPISTEMIC_SAMPLER_CALIBRATION,
     interactivePrompt: 'Compare Raw LM Head vs Constrained MDLM columns in the Sampler Inspector',
     resolveTarget: (lm) => ({ branchId: lm.mainBranchId, recordIndex: lm.block0Conf0Idx }),
@@ -1421,7 +1421,7 @@ const BEAT_DEFINITIONS: readonly TourBeatDefinition[] = Object.freeze([
     opStep: 5,
     showSamplerPanel: true,
     showArchPanel: false,
-    highlightPartId: 'token-strip',
+    highlightPartId: 'probs',
     epistemicTag: EPISTEMIC_SAMPLER_CALIBRATION,
     interactivePrompt: 'Check which slots strictly exceed γ = 22.0% in the Sampler Inspector',
     resolveTarget: (lm) => ({ branchId: lm.mainBranchId, recordIndex: lm.block0Conf0Idx }),
@@ -1468,7 +1468,7 @@ const BEAT_DEFINITIONS: readonly TourBeatDefinition[] = Object.freeze([
     opStep: 5,
     showSamplerPanel: true,
     showArchPanel: false,
-    highlightPartId: 'token-strip',
+    highlightPartId: 'probs',
     epistemicTag: EPISTEMIC_SAMPLER_CALIBRATION,
     interactivePrompt: 'Compare threshold-qualified count vs minCommitFloor in the Sampler Inspector',
     resolveTarget: (lm) => ({ branchId: lm.mainBranchId, recordIndex: lm.block0Conf0Idx }),
@@ -1569,7 +1569,7 @@ const BEAT_DEFINITIONS: readonly TourBeatDefinition[] = Object.freeze([
     opStep: 5,
     showSamplerPanel: true,
     showArchPanel: false,
-    highlightPartId: 'token-strip',
+    highlightPartId: 'probs',
     epistemicTag: EPISTEMIC_SAMPLER_CALIBRATION,
     interactivePrompt: 'Verify locked slots display "Locked (prior step)" with strictly finite presentation',
     resolveTarget: (lm) => ({ branchId: lm.mainBranchId, recordIndex: lm.block0Conf1Idx }),
@@ -1845,7 +1845,7 @@ const BEAT_DEFINITIONS: readonly TourBeatDefinition[] = Object.freeze([
     linkerChannel: 'all',
     blockPos: 1,
     opStep: null,
-    showSamplerPanel: true,
+    showSamplerPanel: false,
     showArchPanel: true,
     highlightPartId: 'pathway-refinement-loop',
     epistemicTag: EPISTEMIC_CANONICAL_AND_MINIATURE,
@@ -2013,6 +2013,7 @@ export function createTwoTowerTourController(
 
   const makeSnapshot = (): TwoTowerTourSnapshot => {
     const beat = syncTourSessionToBeat(currentBeatIndex);
+    if (currentBeatIndex === TWOTOWER_TOUR_BEAT_COUNT - 1 && status === 'playing') status = 'paused';
     const isActive = status === 'playing' || status === 'paused';
     const isPlaying = status === 'playing';
     const acts: TwoTowerTourActSummary[] = TWOTOWER_TOUR_ACTS.map((act) =>
@@ -2058,6 +2059,7 @@ export function createTwoTowerTourController(
     },
 
     resume(): TwoTowerTourSnapshot {
+      if (currentBeatIndex === TWOTOWER_TOUR_BEAT_COUNT - 1) currentBeatIndex = 0;
       if (status === 'paused' || status === 'idle' || status === 'exited') {
         status = 'playing';
       }
@@ -2068,6 +2070,7 @@ export function createTwoTowerTourController(
       if (status === 'playing') {
         status = 'paused';
       } else if (status === 'paused') {
+        if (currentBeatIndex === TWOTOWER_TOUR_BEAT_COUNT - 1) currentBeatIndex = 0;
         status = 'playing';
       } else {
         currentBeatIndex = 0;

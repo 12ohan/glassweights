@@ -101,6 +101,7 @@ import {
 import {
   CELL_TARGET_FILL,
   CELL_TARGET_FRAME,
+  computeSheetGroupBounds,
   createSheetFocusSet,
   drawCellHighlight3D,
   drawOperandDependency3D,
@@ -1940,6 +1941,11 @@ export function buildTwoTowerPairedMambaScene(
         denoiserRevealParams,
       );
 
+      b.landmarks.push({
+        id: 'den-rms-gate-label', label: '8-group RMS gate',
+        world: [xNorm, BASE_Y + 0.56, 1.55], bayId, partId: 'den-rms-gate',
+        tone: 'gold', tier: 'detail',
+      });
       b.addSheet(
         {
           cx: xNorm, cy: BASE_Y + 0.56, cz: 1.55,
@@ -2554,6 +2560,11 @@ export function buildTwoTowerPairedMambaScene(
         })()
       : activeFormula;
 
+  // Use the actual plates of the visible wings, including inherited operands.
+  const focus = (...families: string[]) => computeSheetGroupBounds(
+    [...b.sheetRegistry].filter(([key]) => families.includes(key.split(':')[1])).map(([, sheet]) => sheet),
+    0.5, 0.35, 0.5, fitBounds,
+  );
   return {
     viewMode: 'paired_mamba',
     title: `Paired Mamba-2 Cutaway · Bay ${String(bayId).padStart(2, '0')} (Layer ${layerIndex})`,
@@ -2567,6 +2578,11 @@ export function buildTwoTowerPairedMambaScene(
     ...packed,
     ...(valueAtlas ? { valueAtlas, atlasKey } : {}),
     fitBounds,
+    opFocusBounds: {
+      2: focus('conv_buf', 'x'),
+      3: focus('h_prev', 'h_curr', 'inherited_retention', 'block_write'),
+      5: focus('gated', 'rms_gate', 'y_norm', 'w_out', 'residual'),
+    },
     landmarks: b.landmarks,
     kvDepthTicks: [],
     calipers: b.calipers,

@@ -693,28 +693,6 @@ function buildCapabilityTooltips(
   };
 }
 
-interface PreTourExplorationState {
-  readonly viewMode: TwoTowerSpatialViewMode;
-  readonly selectedBayId: number | null;
-  readonly selectedTower: TwoTowerTowerRole;
-  readonly towerFocus: TwoTowerPairedFocus;
-  readonly activeLinkerChannel: TwoTowerLinkerChannel;
-  readonly gqaBayId: number;
-  readonly mambaBayId: number;
-  readonly mambaLocalPos: number;
-  readonly timestepBayId: number;
-  readonly timestepLocalPos: number;
-  readonly moeBayId: number;
-  readonly moeTowerRole: 'context' | 'denoiser' | undefined;
-  readonly embedTowerRole: 'context' | 'denoiser' | undefined;
-  readonly outputTowerRole: 'context' | 'denoiser' | undefined;
-  readonly outputFocusToken: number | undefined;
-  readonly stepperStep: number | null;
-  readonly activeSidebarTab: TwoTowerSidebarTab;
-  readonly inspectorOpen: boolean;
-  readonly cameraPose: CameraPose;
-}
-
 // ============================================================================
 // CONTEXT-LENGTH MEMORY SCALING INLINE SVG CHART BUILDER
 // ============================================================================
@@ -1141,7 +1119,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   let tourController: TwoTowerTourController | null = null;
   let tourActive = false;
   let tourSnapshot: TwoTowerTourSnapshot | null = null;
-  let preTourState: PreTourExplorationState | null = null;
+  let preTourState: ReturnType<typeof capturePreTourState> | null = null;
   let tourAutoplayTimerId: number | null = null;
 
   // Drawer state
@@ -1426,6 +1404,9 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   canvasHud.append(canvasTitleBox, canvasHistBadge);
 
   // Guided Tour Floating Editorial HUD Card (non-occluding bottom-left overlay)
+  const sceneLegend = el('div', 'sr-only');
+  sceneLegend.id = 'tt-scene-legend';
+  canvas.setAttribute('aria-describedby', sceneLegend.id);
   const tourCard = el('section', 'sp-tour-card');
   tourCard.dataset.testid = 'tt-tour-card';
   tourCard.setAttribute('role', 'region');
@@ -1451,8 +1432,8 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     overlaySvg,
     overlayLabels,
     canvasHud,
-    tourCard,
     tourAriaLive,
+    sceneLegend,
     bottomDock,
     fallbackEl,
   );
@@ -1737,7 +1718,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   );
   inspector.append(inspectorMobileBar, sidebarTablist, inspectorScroll);
 
-  stageSplit.append(viewportHost, inspector);
+  stageSplit.append(tourCard, viewportHost, inspector);
 
   // 4. Persistent Nested Generation Timeline Dock (Bottom Editorial Strip)
   const timelineDock = el('section', 'sp-timeline-dock');
@@ -1954,7 +1935,11 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     }
   }
 
-  function flyToPose(target: CameraPose, instant = false): void {
+  // The current intent owns any subsequent observer notification, including
+  // notifications queued by a previous beat before a synchronous exit.
+  let cameraIntent: 'fit' | 'manual' | number = 'fit';
+  function flyToPose(target: CameraPose, instant = false, intent: typeof cameraIntent = 'fit'): void {
+    cameraIntent = intent;
     if (instant) camera.snap(target);
     else camera.preset(target);
     scheduleDraw();
@@ -1963,7 +1948,10 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
   function focusOpStepCamera(stepIdx: number, instant = false): void {
     if (!currentScene) return;
     const opBounds = currentScene.opFocusBounds?.[stepIdx];
-    if (!opBounds) return;
+    if (!opBounds) {
+      flyToPose(computeFitPoseForScene(currentScene), instant);
+      return;
+    }
     const { topInsetPx, bottomInsetPx, isNarrow } = getCanvasInsets();
     const pose = fitOpBoundsCamera(opBounds, currentMetrics, {
       azimuthDeg: isNarrow ? 16 : 19,
@@ -1974,7 +1962,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       fillFraction: 0.80,
       isNarrow,
     });
-    flyToPose(pose, instant);
+    flyToPose(pose, instant, stepIdx);
   }
 
   // ==========================================================================
@@ -1998,6 +1986,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         return buildTwoTowerPairedGqaScene(activeSession, {
           bayId: gqaBayId,
           towerFocus,
+          localTokenIndex: tourActive ? tourSnapshot?.blockPos : undefined,
           group0Head: gqaGroup0Head,
           group1Head: gqaGroup1Head,
           selectedCell: gqaSelectedCell,
@@ -2107,6 +2096,8 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     geometryDirty = false;
     const scene = buildActiveScene();
     currentScene = scene;
+    const legend = scene.landmarks.map(lm => lm.label).join(' · ');
+    if (sceneLegend.textContent !== legend) sceneLegend.textContent = legend;
     camera.fitOrbit = scene.glass
       ? (azimuthDeg, elevationDeg) => computeFitPoseForScene(scene, { azimuthDeg, elevationDeg })
       : undefined;
@@ -2470,6 +2461,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         stepperPlaying = false;
         stepperLastTickMs = null;
         stepperAccumSec = 0;
+        pauseTourPlayback();
         stepperStep = i;
         stepperStepProgress = 0;
         stepperTermProgress = 1;
@@ -2488,6 +2480,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     offBtn.setAttribute('aria-pressed', stepperStep === null ? 'true' : 'false');
     offBtn.title = 'Exit operation stepper and show full view';
     offBtn.addEventListener('click', () => {
+      pauseTourPlayback();
       stepperPlaying = false;
       stepperLastTickMs = null;
       stepperAccumSec = 0;
@@ -4511,7 +4504,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     return tourController;
   }
 
-  function capturePreTourState(): PreTourExplorationState {
+  function capturePreTourState() {
     return {
       viewMode,
       selectedBayId,
@@ -4531,11 +4524,20 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       stepperStep,
       activeSidebarTab,
       inspectorOpen: !inspector.hidden,
+      gqaGroup0Head, gqaGroup1Head, selectedGqaHead, gqaSelectedCell, pairedPart,
+      mambaHead, mambaSelectedCell, timestepSelectedCell, timestepSelectedPart,
+      moeFocusToken, moeFocusExpert, moeSelectedCell, moeSelectedPart,
+      embedFocusToken, embedSelectedPart, embedActiveCell,
+      outputSelectedPart, outputSelectedCandidateId, outputActiveCell,
+      stepperPlaying, stepperStepProgress, stepperTermProgress, stepperAccumSec,
+      macroReplayActive, macroReplayElapsedMs, macroReplayStage, macroReplayPhase,
+      cameraIntent,
       cameraPose: cloneCameraPose(camera.pose),
     };
   }
 
   function applyTourSnapshot(snap: TwoTowerTourSnapshot, instantCamera = false): void {
+    clearHover();
     tourSnapshot = snap;
     tourActive = snap.isActive;
     cachedMemBreakdown = null;
@@ -4548,6 +4550,17 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     stepperLastTickMs = null;
     stepperTermProgress = 1;
     clearDirectCellSelectionForView();
+
+    stepperStepProgress = stepperAccumSec = 0;
+    selectedGqaHead = gqaGroup0Head = mambaHead = 0;
+    gqaGroup1Head = 16;
+    moeFocusExpert = undefined;
+    embedFocusToken = moeFocusToken = snap.blockPos;
+    timestepSelectedPart = moeSelectedPart = embedSelectedPart = outputSelectedPart = null;
+    if (snap.viewMode === 'timestep') timestepSelectedPart = snap.highlightPartId;
+    if (snap.viewMode === 'moe') moeSelectedPart = snap.highlightPartId;
+    if (snap.viewMode === 'embedding') embedSelectedPart = snap.highlightPartId;
+    if (snap.viewMode === 'output') outputSelectedPart = snap.highlightPartId;
 
     viewMode = snap.viewMode;
     towerFocus = snap.towerFocus;
@@ -4617,6 +4630,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     geometryDirty = true;
     rebuildSceneIfNeeded();
     renderTourCard(snap);
+    currentMetrics = measureHostMetrics(viewportHost) ?? currentMetrics;
 
     if (currentScene) {
       if (snap.opStep !== null && currentScene.opFocusBounds?.[snap.opStep]) {
@@ -4637,7 +4651,8 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       preTourState = capturePreTourState();
     }
     const ctrl = ensureTourController();
-    const snap = ctrl.start();
+    const started = ctrl.start();
+    const snap = reducedMotion ? ctrl.pause() : started;
     applyTourSnapshot(snap);
     return snap;
   }
@@ -4648,6 +4663,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       preTourState = capturePreTourState();
     }
     const ctrl = ensureTourController();
+    ctrl.pause();
     const snap = ctrl.goToBeat(idx);
     applyTourSnapshot(snap, true);
     return snap;
@@ -4659,6 +4675,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       preTourState = capturePreTourState();
     }
     const ctrl = ensureTourController();
+    ctrl.pause();
     const snap = ctrl.goToAct(actIdx);
     applyTourSnapshot(snap, true);
     return snap;
@@ -4672,6 +4689,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     }
     tourActive = false;
     tourCard.hidden = true;
+    clearHover();
     cachedMemBreakdown = null;
 
     // Restore user's EXACT pre-tour exploration state untouched!
@@ -4695,6 +4713,17 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       stepperStep = s.stepperStep;
       setInspectorOpen(s.inspectorOpen);
       activeSidebarTab = s.activeSidebarTab;
+      ({
+        gqaGroup0Head, gqaGroup1Head, selectedGqaHead, gqaSelectedCell, pairedPart,
+        mambaHead, mambaSelectedCell, timestepSelectedCell, timestepSelectedPart,
+        moeFocusToken, moeFocusExpert, moeSelectedCell, moeSelectedPart,
+        embedFocusToken, embedSelectedPart, embedActiveCell,
+        outputSelectedPart, outputSelectedCandidateId, outputActiveCell,
+        stepperPlaying, stepperStepProgress, stepperTermProgress, stepperAccumSec,
+        macroReplayActive, macroReplayElapsedMs, macroReplayStage, macroReplayPhase,
+        cameraIntent,
+      } = s);
+      macroReplayLastMs = stepperLastTickMs = null;
       camera.snap(s.cameraPose);
       preTourState = null;
 
@@ -4714,10 +4743,29 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     btnTourToggle.focus();
   }
 
+  function pauseTourPlayback(): void {
+    clearTourAutoplayTimer();
+    if (!tourActive || !tourController || !tourSnapshot?.isPlaying) return;
+    tourSnapshot = tourController.pause();
+    renderTourCard(tourSnapshot);
+  }
+
+  function toggleTourPlayback(): void {
+    if (!tourController) return;
+    const toggled = tourController.togglePlay();
+    if (toggled.beatIndex !== tourSnapshot?.beatIndex) return applyTourSnapshot(toggled);
+    tourSnapshot = toggled;
+    renderTourCard(toggled);
+    scheduleTourAutoplayIfPlaying();
+    publishTelemetry();
+  }
+
   function renderTourCard(snap: TwoTowerTourSnapshot): void {
     tourCard.hidden = !snap.isActive;
     if (!snap.isActive) return;
 
+    const focused = tourCard.contains(document.activeElement)
+      ? (document.activeElement as HTMLElement).dataset.testid : undefined;
     tourCard.textContent = '';
 
     // 4 Act chapter-jump buttons
@@ -4738,6 +4786,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       b.setAttribute('aria-pressed', snap.actIndex === i ? 'true' : 'false');
       b.addEventListener('click', () => {
         if (!tourController) return;
+        tourController.pause();
         applyTourSnapshot(tourController.goToAct(i));
       });
       actsBar.append(b);
@@ -4819,6 +4868,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     prevBtn.disabled = !snap.canPrev;
     prevBtn.addEventListener('click', () => {
       if (!tourController) return;
+      tourController.pause();
       applyTourSnapshot(tourController.prev());
     });
 
@@ -4829,14 +4879,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     );
     playBtn.type = 'button';
     playBtn.dataset.testid = 'tour-btn-play';
-    playBtn.addEventListener('click', () => {
-      if (!tourController) return;
-      const toggled = tourController.togglePlay();
-      tourSnapshot = toggled;
-      renderTourCard(toggled);
-      scheduleTourAutoplayIfPlaying();
-      publishTelemetry();
-    });
+    playBtn.addEventListener('click', toggleTourPlayback);
 
     const nextBtn = el('button', 'sp-btn sp-btn--primary', 'Next →');
     nextBtn.type = 'button';
@@ -4844,6 +4887,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     nextBtn.disabled = !snap.canNext;
     nextBtn.addEventListener('click', () => {
       if (!tourController) return;
+      tourController.pause();
       applyTourSnapshot(tourController.next());
     });
 
@@ -4862,7 +4906,15 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
 
     ctrlBar.append(prevBtn, playBtn, nextBtn, restartBtn, exitBtn);
 
-    tourCard.append(headerZone, body, ctrlBar);
+    const narrative = el('div', 'sp-tour-narrative');
+    narrative.tabIndex = 0;
+    narrative.setAttribute('aria-label', 'Tour narrative');
+    narrative.append(headerZone, body);
+    tourCard.append(narrative, ctrlBar);
+    if (focused) {
+      const replacement = tourCard.querySelector<HTMLButtonElement>(`[data-testid="${focused}"]`);
+      (replacement && !replacement.disabled ? replacement : playBtn).focus({ preventScroll: true });
+    }
   }
 
   // ==========================================================================
@@ -5483,15 +5535,11 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       `${Math.max(48, (canvasHud.offsetHeight || 28) + 14)}px`,
     );
     const tourHighlightPart = tourActive ? tourSnapshot?.highlightPartId ?? null : null;
-    const tourCardVisible = tourActive && !tourCard.hidden;
-    const tourRectKey = tourCardVisible
-      ? `${tourCard.offsetLeft},${tourCard.offsetTop},${tourCard.offsetWidth},${tourCard.offsetHeight}`
-      : '';
     const overlayKey =
       `${viewMode}|v${sceneVersion}|${currentMetrics.hostWidth.toFixed(1)}x${currentMetrics.hostHeight.toFixed(1)}|` +
       `${cameraPose.target[0].toFixed(3)},${cameraPose.target[1].toFixed(3)},${cameraPose.target[2].toFixed(3)},` +
       `${cameraPose.distance.toFixed(3)},${cameraPose.azimuthDeg.toFixed(2)},${cameraPose.elevationDeg.toFixed(2)}|` +
-      `${topInsetPx}:${bottomInsetPx}|${tourHighlightPart ?? ''}|${tourRectKey}`;
+      `${topInsetPx}:${bottomInsetPx}|${tourHighlightPart ?? ''}`;
     if (overlayKey !== lastOverlayKey) {
       lastOverlayKey = overlayKey;
       const activePart =
@@ -5504,17 +5552,6 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
               : viewMode === 'output'
                 ? outputHoveredPart ?? outputSelectedPart
                 : null;
-      const popoverAvoidRects =
-        tourCardVisible && tourCard.offsetWidth > 0 && tourCard.offsetHeight > 0
-          ? [
-              {
-                x0: Math.max(0, tourCard.offsetLeft - 8),
-                y0: Math.max(0, tourCard.offsetTop - 8),
-                x1: tourCard.offsetLeft + tourCard.offsetWidth + 8,
-                y1: tourCard.offsetTop + tourCard.offsetHeight + 8,
-              },
-            ]
-          : undefined;
       overlay.update({
         scene: currentScene,
         snapshot: currentSnapshot,
@@ -5523,7 +5560,6 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         activeTokens: getActiveRecord(getActiveDisplaySession()).committedPrefixLen,
         topInsetPx,
         bottomInsetPx,
-        popoverAvoidRects,
       });
     }
 
@@ -5792,7 +5828,10 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
 
   const bindCamera = () => camera.bind(canvas, {
     metrics: () => currentMetrics,
-    invalidate: scheduleDraw,
+    invalidate: () => {
+      cameraIntent = 'manual';
+      scheduleDraw();
+    },
     pick: ({ clientX, clientY }) => applyPickSelection(pickAtClient(clientX, clientY), true),
     hover: point => {
       if (!point) return clearHover();
@@ -5894,21 +5933,19 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
         ev.target instanceof HTMLElement && ev.target.closest('[role="tablist"]') !== null;
       if (!inTablist && ev.key === 'ArrowRight') {
         ev.preventDefault();
+        tourController.pause();
         applyTourSnapshot(tourController.next());
         return;
       }
       if (!inTablist && ev.key === 'ArrowLeft') {
         ev.preventDefault();
+        tourController.pause();
         applyTourSnapshot(tourController.prev());
         return;
       }
       if (ev.key === ' ') {
         ev.preventDefault();
-        const toggled = tourController.togglePlay();
-        tourSnapshot = toggled;
-        renderTourCard(toggled);
-        scheduleTourAutoplayIfPlaying();
-        publishTelemetry();
+        toggleTourPlayback();
         return;
       }
     }
@@ -5928,6 +5965,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     reducedMotion = matches;
     camera.setReducedMotion(matches);
     if (matches) {
+      pauseTourPlayback();
       stepperPlaying = false;
       stepperLastTickMs = null;
       stepperAccumSec = 0;
@@ -5952,6 +5990,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     }
   }
 
+  let lastInsets = '';
   let lastResizeW = 0;
   let lastResizeH = 0;
   let lastResizeDpr = window.devicePixelRatio || 1;
@@ -5962,27 +6001,32 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
     if (workbenchOpen) {
       shell.style.setProperty('--sp-topbar-h', `${topbar.offsetHeight || 48}px`);
     }
+    const { topInsetPx, bottomInsetPx } = getCanvasInsets();
+    const insets = `${topInsetPx}:${bottomInsetPx}`;
     if (
+      insets === lastInsets &&
       Math.abs(next.hostWidth - lastResizeW) < 0.5 &&
       Math.abs(next.hostHeight - lastResizeH) < 0.5 &&
       Math.abs(next.dpr - lastResizeDpr) < 1e-3
     ) {
       return;
     }
+    lastInsets = insets;
     lastResizeW = next.hostWidth;
     lastResizeH = next.hostHeight;
     lastResizeDpr = next.dpr;
     layoutResizeCount += 1;
     currentMetrics = next;
     lastOverlayKey = '';
-    if (currentScene) {
-      camera.snap(computeFitPoseForScene(currentScene));
-    }
+    if (currentScene && cameraIntent === 'fit') camera.snap(computeFitPoseForScene(currentScene));
+    if (typeof cameraIntent === 'number') focusOpStepCamera(cameraIntent, true);
     scheduleDraw();
   };
 
   const resizeObserver = new ResizeObserver(() => handleResizeOrDpr());
   resizeObserver.observe(viewportHost);
+  resizeObserver.observe(bottomDock);
+  resizeObserver.observe(canvasHud);
 
   let dprMediaQuery: MediaQueryList | null = null;
   const onDprChange = () => {
@@ -6116,6 +6160,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       switchViewMode(mode, true);
     },
     setStepperStep(step: number | null) {
+      pauseTourPlayback();
       stepperPlaying = false;
       stepperLastTickMs = null;
       stepperAccumSec = 0;
@@ -6239,6 +6284,7 @@ export function mountTwoTowerSpatialApp(root: HTMLElement): TwoTowerAppHandle {
       jumpToRecordIndex(idx);
     },
     orbitDelta(dx: number, dy: number): void {
+      cameraIntent = 'manual';
       camera.orbit(dx, dy);
       drawNow();
     },

@@ -99,6 +99,7 @@ import {
 import {
   CELL_TARGET_FILL,
   CELL_TARGET_FRAME,
+  computeSheetGroupBounds,
   drawCellHighlight3D,
   drawOperandDependency3D,
   EMPTY_SHEET_FOCUS_SET,
@@ -172,6 +173,7 @@ export interface BuildPairedGqaOptions {
   readonly group1Head?: number;
   readonly selectedCell?: { readonly tower: 'context' | 'denoiser'; readonly cell: GqaCellRef } | null;
   readonly hoveredCell?: { readonly tower: 'context' | 'denoiser'; readonly cell: GqaCellRef } | null;
+  readonly localTokenIndex?: number;
   readonly stepperStep?: number | null;
   readonly stepProgress?: number;
   readonly termProgress?: number;
@@ -1189,6 +1191,9 @@ export function buildTwoTowerPairedGqaScene(
     activeCell = requestedCell.cell;
   } else if (stepperStep !== null && activeSim !== null) {
     activeCell = twoTowerGqaStepperCell(activeSim, group0Head, stepperStep, stepProgress);
+    if (options?.localTokenIndex !== undefined && activeCell.tensor === 'scores') {
+      activeCell = clampCellToSim(activeSim, { ...activeCell, row: options.localTokenIndex });
+    }
   }
 
   // Keep group0Head / group1Head aligned with inspected cell head if applicable
@@ -2681,6 +2686,11 @@ export function buildTwoTowerPairedGqaScene(
         })()
       : activeFormula;
 
+  // Use the actual plates of the visible wings, including inherited operands.
+  const focus = (...families: string[]) => computeSheetGroupBounds(
+    [...b.sheetRegistry].filter(([key]) => families.includes(key.split(':')[1])).map(([, sheet]) => sheet),
+    0.5, 0.35, 0.5, fitBounds,
+  );
   return {
     viewMode: 'paired_gqa',
     title: `Paired GQA Cutaway · Bay ${String(bayId).padStart(2, '0')} (Layer ${layerIndex})`,
@@ -2696,6 +2706,9 @@ export function buildTwoTowerPairedGqaScene(
     glass: { ...glass, slabs: [...glass.slabs, ...plinths] },
     ...(valueAtlas ? { valueAtlas, atlasKey } : {}),
     fitBounds,
+    opFocusBounds: {
+      2: focus('q', 'kv_k', 'kv_v', 'scores'),
+    },
     landmarks: b.landmarks,
     kvDepthTicks: b.kvDepthTicks,
     calipers: b.calipers,

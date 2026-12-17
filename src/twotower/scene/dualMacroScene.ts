@@ -3401,6 +3401,11 @@ export function buildTwoTowerMacroScene(
 
   landmarks.push(
     {
+      id: 'ctx-output-logits', label: 'Context logits',
+      world: [CONTEXT_TOWER_X, OUTPUT_LOGITS_Y, 0], bayId: 53,
+      partId: 'ctx-output', tone: 'cyan', align: 'left', tier: 'detail',
+    },
+    {
       id: 'header-context',
       label: `Context Tower · Persistent Prefix (P = ${committedPrefixLen}/${kvCapacity})`,
       sublabel: `${formatMiB(prodMem.persistentContextMambaBytes, 1)} Mamba + ${formatKiB(prodMem.persistentContextKvBytes)} KV`,

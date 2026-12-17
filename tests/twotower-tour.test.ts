@@ -72,6 +72,7 @@ function buildSceneForTourBeat(
       return buildTwoTowerPairedGqaScene(session, {
         bayId: snap.bayId,
         towerFocus: snap.towerFocus,
+        localTokenIndex: snap.blockPos,
         stepperStep: snap.opStep,
       });
     case 'paired_mamba':
@@ -400,6 +401,19 @@ describe('Stage TT4 Wave 3: Headless 4-Act Guided TwoTower Walkthrough Engine', 
       const snap = ctrl.goToBeat(i);
       const scene = buildSceneForTourBeat(ctrl.getSession(), snap);
 
+      expect.soft(scene.landmarks.some(l => l.partId === snap.highlightPartId), snap.beatId).toBe(true);
+      expect.soft(snap.showArchPanel && snap.showSamplerPanel, snap.beatId).toBe(false);
+      if (snap.opStep !== null) {
+        const bounds = scene.opFocusBounds?.[snap.opStep];
+        expect.soft(bounds, snap.beatId).toBeDefined();
+        if (bounds) expect(bounds.max.every((x, k) => x > bounds.min[k])).toBe(true);
+      }
+      if (snap.viewMode !== 'macro') {
+        const record = getActiveRecord(ctrl.getSession());
+        const start = snap.towerFocus === 'context_solo' ? 0
+          : record.denoiserPass?.absoluteTokenStart ?? record.activeBlock!.absoluteTokenStart;
+        expect.soft(scene.activeSelection?.absoluteTokenPosition, snap.beatId).toBe(start + snap.blockPos);
+      }
       expect(scene.viewMode).toBe(snap.viewMode);
       expect(scene.bayId).toBe(snap.bayId);
       expect(scene.provenanceBadges.length).toBeGreaterThan(0);
@@ -479,6 +493,10 @@ describe('Stage TT4 Wave 3: Headless 4-Act Guided TwoTower Walkthrough Engine', 
     const last = ctrl.goToBeat(999);
     expect(last.beatIndex).toBe(TWOTOWER_TOUR_BEAT_COUNT - 1);
     expect(last.canNext).toBe(false);
+    expect(last.isPlaying).toBe(false);
+    expect(ctrl.togglePlay().beatIndex).toBe(0);
+    ctrl.goToBeat(26);
+    expect(ctrl.next().isPlaying).toBe(false);
     expect(last.progressFraction).toBe(1);
     expect(() => ctrl.goToBeat(Number.NaN)).toThrow(RangeError);
     expect(() => ctrl.goToBeat(Number.POSITIVE_INFINITY)).toThrow(RangeError);
