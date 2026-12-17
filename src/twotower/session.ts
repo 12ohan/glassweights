@@ -478,6 +478,7 @@ export interface RunTwoTowerDiffusionRefinementOptions {
 }
 
 export interface CommitTwoTowerRefinementConfidenceOptions {
+  readonly variateVersion?: 1 | 2;
   readonly confidenceThreshold?: number;
   readonly temperature?: number;
   readonly samplingSeed?: number;
@@ -578,7 +579,7 @@ function validateConfidenceThreshold(confidenceThreshold: number): number {
 }
 
 function validateTemperature(temperature: number): number {
-  if (!Number.isFinite(temperature) || temperature < 0) {
+  if (!Number.isFinite(temperature) || temperature < 0 || (temperature > 0 && !Number.isFinite(1 / temperature))) {
     throw new RangeError(`temperature must be finite >= 0, received ${temperature}`);
   }
   return temperature;
@@ -1806,10 +1807,11 @@ export function runTwoTowerDiffusionRefinement(
   return commitAppendedRecord(session, target, record);
 }
 
-export function commitTwoTowerRefinementConfidence(
+/** Pure forecast. The target branch is allocated only by commitAppendedRecord. */
+export function planTwoTowerRefinementConfidence(
   session: TwoTowerSession,
   options?: CommitTwoTowerRefinementConfidenceOptions,
-): TwoTowerSession {
+) {
   const target = prepareMutatingTarget(session);
   const { sourceRecord, targetBranchId } = target;
 
@@ -1870,7 +1872,7 @@ export function commitTwoTowerRefinementConfidence(
           `uniformVariates[${i}] must be a finite value in [0, 1), received ${u}`,
         );
       }
-      clonedVariates[i] = u;
+      clonedVariates[i] = Math.fround(u) === 1 ? 1 - 2 ** -24 : u;
     }
     variateProvenance = Object.freeze({
       mode: 'caller_explicit' as const,
@@ -1881,6 +1883,7 @@ export function commitTwoTowerRefinementConfidence(
     });
   } else {
     const derived = deriveRefinementUniformVariates({
+      version: options?.variateVersion,
       samplingSeed,
       sessionId: session.sessionId,
       branchId: targetBranchId,
@@ -1905,6 +1908,7 @@ export function commitTwoTowerRefinementConfidence(
   const safeProbs = privateBufs ? privateBufs.probs : pendingPass.probs;
 
   const unmaskStep = runConfidenceUnmaskStep({
+    executedTimestep: pendingPass.tModel ?? undefined,
     xt: activeBlock.currentTokens,
     logits: safeLogits,
     vocabSize,
@@ -1940,6 +1944,22 @@ export function commitTwoTowerRefinementConfidence(
   const nextTokens = unmaskStep.xtNext;
   const nextLabels = resolveLabelsForTokens(nextTokens, session.model.vocab);
   const pendingEosTokenIds = collectMatchingEosTokens(nextTokens, configAtStep.eosTokenIds);
+  return Object.freeze({
+    target, sourceRecord, targetBranchId, activeBlock, blockId, r, pendingPass,
+    pendingConditioning, unmaskStep, samplerPresentation, variateProvenance,
+    configAtStep, nextTokens, nextLabels, pendingEosTokenIds,
+  });
+}
+
+export function commitTwoTowerRefinementConfidence(
+  session: TwoTowerSession,
+  options?: CommitTwoTowerRefinementConfidenceOptions,
+): TwoTowerSession {
+  const {
+    target, sourceRecord, targetBranchId, activeBlock, blockId, r, pendingPass,
+    pendingConditioning, unmaskStep, samplerPresentation, variateProvenance,
+    configAtStep, nextTokens, nextLabels, pendingEosTokenIds,
+  } = planTwoTowerRefinementConfidence(session, options);
   const isComplete = unmaskStep.isBlockComplete;
 
   const nextStatus: TwoTowerActiveBlockStatus = isComplete

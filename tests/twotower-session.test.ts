@@ -1521,3 +1521,18 @@ it('tracks the logical fork ancestor when trimming both original and nested fork
   expect(getActiveBranch(s).forkPointRecordIndex).toBe(4);
   expect(getActiveBranch(s).forkPointIndex).toBe(1);
 });
+
+it('preserves executed t and canonicalizes explicit valid upper-edge variates before replay', () => {
+  const s = initTwoTowerDiffusionBlock(createTwoTowerSession(createDefaultTwoTowerModel(), {temperature: 1}));
+  for (const tOverride of [0.35, 0]) {
+    const ref = runTwoTowerDiffusionRefinement(s,{ tOverride });
+    const u = new Array(4*34).fill(1-2**-25);
+    const commit = (uniformVariates: number[]) => getActiveRecord(commitTwoTowerRefinementConfidence(ref,{ uniformVariates }));
+    const r = commit(u);
+    if (r.kind !== 'diffusion_confidence_commit') throw Error();
+    expect(r.samplerPresentation.tModel).toBe(tOverride);
+    expect(r.unmaskStep.tModel).toBe(tOverride);
+    expect(r.variateProvenance.variates![0]).toBe(1-2**-24);
+    expect(() => commit(u.fill(1))).toThrow();
+  }
+});

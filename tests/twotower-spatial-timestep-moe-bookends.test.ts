@@ -12,6 +12,7 @@ import {
   createDefaultTwoTowerModel,
   createTwoTowerSession,
   getActiveRecord,
+  navigateTwoTowerSession,
   initTwoTowerDiffusionBlock,
   runTwoTowerDiffusionRefinement,
   stepTwoTowerSessionAr,
@@ -736,4 +737,22 @@ describe('Stage TT3 Wave 3 · Session Non-Mutation & Zero DOM/WebGL/Math.random 
       }
     }
   });
+});
+
+it('forecasts the exact pending or forked transaction without writing history', () => {
+  for (const temperature of [1, 0]) {
+    let s = runTwoTowerDiffusionRefinement(initTwoTowerDiffusionBlock(createTwoTowerSession(
+      createDefaultTwoTowerModel(), { eosTokenIds: [] })), { tOverride: .35 });
+    s = updateTwoTowerSessionConfig(s, { temperature, confidenceThreshold: .8, stepsPerBlock: 16 });
+    for (let i = 0; i < 2; i++) {
+      const diag = buildTwoTowerOutputScene(s, { towerRole: 'denoiser' }).diagnostics as unknown as TwoTowerOutputDiagnostics;
+      const after = commitTwoTowerRefinementConfidence(s);
+      const rec = getActiveRecord(after);
+      if (rec.kind !== 'diffusion_confidence_commit') throw Error();
+      expect(diag.samplerPresentation).toEqual(rec.samplerPresentation);
+      expect(diag.variateDigest).toBe(rec.variateProvenance.variateDigest);
+      expect(s.branches.length).toBe(1);
+      s = navigateTwoTowerSession(after, 2);
+    }
+  }
 });

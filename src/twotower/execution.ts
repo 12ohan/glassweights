@@ -1001,6 +1001,46 @@ const contextSegmentByteCollectors = new WeakMap<
   (seen: Set<ArrayBufferLike>) => number
 >();
 
+function validateDiffusionOptions(
+  options: TwoTowerDiffusionBlockOptions | TwoTowerDiffusionGenerationOptions | undefined,
+  model: TwoTowerModelParameters,
+) {
+  const blockSize = options?.blockSize ?? TWOTOWER_DEFAULT_BLOCK_SIZE;
+  if (!Number.isInteger(blockSize) || blockSize < 1 || blockSize > TWOTOWER_MAX_QUERY_LEN) {
+    throw new RangeError(
+      `blockSize must be an integer in [1..${TWOTOWER_MAX_QUERY_LEN}], received ${blockSize}`,
+    );
+  }
+  const stepsPerBlock = options?.stepsPerBlock ?? TWOTOWER_DEFAULT_STEPS_PER_BLOCK;
+  if (!Number.isInteger(stepsPerBlock) || stepsPerBlock < 1) {
+    throw new RangeError(`stepsPerBlock must be an integer >= 1, received ${stepsPerBlock}`);
+  }
+
+  traceLimit(0, options?.maxRetainedTraces);
+  const temperature = options?.temperature ?? TWOTOWER_DEFAULT_TEMPERATURE;
+  if (!Number.isFinite(temperature) || temperature < 0 || (temperature > 0 && !Number.isFinite(1 / temperature))) {
+    throw new RangeError('Invalid temperature');
+  }
+  for (const bay of options?.retainedTraceBays ?? []) {
+    if (!Number.isInteger(bay) || bay < 1 || bay > model.denoiserModel.config.pattern.length) {
+      throw new RangeError('Invalid trace bay');
+    }
+  }
+  if (!Number.isFinite(options?.confidenceThreshold ?? TWOTOWER_DEFAULT_CONFIDENCE_THRESHOLD)) {
+    throw new RangeError('Invalid confidenceThreshold');
+  }
+  const eos = options?.eosTokenIds ?? [];
+  for (const id of typeof eos === 'number' ? [eos] : eos) {
+    if (!Number.isInteger(id) || id < 0 || id >= model.vocab.length) throw new RangeError('Invalid EOS token');
+  }
+  return { blockSize, stepsPerBlock };
+}
+
+function traceLimit(eagerCount: number, requested = 12): number {
+  if (!Number.isInteger(requested) || requested < 0) throw new RangeError('Invalid maxRetainedTraces');
+  return Math.max(eagerCount, requested);
+}
+
 function buildContextSegmentTraceHandle(params: {
   readonly contextModel: HybridModelParameters;
   readonly step: HybridIncrementalStepResult;
@@ -1041,7 +1081,7 @@ function buildContextSegmentTraceHandle(params: {
   const isolatedPrevState = prefixTokens > 0 ? privatePrevState : null;
 
   const eagerSet = new Set<number>(eagerBays);
-  const maxRetainedTraces = Math.max(eagerSet.size, params.maxRetainedTraces ?? 12);
+  const maxRetainedTraces = traceLimit(eagerSet.size, params.maxRetainedTraces);
   const retainedTraces = new Map<number, TwoTowerContextLayerTrace>();
 
   for (const bayId of step.retainedTraceBayIds()) {
@@ -1126,7 +1166,7 @@ function buildContextSegmentTraceHandle(params: {
       privatePrevState: isolatedPrevState,
     });
 
-    if (maxRetainedTraces > 0) {
+    if (maxRetainedTraces > eagerSet.size) {
       retainedTraces.set(bayId, rebuilt);
       while (retainedTraces.size > maxRetainedTraces) {
         let evictId: number | null = null;
@@ -1905,7 +1945,7 @@ export function runTwoTowerDenoiserPass(
   const privateResidualStreams: Float32Array[] = [X_embed.slice()];
 
   const eagerSet = new Set<number>(options?.retainedTraceBays ?? DEFAULT_RETAINED_TRACE_BAYS);
-  const maxRetainedTraces = Math.max(eagerSet.size, options?.maxRetainedTraces ?? 12);
+  const maxRetainedTraces = traceLimit(eagerSet.size, options?.maxRetainedTraces);
   const retainedTraces = new Map<number, TwoTowerDenoiserLayerTrace>();
 
   let currentX = privateResidualStreams[0];
@@ -2031,7 +2071,7 @@ export function runTwoTowerDenoiserPass(
       gqaCaches: privateGqaCaches,
       modulation: privateLayerModulations[bayId - 1],
     });
-    if (maxRetainedTraces > 0) {
+    if (maxRetainedTraces > eagerSet.size) {
       retainedTraces.set(bayId, rebuilt);
       while (retainedTraces.size > maxRetainedTraces) {
         let evictId: number | null = null;
@@ -2324,6 +2364,7 @@ export function executeTwoTowerDiffusionRefinement(
   });
 
   const unmaskStep = runConfidenceUnmaskStep({
+    executedTimestep: denoiserPass.tModel ?? undefined,
     xt,
     logits: denoiserPass.logits,
     vocabSize: model.denoiserModel.config.vocabSize,
@@ -2362,17 +2403,7 @@ export function runTwoTowerDiffusionBlock(
   if (!Number.isInteger(blockId) || blockId < 0) {
     throw new RangeError(`blockId must be a nonnegative integer, received ${blockId}`);
   }
-  const blockSize = options?.blockSize ?? TWOTOWER_DEFAULT_BLOCK_SIZE;
-  if (!Number.isInteger(blockSize) || blockSize < 1 || blockSize > TWOTOWER_MAX_QUERY_LEN) {
-    throw new RangeError(
-      `blockSize must be an integer in [1..${TWOTOWER_MAX_QUERY_LEN}], received ${blockSize}`,
-    );
-  }
-  const stepsPerBlock = options?.stepsPerBlock ?? TWOTOWER_DEFAULT_STEPS_PER_BLOCK;
-  if (!Number.isInteger(stepsPerBlock) || stepsPerBlock < 1) {
-    throw new RangeError(`stepsPerBlock must be an integer >= 1, received ${stepsPerBlock}`);
-  }
-
+  const { blockSize, stepsPerBlock } = validateDiffusionOptions(options, model);
   const P = contextSnapshot.ctxState.processedTokens;
   const maxTokens = contextSnapshot.ctxState.maxTokens;
   if (P + blockSize > maxTokens) {
@@ -2489,8 +2520,7 @@ export function generateTwoTowerDiffusion(
   if (!Number.isInteger(numBlocks) || numBlocks < 0) {
     throw new RangeError(`numBlocks must be a nonnegative integer, received ${numBlocks}`);
   }
-  const blockSize = options?.blockSize ?? TWOTOWER_DEFAULT_BLOCK_SIZE;
-  const stepsPerBlock = options?.stepsPerBlock ?? TWOTOWER_DEFAULT_STEPS_PER_BLOCK;
+  const { blockSize, stepsPerBlock } = validateDiffusionOptions(options, model);
   const kvCapacity = options?.kvCapacity ?? TWOTOWER_DEFAULT_KV_CAPACITY;
   const skipTerminalBlockCommit = options?.skipTerminalBlockCommit ?? false;
 

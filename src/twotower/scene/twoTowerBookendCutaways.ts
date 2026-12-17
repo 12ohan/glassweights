@@ -61,12 +61,9 @@ import type { LandmarkAnchor } from '../../scene/spine';
 import type { TwoTowerTraceOrigin } from '../contracts';
 import {
   assertPresentationSafeNoInfinity,
-  buildSamplerStepPresentation,
-  deriveRefinementUniformVariates,
-  runConfidenceUnmaskStep,
   type SamplerStepPresentation,
 } from '../sampler';
-import type { TwoTowerSession } from '../session';
+import { planTwoTowerRefinementConfidence, type TwoTowerSession } from '../session';
 import {
   buildTwoTowerSelectionIdentity,
   resolveTwoTowerSessionViewState,
@@ -179,6 +176,7 @@ export interface TwoTowerOutputDiagnostics {
   readonly denoiserSourceContextPrefixLen: number | null;
   readonly denoiserSourceContextCacheDigest: string | null;
   readonly historicalProvenanceWarning: string | null;
+  readonly variateDigest: string | null;
   readonly samplerPresentationSource: 'recorded_commit' | 'live_refinement_preview' | 'none';
   readonly samplerPresentation: SamplerStepPresentation | null;
   readonly top5AtFocus: readonly HybridPrediction[];
@@ -806,9 +804,11 @@ export function buildTwoTowerEmbeddingScene(
 // ============================================================================
 
 function resolveDenoiserSamplerPresentation(
+  session: TwoTowerSession,
   view: TwoTowerSessionViewState,
 ): {
   readonly presentation: SamplerStepPresentation | null;
+  readonly variateDigest?: string | null;
   readonly source: 'recorded_commit' | 'live_refinement_preview' | 'none';
 } {
   const rec = view.record;
@@ -816,52 +816,20 @@ function resolveDenoiserSamplerPresentation(
   // 1. Exact recorded presentation on a confidence-commit transition
   if (rec.kind === 'diffusion_confidence_commit') {
     assertPresentationSafeNoInfinity(rec.samplerPresentation, 'recordedSamplerPresentation');
-    return { presentation: rec.samplerPresentation, source: 'recorded_commit' };
+    return { presentation: rec.samplerPresentation, source: 'recorded_commit', variateDigest: rec.variateProvenance.variateDigest };
   }
 
-  // 2. Active diffusion_refinement transition: derive deterministic read-only preview from the
-  //    actual Denoiser pass logits/probs (NEVER mutates session, NEVER uses Math.random()!)
+  // Future caller-supplied variates cannot be predicted. Preview the default UI action only.
   if (rec.kind === 'diffusion_refinement') {
-    const pass = rec.denoiserPass;
-    const cfg = view.historicalConfig;
-    const B = pass.blockSize;
-    const V = view.model.denoiserModel.config.vocabSize;
-    let uniformVariates: Float32Array | undefined;
-    if (cfg.temperature > 0) {
-      uniformVariates = deriveRefinementUniformVariates({
-        samplingSeed: cfg.samplingSeed,
-        sessionId: view.sessionId,
-        branchId: view.branchId,
-        blockId: rec.blockConfig.blockId,
-        refinementIndex: rec.refinementIndex,
-        blockSize: B,
-        vocabSize: V,
-      }).variates;
+    if (view.isHistoricalCursor && session.bounds.maxBranches < 2) {
+      return { presentation: null, source: 'none' };
     }
-    const unmaskStep = runConfidenceUnmaskStep({
-      xt: rec.xtInput,
-      logits: pass.logits,
-      vocabSize: V,
-      maskTokenId: view.model.maskTokenId,
-      stepIndex: rec.refinementIndex,
-      stepsPerBlock: rec.blockConfig.stepsPerBlock,
-      confidenceThreshold: cfg.confidenceThreshold,
-      temperature: cfg.temperature,
-      uniformVariates,
-    });
-    const presentation = buildSamplerStepPresentation({
-      rawLogits: pass.logits,
-      rawProbs: pass.probs,
-      unmaskStep,
-      vocab: view.model.vocab,
-      maskTokenId: view.model.maskTokenId,
-      confidenceThreshold: cfg.confidenceThreshold,
-      temperature: cfg.temperature,
-      absoluteTokenStart: pass.absoluteTokenStart,
-      topK: 5,
-    });
-    assertPresentationSafeNoInfinity(presentation, 'liveRefinementSamplerPresentation');
-    return { presentation, source: 'live_refinement_preview' };
+    const plan = planTwoTowerRefinementConfidence(session);
+    return {
+      presentation: plan.samplerPresentation,
+      variateDigest: plan.variateProvenance.variateDigest,
+      source: 'live_refinement_preview',
+    };
   }
 
   // 3. Fallback to latest recorded sampler presentation on active block (if mask_diffusion pass)
@@ -941,6 +909,7 @@ function buildUnavailableOutputScene(params: {
     denoiserSourceContextPrefixLen: null,
     denoiserSourceContextCacheDigest: null,
     historicalProvenanceWarning: null,
+    variateDigest: null,
     samplerPresentationSource: 'none' as const,
     samplerPresentation: null,
     top5AtFocus,
@@ -1035,6 +1004,7 @@ export function buildTwoTowerOutputScene(
   let executionId: string;
   let traceOrigin: TwoTowerTraceOrigin;
   let contextTraceStatus: 'available' | 'pruned_unavailable' | 'not_applicable' = 'not_applicable';
+  let variateDigest: string | null = null;
   let samplerPresentation: SamplerStepPresentation | null = null;
   let samplerPresentationSource: 'recorded_commit' | 'live_refinement_preview' | 'none' = 'none';
 
@@ -1072,7 +1042,8 @@ export function buildTwoTowerOutputScene(
     traceOrigin = 'denoiser_scratch';
 
     if (denPass.mode === 'mask_diffusion') {
-      const resolvedSampler = resolveDenoiserSamplerPresentation(view);
+      const resolvedSampler = resolveDenoiserSamplerPresentation(session, view);
+      variateDigest = resolvedSampler.variateDigest ?? null;
       samplerPresentation = resolvedSampler.presentation;
       samplerPresentationSource = resolvedSampler.source;
     }
@@ -1349,6 +1320,7 @@ export function buildTwoTowerOutputScene(
     denoiserSourceContextPrefixLen: towerRole === 'denoiser' ? dlOut.sourceContextPrefixLen : null,
     denoiserSourceContextCacheDigest: towerRole === 'denoiser' ? dlOut.sourceContextCacheDigest : null,
     historicalProvenanceWarning: isHistoricalDenoiserOut ? dlOut.historicalProvenanceWarning : null,
+    variateDigest,
     samplerPresentationSource,
     samplerPresentation,
     top5AtFocus,

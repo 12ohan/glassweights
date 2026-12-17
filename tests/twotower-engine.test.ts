@@ -902,3 +902,15 @@ describe('Stage TT1 Wave 2: TwoTower Parameters, Read-Only Conditioning Contract
     });
   });
 });
+
+it('validates empty work and respects pinned trace caps', () => {
+  const model = createDefaultTwoTowerModel();
+  const snap = runTwoTowerContextPrefill(model, [0]);
+  for (const options of [{ stepsPerBlock: 0 }, {temperature: NaN}, {maxRetainedTraces: -1}]) {
+    expect(() => generateTwoTowerDiffusion(model,[0],{...options,numBlocks:0})).toThrow();
+    expect(() => runTwoTowerDiffusionBlock(model,snap,{...options, initialBlockTokens: [1,2,3,4]})).toThrow();
+  }
+  const pass = runTwoTowerDiffusionBlock(model,snap,{stepsPerBlock:1,retainedTraceBays:[1],maxRetainedTraces:1}).refinements[0].denoiserPass;
+  pass.getLayerTrace(6);
+  expect(pass.retainedTraceBayIds()).toEqual([1]);
+});
