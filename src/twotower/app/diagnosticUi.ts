@@ -1391,6 +1391,10 @@ export function mountTwoTowerDiagnosticWorkbench(
     for (const m of ctxState.mambaStates.values()) {
       mambaFixedBytes += m.convState.byteLength + m.ssmState.byteLength;
     }
+    let priorBoundaryBytes = 0;
+    for (const m of snap.mambaS2.values()) {
+      priorBoundaryBytes += m.convState.byteLength + m.ssmState.byteLength;
+    }
     let gqaAllocatedBytes = 0;
     let gqaPopulatedBytes = 0;
     for (const g of ctxState.gqaCaches.values()) {
@@ -1408,7 +1412,7 @@ export function mountTwoTowerDiagnosticWorkbench(
     for (const [label, value, full] of [
       [
         `${ctxState.mambaStates.size} Mamba-2 Fixed Bays`,
-        `${formatBytes(mambaFixedBytes)} (fixed; +mambaS2 for Mock-AR)`,
+        `${formatBytes(mambaFixedBytes)} fixed + ${formatBytes(priorBoundaryBytes)} prior boundary (read by Mock-AR)`,
         false,
       ],
       [

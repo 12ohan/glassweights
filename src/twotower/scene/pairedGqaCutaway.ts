@@ -171,6 +171,7 @@ export interface BuildPairedGqaOptions {
   readonly towerFocus?: TwoTowerPairedFocus;
   readonly group0Head?: number;
   readonly group1Head?: number;
+  readonly activeGroup?: 0 | 1;
   readonly selectedCell?: { readonly tower: 'context' | 'denoiser'; readonly cell: GqaCellRef } | null;
   readonly hoveredCell?: { readonly tower: 'context' | 'denoiser'; readonly cell: GqaCellRef } | null;
   readonly localTokenIndex?: number;
@@ -1190,7 +1191,8 @@ export function buildTwoTowerPairedGqaScene(
     (requestedCell.cell.tensor === 'kv_k' || requestedCell.cell.tensor === 'kv_v')) {
     activeCell = requestedCell.cell;
   } else if (stepperStep !== null && activeSim !== null) {
-    activeCell = twoTowerGqaStepperCell(activeSim, group0Head, stepperStep, stepProgress);
+    const head = options?.activeGroup === 1 ? group1Head : group0Head;
+    activeCell = twoTowerGqaStepperCell(activeSim, head, stepperStep, stepProgress);
     if (options?.localTokenIndex !== undefined && activeCell.tensor === 'scores') {
       activeCell = clampCellToSim(activeSim, { ...activeCell, row: options.localTokenIndex });
     }
@@ -1249,7 +1251,7 @@ export function buildTwoTowerPairedGqaScene(
 
   const focusSet: SheetFocusSet = buildGqaFocusSet(activeFormula);
   const activeFocusGrp: 0 | 1 =
-    activeCell?.kvHeadIndex === 1 || (inferredHead !== null && inferredHead >= 16) ? 1 : 0;
+    activeCell?.kvHeadIndex ?? (inferredHead === null ? options?.activeGroup ?? 0 : inferredHead >= 16 ? 1 : 0);
   const activeFocusHead = inferredHead ?? displayedHeads[activeFocusGrp];
 
   const denoiserRevealCtx: GqaRevealContext | null =

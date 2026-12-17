@@ -19,13 +19,12 @@
 import {
   formatExpertId,
   MOE_SIM_CONFIG,
-  describeRouterPrecision,
-  moeStepperSteps,
   moeStepperCellForState,
   type MoeCellRef,
   type MoeSimResult,
   type RouterPrecisionPolicy,
 } from '../../math/moeSim';
+import { describeRouterPrecision, moeStepperSteps } from '../../math/moeSim?twoTowerSteps';
 import { MIN_CAMERA_DISTANCE, type CameraPose, type GqaViewAngle } from '../../model/state';
 import type { AABB, ViewportMetrics } from '../../render/camera';
 import type { PickBox } from '../../render/pick';

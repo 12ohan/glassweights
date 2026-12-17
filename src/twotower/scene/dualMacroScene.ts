@@ -293,8 +293,8 @@ export function contextBayFrontWorld(bayId: number): Vec3 {
   const kind = getTwoTowerBayKind(bayId);
   const cy = bayCenterY(bayId);
   if (kind === '*') return [CONTEXT_TOWER_X - 2.65, cy, 0.44]; // Outer-left O-proj face clear of +Z KV tracks
-  if (kind === 'M') return [CONTEXT_TOWER_X - 1.45, cy, 0.42]; // Context Mamba main body plate
-  return [CONTEXT_TOWER_X - 0.85, cy, 0.46]; // Context MoE shared/router slab
+  if (kind === 'M') return [CONTEXT_TOWER_X - 2.55, cy, 0.42]; // Context Mamba main body plate
+  return [CONTEXT_TOWER_X - 2.55, cy, 0.48]; // Shared expert, outside the preceding GQA cache
 }
 
 /** Unobstructed front-face world probe on Context Mamba-2 Conv1D 4-tap compartment (`bayId` must be `'M'`). */
@@ -312,8 +312,8 @@ export function denoiserBayFrontWorld(bayId: number): Vec3 {
   const kind = getTwoTowerBayKind(bayId);
   const cy = bayCenterY(bayId);
   if (kind === '*') return [DENOISER_TOWER_X + 2.15, cy, 0.44]; // O-proj plate right of ephemeral KV track
-  if (kind === 'M') return [DENOISER_TOWER_X + 1.45, cy, 0.42]; // Denoiser Mamba main body plate
-  return [DENOISER_TOWER_X + 0.85, cy, 0.46]; // Denoiser MoE shared/router slab
+  if (kind === 'M') return [DENOISER_TOWER_X + 2.55, cy, 0.42]; // Denoiser Mamba main body plate
+  return [DENOISER_TOWER_X + 2.55, cy, 0.48]; // Shared expert, outside the preceding GQA cache
 }
 
 /** Focused AABB framing one aligned bay across both towers or one focused tower. */

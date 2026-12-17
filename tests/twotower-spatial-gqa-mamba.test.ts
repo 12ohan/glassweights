@@ -928,57 +928,113 @@ describe('Asymmetric Paired 35/65 Mamba Cutaway', () => {
 
 describe('execution-bound paired cells', () => {
   const model = createDefaultTwoTowerModel();
-  for (const blockSize of [4,8]) it(`separates parameter, query, cache and Context axes for B=${blockSize}`, () => {
-    const init = initTwoTowerDiffusionBlock(createTwoTowerSession(model, {blockSize}));
-    for (const kvHeadIndex of [0,1] as const) {
-      const preview = buildTwoTowerPairedGqaScene(init, {towerFocus:'denoiser_solo',
-        selectedCell:{tower:'context',cell:{tensor:'kv_k',row:0,col:1,kvHeadIndex,tokenIndex:2}}});
-      expect(preview.cellPopover).toBeTruthy();
-    }
-    const refined = runTwoTowerDiffusionRefinement(init);
-    for (const s of [refined, commitTwoTowerRefinementConfidence(refined)]) {
-      const m = buildTwoTowerPairedMambaScene(s,{towerFocus:'context_solo'});
-      expect(m.activeSelection).toMatchObject({absoluteTokenPosition:7,absoluteTokenRange:[7,7]});
-      expect(buildTwoTowerPairedGqaScene(s,{towerFocus:'context_solo'}).diagnostics!.queryLen).toBe(1);
-      const q = buildTwoTowerPairedGqaScene(s,{selectedCell:{tower:'context',
-        cell:{tensor:'q',row:0,col:0,headIndex:29}}});
-      expect(q.activeSelection).toMatchObject({absoluteTokenPosition:7,absoluteTokenRange:[7,7],headIndex:29});
-      for (const tensor of ['w_q','w_k','w_v','w_o'] as const) {
-        const param = buildTwoTowerPairedGqaScene(s,{selectedCell:{tower:'denoiser',cell:{tensor,row:6,col:0}}});
-        expect(param.activeSelection).toMatchObject({absoluteTokenPosition:null,absoluteTokenRange:null});
+  for (const blockSize of [4, 8])
+    it(`separates parameter, query, cache and Context axes for B=${blockSize}`, () => {
+      const init = initTwoTowerDiffusionBlock(createTwoTowerSession(model, { blockSize }));
+      for (const kvHeadIndex of [0, 1] as const) {
+        const preview = buildTwoTowerPairedGqaScene(init, {
+          towerFocus: 'denoiser_solo',
+          selectedCell: {
+            tower: 'context',
+            cell: { tensor: 'kv_k', row: 0, col: 1, kvHeadIndex, tokenIndex: 2 },
+          },
+        });
+        expect(preview.cellPopover).toBeTruthy();
       }
-    }
-  });
+      const refined = runTwoTowerDiffusionRefinement(init);
+      for (const s of [refined, commitTwoTowerRefinementConfidence(refined)]) {
+        const m = buildTwoTowerPairedMambaScene(s, { towerFocus: 'context_solo' });
+        expect(m.activeSelection).toMatchObject({
+          absoluteTokenPosition: 7,
+          absoluteTokenRange: [7, 7],
+        });
+        expect(
+          buildTwoTowerPairedGqaScene(s, { towerFocus: 'context_solo' }).diagnostics!.queryLen,
+        ).toBe(1);
+        const q = buildTwoTowerPairedGqaScene(s, {
+          selectedCell: { tower: 'context', cell: { tensor: 'q', row: 0, col: 0, headIndex: 29 } },
+        });
+        expect(q.activeSelection).toMatchObject({
+          absoluteTokenPosition: 7,
+          absoluteTokenRange: [7, 7],
+          headIndex: 29,
+        });
+        for (const tensor of ['w_q', 'w_k', 'w_v', 'w_o'] as const) {
+          const param = buildTwoTowerPairedGqaScene(s, {
+            selectedCell: { tower: 'denoiser', cell: { tensor, row: 6, col: 0 } },
+          });
+          expect(param.activeSelection).toMatchObject({
+            absoluteTokenPosition: null,
+            absoluteTokenRange: null,
+          });
+        }
+      }
+    });
 
   it('inspects exactly the packed SSM seed including empty, pruned and prior boundaries', () => {
-    for (const p of [1,5,8]) {
-      const s = createTwoTowerSession(model,{promptTokenIds:Array.from({length:p},(_,i)=>i),maxRecords:1});
+    for (const p of [1, 5, 8]) {
+      const s = createTwoTowerSession(model, {
+        promptTokenIds: Array.from({ length: p }, (_, i) => i),
+        maxRecords: 1,
+      });
       for (const state of [s, stepTwoTowerSessionMockAr(s), initTwoTowerDiffusionBlock(s)]) {
         const scene = buildTwoTowerPairedMambaScene(state);
-        const box = scene.solidPickBoxes.find(b=>b.partId==='ctx-ssm-state')!;
-        const cell = pickHitToMambaCell({...box,hitRow:1,hitCol:2,t:0,point:[0,0,0],isFascia:false})!;
-        const selected = buildTwoTowerPairedMambaScene(state,{selectedCell:{tower:'context',cell}});
-        const packed = scene.valueAtlas!.data[(5*256+210)*2];
+        const box = scene.solidPickBoxes.find((b) => b.partId === 'ctx-ssm-state')!;
+        const cell = pickHitToMambaCell({
+          ...box,
+          hitRow: 1,
+          hitCol: 2,
+          t: 0,
+          point: [0, 0, 0],
+          isFascia: false,
+        })!;
+        const selected = buildTwoTowerPairedMambaScene(state, {
+          selectedCell: { tower: 'context', cell },
+        });
+        const packed = scene.valueAtlas!.data[(5 * 256 + 210) * 2];
         expect(selected.activeFormula?.value).toBe(packed);
         expect(selected.cellPopover).toBeTruthy();
         expect(selected.activeSelection?.tensorRole).toBe('ssm_boundary');
         if (state !== s && getActiveRecord(state).kind === 'diffusion_block_init') {
-          const gqa = buildTwoTowerPairedGqaScene(state, {selectedCell:{tower:'context',
-            cell:{tensor:'kv_v',row:0,col:2,tokenIndex:0,kvHeadIndex:1}}});
+          const gqa = buildTwoTowerPairedGqaScene(state, {
+            selectedCell: {
+              tower: 'context',
+              cell: { tensor: 'kv_v', row: 0, col: 2, tokenIndex: 0, kvHeadIndex: 1 },
+            },
+          });
           const kv = getActiveRecord(state).contextSnapshot.ctxState.gqaCaches.get(6)!;
-          expect(gqa.activeFormula?.value).toBe(kv.V[6*kv.maxTokens]);
+          expect(gqa.activeFormula?.value).toBe(kv.V[6 * kv.maxTokens]);
           expect(gqa.cellPopover).toBeTruthy();
-          for (const [sc, expected] of [[gqa,4*p],[scene,6]] as const) {
+          for (const [sc, expected] of [
+            [gqa, 4 * p],
+            [scene, 6],
+          ] as const) {
             let bound = 0;
-            for (let i=0;i<sc.sheetCount!;i++) {
-              if (sc.sheetData![i*SHEET_INSTANCE_FLOATS+15]>0) bound++;
+            for (let i = 0; i < sc.sheetCount!; i++) {
+              if (sc.sheetData![i * SHEET_INSTANCE_FLOATS + 15] > 0) bound++;
             }
             expect(bound).toBeGreaterThanOrEqual(expected);
           }
           const seed = getActiveRecord(state).contextSnapshot.ctxState.mambaStates.get(1)!;
-          expect(scene.valueAtlas!.data[(4*256+212)*2]).toBeCloseTo(seed.ssmState.slice(0,4).reduce((a,b)=>a+b,0)/4,7);
+          expect(scene.valueAtlas!.data[(4 * 256 + 212) * 2]).toBeCloseTo(
+            seed.ssmState.slice(0, 4).reduce((a, b) => a + b, 0) / 4,
+            7,
+          );
         }
       }
     }
   });
+});
+
+it('keeps the selected KV group and Q29 on the GQA operation stepper', () => {
+  const s = runTwoTowerDiffusionRefinement(
+    initTwoTowerDiffusionBlock(createTwoTowerSession(createDefaultTwoTowerModel())),
+  );
+  const scene = buildTwoTowerPairedGqaScene(s, {
+    activeGroup: 1,
+    group1Head: 29,
+    stepperStep: 2,
+  });
+  expect(scene.activeSelection).toMatchObject({ headIndex: 29, kvHeadIndex: 1 });
+  expect(scene.activeFormula?.coordLabel).toContain('Q29');
 });

@@ -62,8 +62,9 @@ describe('TwoTower / Nano Reciprocal Navigation & Release Metadata Contract', ()
 
 it('shares one numeric commit contract across Workbench and inspector', async () => {
   const { parseSamplerField } = await import('../src/twotower/app/samplerFields');
-  expect(parseSamplerField('stepsPerBlock','16')).toBe(16);
-  for (const raw of ['', ' ', '1.5', 'Infinity', 'NaN']) expect(parseSamplerField('stepsPerBlock',raw)).toBeNull();
-  expect(parseSamplerField('samplingSeed','0.5')).toBeNull();
-  expect(parseSamplerField('temperature','3')).toBe(2);
+  expect(parseSamplerField('stepsPerBlock', '16')).toBe(16);
+  for (const raw of ['', ' ', '1.5', 'Infinity', 'NaN'])
+    expect(parseSamplerField('stepsPerBlock', raw)).toBeNull();
+  expect(parseSamplerField('samplingSeed', '0.5')).toBeNull();
+  expect(parseSamplerField('temperature', '3')).toBe(2);
 });

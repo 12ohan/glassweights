@@ -50,7 +50,6 @@ import {
 } from '../../scene/embeddingCutaway';
 import {
   buildOutputCutaway,
-  outputStepperSteps,
   type OutputMetadata,
   fitSpatialOutputCamera,
   OUTPUT_SPATIAL_FIT_BOUNDS,
@@ -59,6 +58,7 @@ import {
   pickHitToOutputCell,
   type OutputCellRef,
 } from '../../scene/outputCutaway';
+import { outputStepperSteps } from '../../scene/outputCutaway?twoTowerSteps';
 import type { LandmarkAnchor } from '../../scene/spine';
 import type { TwoTowerTraceOrigin } from '../contracts';
 import {

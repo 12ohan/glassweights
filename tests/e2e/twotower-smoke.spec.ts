@@ -909,13 +909,29 @@ test.describe('Nemotron-Labs-TwoTower Stage TT4 · Walkthrough, Timeline, Sample
       );
       return cells.map((cell) => ({
         text: (cell.textContent ?? '').trim(),
+        header: cell.tagName === 'TH',
         whiteSpace: window.getComputedStyle(cell).whiteSpace,
+        clipped: cell.scrollWidth > cell.clientWidth || cell.scrollHeight > cell.clientHeight,
+        splitWords: Array.from((cell.textContent ?? '').matchAll(/\S+/g)).filter(match => {
+          const range = document.createRange();
+          range.setStart(cell.firstChild!, match.index!);
+          range.setEnd(cell.firstChild!, match.index! + match[0].length);
+          const rects = Array.from(range.getClientRects());
+          // Fallback fonts can produce several fragments on the same line.
+          return !rects.length || rects.some(r => r.top >= rects[0].bottom);
+        }).map(match => match[0]),
         height: cell.getBoundingClientRect().height,
       }));
     });
     expect(scalingCellMetrics.length).toBeGreaterThan(10);
     for (const m of scalingCellMetrics) {
-      expect(m.whiteSpace, `Scaling cell "${m.text}" must stay nowrap`).toBe('nowrap');
+      expect(m.clipped, m.text).toBe(false);
+      expect(m.splitWords, m.text).toEqual([]);
+      if (m.header) {
+        expect(m.whiteSpace, `Header "${m.text}" must allow wrapping between words`).toBe('normal');
+        continue;
+      }
+      expect(m.whiteSpace, `Scaling value "${m.text}" must stay nowrap`).toBe('nowrap');
       expect(m.height, `Scaling cell "${m.text}" must render on 1 line without mid-word wrap`).toBeLessThan(
         26,
       );
@@ -1094,11 +1110,11 @@ test.describe('Nemotron-Labs-TwoTower Stage TT4 · Walkthrough, Timeline, Sample
   });
 });
 
-test('preserves live controls, keyboard table access and closed Workbench state', async ({page}) => {
+test('preserves live controls, keyboard table access and closed Workbench state', async ({ page }) => {
   const guards = attachRuntimeGuards(page);
-  await page.setViewportSize({width:1440,height:900});
-  await page.emulateMedia({reducedMotion:'no-preference'});
-  await page.goto(`${ROOT_BASE_URL}/twotower/`,{waitUntil:'networkidle'});
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await page.goto(`${ROOT_BASE_URL}/twotower/`, { waitUntil: 'networkidle' });
   await openInspector(page);
   await page.getByTestId('btn-toggle-workbench').click();
   await page.getByTestId('steps-input').fill('16');
@@ -1114,38 +1130,49 @@ test('preserves live controls, keyboard table access and closed Workbench state'
   await page.getByTestId('view-tab-paired_gqa').click();
   const head = page.getByTestId('gqa-head-select');
   await head.selectOption('29');
-  await waitFrames(page,5);
+  await waitFrames(page, 5);
   await expect(head).toHaveValue('29');
   const before = await getTelemetry(page);
   await page.getByTestId('sampler-preset-paper').click();
-  await waitFrames(page,5);
+  await waitFrames(page, 5);
   expect((await getTelemetry(page)).geometryRebuilds).toBe(before.geometryRebuilds);
+  await page.getByTestId('stepper-step-2').click();
+  await expect(page.getByTestId('formula-card')).toContainText('Q29');
   await page.getByTestId('stepper-play').click();
   await head.focus();
-  await waitFrames(page,12);
+  await waitFrames(page, 12);
   await expect(head).toBeFocused();
   await page.getByTestId('stepper-play').click();
   await page.getByTestId('sidebar-tab-architecture').click();
-  const region = page.getByRole('region',{name:/cache scaling table/i});
+  const region = page.getByRole('region', { name: /cache scaling table/i });
   await region.focus();
-  for (let i=0;i<8;i++) await page.keyboard.press('ArrowRight');
-  await expect.poll(()=>region.evaluate(e=>e.querySelector('tr:last-child td:last-child')!.getBoundingClientRect().right <= e.getBoundingClientRect().right+1)).toBe(true);
+  for (let i = 0; i < 8; i++) await page.keyboard.press('ArrowRight');
+  await expect
+    .poll(() =>
+      region.evaluate(
+        (e) =>
+          e.querySelector('tr:last-child td:last-child')!.getBoundingClientRect().right <=
+          e.getBoundingClientRect().right + 1,
+      ),
+    )
+    .toBe(true);
   expect(await drawer.innerHTML()).toBe(hiddenMarkup);
   guards.assertClean();
 });
 
-test('keeps tour controls reachable and restores the exploration pose and head', async ({page}) => {
+test('keeps tour controls reachable and restores the exploration pose and head', async ({ page }) => {
   const guards = attachRuntimeGuards(page);
-  await page.setViewportSize({width:1280,height:330});
-  await page.emulateMedia({reducedMotion:'reduce'});
-  await page.goto(`${ROOT_BASE_URL}/twotower/`,{waitUntil:'networkidle'});
-  const project = () => page.evaluate(()=>window.__TWOTOWER_APP__!.getCanvasClickPointForBay(6,'context'));
-  await page.evaluate(()=>window.__TWOTOWER_SPATIAL_DEBUG__!.orbitDelta(130,45));
-  await waitFrames(page,5);
+  await page.setViewportSize({ width: 1280, height: 330 });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto(`${ROOT_BASE_URL}/twotower/`, { waitUntil: 'networkidle' });
+  const project = () =>
+    page.evaluate(() => window.__TWOTOWER_APP__!.getCanvasClickPointForBay(6, 'context'));
+  await page.evaluate(() => window.__TWOTOWER_SPATIAL_DEBUG__!.orbitDelta(130, 45));
+  await waitFrames(page, 5);
   const before = await project();
   await page.getByTestId('tt-tour-toggle').click();
   const next = page.getByTestId('tour-btn-next');
-  await expect(page.getByTestId('tour-btn-exit')).toBeInViewport({ratio:1});
+  await expect(page.getByTestId('tour-btn-exit')).toBeInViewport({ ratio: 1 });
   await next.focus();
   await page.keyboard.press('Enter');
   await expect(next).toBeFocused();
@@ -1158,16 +1185,356 @@ test('keeps tour controls reachable and restores the exploration pose and head',
   await expect(page.getByTestId('tour-beat-counter')).toContainText('Beat 1 / 28');
   await page.keyboard.press('Escape');
   expect(await project()).toEqual(before);
-  await waitFrames(page,8);
+  await waitFrames(page, 8);
   expect(await project()).toEqual(before);
-  await page.setViewportSize({width:1440,height:900});
+  await page.setViewportSize({ width: 1440, height: 900 });
   await openInspector(page);
   await page.getByTestId('view-tab-paired_gqa').click();
   await page.getByTestId('gqa-head-select').selectOption('29');
-  await page.evaluate(()=>window.__TWOTOWER_SPATIAL_DEBUG__!.goToTourBeat(10));
+  await page.evaluate(() => window.__TWOTOWER_SPATIAL_DEBUG__!.goToTourBeat(10));
   await page.getByTestId('gqa-head-select').selectOption('23');
   await page.keyboard.press('Escape');
   await expect(page.getByTestId('gqa-head-select')).toHaveValue('29');
   await expect(page.getByTestId('sp-inspector')).toBeVisible();
+  guards.assertClean();
+});
+
+async function loseAndRestore(page: Page, immediateStep = false) {
+  const { before, sameTurn } = await page.evaluate((immediate) => {
+    const before = window.__TWOTOWER_SPATIAL_DEBUG__!.getSnapshot();
+    const gl = document.querySelector<HTMLCanvasElement>('#twotower-canvas')!.getContext('webgl2')!;
+    const ext = gl.getExtension('WEBGL_lose_context')!;
+    const canvas = gl.canvas as HTMLCanvasElement;
+    canvas.addEventListener(
+      'webglcontextlost',
+      () => {
+        window.setTimeout(() => ext.restoreContext(), 90);
+      },
+      { once: true },
+    );
+    ext.loseContext();
+    if (immediate) window.__TWOTOWER_APP__!.setStepperStep(0);
+    return { before, sameTurn: window.__TWOTOWER_SPATIAL_DEBUG__!.getSnapshot() };
+  }, immediateStep);
+  expect(sameTurn.glErrorCount).toBe(before.glErrorCount);
+  expect(sameTurn.atlasUploads).toBe(before.atlasUploads);
+  expect(sameTurn.rafFramesRendered).toBe(before.rafFramesRendered);
+  await expect
+    .poll(async () => (await getTelemetry(page)).contextRestores)
+    .toBe(before.contextRestores + 1);
+  await expect(page.locator('#webgl-fallback')).toBeHidden();
+  const after = await getTelemetry(page);
+  expect(after.contextLosses).toBe(before.contextLosses + 1);
+  expect(after.glErrorCount).toBe(0);
+  expect(after.rafFramesRendered).toBeGreaterThan(before.rafFramesRendered);
+  expect(after.drawCallsLastFrame).toBeGreaterThan(0);
+  if (before.currentAtlasDims) expect(after.atlasUploads).toBeGreaterThan(before.atlasUploads);
+  await assertCanvasNonBlank(page.locator('#twotower-canvas'), 'Restored ' + after.viewMode);
+}
+
+test('recovers every view, handles same-turn loss and releases all listeners', async ({ page }) => {
+  const guards = attachRuntimeGuards(page);
+  await page.goto(`${ROOT_BASE_URL}/twotower/`, { waitUntil: 'networkidle' });
+  await page.getByTestId('sp-btn-init').click();
+  await page.getByTestId('sp-btn-refine').click();
+  for (const mode of [
+    'paired_gqa',
+    'paired_mamba',
+    'moe',
+    'timestep',
+    'embedding',
+    'output',
+    'macro',
+  ] as const) {
+    await page.evaluate((view) => window.__TWOTOWER_APP__!.setViewMode(view), mode);
+    await waitForTwoTowerSettled(page);
+    await loseAndRestore(page, mode === 'paired_gqa');
+  }
+  await page.getByTestId('view-tab-paired_gqa').click();
+  const uploads = (await getTelemetry(page)).atlasUploads;
+  await page.getByTestId('gqa-head-select').selectOption('29');
+  await waitFrames(page, 4);
+  expect((await getTelemetry(page)).atlasUploads).toBeGreaterThan(uploads);
+  await page.getByTestId('tt-tour-toggle').click();
+  await loseAndRestore(page);
+  await expect(page.getByTestId('tour-btn-play')).toHaveText('Play');
+  expect(
+    await page.evaluate(() => window.__TWOTOWER_SPATIAL_DEBUG__!.getTourSnapshot()!.isPlaying),
+  ).toBe(false);
+  const late = await page.evaluate(() => {
+    const app = window.__TWOTOWER_APP__!;
+    const canvas = document.querySelector('#twotower-canvas')!;
+    app.dispose();
+    app.dispose();
+    const lost = new Event('webglcontextlost', { cancelable: true });
+    canvas.dispatchEvent(lost);
+    canvas.dispatchEvent(new Event('webglcontextrestored'));
+    canvas.dispatchEvent(new MouseEvent('dblclick'));
+    return [
+      lost.defaultPrevented,
+      !!window.__TWOTOWER_TELEMETRY__,
+      !!window.__TWOTOWER_APP__,
+      !!window.__TWOTOWER_SPATIAL_DEBUG__,
+    ];
+  });
+  expect(late).toEqual([false, false, false, false]);
+  await waitFrames(page, 5);
+  await expect(page.locator('#webgl-fallback')).toBeHidden();
+  expect(await page.evaluate(() => window.__TWOTOWER_TELEMETRY__)).toBeUndefined();
+  guards.assertClean();
+});
+
+for (const dpr of [1, 2]) {
+  test.describe(`Physical picks at DPR ${dpr}`, () => {
+    test.use({
+      deviceScaleFactor: dpr,
+      viewport: { width: 1440, height: 900 },
+      reducedMotion: 'reduce',
+    });
+    test('projects both towers and identifies the clicked GQA operand and equation', async ({
+      page,
+    }) => {
+      const guards = attachRuntimeGuards(page);
+      await page.goto(`${ROOT_BASE_URL}/twotower/`, { waitUntil: 'networkidle' });
+      expect(await page.evaluate(() => devicePixelRatio)).toBe(dpr);
+      await openInspector(page);
+      await page.getByTestId('sp-btn-init').click();
+      await page.getByTestId('sp-btn-refine').click();
+      await waitForTwoTowerSettled(page);
+      for (const tower of ['context', 'denoiser'] as const) {
+        for (const bay of [6, 24, 44]) {
+          const pt = await page.evaluate(
+            ([id, role]) => window.__TWOTOWER_APP__!.getCanvasClickPointForBay(id, role),
+            [bay, tower] as const,
+          );
+          expect(pt?.visible).toBe(true);
+          await page.mouse.click(pt!.x, pt!.y);
+          await waitFrames(page, 3);
+          expect(
+            await page.evaluate(() => window.__TWOTOWER_APP__!.getState().activeSelection),
+          ).toMatchObject({ bayId: bay, towerRole: tower });
+        }
+      }
+      await page.getByTestId('view-tab-paired_gqa').click();
+      await page.getByTestId('tower-focus-denoiser_solo').click();
+      await page.getByTestId('gqa-head-select').selectOption('29');
+      await waitForTwoTowerSettled(page);
+      for (const [group, head, row, col] of [
+        [0, 0, 1, 2],
+        [1, 29, 2, 9],
+      ]) {
+        const point = await page.evaluate(
+          ([g, r, c]) => window.__TWOTOWER_SPATIAL_DEBUG__!.projectSheetCell('den-scores-g' + g, r, c),
+          [group, row, col],
+        );
+        expect(point?.visible).toBe(true);
+        await page.mouse.click(point!.x, point!.y);
+        await page.mouse.move(1, 1);
+        await waitFrames(page, 4);
+        const state = await page.evaluate(() => window.__TWOTOWER_APP__!.getState());
+        expect(state.activeSelection).toMatchObject({
+          towerRole: 'denoiser',
+          headIndex: head,
+          kvHeadIndex: group,
+          tensorRole: 'scores',
+          absoluteTokenPosition: 8 + row,
+          absoluteKeyPosition: col,
+          traceOrigin: 'denoiser_scratch',
+        });
+        const query = 'Q' + String(head).padStart(2, '0');
+        await expect(page.getByTestId('formula-card')).toContainText(
+          `(${query}[:,${8 + row}] · K${group}[:,${col}]) / √4`,
+        );
+        await expect(page.getByTestId('formula-card')).toContainText(
+          col < 8 ? 'Reused prefix' : 'Newly computed',
+        );
+      }
+      expect((await getTelemetry(page)).glErrorCount).toBe(0);
+      guards.assertClean();
+    });
+  });
+}
+
+test('fits the tour and GQA legend on either side of 760px and on a phone', async ({ page }) => {
+  const guards = attachRuntimeGuards(page);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto(`${PAGES_BASE_URL}twotower/`, { waitUntil: 'networkidle' });
+  for (const [width, height] of [
+    [759, 490],
+    [760, 490],
+    [761, 490],
+    [390, 844],
+    [1280, 330],
+  ]) {
+    await page.setViewportSize({ width, height });
+    await page.evaluate(() => window.__TWOTOWER_SPATIAL_DEBUG__!.goToTourBeat(10));
+    await waitFrames(page, 4);
+    const canvas = page.locator('#twotower-canvas');
+    const card = page.getByTestId('tt-tour-card');
+    const box = (await canvas.boundingBox())!;
+    const panel = (await card.boundingBox())!;
+    expect(panel.x + panel.width <= box.x + 1 || panel.y + panel.height <= box.y + 1).toBe(true);
+    await expect(page.getByTestId('tour-btn-exit')).toBeInViewport({ ratio: 1 });
+    await expect(page.locator('#tt-scene-legend')).toContainText('KV');
+    await assertSharedCanvasNonBlank(canvas, 'GQA ' + width, { minHeight: 90, minWidth: 200 });
+    await page.keyboard.press('Escape');
+    await page.evaluate(() => window.__TWOTOWER_APP__!.setViewMode('paired_gqa'));
+    await waitFrames(page, 4);
+    expect((await canvas.boundingBox())!.width).toBeCloseTo(width, 0);
+    await expect(canvas).toHaveAttribute('aria-describedby', 'tt-scene-legend');
+    await page.evaluate(() => window.__TWOTOWER_APP__!.setViewMode('macro'));
+  }
+  guards.assertClean();
+});
+
+for (const [width, height] of [
+  [1440, 900],
+  [1280, 330],
+]) {
+  test(`checks exposed macro faces and GQA parameter axes at ${width}×${height}`, async ({ page }) => {
+    const guards = attachRuntimeGuards(page);
+    await page.setViewportSize({ width, height });
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.goto(`${ROOT_BASE_URL}/twotower/`, { waitUntil: 'networkidle' });
+    const canvas = page.locator('#twotower-canvas');
+    const exerciseBays = async () => {
+      await waitForTwoTowerSettled(page);
+      for (const tower of ['context', 'denoiser'] as const) {
+        for (const bay of [1, 6, 27, 43, 52]) {
+          const pt = await page.evaluate(
+            ([id, role]) => window.__TWOTOWER_APP__!.getCanvasClickPointForBay(id, role),
+            [bay, tower] as const,
+          );
+          expect(pt?.visible).toBe(true);
+          await page.mouse.click(pt!.x, pt!.y);
+          await waitFrames(page, 2);
+          expect(
+            await page.evaluate(() => window.__TWOTOWER_APP__!.getState().activeSelection),
+          ).toMatchObject({ bayId: bay, towerRole: tower });
+        }
+      }
+    };
+    const initialHeight = (await canvas.boundingBox())!.height;
+    await exerciseBays();
+    await page.getByTestId('sp-btn-init').click();
+    await page.getByTestId('sp-btn-refine').click();
+    if (height === 330) {
+      await exerciseBays();
+      expect((await canvas.boundingBox())!.height).toBeLessThan(initialHeight);
+      await page.getByTestId('tt-tour-toggle').click();
+      await expect(page.getByTestId('tour-btn-exit')).toBeInViewport({ ratio: 1 });
+      await page.keyboard.press('Escape');
+    }
+    await page.getByTestId('view-tab-paired_gqa').click();
+    await waitForTwoTowerSettled(page);
+    for (const [part, row, col, tensor, formula] of [
+      ['den-w-o', 6, 0, 'w_o', 'W_O[6, 0]'],
+      ['ctx-q-0', 0, 1, 'q', 'W_Q[1,j]·U[j,7]'],
+      ['den-w-v', 6, 3, 'w_v', 'W_V[3, 6]'],
+      ['den-w-k', 6, 3, 'w_k', 'W_K[3, 6]'],
+    ] as const) {
+      const pt = await page.evaluate(
+        ([id, r, c]) => window.__TWOTOWER_SPATIAL_DEBUG__!.projectSheetCell(id, r, c),
+        [part, row, col] as const,
+      );
+      expect(pt?.visible, part).toBe(true);
+      await page.mouse.click(pt!.x, pt!.y);
+      await page.mouse.move(1, 1);
+      await waitFrames(page, 3);
+      const state = await page.evaluate(() => window.__TWOTOWER_APP__!.getState());
+      expect(state.activeSelection, part).toMatchObject({
+        towerRole: tensor === 'q' ? 'context' : 'denoiser',
+        tensorRole: tensor,
+        absoluteTokenPosition: tensor === 'q' ? 7 : null,
+        absoluteTokenRange: tensor === 'q' ? [7, 7] : null,
+      });
+      expect(await page.getByTestId('formula-card').textContent(), part).toContain(formula);
+    }
+    expect((await getTelemetry(page)).glErrorCount).toBe(0);
+    guards.assertClean();
+  });
+}
+
+test('rolls back a partial WebGL boot and preserves a newer telemetry owner', async ({ page }) => {
+  const guards = attachRuntimeGuards(page);
+  await page.addInitScript(() => {
+    const proto = WebGL2RenderingContext.prototype;
+    const create = proto.createProgram;
+    const release = proto.deleteProgram;
+    let count = 0;
+    const live = new Set<WebGLProgram>();
+    proto.createProgram = function () {
+      if (++count === 4) throw new Error('Injected partial shader setup failure');
+      const program = create.call(this);
+      if (program) live.add(program);
+      return program;
+    };
+    proto.deleteProgram = function (program) {
+      if (program) live.delete(program);
+      release.call(this, program);
+    };
+    Object.assign(window, { liveProgramCount: () => live.size });
+  });
+  await page.goto(`${ROOT_BASE_URL}/twotower/`, { waitUntil: 'networkidle' });
+  await expect(page.locator('#webgl-fallback')).toContainText('Could not initialize WebGL2');
+  const tel = await getTelemetry(page);
+  expect(tel.rafFramesRendered).toBe(0);
+  expect(tel.drawCallsLastFrame).toBe(0);
+  expect(
+    await page.evaluate(() => {
+      const replacement = { ...window.__TWOTOWER_TELEMETRY__! };
+      window.__TWOTOWER_TELEMETRY__ = replacement;
+      window.__TWOTOWER_APP__!.dispose();
+      return {
+        live: Reflect.get(window, 'liveProgramCount')(),
+        retained: window.__TWOTOWER_TELEMETRY__ === replacement,
+      };
+    }),
+  ).toEqual({ live: 0, retained: true });
+  guards.assertClean();
+});
+
+test('updates the prospective transaction and reports the same retained bytes across views', async ({
+  page,
+}) => {
+  const guards = attachRuntimeGuards(page);
+  await page.goto(`${ROOT_BASE_URL}/twotower/`, { waitUntil: 'networkidle' });
+  await openInspector(page);
+  await page.getByTestId('sp-btn-init').click();
+  await page.getByTestId('sp-btn-refine').click();
+  const sizes = new Set([(await getTelemetry(page)).retainedSessionBytes]);
+  for (const mode of ['paired_gqa', 'paired_mamba', 'moe', 'output'] as const) {
+    await page.getByTestId('view-tab-' + mode).click();
+    if (mode === 'paired_gqa') await page.getByTestId('gqa-bay-select').selectOption('13');
+    if (mode === 'paired_mamba') await page.getByTestId('mamba-bay-select').selectOption('3');
+    if (mode === 'moe') await page.getByTestId('moe-bay-select').selectOption('4');
+    await waitForTwoTowerSettled(page);
+    const { retainedSessionBytes } = await getTelemetry(page);
+    sizes.add(retainedSessionBytes);
+    for (const id of ['tt-timeline-retention', 'inspector-telemetry-footer']) {
+      await expect(page.getByTestId(id)).toHaveAttribute(
+        'data-retained-bytes',
+        String(retainedSessionBytes),
+      );
+    }
+  }
+  expect(sizes.size).toBeGreaterThan(1);
+  const before = await getTelemetry(page);
+  await page.getByTestId('sidebar-tab-sampler').click();
+  const preview = page.getByTestId('next-commit-preview');
+  await expect(preview).toContainText('IDs [12, 12, 17, 9]');
+  await page.getByTestId('sampler-preset-paper').click();
+  await page.getByTestId('sampler-temp-input').fill('1');
+  await page.getByTestId('sampler-temp-input').press('Tab');
+  await expect(preview).toContainText('IDs [22, 12, 14, 8]');
+  await expect(preview).toContainText('retain 1');
+  const forecast = await page.evaluate(() => window.__TWOTOWER_APP__!.getState().diagnostics);
+  expect((await getTelemetry(page)).geometryRebuilds).toBe(before.geometryRebuilds);
+  await page.getByTestId('sp-btn-conf').click();
+  const actual = await page.evaluate(() => window.__TWOTOWER_APP__!.getState().diagnostics);
+  expect(forecast?.samplerPresentationSource).toBe('live_refinement_preview');
+  expect(actual?.samplerPresentationSource).toBe('recorded_commit');
+  expect(actual?.samplerPresentation).toEqual(forecast?.samplerPresentation);
+  expect(actual?.variateDigest).toBe(forecast?.variateDigest);
   guards.assertClean();
 });

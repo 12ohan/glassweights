@@ -939,8 +939,8 @@ describe('4. Headless Purity & Zero-Math.random Guardrail', () => {
 });
 
 it('distinguishes algorithm minimum from implementation retention and current-block EOS edits', () => {
-  for (const mode of ['ar','mock_ar','mask_diffusion'] as const) {
-    const r = buildTwoTowerArchitecturalReadout(8,4,mode);
+  for (const mode of ['ar', 'mock_ar', 'mask_diffusion'] as const) {
+    const r = buildTwoTowerArchitecturalReadout(8, 4, mode);
     const note = r.weightsVsCaches.optionalImplementationSnapshotsAndMirrors.note;
     expect(note).toMatch(/required by (the )?decoding algorithm/i);
     expect(note).toContain('all modes');

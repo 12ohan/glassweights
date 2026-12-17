@@ -748,28 +748,45 @@ it('excludes the mask and preserves mass and confidence across extreme translati
   for (const x of [0, -2e12, 2e35]) {
     for (const temperature of [0, 1]) {
       const step = runConfidenceUnmaskStep({
-        xt: [2], logits: Float32Array.of(x,x,0), vocabSize: 3, maskTokenId: 2,
-        stepIndex: 0, stepsPerBlock: 2, confidenceThreshold: 0.5, temperature,
-        uniformVariates: [0.1,0.2,0.3],
+        xt: [2],
+        logits: Float32Array.of(x, x, 0),
+        vocabSize: 3,
+        maskTokenId: 2,
+        stepIndex: 0,
+        stepsPerBlock: 2,
+        confidenceThreshold: 0.5,
+        temperature,
+        uniformVariates: [0.1, 0.2, 0.3],
       });
-      expect([...step.unscaledProbs]).toEqual([0.5,0.5,0]);
+      expect([...step.unscaledProbs]).toEqual([0.5, 0.5, 0]);
       expect(step.numAboveThreshold).toBe(0);
     }
   }
-  const result = mdlmConstrainLogProbs(Float32Array.of(3e38,-3e38,0), [2], 3, 2);
+  const result = mdlmConstrainLogProbs(Float32Array.of(3e38, -3e38, 0), [2], 3, 2);
   expect(result.logXTheta.every(Number.isFinite)).toBe(true);
   expect(result.logXTheta[1]).toBeLessThan(-1e30);
-  expect(() => computeSinusoidalTimestepEmbedding(1e36,16)).toThrow();
+  expect(() => computeSinusoidalTimestepEmbedding(1e36, 16)).toThrow();
 });
 
 it('retains v1 replay while v2 separates high words and frames string fields', () => {
-  const params = {samplingSeed: 1, sessionId: 's', branchId: 'b', blockId: 0, refinementIndex: 0, blockSize: 4, vocabSize: 34};
+  const params = {
+    samplingSeed: 1,
+    sessionId: 's',
+    branchId: 'b',
+    blockId: 0,
+    refinementIndex: 0,
+    blockSize: 4,
+    vocabSize: 34,
+  };
   expect(deriveRefinementUniformVariates(params).variateDigest).toBe('4cf6a1333290cc97');
   const v2 = { ...params, version: 2 as const };
   const a = deriveRefinementUniformVariates(v2);
-  for (const key of ['samplingSeed','blockId','refinementIndex'] as const) {
-    expect(deriveRefinementUniformVariates({...v2,[key]: params[key]+2**32}).variateDigest).not.toBe(a.variateDigest);
+  for (const key of ['samplingSeed', 'blockId', 'refinementIndex'] as const) {
+    expect(
+      deriveRefinementUniformVariates({ ...v2, [key]: params[key] + 2 ** 32 }).variateDigest,
+    ).not.toBe(a.variateDigest);
   }
-  expect(deriveRefinementUniformVariates({...v2,sessionId:'s|branch=x'}).derivationKey)
-    .not.toBe(deriveRefinementUniformVariates({...v2,branchId:'x|branch=b'}).derivationKey);
+  expect(deriveRefinementUniformVariates({ ...v2, sessionId: 's|branch=x' }).derivationKey).not.toBe(
+    deriveRefinementUniformVariates({ ...v2, branchId: 'x|branch=b' }).derivationKey,
+  );
 });
