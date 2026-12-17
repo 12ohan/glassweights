@@ -32,7 +32,7 @@ import {
   syncRovingTabindex,
   type UniFocusableTabLike,
 } from '../src/uni/app/a11yHelpers';
-import { renderRgbDescriptorToRgba } from '../src/uni/app/pixelCanvas';
+import { createUniPixelCanvasPanel, renderRgbDescriptorToRgba } from '../src/uni/app/pixelCanvas';
 import {
   createAtlasUploadTracker,
   createIdleRafScheduler,
@@ -752,6 +752,50 @@ describe('timelineDock.ts contracts (4 tasks, D5 telemetry & round-trip mapping)
       expect(branchSelect.children).toHaveLength(2);
       expect(branchSelect.value).toBe(b2.branchId);
       expect(optionCreations).toBe(3);
+
+      // #28 & #29: Terminal Grounding disables Fork with explanation, disables Elastic-Pruned with 34L explanation,
+      // and scrubbing back to an earlier Ground record re-enables navigable non-terminal Fork.
+      const groundBranch = session.startBranch({
+        taskMode: 'object_grounding',
+        prefillMode: 'elastic_pruned',
+        groundingSteps: 2,
+      });
+      session.runBranchToCompletion(groundBranch.branchId, 4);
+      const groundTerminalState = buildUniTimelineDockState(session, { tourActive: false });
+      expect(groundTerminalState.prefillMode).toBe('hf_faithful');
+      expect(groundTerminalState.canFork).toBe(false);
+      dock.update(groundTerminalState);
+
+      const forkBtnEl = findByTestId(container, 'uni-dock-fork-branch')!;
+      expect(forkBtnEl.disabled).toBe(true);
+      expect(forkBtnEl.title).toMatch(/completed|scrub/i);
+
+      const prunedBtnEl = findByTestId(container, 'uni-dock-prefill-elastic_pruned')!;
+      expect(prunedBtnEl.disabled).toBe(true);
+      expect(prunedBtnEl.title).toMatch(/34/i);
+
+      const branchCountBefore = session.getAllBranches().length;
+      expect(() => session.forkBranch(session.getActiveRecordId()!)).toThrow(/completed/i);
+      expect(session.getAllBranches().length).toBe(branchCountBefore);
+
+      // Scrubbing back to historical Ground prefill enables Fork and produces a navigable branch
+      const groundPrefillState = buildUniTimelineDockState(session, {
+        tourActive: false,
+        activeRecordId: groundBranch.recordIds[0]!,
+      });
+      expect(groundPrefillState.canFork).toBe(true);
+      dock.update(groundPrefillState);
+      expect(forkBtnEl.disabled).toBe(false);
+      expect(forkBtnEl.title).toBe('Fork branch at cursor');
+
+      // #53: createUniPixelCanvasPanel strip is keyboard-focusable with region semantics
+      const stripHost = makeMockNode('div');
+      const panel = createUniPixelCanvasPanel(stripHost as unknown as HTMLElement);
+      const stripEl = findByTestId(stripHost, 'uni-pixel-strip')!;
+      expect(stripEl.tabIndex).toBe(0);
+      expect(stripEl.getAttribute('role')).toBe('region');
+      expect(stripEl.getAttribute('aria-label')).toMatch(/RGB/i);
+      panel.dispose();
 
       dock.dispose();
     } finally {

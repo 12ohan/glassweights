@@ -419,13 +419,19 @@ describe('UNI5 Views 5 (refinement) & 6 (output_edit)', () => {
         SHEET_HL_ACTIVE,
       );
 
-      // cropToSource: false omits cropped preview
+      // cropToSource: false omits cropped preview without changing RG32F atlas identity (#55)
       const uncropped = buildUniOutputEditScene(session, { cropToSource: false });
       expect(uncropped.rgbPreviews.map((p) => p.kind)).toEqual([
         'source',
         'letterboxed',
         'decoded',
       ]);
+      expect(uncropped.atlasKey).toBe(scene.atlasKey);
+      const noHatch = buildUniOutputEditScene(session, {
+        cropToSource: true,
+        showPaddingLockOverlay: false,
+      });
+      expect(noHatch.atlasKey).toBe(scene.atlasKey);
 
       // PickBox round-trip on Dual-CFG mixer slices decodes cfgBatchRow, row, col
       const cfgIp2pBox = scene.pickBoxes[ip2pIdx]!;
@@ -637,6 +643,55 @@ describe('UNI5 Views 5 (refinement) & 6 (output_edit)', () => {
       expect(gBoxes.length).toBe(2);
       expect(groundScene.rgbPreviews[0]!.width).toBe(16);
       expect(groundScene.rgbPreviews[0]!.height).toBe(8);
+      expect(visualScene.rgbPreviews[0]!.groundingSlotLabels).toEqual([]);
+      expect(visualScene.rgbPreviews[0]!.caption).toContain('no grounding run');
+    });
+
+    it('distinguishes pending MASK slots from committed LOC boxes across prefill, intermediate, complete, and 2-tag grounding (#37)', () => {
+      for (const tags of [['cat'], ['sun', 'water']] as const) {
+        const s = new UniSession(sharedBundle);
+        const branch = s.startBranch({
+          taskMode: 'object_grounding',
+          scenePresetId: 'sunlit_cat_16x16',
+          groundingTags: [...tags],
+          groundingSteps: 2,
+        });
+
+        // Prefill record: zero LOC IDs committed; every tag must show pending [MASK] slots, never invalid prompt tokens
+        const preScene = buildUniOutputEditScene(s, { recordId: branch.recordIds[0]! });
+        const prePreview = preScene.rgbPreviews[0]!;
+        expect(prePreview.groundingBoxes).toEqual([]);
+        expect(prePreview.groundingSlotLabels).toHaveLength(tags.length);
+        for (let i = 0; i < tags.length; i++) {
+          expect(prePreview.groundingSlotLabels![i]).toBe(
+            `${tags[i]} · pending <LOC_*>: [MASK] [MASK] [MASK] [MASK]`,
+          );
+        }
+        expect(prePreview.caption).toContain(`0 complete · ${tags.length} pending`);
+        expect(prePreview.caption).not.toContain('invalid');
+        expect(prePreview.caption).toContain('0 LOC IDs');
+
+        // Intermediate step: partial LOC IDs + remaining [MASK] slots -> pending, zero fabricated complete boxes for partial tags
+        const midRec = s.stepBranch(branch.branchId)!;
+        const midScene = buildUniOutputEditScene(s, { recordId: midRec.recordId });
+        const midPreview = midScene.rgbPreviews[0]!;
+        if (tags.length === 1) {
+          expect(midPreview.groundingBoxes).toEqual([]);
+          expect(midPreview.groundingSlotLabels).toHaveLength(1);
+          expect(midPreview.groundingSlotLabels![0]).toContain('cat · pending <LOC_*>');
+          expect(midPreview.groundingSlotLabels![0]).toContain('[MASK]');
+          expect(midPreview.caption).toContain('2 LOC IDs');
+        }
+
+        // Completed step: all tags committed with exact record LOC IDs
+        const finRec = s.stepBranch(branch.branchId)!;
+        const finScene = buildUniOutputEditScene(s, { recordId: finRec.recordId });
+        const finPreview = finScene.rgbPreviews[0]!;
+        expect(finPreview.groundingBoxes).toHaveLength(tags.length);
+        expect(finPreview.groundingSlotLabels).toEqual([]);
+        expect(finPreview.caption).toContain(`${tags.length} complete · 0 pending`);
+        expect(finPreview.caption).toContain(`${tags.length * 4} LOC IDs`);
+      }
     });
 
     it('is deterministic, non-mutating, and round-trips every PickBox on both View 5 and View 6', () => {
