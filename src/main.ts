@@ -1702,6 +1702,7 @@ function boot(): void {
     embeddingHoveredCell = null;
     outputHoveredCell = null;
     if (modeChanged) {
+      staged = null;
       state.selectedPart = null;
       state.gqaSelectedCell = null;
       state.mambaSelectedCell = null;
@@ -2817,6 +2818,7 @@ function boot(): void {
       markTourExploring();
       clearBookends();
       state.executionMode = mode;
+      state.selectedPart = state.hoveredPart = null;
       state.mambaStateToken = null;
       state.mambaTemporalPlaying = false;
       state.mambaSelectedCell = null;

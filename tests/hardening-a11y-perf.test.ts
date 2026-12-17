@@ -821,13 +821,19 @@ describe('PR-17, PR-3, PR-13: WAI-ARIA Tabs, modal focus trap/restore, concise t
     installShimDocument();
     const host = new ShimElement('div');
     const drawer = new MemoryScalingDrawer(NEMOTRON_SPEC, host as unknown as HTMLElement, {
-      onClose: vi.fn(), onPrecisionChange: vi.fn(), onProbeTokensChange: vi.fn(),
+      onClose: vi.fn(),
+      onPrecisionChange: vi.fn(),
+      onProbeTokensChange: vi.fn(),
     });
-    const nodes = () => host.findAll(el => ['SVG', 'PATH', 'POLYLINE', 'LINE', 'CIRCLE'].includes(el.tagName)
-      || el.className === 'mem-stat-value');
+    const nodes = () =>
+      host.findAll(
+        (el) =>
+          ['SVG', 'PATH', 'POLYLINE', 'LINE', 'CIRCLE'].includes(el.tagName) ||
+          el.className === 'mem-stat-value',
+      );
     drawer.sync(true, 'bf16', 8192);
     const before = nodes();
-    const dot = before.filter(el => el.tagName === 'CIRCLE').at(-1)!;
+    const dot = before.filter((el) => el.tagName === 'CIRCLE').at(-1)!;
     const cx = dot.getAttribute('cx');
     const text = host.textContent;
     drawer.sync(true, 'bf16', 16384);

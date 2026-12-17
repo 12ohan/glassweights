@@ -403,7 +403,6 @@ it('Fast has no pause state without an accessible resume control', () => {
   expect(toggleSpineWavePlaybackPause(fast, false)).toBe(fast);
 });
 
-
 it('ties readout transitions to term boundaries for each T and pinned token', () => {
   for (let tokens = 1; tokens <= 16; tokens++) {
     const sim = runMambaSim(tokens);
@@ -413,41 +412,59 @@ it('ties readout transitions to term boundaries for each T and pinned token', ()
       const rows = new Set<number>();
       const cols = new Set<number>();
       for (let i = 0; i < count; i++) {
-        const cellAt = (p: number) => resolveEffectiveMambaCell({
-          sim, tokens, activeHead: 2, mambaStateToken: pin, mambaTemporalPlaying:false,
-          mambaHoveredCell:null, mambaSelectedCell:null, mambaStepperActive:true,
-          mambaStepperStep:4, mambaStepperSubProgress:p
-        })!;
-        const cell = cellAt((i + .01) / count);
-        expect(cellAt((i + .98) / count)).toEqual(cell);
-        cells.add([cell.row,cell.col].join());
+        const cellAt = (p: number) =>
+          resolveEffectiveMambaCell({
+            sim,
+            tokens,
+            activeHead: 2,
+            mambaStateToken: pin,
+            mambaTemporalPlaying: false,
+            mambaHoveredCell: null,
+            mambaSelectedCell: null,
+            mambaStepperActive: true,
+            mambaStepperStep: 4,
+            mambaStepperSubProgress: p,
+          })!;
+        const cell = cellAt((i + 0.01) / count);
+        expect(cellAt((i + 0.98) / count)).toEqual(cell);
+        cells.add([cell.row, cell.col].join());
         rows.add(cell.row);
         cols.add(cell.col);
         if (pin !== null) expect(cell.row).toBe(pin);
-        expect(resolveMambaAccumTermProgress(sim,4,(i+.25)/count,true,false,false,pin)).toBeCloseTo(.25);
+        expect(
+          resolveMambaAccumTermProgress(sim, 4, (i + 0.25) / count, true, false, false, pin),
+        ).toBeCloseTo(0.25);
       }
       expect(cells.size).toBe(count);
       expect(rows.size).toBe(pin === null ? tokens : 1);
       expect(cols.size).toBe(4);
-      expect(mambaStepPlayDurationSec(sim,4,pin)).toBeCloseTo(count * 5 * .4);
+      expect(mambaStepPlayDurationSec(sim, 4, pin)).toBeCloseTo(count * 5 * 0.4);
     }
   }
 });
 
 it('shares one MoE merge split and guards nonfinite playback inputs', () => {
   const sim = runMoeSim(6);
-  for (const p of [.5999, .60, .6001, 1]) {
+  for (const p of [0.5999, 0.6, 0.6001, 1]) {
     const expected = resolveMoeStepperCellForAccum(sim, 5, p, 2, 17);
-    expect(expected.tensor).toBe(p < .6 ? 'moe_out' : 'residual');
-    expect(resolveEffectiveMoeCell({
-      sim, moeFocusToken:2, moeActiveExpert:17, moeTokenCycling:false,
-      moeHoveredCell:null, moeSelectedCell:null, moeStepperActive:true,
-      moeStepperStep:5, moeStepperSubProgress:p,
-    })).toEqual(expected);
+    expect(expected.tensor).toBe(p < 0.6 ? 'moe_out' : 'residual');
+    expect(
+      resolveEffectiveMoeCell({
+        sim,
+        moeFocusToken: 2,
+        moeActiveExpert: 17,
+        moeTokenCycling: false,
+        moeHoveredCell: null,
+        moeSelectedCell: null,
+        moeStepperActive: true,
+        moeStepperStep: 5,
+        moeStepperSubProgress: p,
+      }),
+    ).toEqual(expected);
   }
-  expect(() => resolveMoeStepperCellForAccum(sim,5,.65,NaN,0)).toThrow();
-  expect(() => resolveActiveMambaStateToken(NaN,2)).toThrow();
-  expect(() => resolveActiveMoeFocusToken(null,Infinity)).toThrow();
+  expect(() => resolveMoeStepperCellForAccum(sim, 5, 0.65, NaN, 0)).toThrow();
+  expect(() => resolveActiveMambaStateToken(NaN, 2)).toThrow();
+  expect(() => resolveActiveMoeFocusToken(null, Infinity)).toThrow();
   const wave = startSpineWavePlayback('fast', false);
-  expect(advanceSpineWavePlayback({...wave,elapsedMs:NaN},10,false).next.elapsedMs).toBe(10);
+  expect(advanceSpineWavePlayback({ ...wave, elapsedMs: NaN }, 10, false).next.elapsedMs).toBe(10);
 });
