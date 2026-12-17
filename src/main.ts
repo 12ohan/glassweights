@@ -67,7 +67,6 @@ import {
   resolveGqaAccumTermProgress,
   resolveMambaAccumTermProgress,
   resolveMoeAccumTermProgress,
-  resolveMoeStepperCellForAccum,
   startSpineWavePlayback,
   toggleSpineWavePlaybackPause,
   type DecodeSessionAction,
@@ -673,7 +672,15 @@ function boot(): void {
   let savedMoePlanPose: CameraPose | null = null;
   let embeddingHoveredCell: EmbeddingCellRef | null = null;
   let outputHoveredCell: OutputCellRef | null = null;
-  let bookendStepIndex: number | null = null;
+  const bookend = (count: number) => ({ count, step: null as number | null, progress: 0 });
+  const embed = bookend(EMBEDDING_STEPPER_STEPS.length);
+  const output = bookend(OUTPUT_STEPPER_STEPS.length);
+  const activeBookend = () => state.mode === 'cutaway_embedding' ? embed
+    : state.mode === 'cutaway_output' ? output : null;
+  const clearBookends = () => {
+    embed.step = output.step = null;
+    embed.progress = output.progress = 0;
+  };
   let spineWaveClock: SpineWavePlaybackState = createIdleSpineWaveState('fast');
   let spineWaveLastTickMs: number | null = null;
 
@@ -950,17 +957,6 @@ function boot(): void {
   const resolveActiveMoeCell = (): MoeCellRef | null => {
     if (state.mode !== 'cutaway_moe') return null;
     const sim = activeMoeSim();
-    if (state.moeStepperActive && !state.moeHoveredCell && !state.moeSelectedCell) {
-      const tok = resolveActiveMoeFocusToken(state.moeFocusToken, sim.tokens);
-      const exp = activeMoeFocusExpert(sim, tok);
-      return resolveMoeStepperCellForAccum(
-        sim,
-        state.moeStepperStep,
-        state.moeStepperSubProgress,
-        tok,
-        exp,
-      );
-    }
     return resolveEffectiveMoeCell({
       sim,
       moeFocusToken: state.moeFocusToken,
@@ -1068,6 +1064,7 @@ function boot(): void {
         state.mambaStepperActive,
         state.reducedMotion,
         state.mambaHoveredCell !== null || state.mambaSelectedCell !== null,
+        state.mambaStateToken,
       );
       state.mambaAccumTermProgress = termProgress;
       return buildMambaCutaway({
@@ -1314,6 +1311,7 @@ function boot(): void {
       fullExecution(),
       session,
       candidate(session),
+      activeBookend(),
     );
     memoryDrawer.sync(state.memoryChartOpen, state.precision, state.memoryProbeTokens);
     if (state.mode !== 'tower') {
@@ -1322,6 +1320,8 @@ function boot(): void {
   };
 
   const getActiveCutawayStepper = (): { active: boolean; playing: boolean; step: number } | null => {
+    const stage = activeBookend();
+    if (stage) return { active: stage.step !== null, playing: false, step: stage.step ?? 0 };
     if (state.mode === 'cutaway_mamba') {
       return {
         active: state.mambaStepperActive,
@@ -1371,10 +1371,17 @@ function boot(): void {
     );
   };
 
-  const applyBookendStepFocus = (step: number) => {
+  const applyBookendStepFocus = (step: number, progress?: number, tour = false) => {
+    const stage = activeBookend();
+    if (!stage) return;
+    const clamped = Math.max(0, Math.min(stage.count - 1, step));
+    stage.progress = progress ?? clamped / stage.count;
+    if (progress !== undefined && stage.step === clamped) {
+      syncUi();
+      return;
+    }
+    stage.step = clamped;
     if (state.mode === 'cutaway_embedding') {
-      const clamped = Math.max(0, Math.min(EMBEDDING_STEPPER_STEPS.length - 1, step));
-      bookendStepIndex = clamped;
       const payload = activeEmbeddingPayload();
       const tok = clampedEmbeddingFocusToken(payload.tokenIds.length);
       const vid = payload.tokenIds[tok] ?? 0;
@@ -1386,28 +1393,7 @@ function boot(): void {
       } else {
         state.embeddingActiveCell = { tensor: 'x_embed', row: 0, col: tok, tokenIndex: tok, vocabId: vid };
       }
-      manualCameraOverride = false;
-      geometryDirty = true;
-      rebuildSceneIfNeeded();
-      syncUi();
-      const opBounds = resolveOpFocusBounds(currentCutawayScene, clamped);
-      if (opBounds && state.stepperAutoFollow) {
-        flyToPose(
-          cameraPoseForOpStep(
-            'cutaway_embedding',
-            opBounds,
-            currentMetrics,
-            'three_quarter',
-            measureCutawayInsets('cutaway_embedding'),
-          ),
-        );
-      }
-      scheduleDraw();
-      return;
-    }
-    if (state.mode === 'cutaway_output') {
-      const clamped = Math.max(0, Math.min(OUTPUT_STEPPER_STEPS.length - 1, step));
-      bookendStepIndex = clamped;
+    } else {
       const payload = activeOutputPayload();
       const tok = clampedOutputFocusToken(payload.tokenLabels.length);
       const topCand = payload.lmHead.topKByToken[tok]?.[0]?.tokenId ?? 0;
@@ -1423,40 +1409,27 @@ function boot(): void {
       } else {
         state.outputActiveCell = { tensor: 'probs', row: topCand, col: 0, tokenIndex: tok, vocabId: topCand };
       }
-      manualCameraOverride = false;
-      geometryDirty = true;
-      rebuildSceneIfNeeded();
-      syncUi();
-      const opBounds = resolveOpFocusBounds(currentCutawayScene, clamped);
-      if (opBounds && state.stepperAutoFollow) {
-        flyToPose(
-          cameraPoseForOpStep(
-            'cutaway_output',
-            opBounds,
-            currentMetrics,
-            'three_quarter',
-            measureCutawayInsets('cutaway_output'),
-          ),
-        );
-      }
-      scheduleDraw();
     }
+    if (!tour) {
+      manualCameraOverride = false;
+      markDirtyAndSchedule(true);
+      focusCameraOnActiveOpStep(true);
+    }
+  };
+
+  const moveBookend = (delta: number) => {
+    const stage = activeBookend();
+    if (!stage) return false;
+    const current = stage.step ?? (delta > 0 ? -1 : 0);
+    applyBookendStepFocus((current + delta + stage.count) % stage.count);
+    return true;
   };
 
   const toggleCutawayStepperPlay = (fromTourBar = false) => {
     if (state.mode === 'tower') return;
     if (!fromTourBar) markTourExploring();
 
-    if (state.mode === 'cutaway_embedding') {
-      const next = ((bookendStepIndex ?? -1) + 1) % EMBEDDING_STEPPER_STEPS.length;
-      applyBookendStepFocus(next);
-      return;
-    }
-    if (state.mode === 'cutaway_output') {
-      const next = ((bookendStepIndex ?? -1) + 1) % OUTPUT_STEPPER_STEPS.length;
-      applyBookendStepFocus(next);
-      return;
-    }
+    if (moveBookend(1)) return;
 
     if (state.mode === 'cutaway_mamba') {
       state.mambaSelectedCell = null;
@@ -1677,7 +1650,7 @@ function boot(): void {
     state.outputActiveCell = null;
     embeddingHoveredCell = null;
     outputHoveredCell = null;
-    bookendStepIndex = beat.stepperStep ?? null;
+    clearBookends();
     clearSpineWave(false);
 
     if (beat.mambaBayId) state.mambaBayId = beat.mambaBayId;
@@ -1709,7 +1682,8 @@ function boot(): void {
     state.mode = beat.mode;
 
     if (beat.stepperStep !== undefined) {
-      if (beat.mode === 'cutaway_gqa') {
+      if (activeBookend()) applyBookendStepFocus(beat.stepperStep, undefined, true);
+      else if (beat.mode === 'cutaway_gqa') {
         state.gqaStepperActive = true;
         state.gqaStepperStep = beat.stepperStep;
         state.gqaStepperSubProgress = 0;
@@ -1797,7 +1771,7 @@ function boot(): void {
       state.moeSelectedCell = null;
       state.embeddingActiveCell = null;
       state.outputActiveCell = null;
-      bookendStepIndex = null;
+      clearBookends();
       if (nextMode !== 'tower') {
         clearSpineWave(true);
       }
@@ -2021,7 +1995,7 @@ function boot(): void {
     state.outputActiveCell = null;
     embeddingHoveredCell = null;
     outputHoveredCell = null;
-    bookendStepIndex = null;
+    clearBookends();
     clearSpineWave(false);
     state.savedEmbedPose = null;
     state.savedOutputPose = null;
@@ -2097,6 +2071,7 @@ function boot(): void {
   ) => {
     markTourExploring();
     staged = null;
+    clearBookends();
     state.selectedPart = state.hoveredPart = null;
     const result = applyDecodeActionToActiveSession(
       decodeSessions,
@@ -2134,6 +2109,49 @@ function boot(): void {
     } else {
       markDirtyAndSchedule(true);
     }
+  };
+
+  const clearInspection = () => {
+    const hadStepper =
+      state.gqaStepperActive ||
+      state.mambaStepperActive ||
+      state.moeStepperActive ||
+      activeBookend()?.step != null;
+    state.gqaSelectedCell = null;
+    state.gqaHoveredCell = null;
+    state.gqaStepperActive = false;
+    state.gqaStepperPlaying = false;
+    state.gqaAccumTermProgress = 1;
+    state.mambaSelectedCell = null;
+    state.mambaHoveredCell = null;
+    state.mambaStepperActive = false;
+    state.mambaStepperPlaying = false;
+    state.mambaTemporalPlaying = false;
+    state.mambaAccumTermProgress = 1;
+    lastMambaTemporalTickMs = null;
+    state.moeSelectedCell = null;
+    state.moeHoveredCell = null;
+    state.moeStepperActive = false;
+    state.moeStepperPlaying = false;
+    state.moeTokenCycling = false;
+    state.moeAccumTermProgress = 1;
+    state.embeddingActiveCell = null;
+    state.outputActiveCell = null;
+    embeddingHoveredCell = null;
+    outputHoveredCell = null;
+    clearBookends();
+    lastStepperTickMs = null;
+    lastStepperCellKey = '';
+    lastMoeCycleTickMs = null;
+    manualCameraOverride = false;
+    lastAutoFollowedStepKey = '';
+    geometryDirty = true;
+    rebuildSceneIfNeeded();
+    syncUi();
+    if (state.mode !== 'tower' && (hadStepper || state.stepperAutoFollow)) {
+      fitActiveView();
+    }
+    scheduleDraw();
   };
 
   const controls = new MacroControls(
@@ -2607,6 +2625,7 @@ function boot(): void {
       markTourExploring();
       const payload = activeEmbeddingPayload();
       const clamped = Math.max(0, Math.min(payload.tokenIds.length - 1, tokenIdx));
+      clearBookends();
       state.embeddingFocusToken = clamped;
       embeddingHoveredCell = null;
       state.embeddingActiveCell = {
@@ -2623,6 +2642,7 @@ function boot(): void {
       const payload = activeOutputPayload();
       const clamped = Math.max(0, Math.min(payload.tokenLabels.length - 1, tokenIdx));
       staged = null;
+      clearBookends();
       state.outputFocusToken = clamped;
       outputHoveredCell = null;
       const topCand = payload.lmHead.topKByToken[clamped]?.[0]?.tokenId ?? 0;
@@ -2683,18 +2703,7 @@ function boot(): void {
       lastStepperTickMs = null;
       lastStepperCellKey = '';
       manualCameraOverride = false;
-      if (state.mode === 'cutaway_embedding') {
-        const cur = bookendStepIndex ?? 0;
-        const prev = (cur - 1 + EMBEDDING_STEPPER_STEPS.length) % EMBEDDING_STEPPER_STEPS.length;
-        applyBookendStepFocus(prev);
-        return;
-      }
-      if (state.mode === 'cutaway_output') {
-        const cur = bookendStepIndex ?? 0;
-        const prev = (cur - 1 + OUTPUT_STEPPER_STEPS.length) % OUTPUT_STEPPER_STEPS.length;
-        applyBookendStepFocus(prev);
-        return;
-      }
+      if (moveBookend(-1)) return;
       if (state.mode === 'cutaway_mamba') {
         state.mambaSelectedCell = null;
         state.mambaHoveredCell = null;
@@ -2743,18 +2752,7 @@ function boot(): void {
       lastStepperTickMs = null;
       lastStepperCellKey = '';
       manualCameraOverride = false;
-      if (state.mode === 'cutaway_embedding') {
-        const cur = bookendStepIndex ?? -1;
-        const next = (cur + 1) % EMBEDDING_STEPPER_STEPS.length;
-        applyBookendStepFocus(next);
-        return;
-      }
-      if (state.mode === 'cutaway_output') {
-        const cur = bookendStepIndex ?? -1;
-        const next = (cur + 1) % OUTPUT_STEPPER_STEPS.length;
-        applyBookendStepFocus(next);
-        return;
-      }
+      if (moveBookend(1)) return;
       if (state.mode === 'cutaway_mamba') {
         state.mambaSelectedCell = null;
         state.mambaHoveredCell = null;
@@ -2838,20 +2836,9 @@ function boot(): void {
       lastStepperTickMs = null;
       lastStepperCellKey = '';
       const clampedProgress = Math.max(0, Math.min(1, progress01));
-      if (state.mode === 'cutaway_embedding') {
-        const step = Math.min(
-          EMBEDDING_STEPPER_STEPS.length - 1,
-          Math.floor(Math.max(0, Math.min(0.9999, clampedProgress)) * EMBEDDING_STEPPER_STEPS.length),
-        );
-        applyBookendStepFocus(step);
-        return;
-      }
-      if (state.mode === 'cutaway_output') {
-        const step = Math.min(
-          OUTPUT_STEPPER_STEPS.length - 1,
-          Math.floor(Math.max(0, Math.min(0.9999, clampedProgress)) * OUTPUT_STEPPER_STEPS.length),
-        );
-        applyBookendStepFocus(step);
+      const stage = activeBookend();
+      if (stage) {
+        applyBookendStepFocus(Math.floor(clampedProgress * stage.count), clampedProgress);
         return;
       }
       if (state.mode === 'cutaway_mamba') {
@@ -2875,48 +2862,7 @@ function boot(): void {
       }
       markDirtyAndSchedule(true);
     },
-    onGqaClearCell: () => {
-      const hadStepper =
-        state.gqaStepperActive ||
-        state.mambaStepperActive ||
-        state.moeStepperActive ||
-        bookendStepIndex !== null;
-      state.gqaSelectedCell = null;
-      state.gqaHoveredCell = null;
-      state.gqaStepperActive = false;
-      state.gqaStepperPlaying = false;
-      state.gqaAccumTermProgress = 1;
-      state.mambaSelectedCell = null;
-      state.mambaHoveredCell = null;
-      state.mambaStepperActive = false;
-      state.mambaStepperPlaying = false;
-      state.mambaTemporalPlaying = false;
-      state.mambaAccumTermProgress = 1;
-      lastMambaTemporalTickMs = null;
-      state.moeSelectedCell = null;
-      state.moeHoveredCell = null;
-      state.moeStepperActive = false;
-      state.moeStepperPlaying = false;
-      state.moeTokenCycling = false;
-      state.moeAccumTermProgress = 1;
-      state.embeddingActiveCell = null;
-      state.outputActiveCell = null;
-      embeddingHoveredCell = null;
-      outputHoveredCell = null;
-      bookendStepIndex = null;
-      lastStepperTickMs = null;
-      lastStepperCellKey = '';
-      lastMoeCycleTickMs = null;
-      manualCameraOverride = false;
-      lastAutoFollowedStepKey = '';
-      geometryDirty = true;
-      rebuildSceneIfNeeded();
-      syncUi();
-      if (state.mode !== 'tower' && (hadStepper || state.stepperAutoFollow)) {
-        fitActiveView();
-      }
-      scheduleDraw();
-    },
+    onGqaClearCell: clearInspection,
     onToggleAutoFollow: () => {
       const stepper = getActiveCutawayStepper();
       if (stepper?.active && state.stepperAutoFollow && manualCameraOverride) {
@@ -2939,6 +2885,7 @@ function boot(): void {
     onSelectExecutionMode: (mode: ExecutionMode) => {
       if (mode === state.executionMode) return;
       markTourExploring();
+      clearBookends();
       state.executionMode = mode;
       state.mambaStateToken = null;
       state.mambaTemporalPlaying = false;
@@ -3067,7 +3014,7 @@ function boot(): void {
           lastStepperTickMs === null ? 0 : Math.max(0, Math.min(0.1, (nowMs - lastStepperTickMs) / 1000));
         lastStepperTickMs = nowMs;
         const sim = activeMambaSim();
-        const durationSec = mambaStepPlayDurationSec(sim, state.mambaStepperStep);
+        const durationSec = mambaStepPlayDurationSec(sim, state.mambaStepperStep, state.mambaStateToken);
         const nextProgress = state.mambaStepperSubProgress + dtSec / durationSec;
         if (nextProgress >= 1) {
           state.mambaStepperSubProgress = nextProgress % 1;
@@ -3083,6 +3030,7 @@ function boot(): void {
           true,
           false,
           state.mambaHoveredCell !== null || state.mambaSelectedCell !== null,
+          state.mambaStateToken,
         );
         state.mambaAccumTermProgress = termP;
         const termBucket = mambaAccumTermBucket(sim, state.mambaStepperStep, termP);
@@ -3800,6 +3748,7 @@ function boot(): void {
       } else if (state.mode === 'cutaway_embedding') {
         const payload = activeEmbeddingPayload();
         const hitPart = hit?.partId ?? null;
+        clearBookends();
         const hitCell = hit ? pickHitToEmbeddingCell(hit, payload.tokenIds) : null;
         if (hitPart !== null || hitCell !== null) markTourExploring();
         if (hitCell?.tokenIndex !== undefined) {
@@ -3818,6 +3767,7 @@ function boot(): void {
           staged = { source, id: candId };
         }
         const hitPart = hit?.partId ?? null;
+        clearBookends();
         const hitCell = hit ? pickHitToOutputCell(hit, focusTok) : null;
         if (hitPart !== null || hitCell !== null) markTourExploring();
         if (hitCell?.tokenIndex !== undefined) {
@@ -4063,49 +4013,10 @@ function boot(): void {
         state.moeTokenCycling ||
         state.embeddingActiveCell !== null ||
         state.outputActiveCell !== null ||
-        bookendStepIndex !== null
+        activeBookend()?.step != null
       ) {
         ev.preventDefault();
-        const hadStepper =
-          state.gqaStepperActive ||
-          state.mambaStepperActive ||
-          state.moeStepperActive ||
-          bookendStepIndex !== null;
-        state.gqaSelectedCell = null;
-        state.gqaHoveredCell = null;
-        state.gqaStepperActive = false;
-        state.gqaStepperPlaying = false;
-        state.gqaAccumTermProgress = 1;
-        state.mambaSelectedCell = null;
-        state.mambaHoveredCell = null;
-        state.mambaStepperActive = false;
-        state.mambaStepperPlaying = false;
-        state.mambaTemporalPlaying = false;
-        state.mambaAccumTermProgress = 1;
-        lastMambaTemporalTickMs = null;
-        state.moeSelectedCell = null;
-        state.moeHoveredCell = null;
-        state.moeStepperActive = false;
-        state.moeStepperPlaying = false;
-        state.moeTokenCycling = false;
-        state.moeAccumTermProgress = 1;
-        state.embeddingActiveCell = null;
-        state.outputActiveCell = null;
-        embeddingHoveredCell = null;
-        outputHoveredCell = null;
-        bookendStepIndex = null;
-        lastStepperTickMs = null;
-        lastStepperCellKey = '';
-        lastMoeCycleTickMs = null;
-        manualCameraOverride = false;
-        lastAutoFollowedStepKey = '';
-        geometryDirty = true;
-        rebuildSceneIfNeeded();
-        syncUi();
-        if (state.mode !== 'tower' && (hadStepper || state.stepperAutoFollow)) {
-          fitActiveView();
-        }
-        scheduleDraw();
+        clearInspection();
       } else if (state.mode === 'tower' && state.spineWaveProgress !== null) {
         ev.preventDefault();
         clearSpineWave(true);

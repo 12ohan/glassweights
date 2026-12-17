@@ -1,3 +1,4 @@
+import { boundedIndex, finite, positiveInt } from '../math/cacheContracts';
 import {
   mambaStepperCellForState,
   type MambaCellRef,
@@ -23,9 +24,9 @@ export function resolveActiveMambaStateToken(
   mambaStateToken: number | null,
   tokens: number,
 ): number {
-  const clampedT = Math.max(1, Math.round(tokens));
+  const clampedT = positiveInt(tokens, 'tokens');
   const raw = mambaStateToken === null ? clampedT - 1 : mambaStateToken;
-  return Math.max(0, Math.min(clampedT - 1, Math.round(raw)));
+  return boundedIndex(raw, clampedT);
 }
 
 /** Remap a Mamba cell reference onto token `tok` without altering non-token coordinates. */
@@ -34,7 +35,7 @@ export function remapMambaCellToken(
   tok: number,
   tokens: number,
 ): MambaCellRef {
-  const clampedTok = Math.max(0, Math.min(Math.max(1, Math.round(tokens)) - 1, Math.round(tok)));
+  const clampedTok = resolveActiveMambaStateToken(tok, tokens);
   if (isMambaFixedStateTensor(cell.tensor)) {
     return { ...cell, tokenIndex: clampedTok };
   }
@@ -87,6 +88,12 @@ export function resolveMambaHoverDuringPlayback(
   return { hoveredCell: hitCell, shouldPauseTemporalPlayback: true };
 }
 
+/** Sample the ordered (token, channel) sweep once per cell, at its midpoint.
+ * Both axes visit every index. A pinned row only visits its four channels. */
+export function readoutCells(sim: MambaSimResult, pin: number | null) {
+  return pin === null ? Math.max(sim.tokens, sim.dHead) : sim.dHead;
+}
+
 export interface ResolveEffectiveMambaCellParams {
   readonly sim: MambaSimResult;
   readonly tokens: number;
@@ -137,12 +144,14 @@ export function resolveEffectiveMambaCell(
   }
 
   if (mambaStepperActive) {
-    const cell = mambaStepperCellForState(
-      sim,
-      activeHead,
-      mambaStepperStep,
-      mambaStepperSubProgress,
-    );
+    const step = boundedIndex(mambaStepperStep, 6);
+    let p = finite(mambaStepperSubProgress);
+    if (step === 4) {
+      const count = readoutCells(sim, mambaStateToken);
+      const i = Math.max(0, Math.min(count - 1, Math.floor(p * count)));
+      p = (i + 0.5) / count;
+    }
+    const cell = mambaStepperCellForState(sim, activeHead, step, p);
     if (mambaStateToken !== null) {
       return remapMambaCellToken(cell, activeTok, tokens);
     }
@@ -165,7 +174,7 @@ export function advanceMambaTemporalPlaybackTick(
   mambaSelectedCell: MambaCellRef | null,
   mambaHoveredCell: MambaCellRef | null,
 ): TemporalTickResult {
-  const clampedT = Math.max(1, Math.round(tokens));
+  const clampedT = positiveInt(tokens, 'tokens');
   const cur = resolveActiveMambaStateToken(mambaStateToken, clampedT);
   const nextToken = (cur + 1) % clampedT;
 

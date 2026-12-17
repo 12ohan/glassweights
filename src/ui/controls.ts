@@ -754,6 +754,7 @@ export class MacroControls {
   private lastReadoutKey = '';
   private lastEditorialKey = '';
   private boundaryInspectToken: number | null = null;
+  private bookend: { step: number | null; progress: number } | null = null;
   private selectedCandidateTokenId: number | null = null;
   private tocCompactUserOverride: boolean | null = null;
   private isSidebarTopCompact = false;
@@ -1043,7 +1044,9 @@ export class MacroControls {
     activeExecution: HybridExecutionResult | null = null,
     decodeSession: HybridDecodeSession | null = null,
     candidate: number | null = null,
+    bookend: MacroControls['bookend'] = null,
   ): void {
+    this.bookend = bookend;
     if (this.lastSyncedDecodeSession !== decodeSession) {
       this.boundaryInspectToken = null;
       this.lastEditorialKey = '';
@@ -1673,7 +1676,7 @@ export class MacroControls {
         );
         const absT = (sim?.startTokenOffset ?? 0) + activeT;
         const tokLbl = sim?.tokenLabels[activeT] ?? `t${absT}`;
-        const zeroPads = Math.max(0, 3 - absT);
+        const zeroPads = Math.max(0, 3 - activeT - (sim?.initialConvHistory ?? 0));
         this.els.gqaFormulaTensor.textContent = `Miniature Mamba-2 · Bay ${formatBayId(state.mambaBayId)}`;
         this.els.gqaFormulaCoord.textContent = `Active: ${formatMambaHeadId(activeH)} (G${activeG}) · t${absT} "${tokLbl}"`;
         this.els.gqaFormulaEq.textContent =
@@ -1731,13 +1734,9 @@ export class MacroControls {
       }
     }
 
-    const activeTourBeat = state.tourActive ? getWalkthroughBeat(state.tourBeat) : null;
-    const bookendTourStep =
-      (isEmbed || isOutput) && activeTourBeat && activeTourBeat.mode === state.mode
-        ? (activeTourBeat.stepperStep ?? null)
-        : null;
+    const bookendStep = this.bookend?.step ?? null;
     const stepperActive = isEmbed || isOutput
-      ? bookendTourStep !== null
+      ? bookendStep !== null
       : isMamba
         ? state.mambaStepperActive
         : isMoe
@@ -1751,14 +1750,14 @@ export class MacroControls {
           ? state.moeStepperPlaying
           : state.gqaStepperPlaying;
     const stepperStep = isEmbed || isOutput
-      ? (bookendTourStep ?? 0)
+      ? (bookendStep ?? 0)
       : isMamba
         ? state.mambaStepperStep
         : isMoe
           ? state.moeStepperStep
           : state.gqaStepperStep;
     const stepperSub = isEmbed || isOutput
-      ? 0
+      ? this.bookend?.progress ?? 0
       : isMamba
         ? state.mambaStepperSubProgress
         : isMoe
@@ -2178,6 +2177,7 @@ export class MacroControls {
         this.lastSyncedExecution,
         this.lastSyncedDecodeSession,
         this.selectedCandidateTokenId,
+        this.bookend,
       );
     }
   }
@@ -3608,7 +3608,7 @@ export class MacroControls {
     );
     const absTok = (sim?.startTokenOffset ?? 0) + tok;
     const tokLabel = sim?.tokenLabels[tok] ?? `t${absTok}`;
-    const zeroPads = Math.max(0, 3 - absTok);
+    const zeroPads = Math.max(0, 3 - tok - (sim?.initialConvHistory ?? 0));
 
     const topRow = document.createElement('div');
     topRow.className = 'qhead-top-row';

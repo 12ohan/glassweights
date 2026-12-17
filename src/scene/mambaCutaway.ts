@@ -20,6 +20,7 @@ import {
   MAMBA_SIM_CONFIG,
   mambaGroupForHead,
   runMambaSim,
+  readMambaConvTapValue,
   type MambaCellFormula,
   type MambaCellRef,
   type MambaSheetSpan,
@@ -405,7 +406,7 @@ function buildMambaPartCatalog(params: {
   const headTag = formatMambaHeadId(activeHead);
   const absTokIdx = sim.startTokenOffset + stateTokIdx;
   const tokLabel = sim.tokenLabels[stateTokIdx] ?? `t${absTokIdx}`;
-  const zeroPads = Math.max(0, 3 - absTokIdx);
+  const zeroPads = Math.max(0, 3 - stateTokIdx - sim.initialConvHistory);
   const partCatalog: Record<string, CutawayPartInfo> = {
     'residual-in': {
       id: 'residual-in',
@@ -609,8 +610,8 @@ function buildMambaPartCatalog(params: {
       summary:
         `Miniature head ${hId} shares B/C group G${g} with ${formatMambaHeadId(g * 2)}–${formatMambaHeadId(g * 2 + 1)} (mirroring 8 production heads per group across 64 heads). Selecting ${hId} updates the live Hₜ₋₁ ⇄ Hₜ state sheets.`,
       specs: [
-        `Continuous decay A[${hId}] = −exp(${sim.A_log[h].toFixed(2)}) = ${sim.A[h].toFixed(3)} · t${stateTokIdx} dA = ${sim.dA[h * clampedT + stateTokIdx].toFixed(3)}`,
-        `Per-head skip D[${hId}] = ${sim.D[h].toFixed(3)} · t${stateTokIdx} Δt = ${sim.dt[h * clampedT + stateTokIdx].toFixed(3)}`,
+        `Continuous decay A[${hId}] = −exp(${sim.A_log[h].toFixed(2)}) = ${sim.A[h].toFixed(3)} · t${absTokIdx} dA = ${sim.dA[h * clampedT + stateTokIdx].toFixed(3)}`,
+        `Per-head skip D[${hId}] = ${sim.D[h].toFixed(3)} · t${absTokIdx} Δt = ${sim.dt[h * clampedT + stateTokIdx].toFixed(3)}`,
         'Persistent storage: 46.0 MiB SSM (FP32) + ~1.08 MiB Conv1D (BF16) across 23 bays.',
       ],
     };
@@ -1061,7 +1062,8 @@ export function buildMambaCutaway(opts: MambaCutawayOptions): CutawaySceneGeomet
     const tapHl = resolveSheetHighlight(
       focusSet,
       { tensor: 'conv_buf', tapIndex: slot, tokenIndex: stateTokIdx, isAggregate: false },
-      convFallbackHl,
+      !hasFocus && readMambaConvTapValue(sim, 0, stateTokIdx, slot).sourceKind === 'zero_pad'
+        ? SHEET_HL_DIMMED : convFallbackHl,
     );
     b.addSheet({
       cx: convX,
@@ -1730,7 +1732,7 @@ export function buildMambaCutaway(opts: MambaCutawayOptions): CutawaySceneGeomet
   // ==========================================================================
   const headTag = formatMambaHeadId(activeHead);
   const histTokTag =
-    stateTokIdx < clampedT - 1 || explicitTokenPlayback ? ` · t${stateTokIdx}` : '';
+    stateTokIdx < clampedT - 1 || explicitTokenPlayback ? ` · t${sim.startTokenOffset + stateTokIdx}` : '';
   b.landmarks.push(
     { id: 'm-res-in', label: 'Input (2,688)', world: [resX, 0.08, zRow0 - 0.66], partId: 'residual-in', align: 'top', tier: 'primary' },
     { id: 'm-rmsnorm', label: 'RMSNorm', world: [rmsX, 0.08, zRow0 - 0.36], partId: 'rmsnorm', align: 'top', tier: 'primary', tone: feederPreservedBf16 ? 'gold' : 'default' },

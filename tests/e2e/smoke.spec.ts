@@ -1290,3 +1290,33 @@ test('Nano resumes Fast, preserves paused replay and redraws idle GQA after cont
   await page.locator('#gqa-step-play').click();
   await expect(page.locator('#gqa-step-play')).toHaveAttribute('aria-pressed','true');
 });
+
+test('Nano bookend scrubs, direct steps and manual tour overrides share global progress', async ({page}) => {
+  await openNano(page);
+  const slider = page.locator('#gqa-step-scrub');
+  const active = page.locator('.gqa-step-pill[aria-selected=true]');
+  for (const [name,count] of [['embedding',4],['output',6]] as const) {
+    await page.locator('[data-mode="cutaway_'+name+'"]').click();
+    for (const pct of [0,1,49,67,99,100]) {
+      await setRangeInputValue(slider,pct);
+      await expect(slider).toHaveValue(String(pct));
+      await expect(active).toHaveAttribute('data-gqa-step',String(Math.min(count-1,Math.floor(count*pct/100))));
+      await expect(active).toHaveAttribute('tabindex','0');
+    }
+    await page.locator('[data-gqa-step="1"]').click();
+    await expect(slider).toHaveValue(String(Math.round(100/count)));
+    await page.locator('#gqa-step-prev').click();
+    await expect(active).toHaveAttribute('data-gqa-step','0');
+    await page.locator('#gqa-step-next').click();
+    await page.locator('#gqa-step-play').click();
+    await expect(active).toHaveAttribute('data-gqa-step','2');
+    await page.keyboard.press('Escape');
+    await expect(active).toHaveCount(0);
+  }
+  await page.locator('#tour-toggle-btn').click();
+  await page.locator('[data-tour-beat="18"]').click();
+  await setRangeInputValue(slider,67);
+  await expect(active).toHaveAttribute('data-gqa-step','4');
+  await page.getByTestId('tour-resume-beat').click();
+  await expect(slider).toHaveValue('0');
+});

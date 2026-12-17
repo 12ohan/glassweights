@@ -125,6 +125,8 @@ describe('Gate B · Truthful Incremental AR Decode Cutaways & Provenance', () =>
       simOverride: mSim,
       activeCell: { tensor: 'h_prev', row: 0, col: 0, headIndex: 0, tokenIndex: 0 },
     });
+    expect(mScene.partCatalog['mamba-head-0'].specs[0]).toContain('t4 dA');
+    expect(mScene.partCatalog['mamba-head-0'].specs[1]).toContain('t4 Δt');
     expect(mScene.activeFormula?.tensorLabel).toContain('Carried State');
     expect(mScene.activeFormula?.equation).toContain('carried FP32 state');
     expect(mScene.activeFormula?.value).toBe(step.prevState.mambaStates.get(1)!.ssmState[0]);
