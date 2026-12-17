@@ -1,5 +1,5 @@
 /**
- * Independent PyTorch 2.15.0 Progressive Self-Refining Diffusion, Dual-CFG
+ * Independent PyTorch 2.15.0 and NumPy Progressive Self-Refining Diffusion, Dual-CFG
  * Image Editing & Read-Only OPD Verification Suite (`tests/uni-diffusion-parity.test.ts`)
  *
  * Gate G3 Verification Suite covering:
@@ -17,7 +17,7 @@
  *     `0`-ULP `elastic_pruned` vs `hf_faithful` Stage-2 equivalence
  *   - Category 3: Full 3-branch Dual-CFG Image Editing on non-square `harbor_panorama_16x8 -> 16x16`
  *     (`B_cfg=3`, `legacy` `w_txt=1.6, w_img=2.0`, `lockSourcePaddingVq=true` 0-ULP invariance at
- *     every round, `cropToSource=true`, 1-step `independent` & `ip2p` mixer checks `<= 2e-5`,
+ *     every round, `cropToSource=true`, full independent & IP2P trajectories `<= 2e-5`,
  *     AND `D5` `0`-ULP `elastic_pruned` vs `hf_faithful` across all 3 CFG rows)
  *   - Category 4: Read-only OPD reference parity (`129`-bucket `tail_kl`, `matched_sigmas(0.9)`,
  *     flow `x^r` + `exact_ce + 0.2 * grouped_ce`, `<= 2e-5`, `0` gradients)
@@ -36,7 +36,6 @@ import {
 } from './helpers/parityAssert';
 import { collectUniCodecWeights } from '../src/uni/codec';
 import {
-  applyEditDualCfgLogits,
   applyT2iCfgLogits,
   applyTopKTopPFilter,
   createDefaultUniRuntimeBundle,
@@ -227,7 +226,7 @@ interface UniDiffusionParityFixture {
     promptTokenIds: number[];
     sourceVqCodes: number[];
     sourcePaddingMask: number[];
-    harborLegacy: TrajectoryFixture;
+    trajectories: Record<'legacy' | 'independent' | 'ip2p', TrajectoryFixture>;
   };
   opdRef: {
     seed: number;
@@ -278,6 +277,7 @@ interface UniDiffusionParityFixture {
         mu: number;
         sigmaStart: number;
         sigmaEnd: number;
+        selected: number[];
         sigmas: number[];
       };
       xNoisyR: number[];
@@ -470,6 +470,7 @@ describe('UNI3 Gate G3 — Category 1: BalancedSemanticTree, Refinement & U26 Pa
 describe('UNI3 Gate G3 — Category 2: T2I Trajectories, N=1 MDM, U30 Short-Circuit & D5 0-ULP', () => {
   it('matches full PyTorch 2.15.0 T2I trajectory (steps=8, N=4, B_cfg=2, w=3.0, T=0.8) & proves D5 0-ULP elastic_pruned == hf_faithful', () => {
     const ref = FIXTURE.t2i.defaultSteps8N4;
+    expect(ref.cfgBatchSize).toBe(2);
     expect(ref.elasticPrunedVerifiedZeroUlp).toBe(true);
 
     const commonOpts = {
@@ -550,7 +551,7 @@ describe('UNI3 Gate G3 — Category 2: T2I Trajectories, N=1 MDM, U30 Short-Circ
     assertBitExactFiniteArray(pruned.outputImage.data, hf.outputImage.data, 't2i.d5.outputImage');
   });
 
-  it('matches PyTorch 2.15.0 T2I N=1 binary MDM limit (0 flush rounds, 8 denoise passes)', () => {
+  it('matches NumPy T2I N=1 binary MDM limit (0 flush rounds, 8 denoise passes)', () => {
     const ref = FIXTURE.t2i.binaryMdmN1;
     const res = runT2iTrajectory(BUNDLE, {
       promptTokenIds: FIXTURE.t2i.promptTokenIds,
@@ -594,7 +595,7 @@ describe('UNI3 Gate G3 — Category 2: T2I Trajectories, N=1 MDM, U30 Short-Circ
     assertFiniteArrayParity(res.outputImage.data, ref.outputImage, 2e-5, 'mdmN1.outputImage');
   });
 
-  it('enforces U30 guidanceScale=0 B_cfg=1 short-circuit and matches PyTorch 2.15.0', () => {
+  it('enforces U30 guidanceScale=0 B_cfg=1 short-circuit and matches NumPy', () => {
     const ref = FIXTURE.t2i.guidanceZeroU30;
     const res = runT2iTrajectory(BUNDLE, {
       promptTokenIds: FIXTURE.t2i.promptTokenIds,
@@ -628,16 +629,17 @@ describe('UNI3 Gate G3 — Category 2: T2I Trajectories, N=1 MDM, U30 Short-Circ
 // ============================================================================
 
 describe('UNI3 Gate G3 — Category 3: 3-Branch Dual-CFG Editing, U18 Lock & D5 0-ULP', () => {
-  it('matches PyTorch 2.15.0 harbor_panorama_16x8 legacy editing, independent/ip2p mixers, U18 lock & D5 0-ULP', () => {
+  it.each(['legacy', 'independent', 'ip2p'] as const)('matches PyTorch 2.15.0 Harbor %s through U18 lock & D5 0-ULP', (guidanceMode) => {
     const editRef = FIXTURE.imageEdit;
-    const ref = editRef.harborLegacy;
+    const ref = editRef.trajectories[guidanceMode];
+    expect(ref.guidanceMode).toBe(guidanceMode);
     expect(ref.elasticPrunedVerifiedZeroUlp).toBe(true);
 
     const harbor = createUniScenePreset('harbor_panorama_16x8');
     const commonOpts = {
       sourceImage: harbor,
       promptTokenIds: editRef.promptTokenIds,
-      guidanceMode: 'legacy' as const,
+      guidanceMode,
       guidanceScaleText: 1.6,
       guidanceScaleImage: 2.0,
       lockSourcePaddingVq: true,
@@ -712,20 +714,14 @@ describe('UNI3 Gate G3 — Category 3: 3-Branch Dual-CFG Editing, U18 Lock & D5 
       assertBitExactFiniteArray(sEp.representativesAfter, sHf.representativesAfter, `edit.d5.r${r}.reps`);
     }
 
-    // Round 0 & final round guided logits + 1-step Dual-CFG mixer checks for independent & ip2p
-    assertFiniteArrayParity(hf.steps[0].guidedLogits!, ref.round0GuidedLogits, 2e-5, 'edit.r0.legacyLogits');
+    // Round 0 & final round guided logits for the selected prefill
+    assertFiniteArrayParity(hf.steps[0].guidedLogits!, ref.round0GuidedLogits, 2e-5, 'edit.r0.guidedLogits');
     assertFiniteArrayParity(
       hf.steps[hf.steps.length - 1].guidedLogits!,
       ref.finalRoundGuidedLogits!,
       2e-5,
-      'edit.rLast.legacyLogits',
+      'edit.rLast.guidedLogits',
     );
-
-    const r0Branches = hf.steps[0].perBranchFullLogits!;
-    const r0Indep = applyEditDualCfgLogits(r0Branches[0], r0Branches[1], r0Branches[2], 'independent', 1.6, 2.0);
-    const r0Ip2p = applyEditDualCfgLogits(r0Branches[0], r0Branches[1], r0Branches[2], 'ip2p', 1.6, 2.0);
-    assertFiniteArrayParity(r0Indep, ref.round0DualCfgAltModes!.independent, 2e-5, 'edit.r0.independentLogits');
-    assertFiniteArrayParity(r0Ip2p, ref.round0DualCfgAltModes!.ip2p, 2e-5, 'edit.r0.ip2pLogits');
 
     // Final codes, padded 16x16 decode, and cropped 16x8 output
     assertBitExactFiniteArray(hf.finalMarkedCodes, ref.finalMarkedCodes, 'edit.finalMarkedCodes');
@@ -741,7 +737,7 @@ describe('UNI3 Gate G3 — Category 3: 3-Branch Dual-CFG Editing, U18 Lock & D5 
 // ============================================================================
 
 describe('UNI3 Gate G3 — Category 4: Read-Only OPD Reference Parity (tail_kl & matched_sigmas)', () => {
-  it('matches PyTorch 2.15.0 129-bucket tail_kl, matched_sigmas(0.9) and flow editing CE (<= 2e-5)', () => {
+  it('matches PyTorch 2.15.0 129-bucket tail_kl, NumPy matched_sigmas(0.9) and flow editing CE (<= 2e-5)', () => {
     const opdRef = FIXTURE.opdRef;
     const demo = createDefaultOpdDemoInputs(opdRef.seed);
 
@@ -797,8 +793,10 @@ describe('UNI3 Gate G3 — Category 4: Read-Only OPD Reference Parity (tail_kl &
 
     // Continuous-Flow Editing OPD: matched_sigmas(0.9, 1024, 40) + x^r + exact_ce + 0.2 * grouped_ce
     const sigmas = computeMatchedSigmas(0.9, 1024, 40, 0.02);
-    assertFiniteArrayParity(sigmas.sigmas, opdRef.flowEditing.matchedSigmas.sigmas, 2e-5, 'opd.matchedSigmas');
-    expect(Math.abs(sigmas.mu - opdRef.flowEditing.matchedSigmas.mu)).toBeLessThanOrEqual(1e-12);
+    const expected = opdRef.flowEditing.matchedSigmas;
+    assertFiniteArrayParity(sigmas.selected, expected.selected, 2e-6, 'opd.selected');
+    assertFiniteArrayParity(sigmas.sigmas, expected.sigmas, 2e-5, 'opd.matchedSigmas');
+    expect(Math.abs(sigmas.mu - expected.mu)).toBeLessThanOrEqual(1e-12);
 
     const flow = evaluateFlowEditingOpdRef(
       Float32Array.from(opdRef.inputs.x0),

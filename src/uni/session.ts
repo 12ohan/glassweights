@@ -34,6 +34,7 @@ import {
   createDefaultUniRuntimeBundle,
   decodeMarkedCodesToImage,
   prepareImageEditPrefix,
+  validateGuidance,
   prepareT2iPrefix,
   runSingleImageDenoiseRound,
   type UniFullRuntimeBundle,
@@ -44,6 +45,7 @@ import {
   createEmptyUniKvCache,
   cropUniKvCache,
   extractRowPastKvs,
+  physicalKvRow,
 } from './kvCache';
 import { canonicalizeTokenRouting } from './masks';
 import { createXoshiro128ss, mixSeed32 } from './prng';
@@ -187,7 +189,7 @@ function extractSingleLayerRowPastKv(
   for (let t = 0; t < seqLen; t++) {
     const slab = cache.slabs[t];
     pastRouting[t] = slab.routing[batchRow];
-    if (slab.layers[layerIndex] !== null) {
+    if (slab.layers[layerIndex] !== null && physicalKvRow(slab, layerIndex, batchRow) >= 0) {
       anyAllocated = true;
     }
   }
@@ -196,7 +198,7 @@ function extractSingleLayerRowPastKv(
     return { pastKv: null, pastRouting };
   }
 
-  const rowOffset = batchRow * kvDim;
+
   const k = new Float32Array(seqLen * kvDim);
   const v = new Float32Array(seqLen * kvDim);
 
@@ -211,6 +213,8 @@ function extractSingleLayerRowPastKv(
       }
       continue;
     }
+    const rowOffset = physicalKvRow(slab, layerIndex, batchRow) * kvDim;
+    if (rowOffset < 0) continue;
     const dstOffset = t * kvDim;
     for (let c = 0; c < kvDim; c++) {
       k[dstOffset + c] = layerKv.k[rowOffset + c];
@@ -372,7 +376,7 @@ const CANONICAL_IMAGE_MARKER_LAYOUT = buildInitialImageMarkers();
 interface InternalBranchState {
   promptTokenIds: Int32Array;
   uncondPromptTokenIds?: Int32Array;
-  /** Only retained when caller passed a custom RGB image without a `scenePresetId`. */
+  /** Only retained when caller passed a custom RGB image (even with a preset ID). */
   customSourceImage?: UniRgbImage;
   sourceLetterbox?: UniLetterboxInfo;
   lockSourcePaddingVq: boolean;
@@ -383,6 +387,9 @@ interface InternalBranchState {
   topP: number;
   seed: number;
   treeInitSeed: number;
+  // Each fork starts a fresh stream at its next logical round. Keep the
+  // compact seed segments so comparisons survive eviction of ancestors.
+  replay?: { root: number; streams: readonly { round: number; seed: number }[] };
   stratifiedSeed: number;
   rng: UniXoshiro128ssGenerator;
   // Image diffusion branch cursor
@@ -417,6 +424,9 @@ interface InternalBranchState {
 }
 
 interface InternalRecordMeta {
+  readonly priorCausalTail?: Float32Array;
+  readonly rngAfter?: ReturnType<UniXoshiro128ssGenerator['getState']>;
+  readonly terminal?: boolean;
   /** Exact prefix KV length active when this record's forward pass ran. */
   readonly pastSeqLen: number;
   /** Whether `useCache` was true on this record's forward pass. */
@@ -529,6 +539,11 @@ export function measureSessionRetainedBytes(session: UniSession): UniSessionMemo
 // BOUNDED INTERACTIVE `UniSession`
 // ============================================================================
 
+function copyImage(image: UniRgbImage): UniRgbImage {
+  return { ...image, data: image.data.slice(),
+    groundTruthBoxes: image.groundTruthBoxes ? structuredClone(image.groundTruthBoxes) : undefined };
+}
+
 export class UniSession {
   readonly bundle: UniFullRuntimeBundle;
   readonly maxBranches: number = UNI_SESSION_MAX_BRANCHES;
@@ -579,7 +594,7 @@ export class UniSession {
       return null;
     }
     if (this.activeInspection === null || this.activeInspection.recordId !== this.activeRecordId) {
-      return this.setActiveRecord(this.activeRecordId);
+      return this.inspect(this.activeRecordId);
     }
     return this.activeInspection;
   }
@@ -604,6 +619,28 @@ export class UniSession {
     return Object.freeze(out);
   }
 
+  /** Explicit debug probe only, never computed by RAF, inspection or display. */
+  continuationKey(): string {
+    const branches = this.getAllBranches().map(branch => {
+      let kv = 2166136261;
+      const include = (data: ArrayBufferView) => {
+        for (const byte of new Uint8Array(data.buffer, data.byteOffset, data.byteLength)) {
+          kv = Math.imul(kv ^ byte, 16777619);
+        }
+      };
+      for (const slab of branch.prefixCache.slabs) {
+        include(slab.routing);
+        for (const pair of slab.layers) if (pair) {
+          include(pair.k);
+          include(pair.v);
+        }
+      }
+      const state = this.branchInternals.get(branch.branchId)!;
+      return { id: branch.branchId, stream: state.rng.getState(), kv, tip: state.lastRecordId };
+    });
+    return JSON.stringify({ branches, records: this.recordOrder, owner: this.activeBranchId, cursor: this.activeRecordId });
+  }
+
   getSnapshot(): UniSessionSnapshot {
     const activeInspection = this.ensureActiveInspection();
     return Object.freeze({
@@ -622,7 +659,10 @@ export class UniSession {
   auditMemory(): UniSessionMemoryAudit {
     // Always include the materialized active-record inspection in memory accounting.
     this.ensureActiveInspection();
+    return this.measureRetained();
+  }
 
+  private measureRetained(): UniSessionMemoryAudit {
     const excluded = new Set<object>([
       this.bundle,
       this.bundle.core,
@@ -663,8 +703,147 @@ export class UniSession {
   // BRANCH CREATION (`startBranch`)
   // --------------------------------------------------------------------------
 
+  /** Stage in private maps. Frozen branches, slabs and records are shared;
+   * only mutable cursors, token arrays and PRNGs require copy-on-write. */
+  private transact<T>(mutate: (draft: UniSession) => T, protectedRecord?: string): T {
+    const draft = Object.assign(new UniSession(this.bundle), this, {
+      branchesById: new Map(this.branchesById), recordsById: new Map(this.recordsById),
+      recordInternals: new Map(this.recordInternals), branchInternals: new Map(this.branchInternals),
+      branchOrder: this.branchOrder.slice(), recordOrder: this.recordOrder.slice(),
+    }) as UniSession;
+    const result = mutate(draft);
+    draft.ensureActiveInspection();
+    // Map order is the retirement queue; keep branchOrder/recordOrder chronological
+    // for the dock. Inspection reads never call this transaction or affect recency.
+    const touch = <V>(map: Map<string, V>, id: string | null) => {
+      if (!id) return;
+      const value = map.get(id);
+      if (value !== undefined) {
+        map.delete(id);
+        map.set(id, value);
+      }
+    };
+    touch(draft.recordsById, draft.activeRecordId);
+    touch(draft.branchesById, draft.activeBranchId);
+    draft.admit(protectedRecord);
+    Object.assign(this, draft);
+    return result;
+  }
+
   startBranch(options: UniSessionStartBranchOptions): UniSessionBranch {
+    return this.transact(draft => draft.start(options));
+  }
+
+  private canonicalCompareKey(
+    b: UniSessionBranch,
+    state: InternalBranchState,
+    prefillMode: UniElasticPrefillMode,
+    guidanceMode: UniEditGuidanceMode | undefined,
+    rounds: number,
+  ): string {
+    const plan = state.replay!;
+    const streams = plan.streams.filter(x => x.round < rounds);
+    const imgSig = state.customSourceImage
+      ? `${state.customSourceImage.width}x${state.customSourceImage.height}:${Array.from(state.customSourceImage.data).join(',')}`
+      : 'preset';
+    return JSON.stringify([
+      b.taskMode, prefillMode, guidanceMode ?? null, b.scenePresetId ?? null,
+      b.gainPresetId, b.guidanceScaleText, b.guidanceScaleImage,
+      b.activationSteps, b.refinementSteps,
+      Array.from(state.promptTokenIds),
+      state.uncondPromptTokenIds ? Array.from(state.uncondPromptTokenIds) : null,
+      imgSig, state.lockSourcePaddingVq, state.cropToSource,
+      state.stratifiedSeed, state.shift, state.topP, state.topK, state.temperature,
+      plan.root, streams,
+    ]);
+  }
+
+  /** Recompute from the real source and original variates, through exactly
+   * the selected round. Reuses an existing retained canonical sibling if present. */
+  compareGeneration(change: {
+    prefillMode?: UniElasticPrefillMode;
+    guidanceMode?: UniEditGuidanceMode;
+  }): UniSessionBranch {
+    const id = this.activeRecordId;
+    const record = id ? this.recordsById.get(id) : undefined;
+    const activeBranch = this.activeBranchId ? this.branchesById.get(this.activeBranchId) : undefined;
+    const b =
+      activeBranch && record && activeBranch.forkRecordId === record.recordId && activeBranch.recordIds.length === 0
+        ? activeBranch
+        : (record && this.branchesById.get(record.branchId));
+    const state = b && this.branchInternals.get(b.branchId);
+    if (!record || !b || !state?.replay) throw new Error('Select a generation record');
+    const rounds = record.imageState ? record.imageState.roundIndex + 1 : 0;
+    const plan = state.replay;
+    const prefillMode = change.prefillMode ?? b.prefillMode;
+    const guidanceMode = change.guidanceMode ?? b.guidanceMode;
+    const targetKey = this.canonicalCompareKey(b, state, prefillMode, guidanceMode, rounds);
+
+    // Reuse an already-retained sibling with identical canonical identity & target round.
+    for (const cand of this.branchesById.values()) {
+      const candState = this.branchInternals.get(cand.branchId);
+      if (!candState?.replay) continue;
+      if (candState.nextRoundIndex !== rounds) continue;
+      if (this.canonicalCompareKey(cand, candState, cand.prefillMode, cand.guidanceMode, rounds) !== targetKey) {
+        continue;
+      }
+      const matchRecId = cand.recordIds.find(rid => {
+        const r = this.recordsById.get(rid);
+        return r !== undefined && (rounds === 0 ? r.kind === 'prefill' : r.imageState?.roundIndex === rounds - 1);
+      });
+      if (matchRecId) {
+        this.setActiveRecord(matchRecId);
+        return this.branchesById.get(cand.branchId)!;
+      }
+    }
+
+    return this.transact(draft => {
+      const next = draft.start({
+        taskMode: b.taskMode, promptTokenIds: state.promptTokenIds,
+        uncondPromptTokenIds: state.uncondPromptTokenIds,
+        sourceImage: state.customSourceImage, scenePresetId: b.scenePresetId,
+        gainPresetId: b.gainPresetId, prefillMode, guidanceMode,
+        guidanceScaleText: b.guidanceScaleText, guidanceScaleImage: b.guidanceScaleImage,
+        activationSteps: b.activationSteps, refinementSteps: b.refinementSteps,
+        lockSourcePaddingVq: state.lockSourcePaddingVq, cropToSource: state.cropToSource,
+        seed: plan.root, stratifiedSeed: state.stratifiedSeed, shift: state.shift,
+        topP: state.topP, topK: state.topK, temperature: state.temperature,
+        label: [b.taskMode, prefillMode, guidanceMode].filter(Boolean).join(' · '),
+      });
+      for (let i = 0; i < rounds; i++) {
+        const segment = plan.streams.find(x => x.round === i);
+        if (segment) draft.branchInternals.get(next.branchId)!.rng = createXoshiro128ss(segment.seed);
+        if (!draft.advance(next.branchId)) throw new Error('Replay ended before selected round');
+      }
+      draft.branchInternals.get(next.branchId)!.replay = {
+        root: plan.root, streams: plan.streams.filter(x => x.round < rounds),
+      };
+      return draft.branchesById.get(next.branchId)!;
+    }, record.recordId);
+  }
+
+  /** Activate a branch, including an unstepped detached fork pointing to a live forkRecordId. */
+  activateBranch(branchId: string): UniSessionBranch {
+    const branch = this.branchesById.get(branchId);
+    if (!branch) throw new Error(`Unknown branchId: ${branchId}`);
+    if (branch.recordIds.length > 0) {
+      this.setActiveRecord(branch.recordIds[branch.recordIds.length - 1]!);
+      return this.branchesById.get(branchId)!;
+    }
+    if (branch.forkRecordId && this.recordsById.has(branch.forkRecordId)) {
+      const forkId = branch.forkRecordId;
+      return this.transact(draft => {
+        draft.inspect(forkId);
+        draft.activeBranchId = branchId;
+        return draft.branchesById.get(branchId)!;
+      }, forkId);
+    }
+    throw new Error(`Branch ${branchId} has no selectable records`);
+  }
+
+  private start(options: UniSessionStartBranchOptions): UniSessionBranch {
     const taskMode = options.taskMode;
+    validateGuidance(options.guidanceMode ?? 'legacy', options.guidanceScaleText ?? 0, options.guidanceScaleImage ?? 0);
     const prefillMode: UniElasticPrefillMode = options.prefillMode ?? 'hf_faithful';
     const gainPresetId: UniGainPresetId = options.gainPresetId ?? UNI_MINI_CONFIG.defaultGainPreset;
     const refinementSteps = validateRefinementSteps(
@@ -688,8 +867,6 @@ export class UniSession {
         ? tightenInt32(Int32Array.from(options.uncondPromptTokenIds))
         : undefined;
 
-    // Enforce <= 12 branches before inserting the new branch
-    this.evictBranchesIfNeeded(null);
 
     if (taskMode === 'text_to_image' || taskMode === 'image_edit') {
       return this.startImageGenerationBranch({
@@ -770,7 +947,17 @@ export class UniSession {
   // BRANCH FORKING (`forkBranch`)
   // --------------------------------------------------------------------------
 
-  forkBranch(
+  forkBranch(fromRecordId: string, options?: UniSessionForkBranchOptions): UniSessionBranch {
+    if (this.recordInternals.get(fromRecordId)?.terminal) throw new RangeError('Cannot fork a completed record');
+    return this.transact(draft => draft.fork(fromRecordId, options), fromRecordId);
+  }
+
+  canFork(recordId: string): boolean {
+    const meta = this.recordInternals.get(recordId);
+    return !!meta && !meta.terminal;
+  }
+
+  private fork(
     fromRecordId: string,
     options?: UniSessionForkBranchOptions,
   ): UniSessionBranch {
@@ -785,13 +972,15 @@ export class UniSession {
       throw new Error(`Missing branch metadata for recordId: ${fromRecordId}`);
     }
 
-    // Enforce <= 12 branches while protecting parentBranch from eviction
-    this.evictBranchesIfNeeded(parentBranch.branchId);
+    validateGuidance(options?.guidanceMode ?? parentBranch.guidanceMode ?? 'legacy',
+      options?.guidanceScaleText ?? parentBranch.guidanceScaleText,
+      options?.guidanceScaleImage ?? parentBranch.guidanceScaleImage);
 
     const createdAtIndex = ++this.nextBranchSeq;
     const branchId = `branch-${createdAtIndex}`;
     const label = options?.label ?? `${parentBranch.label} (fork #${createdAtIndex})`;
-    const prefillMode: UniElasticPrefillMode = options?.prefillMode ?? parentBranch.prefillMode;
+    const prefillMode: UniElasticPrefillMode = parentBranch.schedule
+      ? options?.prefillMode ?? parentBranch.prefillMode : 'hf_faithful';
     const guidanceMode = options?.guidanceMode ?? parentBranch.guidanceMode;
     const guidanceScaleText = options?.guidanceScaleText ?? parentBranch.guidanceScaleText;
     const guidanceScaleImage = options?.guidanceScaleImage ?? parentBranch.guidanceScaleImage;
@@ -820,7 +1009,7 @@ export class UniSession {
         cfgBatchSize = prepared.cfgBatchSize;
       }
     } else if (parentBranch.taskMode === 'image_edit') {
-      if (prefillMode !== parentBranch.prefillMode) {
+      if (prefillMode !== parentBranch.prefillMode || guidanceMode !== parentBranch.guidanceMode) {
         const srcImg = this.resolveBranchSourceImage(parentBranch, parentInternal);
         const prepared = prepareImageEditPrefix(this.bundle, {
           sourceImage: srcImg,
@@ -962,26 +1151,11 @@ export class UniSession {
           forkCurrentBlockStep = fromMeta.blockStepAfter ?? 1;
           forkCurrentBlockPastLen = prefixCache.seqLen;
           forkFinished = false;
-          forkNextLogitsContext = this.reconstructPriorCausalLogits(fromRecord, parentBranch);
+          forkNextLogitsContext = this.getCausalTail(fromRecordId);
         }
       }
     } else if (parentBranch.taskMode === 'object_grounding') {
-      // Recover exact prefill slot-0 shifted logits from the grounding prefill record
-      const prefillId =
-        fromRecord.kind === 'prefill'
-          ? fromRecordId
-          : this.findBranchPrefillRecordId(fromRecord, parentBranch);
-      if (prefillId !== null) {
-        const prefillRec = this.recordsById.get(prefillId)!;
-        const head = this.reconstructStepHeadLogits(prefillId);
-        const logits = head.perBranchTextLogits[0];
-        if (logits) {
-          const seqLen = prefillRec.routing.length;
-          forkNextLogitsContext = new Float32Array(
-            logits.subarray((seqLen - 1) * vocabSize, seqLen * vocabSize),
-          );
-        }
-      }
+      forkNextLogitsContext = this.getCausalTail(fromRecordId);
 
       if (fromRecord.kind === 'grounding_step' && fromRecord.textState) {
         forkGroundingSuffixTokens = new Int32Array(fromRecord.textState.tokenIds);
@@ -1046,6 +1220,11 @@ export class UniSession {
       topP: parentInternal.topP,
       seed,
       treeInitSeed: parentInternal.treeInitSeed,
+      replay: parentInternal.replay && {
+        root: parentInternal.replay.root,
+        streams: [...parentInternal.replay.streams.filter(x => x.round < nextRoundIndex),
+          { round: nextRoundIndex, seed }],
+      },
       stratifiedSeed: parentInternal.stratifiedSeed,
       rng: createXoshiro128ss(seed),
       treeState,
@@ -1080,6 +1259,7 @@ export class UniSession {
     this.branchOrder.push(branchId);
     this.activeBranchId = branchId;
 
+    this.activeRecordId = fromRecordId;
     return forkedBranch;
   }
 
@@ -1087,16 +1267,35 @@ export class UniSession {
   // STEPPING (`stepBranch`, `runBranchToCompletion`)
   // --------------------------------------------------------------------------
 
+  isBranchFinished(branchId: string): boolean {
+    const state = this.branchInternals.get(branchId);
+    const branch = this.branchesById.get(branchId);
+    if (!state || !branch || state.finished) return true;
+    if (branch.schedule || branch.taskMode === 'object_grounding') return false;
+    return state.generatedCount >= state.maxNewTokens ||
+      (!state.currentBlockTokens && branch.prefixCache.seqLen + state.blockLength > branch.prefixCache.capacity);
+  }
+
   stepBranch(branchId?: string): UniSessionRecord | null {
+    const id = branchId ?? this.activeBranchId;
+    if (id && this.branchesById.has(id) && this.isBranchFinished(id)) return null;
+    return this.transact(draft => draft.advance(branchId));
+  }
+
+  private advance(branchId?: string): UniSessionRecord | null {
     const targetBranchId = branchId ?? this.activeBranchId;
     if (!targetBranchId) {
       throw new Error('No active branch to step; call startBranch() first');
     }
     const branch = this.branchesById.get(targetBranchId);
-    const internal = this.branchInternals.get(targetBranchId);
-    if (!branch || !internal) {
-      throw new Error(`Unknown branchId: ${targetBranchId}`);
-    }
+    const previous = this.branchInternals.get(targetBranchId);
+    if (!branch || !previous) throw new Error('Unknown branchId: ' + targetBranchId);
+    const internal = {
+      ...previous, rng: previous.rng.clone(),
+      currentBlockTokens: previous.currentBlockTokens?.slice(),
+      groundingSuffixTokens: previous.groundingSuffixTokens?.slice(),
+    };
+    this.branchInternals.set(targetBranchId, internal);
     if (internal.finished) {
       return null;
     }
@@ -1107,7 +1306,13 @@ export class UniSession {
     if (branch.taskMode === 'object_grounding') {
       return this.stepGroundingBranch(branch, internal);
     }
-    return this.stepTextOrVisualBranch(branch, internal);
+    const rec = this.stepTextOrVisualBranch(branch, internal);
+    if (rec) {
+      this.recordInternals.set(rec.recordId, Object.freeze({
+        ...this.recordInternals.get(rec.recordId)!, priorCausalTail: previous.nextLogitsContext,
+      }));
+    }
+    return rec;
   }
 
   runBranchToCompletion(branchId?: string, maxSteps = 64): readonly UniSessionRecord[] {
@@ -1131,6 +1336,14 @@ export class UniSession {
   // --------------------------------------------------------------------------
 
   setActiveRecord(recordId: string): UniSessionActiveInspection {
+    return this.transact(draft => {
+      const inspection = draft.inspect(recordId);
+      draft.activeBranchId = draft.recordsById.get(recordId)!.branchId;
+      return inspection;
+    });
+  }
+
+  private inspect(recordId: string): UniSessionActiveInspection {
     const record = this.recordsById.get(recordId);
     if (!record) {
       throw new Error(`Unknown recordId: ${recordId}`);
@@ -1139,7 +1352,6 @@ export class UniSession {
     // Evict previous activeInspection immediately before building the new one
     this.activeInspection = null;
     this.activeRecordId = recordId;
-    this.activeBranchId = record.branchId;
 
     const eagerTracesByBranch: ReadonlyMap<number, UniLayerTrace>[] = [];
     for (let b = 0; b < record.cfgBatchSize; b++) {
@@ -1394,9 +1606,7 @@ export class UniSession {
     }
     const branch = this.branchesById.get(targetBranchId);
     const internal = this.branchInternals.get(targetBranchId);
-    if (!branch || !internal) {
-      throw new Error(`Unknown branchId: ${targetBranchId}`);
-    }
+    if (!branch || !internal) throw new Error('Unknown branchId: ' + targetBranchId);
     if (!markedCodes) {
       if (!internal.treeState) {
         throw new Error(`Branch ${targetBranchId} is not an image generation branch`);
@@ -1459,9 +1669,7 @@ export class UniSession {
       if (params.sourceImage !== undefined) {
         sourceImage = params.sourceImage;
         scenePresetId = params.scenePresetId ?? params.sourceImage.presetId;
-        if (scenePresetId === undefined) {
-          customSourceImage = sourceImage;
-        }
+        customSourceImage = copyImage(sourceImage);
       } else {
         scenePresetId = params.scenePresetId ?? 'harbor_panorama_16x8';
         sourceImage = createUniScenePreset(scenePresetId);
@@ -1569,6 +1777,7 @@ export class UniSession {
       topP: params.topP,
       seed: params.seed,
       treeInitSeed,
+      replay: { root: params.seed, streams: [] },
       stratifiedSeed: params.stratifiedSeed,
       rng: createXoshiro128ss(params.seed),
       treeState,
@@ -1663,9 +1872,7 @@ export class UniSession {
       if (params.sourceImage !== undefined) {
         sourceImage = params.sourceImage;
         scenePresetId = params.scenePresetId ?? params.sourceImage.presetId;
-        if (scenePresetId === undefined) {
-          customSourceImage = sourceImage;
-        }
+        customSourceImage = copyImage(sourceImage);
       } else {
         scenePresetId = params.scenePresetId ?? 'sunlit_cat_16x16';
         sourceImage = createUniScenePreset(scenePresetId);
@@ -1832,9 +2039,7 @@ export class UniSession {
     if (params.sourceImage !== undefined) {
       sourceImage = params.sourceImage;
       scenePresetId = params.scenePresetId ?? params.sourceImage.presetId;
-      if (scenePresetId === undefined) {
-        customSourceImage = sourceImage;
-      }
+      customSourceImage = copyImage(sourceImage);
     } else {
       scenePresetId = params.scenePresetId ?? 'sunlit_cat_16x16';
       sourceImage = createUniScenePreset(scenePresetId);
@@ -1897,6 +2102,9 @@ export class UniSession {
 
     const assembledTemplateIds = Int32Array.from(templateList);
     const promptLen = expandedPromptIds.length;
+    if (promptLen + assembledTemplateIds.length > cfg.kvCapacity) {
+      throw new RangeError('Grounding total sequence length exceeds KV capacity');
+    }
     const firstSlotTemplateIdx = slotTemplateIndices[0];
     const firstSlot = promptLen + firstSlotTemplateIdx;
     const slotSuffixIndices = new Int32Array(slotTemplateIndices.length);
@@ -1989,7 +2197,7 @@ export class UniSession {
       currentBlockStep: 0,
       currentBlockPastLen: prefixCache.seqLen,
       pendingPreSeedGuardInterventions: 0,
-      groundingTags: tags,
+      groundingTags: Object.freeze([...tags]),
       groundingSteps: params.groundingSteps,
       enforceLocDomainGuard: params.enforceLocDomainGuard,
       initialGroundingSuffixTokens: new Int32Array(suffixTokens),
@@ -2466,6 +2674,7 @@ export class UniSession {
     });
 
     const fwdLogits = fwd.textLogits!;
+    const rawScores = new Float32Array(totalSlots);
     const slotConfidences = new Float32Array(totalSlots);
     const proposals = new Int32Array(totalSlots);
     let guardInterventions = 0;
@@ -2496,12 +2705,13 @@ export class UniSession {
         proposals[k] = rawTop1;
         slotConfidences[k] = probs[rawTop1];
       }
+      rawScores[k] = logitsRow[proposals[k]];
     }
 
     const stepsLeft = Math.max(1, internal.groundingSteps - internal.groundingStepIndex);
     const quota = Math.ceil(remainingSlots.length / stepsLeft);
     const ranked = [...remainingSlots].sort((a, b) => {
-      const diff = slotConfidences[b] - slotConfidences[a];
+      const diff = rawScores[b] - rawScores[a];
       return diff !== 0 ? diff : a - b;
     });
     const selected = ranked.slice(0, quota).sort((a, b) => a - b);
@@ -2545,80 +2755,23 @@ export class UniSession {
     );
   }
 
-  /** Walk record ancestry to find the branch's prefill record ID (if still retained). */
-  private findBranchPrefillRecordId(
-    fromRecord: UniSessionRecord,
-    parentBranch: UniSessionBranch,
-  ): string | null {
-    let cursor: UniSessionRecord | undefined = fromRecord;
-    let hops = 0;
-    while (cursor && hops < 256) {
-      if (cursor.kind === 'prefill') {
-        return cursor.recordId;
-      }
-      cursor =
-        cursor.parentRecordId !== null
-          ? this.recordsById.get(cursor.parentRecordId)
-          : undefined;
-      hops += 1;
-    }
-    const firstId = parentBranch.recordIds[0];
-    if (firstId) {
-      const firstRec = this.recordsById.get(firstId);
-      if (firstRec && firstRec.kind === 'prefill') {
-        return firstRec.recordId;
-      }
-    }
-    return null;
+  /** Position metadata from the actual prefill. Return copies, never mutable session arrays. */
+  getGroundingLayout(branchId: string) {
+    const state = this.branchInternals.get(branchId);
+    if (!state?.groundingTags || !state.groundingSlotSuffixIndices || !state.initialGroundingSuffixTokens) return null;
+    return {
+      tags: state.groundingTags,
+      indices: state.groundingSlotSuffixIndices.slice(),
+      initial: state.initialGroundingSuffixTokens.slice(),
+      guarded: state.enforceLocDomainGuard,
+    };
   }
 
-  /**
-   * Reconstruct the exact causal context tail logits (`[vocabSize]`) immediately preceding
-   * a mid-block `text_block_step` record `fromRecord` (never leaking later parent blocks).
-   */
-  private reconstructPriorCausalLogits(
-    fromRecord: UniSessionRecord,
-    parentBranch: UniSessionBranch,
-  ): Float32Array | undefined {
-    const vocabSize = this.bundle.core.config.vocabSize;
-    let cursorId = fromRecord.parentRecordId;
-    let hops = 0;
-    while (cursorId !== null && hops < 256) {
-      const rec = this.recordsById.get(cursorId);
-      const meta = this.recordInternals.get(cursorId);
-      if (!rec || !meta) break;
-      if (rec.kind === 'prefill' || (rec.kind === 'text_block_step' && rec.maskMode === 'causal')) {
-        const head = this.reconstructStepHeadLogits(rec.recordId);
-        const logits = head.perBranchTextLogits[0];
-        if (logits) {
-          const seqLen = rec.routing.length;
-          return new Float32Array(logits.subarray((seqLen - 1) * vocabSize, seqLen * vocabSize));
-        }
-      }
-      if (rec.kind === 'text_block_step' && meta.committedOnStep && rec.textState) {
-        const blockTokens = rec.textState.tokenIds;
-        const preCommitCache = cropUniKvCache(parentBranch.prefixCache, meta.pastSeqLen);
-        const { pastKvs, pastRouting } = extractRowPastKvs(preCommitCache, 0);
-        const commitFwd = runUniForwardPass(this.bundle.core, {
-          tokenIds: blockTokens,
-          maskMode: 'causal',
-          useCache: true,
-          prefillMode: 'hf_faithful',
-          downstreamTarget: 'u',
-          pastKvs,
-          pastRouting,
-          computeTextHead: true,
-          computeGenHead: false,
-          retainedTraceLayers: EMPTY_TRACE_LAYERS,
-        });
-        const commitLogits = commitFwd.textLogits!;
-        const bLen = blockTokens.length;
-        return new Float32Array(commitLogits.subarray((bLen - 1) * vocabSize, bLen * vocabSize));
-      }
-      cursorId = rec.parentRecordId;
-      hops += 1;
-    }
-    return undefined;
+  /** One shifted row per block; shared across its records even after prefill eviction. */
+  getCausalTail(recordId: string): Float32Array {
+    const row = this.recordInternals.get(recordId)?.priorCausalTail;
+    if (!row) throw new Error('Missing prior causal context for ' + recordId);
+    return row.slice();
   }
 
   private decodeTextSlotRow(
@@ -2673,8 +2826,6 @@ export class UniSession {
     },
     meta: InternalRecordMeta,
   ): UniSessionRecord {
-    // Enforce <= 128 records by evicting oldest non-active record if full
-    this.evictRecordsIfNeeded();
 
     const recordId = `rec-${++this.nextRecordSeq}`;
     const record: UniSessionRecord = Object.freeze({
@@ -2695,7 +2846,11 @@ export class UniSession {
     });
 
     this.recordsById.set(recordId, record);
-    this.recordInternals.set(recordId, Object.freeze(meta));
+    const cursor = this.branchInternals.get(branchId)!;
+    this.recordInternals.set(recordId, Object.freeze({
+      ...meta, terminal: this.isBranchFinished(branchId),
+      priorCausalTail: cursor.nextLogitsContext, rngAfter: cursor.rng.getState(),
+    }));
     this.recordOrder.push(recordId);
 
     const branch = this.branchesById.get(branchId)!;
@@ -2716,92 +2871,71 @@ export class UniSession {
     return record;
   }
 
-  private evictBranchesIfNeeded(protectedBranchId: string | null): void {
-    while (this.branchOrder.length >= this.maxBranches) {
-      let victimIdx = -1;
-      for (let i = 0; i < this.branchOrder.length; i++) {
-        const candidateId = this.branchOrder[i];
-        if (candidateId !== this.activeBranchId && candidateId !== protectedBranchId) {
-          victimIdx = i;
-          break;
-        }
+  private admit(protectedRecord?: string): void {
+    // A detached continuation may still point to its parent's record. Protect
+    // the source until the first child append materializes an independent tip.
+    const pinned = new Set([this.activeRecordId, protectedRecord]);
+    for (const b of this.branchesById.values()) {
+      if (!b.recordIds.length) pinned.add(b.forkRecordId);
+    }
+    const mayDrop = (id: string) => id !== this.activeBranchId &&
+      !this.branchesById.get(id)!.recordIds.some(r => pinned.has(r));
+    const drop = (id: string) => {
+      const retired = this.branchesById.get(id)!;
+      for (const r of retired.recordIds) {
+        this.recordsById.delete(r);
+        this.recordInternals.delete(r);
       }
-      if (victimIdx < 0) {
-        // Fallback: protect `protectedBranchId` over `activeBranchId`
-        for (let i = 0; i < this.branchOrder.length; i++) {
-          if (this.branchOrder[i] !== protectedBranchId) {
-            victimIdx = i;
-            break;
-          }
-        }
+      this.recordOrder.splice(0, this.recordOrder.length,
+        ...this.recordOrder.filter(r => this.recordsById.has(r)));
+      this.branchesById.delete(id);
+      this.branchInternals.delete(id);
+      this.branchOrder.splice(this.branchOrder.indexOf(id), 1);
+    };
+    let retired = false;
+    while (this.branchOrder.length > this.maxBranches ||
+           this.recordOrder.length > this.maxRecords || !this.measureRetained().withinBudget) {
+      retired = true;
+      const victim = [...this.branchesById.keys()].find(mayDrop);
+      if (this.branchOrder.length > this.maxBranches ||
+          (this.recordOrder.length <= this.maxRecords && victim)) {
+        if (!victim) throw new RangeError('No unprotected branch for admission');
+        drop(victim);
+        continue;
       }
-      if (victimIdx < 0) {
-        victimIdx = 0;
+      const id = [...this.recordsById.keys()].find(id => {
+        if (pinned.has(id)) return false;
+        const owner = this.recordsById.get(id)!.branchId;
+        return this.branchInternals.get(owner)?.lastRecordId !== id || mayDrop(owner);
+      });
+      if (!id) throw new RangeError('No unprotected history for admission');
+      const index = this.recordOrder.indexOf(id);
+      const owner = this.recordsById.get(id)!.branchId;
+      if (this.branchInternals.get(owner)?.lastRecordId === id) {
+        drop(owner);
+        continue;
       }
-
-      const victimBranchId = this.branchOrder.splice(victimIdx, 1)[0];
-      const victimBranch = this.branchesById.get(victimBranchId);
-      if (victimBranch) {
-        const victimRecordSet = new Set(victimBranch.recordIds);
-        for (const recId of victimRecordSet) {
-          this.recordsById.delete(recId);
-          this.recordInternals.delete(recId);
-          if (this.activeRecordId === recId) {
-            this.activeRecordId = null;
-            this.activeInspection = null;
-          }
-        }
-        // Compact `recordOrder` in place
-        let write = 0;
-        for (let i = 0; i < this.recordOrder.length; i++) {
-          if (!victimRecordSet.has(this.recordOrder[i])) {
-            this.recordOrder[write++] = this.recordOrder[i];
-          }
-        }
-        this.recordOrder.length = write;
-      }
-      this.branchesById.delete(victimBranchId);
-      this.branchInternals.delete(victimBranchId);
-      if (this.activeBranchId === victimBranchId) {
-        this.activeBranchId = null;
+      const branch = this.branchesById.get(owner)!;
+      this.recordsById.delete(id);
+      this.recordInternals.delete(id);
+      this.recordOrder.splice(index, 1);
+      this.branchesById.set(owner, Object.freeze({
+        ...branch, recordIds: Object.freeze(branch.recordIds.filter(r => r !== id)),
+      }));
+    }
+    if (!retired) return;
+    for (const [id, b] of this.branchesById) {
+      if (b.forkRecordId && !this.recordsById.has(b.forkRecordId)) {
+        this.branchesById.set(id, Object.freeze({
+          ...b, parentBranchId: null, forkRecordId: null, ancestryTruncated: true,
+        }));
       }
     }
-  }
-
-  private evictRecordsIfNeeded(): void {
-    while (this.recordOrder.length >= this.maxRecords) {
-      let victimIdx = -1;
-      for (let i = 0; i < this.recordOrder.length; i++) {
-        if (this.recordOrder[i] !== this.activeRecordId) {
-          victimIdx = i;
-          break;
-        }
-      }
-      if (victimIdx < 0) {
-        victimIdx = 0;
-      }
-
-      const victimRecordId = this.recordOrder.splice(victimIdx, 1)[0];
-      const victimRecord = this.recordsById.get(victimRecordId);
-      this.recordsById.delete(victimRecordId);
-      this.recordInternals.delete(victimRecordId);
-
-      if (victimRecord) {
-        const ownerBranch = this.branchesById.get(victimRecord.branchId);
-        if (ownerBranch) {
-          const filteredIds = ownerBranch.recordIds.filter((id) => id !== victimRecordId);
-          this.branchesById.set(
-            ownerBranch.branchId,
-            Object.freeze({
-              ...ownerBranch,
-              recordIds: Object.freeze(filteredIds),
-            }),
-          );
-        }
-      }
-      if (this.activeRecordId === victimRecordId) {
-        this.activeRecordId = null;
-        this.activeInspection = null;
+    for (const [id, rec] of this.recordsById) {
+      if (rec.parentRecordId && !this.recordsById.has(rec.parentRecordId)) {
+        this.recordsById.set(id, Object.freeze({
+          ...rec, parentRecordId: null, ancestryTruncated: true,
+        }));
       }
     }
   }
@@ -2826,6 +2960,12 @@ export class UniSession {
     return record.routing;
   }
 
+  getSourceImage(branchId: string): UniRgbImage {
+    const b = this.branchesById.get(branchId);
+    if (!b) throw new RangeError('Unknown image branch');
+    return copyImage(this.resolveBranchSourceImage(b, this.branchInternals.get(branchId)!));
+  }
+
   private resolveBranchSourceImage(
     branch: UniSessionBranch,
     internal: InternalBranchState,
@@ -2833,7 +2973,7 @@ export class UniSession {
     if (internal.customSourceImage !== undefined) {
       return internal.customSourceImage;
     }
-    return createUniScenePreset(branch.scenePresetId ?? 'harbor_panorama_16x8');
+    return createUniScenePreset(branch.scenePresetId ?? (branch.taskMode === 'image_edit' ? 'harbor_panorama_16x8' : 'sunlit_cat_16x16'));
   }
 }
 

@@ -7,7 +7,7 @@
  *      (`4,352` / `8,704` / `13,056 B/tok`).
  *   2. Exact `D5` HF-Faithful (`34L U` prefill) vs Elastic-Pruned (`18L U` prefill for
  *      T2I, pruned split-`U` for Editing, `34L` unchanged for Understanding/Grounding)
- *      KV comparisons with `stage2UlpDiff: 0`.
+ *      KV comparisons with optional measured Stage-2 parity.
  *   3. Dual SI/IEC formatted architecture summary lines using `formatSiIecBytes`
  *      (`./spec`) and `formatTokenCount` (`../model/memory`).
  *
@@ -25,6 +25,7 @@ import {
 } from './spec';
 import type {
   UniElasticD5ComparisonReadout,
+  UniKvCacheState,
   UniElasticPrefillMode,
   UniExecutionViewId,
   UniExecutionViewSpec,
@@ -163,11 +164,13 @@ export function buildUniViewArchReadouts(): readonly UniViewArchReadout[] {
  *     dropping `16L` on the 2 pure-`U` rows (`(2 / 3) * (16 / 34)` KV saved) while
  *     retaining `L18..33` `G` on the full source-VQ row.
  *   - Understanding / Grounding / Interleaved: `34L` unchanged (`0` wasted fraction).
- *   - All views guarantee `stage2UlpDiff: 0`.
+ *   - ULPs require two matched outputs.
  */
 export function buildUniElasticD5Comparison(
   viewId: UniExecutionViewId,
   prefixTokens: number,
+  cache?: UniKvCacheState,
+  matched?: readonly [Float32Array, Float32Array],
 ): UniElasticD5ComparisonReadout {
   if (!Number.isInteger(prefixTokens) || prefixTokens < 0) {
     throw new RangeError(`prefixTokens must be a non-negative integer, got ${String(prefixTokens)}`);
@@ -177,7 +180,7 @@ export function buildUniElasticD5Comparison(
   const numLayers = UNI_MINI_CONFIG.numLayers; // 34
   const dualTowerLayers = UNI_MINI_CONFIG.dualTowerLayers; // 18
   const splitLayers = UNI_MINI_CONFIG.splitLayers; // 16
-  const cfgBranches = view.cfgBranches;
+  const cfgBranches = cache?.batchSize ?? view.cfgBranches;
 
   const prodHfFaithfulPrefixKvBytes =
     prefixTokens * cfgBranches * numLayers * PROD_KV_BYTES_PER_LAYER_PER_BRANCH;
@@ -195,13 +198,28 @@ export function buildUniElasticD5Comparison(
     miniSavedPrefixKvBytes =
       prefixTokens * cfgBranches * splitLayers * MINI_KV_BYTES_PER_LAYER_PER_BRANCH;
   } else if (viewId === 'image_edit') {
-    // Rows 0 (uncond) & 1 (vq_dropped) are pure U and drop L18..33; row 2 (full) keeps G on L18..33.
-    elasticPrunedLayersExecuted = numLayers;
-    const pureUPrunedBranches = 2;
-    prodSavedPrefixKvBytes =
-      prefixTokens * pureUPrunedBranches * splitLayers * PROD_KV_BYTES_PER_LAYER_PER_BRANCH;
-    miniSavedPrefixKvBytes =
-      prefixTokens * pureUPrunedBranches * splitLayers * MINI_KV_BYTES_PER_LAYER_PER_BRANCH;
+    // Static cards assume one packed 2x2 source. Live comparisons count
+    // actual routing, including the second image-only path in IP2P.
+    const g = cache ? cache.slabs.reduce((n, slab) =>
+      n + slab.routing.reduce((sum, bit) => sum + bit, 0), 0) : Math.min(prefixTokens, 4);
+    const dead = Math.max(0, prefixTokens * cfgBranches - g);
+    prodSavedPrefixKvBytes = dead * splitLayers * PROD_KV_BYTES_PER_LAYER_PER_BRANCH;
+    miniSavedPrefixKvBytes = dead * splitLayers * MINI_KV_BYTES_PER_LAYER_PER_BRANCH;
+  }
+
+  const generation = viewId === 'image_edit' || viewId === 'text_to_image';
+  let stage2UlpDiff: number | null = null;
+  if (matched && matched[0].length && matched[0].length === matched[1].length) {
+    const [a, b] = matched.map(x => new Int32Array(x.buffer, x.byteOffset, x.length));
+    const rank = (bits: number) => bits < 0 ? -2147483648 - bits : bits;
+    stage2UlpDiff = 0;
+    for (let j = 0; j < a.length; j++) {
+      if (!Number.isFinite(matched[0][j]) || !Number.isFinite(matched[1][j])) {
+        stage2UlpDiff = null;
+        break;
+      }
+      stage2UlpDiff = Math.max(stage2UlpDiff, Math.abs(rank(a[j]) - rank(b[j])));
+    }
   }
 
   const prodElasticPrunedPrefixKvBytes = prodHfFaithfulPrefixKvBytes - prodSavedPrefixKvBytes;
@@ -224,7 +242,10 @@ export function buildUniElasticD5Comparison(
     miniElasticPrunedPrefixKvBytes,
     miniSavedPrefixKvBytes,
     wastedPrefixKvFraction,
-    stage2UlpDiff: 0,
+    elasticUDepth: generation ? dualTowerLayers : numLayers,
+    elasticGDepth: generation ? numLayers : 0,
+    measuredPrefixBytes: cache?.wasteTelemetry.allocatedBytes ?? null,
+    stage2UlpDiff,
   });
 }
 
@@ -266,7 +287,7 @@ export function formatUniArchSummaryLines(
   const wastedPct = (d5.wastedPrefixKvFraction * 100).toFixed(1);
 
   lines.push(
-    `D5 Prefill [${prefillMode}] @ ${formatTokenCount(prefixTokens)} tok: Prod ${formatSiIecBytes(activeProdPrefix)} · Mini ${formatSiIecBytes(activeMiniPrefix)} · Saved ${formatSiIecBytes(d5.prodSavedPrefixKvBytes)} (${wastedPct}%) · Stage-2 ${d5.stage2UlpDiff} ULP`,
+    `D5 Prefill [${prefillMode}] @ ${formatTokenCount(prefixTokens)} tok: Prod ${formatSiIecBytes(activeProdPrefix)} · Mini ${formatSiIecBytes(activeMiniPrefix)} · Saved ${formatSiIecBytes(d5.prodSavedPrefixKvBytes)} (${wastedPct}%) · Stage-2 unmeasured`,
   );
 
   if (readout.badge !== undefined) {

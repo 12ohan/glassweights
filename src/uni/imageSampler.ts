@@ -55,10 +55,9 @@ import {
   stratifiedRandom,
 } from './tree';
 import {
-  UNI_MINI_BOS_TOKEN_ID,
+  UNI_MINI_MASK_TOKEN_ID,
   UNI_MINI_CONFIG,
   UNI_MINI_GEN_FIXED_PREFIX_COUNT,
-  UNI_MINI_IM_START_TOKEN_ID,
   UNI_MINI_PAD_TOKEN_ID,
   UNI_MINI_UND_PAD_TOKEN_ID,
   UNI_MINI_VQ_CODEBOOK_SIZE,
@@ -126,9 +125,10 @@ function clampOpenUnit(u: number): number {
 }
 
 function buildEqualLengthUncondTokens(
-  prefixLen: number,
+  prompt: Int32Array,
   explicitUncond?: ArrayLike<number>,
 ): Int32Array {
+  const prefixLen = prompt.length;
   if (!Number.isInteger(prefixLen) || prefixLen < 1) {
     throw new RangeError(`prefixLen must be an integer >= 1, got ${String(prefixLen)}`);
   }
@@ -149,13 +149,14 @@ function buildEqualLengthUncondTokens(
     return out;
   }
 
-  out[0] = UNI_MINI_BOS_TOKEN_ID;
-  if (prefixLen >= 2) {
-    out[1] = UNI_MINI_IM_START_TOKEN_ID;
-  }
-  for (let i = 2; i < prefixLen; i++) {
-    out[i] = UNI_MINI_PAD_TOKEN_ID;
-  }
+  // HF 5db755a2 sampling.py:430–436,475–480. Mini prompts without
+  // chat delimiters end at their last non-pad token. PAD doubles as EOT.
+  out.set(prompt);
+  let end = prompt.length;
+  while (end && prompt[end - 1] === UNI_MINI_PAD_TOKEN_ID) end--;
+  const first = prompt.indexOf(UNI_MINI_PAD_TOKEN_ID);
+  const second = first < 0 ? -1 : prompt.indexOf(UNI_MINI_PAD_TOKEN_ID, first + 1);
+  out.fill(UNI_MINI_MASK_TOKEN_ID, 0, second >= 0 && second < end ? second + 1 : end);
   return out;
 }
 
@@ -238,7 +239,7 @@ export function applyT2iCfgLogits(
       `uncondLogits (${uncondLogits.length}) and condLogits (${len}) must have equal length`,
     );
   }
-  if (!Number.isFinite(guidanceScale)) {
+  if (!Number.isFinite(Math.fround(guidanceScale))) {
     throw new RangeError(`guidanceScale must be finite, got ${String(guidanceScale)}`);
   }
 
@@ -254,87 +255,52 @@ export function applyT2iCfgLogits(
   return out;
 }
 
-/**
- * 3-branch Editing Dual-CFG logit mixer (`[uncond, vq_dropped, full]`, `U16`):
- *   - `'legacy'` (default `edit_mode = 1`):
- *       `cond = (full + w_img * vq_dropped) / (1 + w_img)`
- *       `guided = (1 + w_txt) * cond - w_txt * uncond`
- *   - `'ip2p'`:
- *       `guided = uncond + w_img * (vq_dropped - uncond) + w_txt * (full - vq_dropped)`
- *   - `'independent'`:
- *       `guided = uncond + w_txt * (full - uncond) + w_img * (full - vq_dropped)`
- *
- * Evaluated element-wise in FP32 via `Math.fround` matching PyTorch FP32.
- */
+export function validateGuidance(mode: UniEditGuidanceMode, t: number, i: number): void {
+  if (!['legacy', 'ip2p', 'independent'].includes(mode)) {
+    throw new RangeError('Unsupported guidanceMode: ' + mode);
+  }
+  if (![t, i].every(x => Number.isFinite(x) && Number.isFinite(Math.fround(x)))) {
+    throw new RangeError('Guidance scales must be finite in FP32');
+  }
+  if (mode === 'legacy' && Math.fround(i) <= -1) {
+    throw new RangeError('legacy guidanceScaleImage must exceed -1 in FP32');
+  }
+}
+
+/** HF 5db755a2 sampling.py:195–212. The middle is M (IP2P) or V (otherwise). */
 export function applyEditDualCfgLogits(
   uncondLogits: Float32Array,
-  vqDroppedLogits: Float32Array,
+  middleLogits: Float32Array,
   fullLogits: Float32Array,
   guidanceMode: UniEditGuidanceMode,
   guidanceScaleText: number,
   guidanceScaleImage: number,
 ): Float32Array {
   const len = fullLogits.length;
-  if (uncondLogits.length !== len || vqDroppedLogits.length !== len) {
+  if (uncondLogits.length !== len || middleLogits.length !== len) {
     throw new RangeError(
-      `uncondLogits (${uncondLogits.length}), vqDroppedLogits (${vqDroppedLogits.length}), and fullLogits (${len}) must have equal length`,
+      `uncondLogits (${uncondLogits.length}), middleLogits (${middleLogits.length}), and fullLogits (${len}) must have equal length`,
     );
   }
-  if (!Number.isFinite(guidanceScaleText) || !Number.isFinite(guidanceScaleImage)) {
-    throw new RangeError(
-      `guidanceScaleText (${String(guidanceScaleText)}) and guidanceScaleImage (${String(guidanceScaleImage)}) must be finite`,
-    );
-  }
-
-  const wTxt = Math.fround(guidanceScaleText);
-  const wImg = Math.fround(guidanceScaleImage);
-  const out = new Float32Array(len);
-
-  if (guidanceMode === 'legacy') {
-    const denom = Math.fround(1.0 + wImg);
-    if (denom === 0) {
-      throw new RangeError('legacy Dual-CFG requires 1 + guidanceScaleImage !== 0');
+  validateGuidance(guidanceMode, guidanceScaleText, guidanceScaleImage);
+  const f32 = Math.fround;
+  const t = f32(guidanceScaleText);
+  const i = f32(guidanceScaleImage);
+  const out = fullLogits.slice();
+  for (let j = 0; j < len; j++) {
+    const f = fullLogits[j];
+    if (!Number.isFinite(f) || (t === 0 && i === 0)) continue;
+    const u = uncondLogits[j], m = middleLogits[j];
+    if (guidanceMode === 'legacy') {
+      const cond = f32(f32(f + f32(i * m)) / f32(1 + i));
+      out[j] = f32(f32(1 + t) * cond) - f32(t * u);
+    } else if (guidanceMode === 'independent') {
+      out[j] = f32(f + f32(t * f32(f - u))) + f32(i * f32(f - m));
+    } else {
+      out[j] = f32(u + f32(f32(1 + i) * f32(m - u))) + f32(f32(1 + t) * f32(f - m));
     }
-    const onePlusWTxt = Math.fround(1.0 + wTxt);
-    for (let i = 0; i < len; i++) {
-      const num = Math.fround(fullLogits[i] + Math.fround(wImg * vqDroppedLogits[i]));
-      const cond = Math.fround(num / denom);
-      out[i] = Math.fround(
-        Math.fround(onePlusWTxt * cond) - Math.fround(wTxt * uncondLogits[i]),
-      );
-    }
-    return out;
   }
-
-  if (guidanceMode === 'ip2p') {
-    for (let i = 0; i < len; i++) {
-      const u = uncondLogits[i];
-      const vq = vqDroppedLogits[i];
-      const f = fullLogits[i];
-      const dImg = Math.fround(vq - u);
-      const dTxt = Math.fround(f - vq);
-      out[i] = Math.fround(
-        Math.fround(u + Math.fround(wImg * dImg)) + Math.fround(wTxt * dTxt),
-      );
-    }
-    return out;
-  }
-
-  if (guidanceMode === 'independent') {
-    for (let i = 0; i < len; i++) {
-      const u = uncondLogits[i];
-      const vq = vqDroppedLogits[i];
-      const f = fullLogits[i];
-      const dTxt = Math.fround(f - u);
-      const dImg = Math.fround(f - vq);
-      out[i] = Math.fround(
-        Math.fround(u + Math.fround(wTxt * dTxt)) + Math.fround(wImg * dImg),
-      );
-    }
-    return out;
-  }
-
-  throw new RangeError(`Unsupported guidanceMode: ${String(guidanceMode)}`);
+  return out;
 }
 
 // ============================================================================
@@ -578,6 +544,7 @@ export function extractCompactTop4Candidates(
 // ============================================================================
 
 export interface UniPreparedGenerationPrefix {
+  readonly middleKind?: 'image_only' | 'vq_dropped';
   readonly cfgBatchSize: UniCfgBatchSize;
   readonly cfgShortCircuitApplied: boolean;
   readonly hfGuidanceZeroDriftNote?: string;
@@ -610,7 +577,7 @@ export function prepareT2iPrefix(
   }
 
   const guidanceScale = options.guidanceScale ?? 3.0;
-  if (!Number.isFinite(guidanceScale)) {
+  if (!Number.isFinite(Math.fround(guidanceScale))) {
     throw new RangeError(`guidanceScale must be finite, got ${String(guidanceScale)}`);
   }
   const prefillMode: UniElasticPrefillMode = options.prefillMode ?? 'hf_faithful';
@@ -620,7 +587,7 @@ export function prepareT2iPrefix(
 
   const perBranchTokens: Int32Array[] = cfgShortCircuitApplied
     ? [condTokens]
-    : [buildEqualLengthUncondTokens(prefixLen, options.uncondPromptTokenIds), condTokens];
+    : [buildEqualLengthUncondTokens(condTokens, options.uncondPromptTokenIds), condTokens];
 
   const perBranchEmbeds: Float32Array[] = [];
   const perBranchRouting: Uint8Array[] = [];
@@ -684,6 +651,8 @@ export function prepareImageEditPrefix(
   bundle: UniFullRuntimeBundle,
   options: UniImageEditSamplerOptions,
 ): UniPreparedGenerationPrefix {
+  const mode = options.guidanceMode ?? 'legacy';
+  validateGuidance(mode, options.guidanceScaleText ?? 1.6, options.guidanceScaleImage ?? 2);
   const instrTokens = Int32Array.from(options.promptTokenIds);
   const instrLen = instrTokens.length;
   if (instrLen < 1) {
@@ -730,22 +699,23 @@ export function prepareImageEditPrefix(
   ); // [4, 8]
   const vqSlotCount = srcPacked.parentRows * srcPacked.parentCols; // 4
 
-  // 3. Instruction embeddings (U) & 4 U pad embeddings for vq_dropped branch
+  // 3. Instruction embeddings (U) & 4 U mask embeddings for vq_dropped branch
   const instrEmbeds = embedUniTextTokens(instrTokens, bundle.core);
-  const pad4Tokens = new Int32Array(vqSlotCount).fill(UNI_MINI_PAD_TOKEN_ID);
-  const pad4Embeds = embedUniTextTokens(pad4Tokens, bundle.core);
+  const drop4Tokens = new Int32Array(vqSlotCount).fill(UNI_MINI_MASK_TOKEN_ID);
+  const drop4Embeds = embedUniTextTokens(drop4Tokens, bundle.core);
 
   const prefixLen = visBlockLen + vqSlotCount + instrLen;
 
   // Row 0: uncond (all U)
-  const uncondTokens = buildEqualLengthUncondTokens(prefixLen, options.uncondPromptTokenIds);
+  const uncondTokens = buildEqualLengthUncondTokens(
+    new Int32Array([...Array(visBlockLen + vqSlotCount).fill(UNI_MINI_MASK_TOKEN_ID), ...instrTokens]), options.uncondPromptTokenIds);
   const emb0 = embedUniTextTokens(uncondTokens, bundle.core);
   const route0 = new Uint8Array(prefixLen); // all U (0)
 
-  // Row 1: vq_dropped (RADIO-H U + 4 U pad + instruction U) -> all U
+  // Row 1: vq_dropped (RADIO-H U + 4 U mask + instruction U) -> all U
   const emb1 = new Float32Array(prefixLen * d);
   emb1.set(visBlockEmbeds, 0);
-  emb1.set(pad4Embeds, visBlockLen * d);
+  emb1.set(drop4Embeds, visBlockLen * d);
   emb1.set(instrEmbeds, (visBlockLen + vqSlotCount) * d);
   const route1 = new Uint8Array(prefixLen); // all U (0)
 
@@ -759,6 +729,12 @@ export function prepareImageEditPrefix(
     route2[visBlockLen + i] = UNI_ROUTE_G;
   }
 
+  // M restores *only* source VQ on top of U (no RADIO or instruction).
+  if (mode === 'ip2p') {
+    emb1.set(emb0);
+    emb1.set(srcPacked.output, visBlockLen * d);
+    route1.set(route2);
+  }
   const perBranchEmbeds: Float32Array[] = [emb0, emb1, emb2];
   const perBranchRouting: Uint8Array[] = [route0, route1, route2];
   const perRowNewKvs: (readonly (UniLayerKvSlice | null)[])[] = [];
@@ -788,6 +764,7 @@ export function prepareImageEditPrefix(
   const prefixCache = appendBatchKvsToCache(emptyCache, perRowNewKvs, perBranchRouting);
 
   return Object.freeze({
+    middleKind: mode === 'ip2p' ? 'image_only' as const : 'vq_dropped' as const,
     cfgBatchSize: 3 as const,
     cfgShortCircuitApplied: false,
     prefixLen,
@@ -796,7 +773,10 @@ export function prepareImageEditPrefix(
     perBranchRouting: Object.freeze(perBranchRouting),
     perBranchResiduals: Object.freeze(perBranchResiduals),
     sourceLetterbox,
-    sourcePaddingMask,
+    sourcePaddingMask: options.lockSourcePaddingVq === false ? {
+      ...sourcePaddingMask, lockMask: new Uint8Array(sourceVqCodes.length),
+      lockedCellCount: 0, editableCellCount: sourceVqCodes.length,
+    } : sourcePaddingMask,
     sourceVqCodes,
   });
 }
@@ -900,7 +880,7 @@ export function runSingleImageDenoiseRound(
   );
 
   // 2. Prepend 4 uncompressed fixed-prefix embeddings -> [10, 8] G-only window
-  const fixedPrefixEmb = embedFixedPrefixTokens(bundle.core.genEmbedding, d);
+  const fixedPrefixEmb = embedFixedPrefixTokens(bundle.core.genEmbedding, d, gainPresetId);
   const windowEmb = new Float32Array(windowLen * d);
   windowEmb.set(fixedPrefixEmb, 0);
   windowEmb.set(packedTarget.output, fixedPrefixCount * d);

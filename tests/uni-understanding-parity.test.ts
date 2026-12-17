@@ -588,13 +588,14 @@ describe('NLD-Uni Full 766-Tensor Multimodal PyTorch 2.15.0 Parity (Gate G2)', (
     }
   });
 
-  it('Category 5: matches <LOC_0..16> Object Grounding (single-tag 16x16 & multi-tag 16x8) at 0-ULP IDs/boxes & <= 5e-5 confidences', () => {
+  it('Category 5: matches PyTorch 2.15.0 <LOC_0..16> Object Grounding (single-tag 16x16 & multi-tag 16x8) at 0-ULP IDs/boxes & <= 5e-5 confidences', () => {
     const sunlitCat = createUniScenePreset('sunlit_cat_16x16');
     const harbor = createUniScenePreset('harbor_panorama_16x8');
 
+    const ground: UniMultimodalFixture['objectGrounding'] = fixture.objectGrounding;
     const groundingCases = [
-      { label: 'grounding.sunlitCatSingle', image: sunlitCat, cfg: fixture.objectGrounding.sunlitCatSingleTag },
-      { label: 'grounding.harborMulti', image: harbor, cfg: fixture.objectGrounding.harborPanoramaMultiTag },
+      { label: 'grounding.sunlitCatSingle', image: sunlitCat, cfg: ground.sunlitCatSingleTag },
+      { label: 'grounding.harborMulti', image: harbor, cfg: ground.harborPanoramaMultiTag },
     ];
 
     for (const c of groundingCases) {

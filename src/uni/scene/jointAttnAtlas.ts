@@ -666,15 +666,15 @@ export function packUniJointAttnAtlas(
   // ==========================================================================
   const overviewX0 = 0;
   const overviewY0 = 80;
+  const visible = (headBase: number, cell: number): boolean =>
+    attn.effectiveMask[cell] !== 0 && Number.isFinite(attn.scores[headBase + cell]);
   for (let h = 0; h < nQ; h++) {
     const headBase = h * fullS * fullK;
     for (let r = 0; r < S; r++) {
       const qRow = qOffset + r;
       for (let c = 0; c < K; c++) {
         const kCol = kOffset + c;
-        const maskBit = attn.effectiveMask[qRow * fullK + kCol]!;
-        const sVal = attn.scores[headBase + qRow * fullK + kCol]!;
-        const isMasked = maskBit === 0 || !Number.isFinite(sVal);
+        const isMasked = !visible(headBase, qRow * fullK + kCol);
         const pVal = attn.probs[headBase + qRow * fullK + kCol]!;
         writer.setTexel(
           overviewX0 + h * K + c,
@@ -710,6 +710,7 @@ export function packUniJointAttnAtlas(
   const scoresHeadSlice = attn.scores.subarray(headOffset, headOffset + fullS * fullK);
   const probsHeadSlice = attn.probs.subarray(headOffset, headOffset + fullS * fullK);
 
+  const visibleMask = attn.effectiveMask.map((_, i) => Number(visible(headOffset, i)));
   const scoreRes = recordPack({
     id: 'scores_selected',
     x0: 0,
@@ -722,7 +723,7 @@ export function packUniJointAttnAtlas(
     colOffset: kOffset,
     mode: 0,
     isMaskOrScore: true,
-    mask: attn.effectiveMask,
+    mask: visibleMask,
     maskCols: fullK,
   });
 
@@ -739,7 +740,7 @@ export function packUniJointAttnAtlas(
     mode: 1,
     scaleOverride: 1.0,
     isMaskOrScore: true,
-    mask: attn.effectiveMask,
+    mask: visibleMask,
     maskCols: fullK,
   });
 

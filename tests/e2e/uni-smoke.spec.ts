@@ -743,3 +743,195 @@ test.describe('Nemotron-Labs-Diffusion-Uni · Full Chromium WebGL2 E2E Suite', (
     guards.assertClean();
   });
 });
+
+// Real CSS coordinates; the debug projection supplies a target, never the hit result.
+for (const dpr of [1, 2]) {
+  test.describe(`Uni client geometry DPR ${dpr}`, () => {
+    test.use({deviceScaleFactor: dpr, reducedMotion: dpr === 1 ? 'no-preference' : 'reduce'});
+    test('Root and Pages: CSS, SVG, WebGL and layer/head pointer identity', async ({page}) => {
+      test.setTimeout(180_000);
+      const guards = attachRuntimeGuards(page);
+      for (const [width,height] of [[1440,900],[1280,330],[390,844],[844,390]]) {
+        await page.setViewportSize({width,height});
+        const base = width === 1280 || width === 390 ? PAGES_BASE_URL : ROOT_BASE_URL + '/';
+        await page.goto(base + 'uni/');
+        await waitForUniSettled(page);
+        const metrics = await page.getByTestId('uni-webgl-canvas').evaluate((node: HTMLCanvasElement) => {
+          const gl = node.getContext('webgl2')!;
+          const r = node.getBoundingClientRect();
+          const vb = document.querySelector<SVGSVGElement>('.uni-ov-svg')!.viewBox.baseVal;
+          const info = gl.getExtension('WEBGL_debug_renderer_info');
+          return {css:[r.width,r.height], backing:[node.width,node.height], svg:[vb.width,vb.height],
+            drawing:[gl.drawingBufferWidth,gl.drawingBufferHeight], lost:gl.isContextLost(),error:gl.getError(),
+            renderer:info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)};
+        });
+        console.log({width,height,dpr,metrics});
+        expect(metrics.error).toBe(0);
+        expect(metrics.lost).toBe(false);
+        expect(metrics.backing).toEqual(metrics.drawing);
+        metrics.css.forEach((v,i)=>{
+          expect(metrics.svg[i]).toBeCloseTo(v,1);
+          expect(metrics.drawing[i]).toBe(Math.round(v*dpr));
+        });
+        if (width >= 1280) {
+          const inspector = page.getByTestId('uni-inspector-cell-slot');
+          const point = await page.evaluate(()=>window.__uniSpatialDebug!.projectCell('g_layer_33'));
+          expect(point).not.toBeNull();
+          await page.mouse.click(point!.x,point!.y);
+          await expect(inspector).toContainText('g_layer_33');
+          await page.evaluate(()=>window.__uniSpatialDebug!.setView('joint_attn'));
+          await waitForUniSettled(page);
+          for (const h of [0,3,4,7]) {
+            const p = await page.evaluate(h=>window.__uniSpatialDebug!.projectCell('softmax_overview',4,(h+.5)/8),h);
+            expect(p).not.toBeNull();
+            await page.mouse.move(p!.x,p!.y);
+            await expect(inspector).toContainText('softmax_overview');
+            await expect(inspector).toContainText('Q'+h);
+            await expect(inspector).toContainText('KV'+Math.floor(h/4));
+            await page.mouse.click(p!.x,p!.y);
+            await expect(inspector).toContainText('Q'+h);
+            console.log({width,dpr,h,x:p!.x,y:p!.y});
+          }
+        }
+        await page.evaluate(()=>{
+          window.__uniSpatialDebug!.setTaskMode('image_edit');
+          window.__uniSpatialDebug!.setView('output_edit');
+        });
+        await waitForUniSettled(page);
+        const strip=page.getByTestId('uni-pixel-strip');
+        await expect(strip).toBeVisible();
+        const bounds=await strip.boundingBox();
+        expect(bounds!.y).toBeGreaterThanOrEqual(0);
+        expect(bounds!.y+bounds!.height).toBeLessThanOrEqual(height);
+        await strip.locator('canvas').last().scrollIntoViewIfNeeded();
+        await page.evaluate(()=>window.__uniSpatialDebug!.startTour(22));
+        const hud=page.getByTestId('uni-tour-hud');
+        expect((await hud.boundingBox())!.height).toBeGreaterThan(85);
+        await page.getByTestId('uni-tour-next-btn').click();
+        expect((await getUniDebug(page)).tourBeatIndex).toBe(23);
+      }
+      guards.assertClean();
+    });
+  });
+}
+
+test('Exact ledger, keyboard scope, alternate exits and OPD session lock',async ({page})=>{
+  test.setTimeout(120_000);
+  const guards=attachRuntimeGuards(page);
+  await page.goto(PAGES_BASE_URL+'uni/');
+  await waitForUniSettled(page);
+  const initial=await getUniDebug(page);
+  const start=()=>page.evaluate(()=>window.__uniSpatialDebug!.startTour(2));
+  await start();
+  await page.locator('.uni-tour-ref-chip').filter({hasText:/^D5$/}).click();
+  await expect(page.locator('.uni-ledger-card')).toHaveCount(1);
+  await expect(page.getByTestId('uni-ledger-card-D5')).toBeVisible();
+  const search=page.getByRole('searchbox',{name:/ledger/i});
+  await search.fill('U1');
+  await expect(page.locator('.uni-ledger-card')).toHaveCount(1);
+  await search.fill('no-such-keyword');
+  await expect(page.getByTestId('uni-ledger-empty')).toBeVisible();
+  await search.press('Escape');
+  await search.press('ArrowRight');
+  expect((await getUniDebug(page)).tourBeatIndex).toBe(2);
+  await page.getByTestId('uni-inspector-tab-ledger').press('ArrowLeft');
+  await expect(page.getByTestId('uni-inspector-tab-architecture')).toBeFocused();
+  expect((await getUniDebug(page)).tourBeatIndex).toBe(2);
+  for (const how of ['tab','hotkey','debug','task']) {
+    if (how!=='tab') await start();
+    if (how==='tab') await page.getByTestId('uni-view-tab-joint_attn').click();
+    if (how==='hotkey') {
+      await page.evaluate(()=> (document.activeElement as HTMLElement)?.blur());
+      await page.keyboard.press('1');
+    }
+    if (how==='debug') await page.evaluate(()=>window.__uniSpatialDebug!.setView('joint_attn'));
+    if (how==='task') await page.evaluate(()=>window.__uniSpatialDebug!.setTaskMode('text_to_image'));
+    await waitForUniSettled(page);
+    expect(await getUniDebug(page)).toMatchObject({tourActive:false,prefillMode:initial.prefillMode,activeRecordId:initial.activeRecordId});
+  }
+  await page.getByTestId('uni-dock-play-pause').click();
+  await page.evaluate(()=>window.__uniSpatialDebug!.setView('opd_readonly'));
+  const locked=await getUniDebug(page);
+  const key=await page.evaluate(()=>window.__uniSpatialDebug!.continuationKey());
+  for(const name of ['step-back','step-forward','fork-branch','scrubber','execute-step','play-pause','task-image_edit','prefill-hf_faithful']){
+    const control=page.getByTestId('uni-dock-'+name);
+    await expect(control).toBeDisabled();
+    await control.dispatchEvent(name === 'scrubber' ? 'input' : 'click');
+  }
+  await page.evaluate(()=>{
+    const d=window.__uniSpatialDebug!;
+    d.setTaskMode('image_edit');
+    d.setPrefillMode('hf_faithful');
+  });
+  await waitFrames(page,4);
+  const after=await getUniDebug(page);
+  expect(after.activeRecordId).toBe(locked.activeRecordId);
+  expect(after.taskMode).toBe(locked.taskMode);
+  expect(after.memoryAudit).toEqual(locked.memoryAudit);
+  expect(after.branchCount).toBe(locked.branchCount);
+  expect(await page.evaluate(()=>window.__uniSpatialDebug!.continuationKey())).toBe(key);
+  guards.assertClean();
+});
+
+test('WebGL2 restore twice on glass and sheets, allocation failure and clean retry',async ({page})=>{
+  test.setTimeout(150_000);
+  const guards=attachRuntimeGuards(page);
+  await page.goto(ROOT_BASE_URL+'/uni/');
+  await waitForUniSettled(page);
+  const canvas=page.getByTestId('uni-webgl-canvas');
+  const fallback=page.getByTestId('uni-webgl-fallback');
+  const cycle=async (fail=false)=>{
+    const counts=await canvas.evaluate(async (node:HTMLCanvasElement,fail)=>{
+      const gl=node.getContext('webgl2')!;
+      const ext=gl.getExtension('WEBGL_lose_context')!;
+      const event=(type:string)=>new Promise<void>(resolve=>node.addEventListener(type,()=>resolve(),{once:true}));
+      const lost=event('webglcontextlost');
+      ext.loseContext();
+      await lost;
+      const allocate=gl.createBuffer,remove=gl.deleteBuffer;
+      const live=new Set<WebGLBuffer>();
+      let attempts=0;
+      if(fail){
+        gl.createBuffer=()=>{
+          if(++attempts===3)return null as unknown as WebGLBuffer;
+          const b=allocate.call(gl); if(b)live.add(b);return b;
+        };
+        gl.deleteBuffer=b=>{if(b)live.delete(b);remove.call(gl,b);};
+      }
+      const restored=event('webglcontextrestored');
+      await new Promise(resolve=>setTimeout(resolve,100));
+      ext.restoreContext();
+      await restored;
+      gl.createBuffer=allocate;
+      gl.deleteBuffer=remove;
+      return {attempts,live:live.size};
+    },fail);
+    if(fail){
+      expect(counts.attempts).toBeGreaterThanOrEqual(3);
+      expect(counts.live).toBe(0);
+      await expect(fallback).toBeVisible();
+      await expect(fallback).toHaveAttribute('role','alert');
+    }else{
+      await expect(fallback).toBeHidden();
+      await waitForUniSettled(page);
+    }
+  };
+  for(const mode of ['joint_attn','ball_tree'] as const){
+    await page.evaluate(m=>window.__uniSpatialDebug!.setView(m),mode);
+    await waitForUniSettled(page);
+    const before=await getUniDebug(page);
+    const pixels=await canvas.screenshot();
+    for(let i=0;i<2;i++){
+      await cycle();
+      const after=await getUniDebug(page);
+      expect(after.atlasKey).toBe(before.atlasKey);
+      expect(after.activeRecordId).toBe(before.activeRecordId);
+      expect(after.glErrorCount).toBe(0);
+      expect((await canvas.screenshot()).equals(pixels)).toBe(true);
+    }
+  }
+  await cycle(true);
+  await cycle();
+  await assertCanvasNonBlank(canvas,'retry after failed resource allocation');
+  guards.assertClean();
+});

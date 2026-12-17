@@ -585,7 +585,7 @@ export function buildUniMacroScene(
   const viewReadouts = buildUniViewArchReadouts();
   const viewReadout =
     viewReadouts.find((v) => v.viewId === executionViewId) ?? viewReadouts[0]!;
-  const d5Comparison = buildUniElasticD5Comparison(executionViewId, prefixTokens);
+  const d5Comparison = buildUniElasticD5Comparison(executionViewId, prefixTokens, ctx?.executionViewId === executionViewId && ctx.branch.prefixCache.seqLen === prefixTokens ? ctx.branch.prefixCache : undefined);
   const profile = resolveUniMacroExecutionProfile(executionViewId, prefillMode);
   const bundle = ctx?.bundle ?? (standaloneBundle ??= createDefaultUniRuntimeBundle());
   const uSignals = layerSignals(bundle, ctx?.record, 'u');
@@ -1373,7 +1373,7 @@ export function buildUniMacroScene(
             ? `Elastic-Pruned: 0 Wasted KV (Saved ${wastedPctStr}%)`
             : `${viewReadout.label} (${viewReadout.paperShorthand})`,
       sublabel: isD5GenerativeView
-        ? `Stage-2 Equivalence: ${d5Comparison.stage2UlpDiff} ULP · B_cfg=${d5Comparison.cfgBranches}`
+        ? `Stage-2 Equivalence: unmeasured · B_cfg=${d5Comparison.cfgBranches}`
         : executionViewId === 'interleaved_mixed'
           ? UNI_SCENE_INTERLEAVED_BADGE
           : `Active ${formatBillions(viewReadout.prodActiveParams)} · Resident ${formatSiIecBytes(viewReadout.prodResidentHfBytes)}`,
@@ -1396,7 +1396,7 @@ export function buildUniMacroScene(
           : isD5GenerativeView
             ? prefillMode === 'hf_faithful'
               ? '16 Wasted Split-U Bays'
-              : '0 Wasted KV · 0 ULP'
+              : '0 Wasted KV · unmeasured'
             : undefined,
     },
   );
@@ -1452,9 +1452,9 @@ export function buildUniMacroScene(
       label: isD5GenerativeView
         ? prefillMode === 'hf_faithful'
           ? `D5: HF-Faithful (34L U Prefill · ${SPLIT_LAYERS}L / ${wastedPctStr}% KV Waste)`
-          : `D5: Elastic-Pruned (18L U + 34L G · 0 Wasted KV · ${d5Comparison.stage2UlpDiff} ULP)`
+          : `D5: Elastic-Pruned (18L U + 34L G · 0 Wasted KV · unmeasured)`
         : prefillMode === 'elastic_pruned'
-          ? `D5: Elastic-Pruned (34L Active · ${d5Comparison.stage2UlpDiff} ULP)`
+          ? `D5: Elastic-Pruned (34L Active · unmeasured)`
           : 'D5: HF-Faithful (34L Active)',
       tone:
         isD5GenerativeView && prefillMode === 'hf_faithful'
@@ -1505,7 +1505,7 @@ export function buildUniMacroScene(
   const subtitle = isD5GenerativeView
     ? prefillMode === 'hf_faithful'
       ? `${viewReadout.label} · HF-Faithful 34L U Prefill (${SPLIT_LAYERS}L / ${wastedPctStr}% prefix KV wasted) · Active ${formatBillions(viewReadout.prodActiveParams)} vs Eager HF ${formatBillions(viewReadout.prodEagerHfParams)}`
-      : `${viewReadout.label} · Elastic-Pruned (18L U + 34L G · 0 wasted KV · ${d5Comparison.stage2UlpDiff}-ULP Stage-2) · Active ${formatBillions(viewReadout.prodActiveParams)}`
+      : `${viewReadout.label} · Elastic-Pruned (18L U + 34L G · 0 wasted KV · Stage-2 unmeasured) · Active ${formatBillions(viewReadout.prodActiveParams)}`
     : executionViewId === 'interleaved_mixed'
       ? `${viewReadout.label} (${viewReadout.paperShorthand}) · ${UNI_SCENE_INTERLEAVED_BADGE}`
       : `${viewReadout.label} (${viewReadout.paperShorthand}) · Active ${formatBillions(viewReadout.prodActiveParams)} · 34L U (G omitted)`;

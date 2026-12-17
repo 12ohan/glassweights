@@ -36,8 +36,8 @@ Clean-Room Mathematical Reference (zero NVIDIA/Adobe source code or checkpoints)
        `N=1` binary MDM limit & `guidanceScale=0` `U30` `B_cfg=1` short-circuit).
     3. Full 3-branch Dual-CFG Image Editing trajectory on non-square
        `harbor_panorama_16x8 -> 16x16` (`B_cfg=3`, `lockSourcePaddingVq=True`,
-       `cropToSource=True`, default `legacy` `w_txt=1.6, w_img=2.0`, PLUS 1-step
-       Dual-CFG checks for `independent` & `ip2p`, proving 0-ULP `elastic_pruned`
+       `cropToSource=True`, default `legacy` `w_txt=1.6, w_img=2.0`, PLUS full
+       Dual-CFG trajectories for `independent` & `ip2p`, proving 0-ULP `elastic_pruned`
        vs `hf_faithful` and 0-ULP locked padding cells across every round).
     4. Read-only OPD reference parity: `129`-bucket `tail_kl` (`reverseKl`,
        `forwardKl`, `arOpdLoss`, `selfConsistencyLoss`), `matched_sigmas(0.9, 1024, 40)`,
@@ -1018,52 +1018,20 @@ def stratified_random(n: int = 4, seed: int = 42) -> list[int]:
             j = rng.next_uint32() % (i + 1)
             arr[i], arr[j] = arr[j], arr[i]
 
-    total = n * n
-    levels = int(round(math.log2(n)))
-    occupied = [0] * total
+    if n == 1:
+        return [0]
     order: list[int] = []
-
-    for k in range(levels):
-        blocks_per_side = 1 << k
-        num_blocks = blocks_per_side * blocks_per_side
-        child_size = n >> (k + 1)
-        block_size = child_size * 2
-        child_area = child_size * child_size
-
-        block_order = list(range(num_blocks))
-        fisher_yates(block_order)
-
-        for b_idx in block_order:
-            br = b_idx // blocks_per_side
-            bc = b_idx % blocks_per_side
-            quad_order = [0, 1, 2, 3]
-            fisher_yates(quad_order)
-
-            for q in quad_order:
-                qr = q >> 1
-                qc = q & 1
-                r0 = br * block_size + qr * child_size
-                c0 = bc * block_size + qc * child_size
-                has_occ = False
-                for dr in range(child_size):
-                    for dc in range(child_size):
-                        if occupied[(r0 + dr) * n + (c0 + dc)] == 1:
-                            has_occ = True
-                            break
-                    if has_occ:
-                        break
-                if not has_occ:
-                    pick = rng.next_uint32() % child_area
-                    dr = pick // child_size
-                    dc = pick % child_size
-                    flat = (r0 + dr) * n + (c0 + dc)
-                    occupied[flat] = 1
-                    order.append(flat)
-
-    if len(order) < total:
-        rem = [flat for flat in range(total) if occupied[flat] == 0]
-        fisher_yates(rem)
-        order.extend(rem)
+    for k in range(1, n.bit_length()):
+        side = 2 ** k
+        size = n // side
+        cells = list(range(side * side))
+        fisher_yates(cells)
+        occupied = {(x // n // size, x % n // size) for x in order}
+        for cell in cells:
+            r, c = divmod(cell, side)
+            if (r, c) not in occupied:
+                y, x = divmod(rng.next_uint32() % (size * size), size)
+                order.append((r * size + y) * n + c * size + x)
     return order
 
 
@@ -1120,7 +1088,7 @@ def apply_t2i_cfg(uncond: torch.Tensor, cond: torch.Tensor, w: float) -> torch.T
 
 def apply_edit_dual_cfg(
     uncond: torch.Tensor,
-    vq_drop: torch.Tensor,
+    middle: torch.Tensor,
     full: torch.Tensor,
     mode: str,
     w_txt: float,
@@ -1129,12 +1097,12 @@ def apply_edit_dual_cfg(
     wt = float(torch.tensor(w_txt, dtype=torch.float32).item())
     wi = float(torch.tensor(w_img, dtype=torch.float32).item())
     if mode == "legacy":
-        cond = (full + wi * vq_drop) / (1.0 + wi)
+        cond = (full + wi * middle) / (1.0 + wi)
         return ((1.0 + wt) * cond - wt * uncond).to(torch.float32)
     if mode == "ip2p":
-        return (uncond + wi * (vq_drop - uncond) + wt * (full - vq_drop)).to(torch.float32)
+        return (uncond + (1 + wi) * (middle - uncond) + (1 + wt) * (full - middle)).to(torch.float32)
     if mode == "independent":
-        return (uncond + wt * (full - uncond) + wi * (full - vq_drop)).to(torch.float32)
+        return (full + wt * (full - uncond) + wi * (full - middle)).to(torch.float32)
     raise ValueError(f"Unsupported mode: {mode}")
 
 
@@ -1337,14 +1305,14 @@ def run_image_trajectory_pytorch(
     letterbox_info: dict[str, Any] | None = None,
     crop_to_source: bool = False,
     verify_elastic_pruned_zero_ulp: bool = True,
-    capture_dual_cfg_modes_round0: bool = False,
+    fixed_gain: float,
     capture_final_round_logits: bool = True,
 ) -> dict[str, Any]:
     b_cfg = len(per_branch_embeds)
     schedule = semantic_tree_activation_counts(16, activation_steps, refinement_steps, 5.0, 0)
     unmask_order = stratified_random(4, 42)
     gen_emb = weights["encoder.gen_embedding.weight"]
-    fixed_prefix_emb = gen_emb[torch.tensor(UNI_GEN_FIXED_PREFIX_IDS, dtype=torch.int64)]
+    fixed_prefix_emb = gen_emb[torch.tensor(UNI_GEN_FIXED_PREFIX_IDS, dtype=torch.int64)] * fixed_gain
     all_g = torch.ones(10, dtype=torch.int64)
 
     # Stage 1 prefill in BOTH hf_faithful and (optionally) elastic_pruned
@@ -1385,7 +1353,6 @@ def run_image_trajectory_pytorch(
 
     step_records: list[dict[str, Any]] = []
     round0_guided_logits: list[float] | None = None
-    round0_alt_modes: dict[str, list[float]] | None = None
     final_round_guided_logits: list[float] | None = None
 
     for r in range(schedule["totalRounds"]):
@@ -1451,31 +1418,6 @@ def run_image_trajectory_pytorch(
 
         if r == 0:
             round0_guided_logits = to_f32_list(guided, f"{task_kind}.r0.guidedLogits")
-            if capture_dual_cfg_modes_round0 and b_cfg == 3:
-                round0_alt_modes = {
-                    "independent": to_f32_list(
-                        apply_edit_dual_cfg(
-                            branch_logits[0],
-                            branch_logits[1],
-                            branch_logits[2],
-                            "independent",
-                            guidance_scale_text,
-                            guidance_scale_image,
-                        ),
-                        "edit.r0.independent",
-                    ),
-                    "ip2p": to_f32_list(
-                        apply_edit_dual_cfg(
-                            branch_logits[0],
-                            branch_logits[1],
-                            branch_logits[2],
-                            "ip2p",
-                            guidance_scale_text,
-                            guidance_scale_image,
-                        ),
-                        "edit.r0.ip2p",
-                    ),
-                }
         if capture_final_round_logits and r == schedule["totalRounds"] - 1:
             final_round_guided_logits = to_f32_list(guided, f"{task_kind}.rLast.guidedLogits")
 
@@ -1558,8 +1500,6 @@ def run_image_trajectory_pytorch(
         "outputWidth": int(output_rgb.shape[2]),
         "outputHeight": int(output_rgb.shape[1]),
     }
-    if round0_alt_modes is not None:
-        out["round0DualCfgAltModes"] = round0_alt_modes
     return out
 
 
@@ -1599,23 +1539,17 @@ def compute_tail_kl_pytorch(
     p_t_u = target_probs.to(torch.float64)[u_idx]
     p_s_u = student_probs.to(torch.float64)[u_idx]
 
-    raw_t = torch.cat(
-        [
-            torch.clamp(p_t_u, min=tail_floor),
-            torch.clamp(1.0 - p_t_u.sum(dim=0, keepdim=True), min=tail_floor),
-        ]
-    )
-    raw_s = torch.cat(
-        [
-            torch.clamp(p_s_u, min=tail_floor),
-            torch.clamp(1.0 - p_s_u.sum(dim=0, keepdim=True), min=tail_floor),
-        ]
-    )
-    p_t = raw_t / raw_t.sum()
-    p_s = raw_s / raw_s.sum()
+    def target(x: torch.Tensor) -> torch.Tensor:
+        total = x.sum().item()
+        if total >= 1:
+            x = x * ((1-tail_floor)/total)
+        return torch.cat([x, x.new_tensor([1-total if total < 1 else tail_floor])])
 
-    reverse_kl = max(0.0, float((p_s * torch.log(p_s / p_t)).sum().item()))
-    forward_kl = max(0.0, float((p_t * torch.log(p_t / p_s)).sum().item()))
+    p_t, p_s = target(p_t_u), target(p_s_u)
+    tiny = torch.finfo(torch.float64).tiny
+    ratio = p_t.clamp_min(tiny).log() - p_s.clamp_min(tiny).log()
+    reverse_kl = max(0.0, -(p_s * ratio).sum().item())
+    forward_kl = max(0.0, (p_t * ratio).sum().item())
     return {
         "unionIndices": union,
         "bucketCount": len(union) + 1,
@@ -1631,13 +1565,17 @@ def compute_tail_kl_pytorch(
 def compute_matched_sigmas_pytorch(
     r: float = 0.9, seq_len: int = 1024, steps: int = 40, sigma_end: float = 0.02
 ) -> dict[str, Any]:
-    frac = min(1.0, max(0.0, (seq_len - 256.0) / (4096.0 - 256.0)))
-    mu = 0.5 + frac * (1.15 - 0.5)
-    exp_mu = math.exp(mu)
-    t_start = r / (r + exp_mu * (1.0 - r))
-    t_end = sigma_end / (sigma_end + exp_mu * (1.0 - sigma_end))
-    t_grid = torch.linspace(t_start, t_end, steps, dtype=torch.float64)
-    sigmas = (exp_mu / (exp_mu + (1.0 / t_grid - 1.0))).to(torch.float32)
+    if not (sigma_end == .02 and sigma_end < r <= 1 and steps >= 2 and seq_len >= 1):
+        raise ValueError("invalid schedule")
+    mu = .5 + (seq_len-256)*.4/7936
+    k = math.exp(mu)
+    warp = lambda x: k*x/(1+(k-1)*x)
+    c = (1-warp(1/steps))/.98
+    s = 1-c*(1-r)
+    start = s/(k-(k-1)*s)
+    grid = torch.arange(steps,0,-1,dtype=torch.float64)/steps
+    selected = torch.cat((grid.new_tensor([start]), grid[grid < start-1e-12]))
+    sigmas = 1-(1-warp(selected))/c
     return {
         "r": r,
         "seqLen": seq_len,
@@ -1645,6 +1583,8 @@ def compute_matched_sigmas_pytorch(
         "mu": mu,
         "sigmaStart": r,
         "sigmaEnd": sigma_end,
+        "sampleCount": len(selected),
+        "selected": to_f32_list(selected, "opd.selected"),
         "sigmas": to_f32_list(sigmas, "opd.sigmas"),
     }
 
@@ -1738,9 +1678,8 @@ def scene_to_tensor(scene: dict[str, Any]) -> torch.Tensor:
 
 
 def build_equal_uncond_tokens(prefix_len: int) -> list[int]:
-    if prefix_len == 1:
-        return [UNI_BOS_ID]
-    return [UNI_BOS_ID, UNI_IM_START_ID] + [UNI_PAD_ID] * (prefix_len - 2)
+    # The canonical mini prompts have no EOT/padding or trailing plan.
+    return [25] * prefix_len
 
 
 def main() -> None:
@@ -1751,6 +1690,7 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(description="Generate compact PyTorch 2.15.0 UNI3 diffusion parity fixtures")
     parser.add_argument("--params-dir", type=Path, default=DEFAULT_PARAMS_DIR)
+    parser.add_argument("--phase1", action="store_true", help="write changed fields for tests/uni-diffusion-reference.json")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT_PATH)
     args = parser.parse_args()
 
@@ -1835,6 +1775,7 @@ def main() -> None:
         attention_scaling=attention_scaling,
         tree=tree,
         combined_scale=mini_gen_scale,
+        fixed_gain=float(gain_presets["mini_default"]["generationEmbeddingScale"]),
         activation_steps=8,
         refinement_steps=4,
         guidance_mode=None,
@@ -1857,6 +1798,7 @@ def main() -> None:
         attention_scaling=attention_scaling,
         tree=tree,
         combined_scale=mini_gen_scale,
+        fixed_gain=float(gain_presets["mini_default"]["generationEmbeddingScale"]),
         activation_steps=8,
         refinement_steps=1,
         guidance_mode=None,
@@ -1880,6 +1822,7 @@ def main() -> None:
         attention_scaling=attention_scaling,
         tree=tree,
         combined_scale=mini_gen_scale,
+        fixed_gain=float(gain_presets["mini_default"]["generationEmbeddingScale"]),
         activation_steps=8,
         refinement_steps=4,
         guidance_mode=None,
@@ -1912,12 +1855,12 @@ def main() -> None:
 
     edit_instr_tokens = [1, 10, 30, 36, 9]  # <s> <|im_start|> edit bright sky
     instr_emb = embed_table[torch.tensor(edit_instr_tokens, dtype=torch.int64)]
-    pad4_emb = embed_table[torch.tensor([UNI_PAD_ID] * 4, dtype=torch.int64)]
+    drop4_emb = embed_table[torch.tensor([25] * 4, dtype=torch.int64)]
     edit_prefix_len = 2 + 4 + len(edit_instr_tokens)  # 11
     edit_uncond_tokens = build_equal_uncond_tokens(edit_prefix_len)
 
     edit_emb0 = embed_table[torch.tensor(edit_uncond_tokens, dtype=torch.int64)]
-    edit_emb1 = torch.cat([harbor_vis_embs, pad4_emb, instr_emb], dim=0)
+    edit_emb1 = torch.cat([harbor_vis_embs, drop4_emb, instr_emb], dim=0)
     edit_emb2 = torch.cat([harbor_vis_embs, src_packed_emb, instr_emb], dim=0)
 
     edit_route0 = torch.zeros(edit_prefix_len, dtype=torch.int64)
@@ -1925,32 +1868,38 @@ def main() -> None:
     edit_route2 = torch.zeros(edit_prefix_len, dtype=torch.int64)
     edit_route2[2:6] = 1  # 4 packed source-VQ G slots
 
-    edit_harbor_legacy = run_image_trajectory_pytorch(
-        task_kind="image_edit",
-        per_branch_embeds=[edit_emb0, edit_emb1, edit_emb2],
-        per_branch_routing=[edit_route0, edit_route1, edit_route2],
-        weights=weights,
-        cfg=cfg,
-        inv_freq=inv_freq,
-        attention_scaling=attention_scaling,
-        tree=tree,
-        combined_scale=mini_gen_scale,
-        activation_steps=8,
-        refinement_steps=4,
-        guidance_mode="legacy",
-        guidance_scale_text=1.6,
-        guidance_scale_image=2.0,
-        temperature=0.8,
-        initial_codes=shared_initial_codes,
-        round_uniforms_list=shared_round_uniforms,
-        round_rand_bits_list=shared_round_rand_bits,
-        locked_mask=harbor_pad_mask,
-        locked_source=harbor_src_codes,
-        letterbox_info=harbor_lb_info,
-        crop_to_source=True,
-        verify_elastic_pruned_zero_ulp=True,
-        capture_dual_cfg_modes_round0=True,
-    )
+    # HF 5db755a2 sampling.py:475–496,629–640: M restores only source VQ.
+    image_only = edit_emb0.clone()
+    image_only[2:6] = src_packed_emb
+    edits = {}
+    for mode in ("legacy", "independent", "ip2p"):
+        ip2p = mode == "ip2p"
+        edits[mode] = run_image_trajectory_pytorch(
+            task_kind="image_edit",
+            per_branch_embeds=[edit_emb0, image_only if ip2p else edit_emb1, edit_emb2],
+            per_branch_routing=[edit_route0, edit_route2 if ip2p else edit_route1, edit_route2],
+            weights=weights,
+            cfg=cfg,
+            inv_freq=inv_freq,
+            attention_scaling=attention_scaling,
+            tree=tree,
+            combined_scale=mini_gen_scale,
+            fixed_gain=float(gain_presets["mini_default"]["generationEmbeddingScale"]),
+            activation_steps=8,
+            refinement_steps=4,
+            guidance_mode=mode,
+            guidance_scale_text=1.6,
+            guidance_scale_image=2.0,
+            temperature=0.8,
+            initial_codes=shared_initial_codes,
+            round_uniforms_list=shared_round_uniforms,
+            round_rand_bits_list=shared_round_rand_bits,
+            locked_mask=harbor_pad_mask,
+            locked_source=harbor_src_codes,
+            letterbox_info=harbor_lb_info,
+            crop_to_source=True,
+            verify_elastic_pruned_zero_ulp=True,
+        )
 
     # 4. Read-Only OPD Reference Parity
     opd_ref = build_opd_reference_fixture()
@@ -2002,11 +1951,17 @@ def main() -> None:
             "promptTokenIds": edit_instr_tokens,
             "sourceVqCodes": harbor_src_codes,
             "sourcePaddingMask": harbor_pad_mask,
-            "harborLegacy": edit_harbor_legacy,
+            "trajectories": edits,
         },
         "opdRef": opd_ref,
     }
 
+    if args.phase1:
+        # Keep unchanged variates and backbone controls in the immutable v1 fixture.
+        fixture = {k: fixture[k] for k in (
+            "torchVersion", "pythonVersion", "weightsSha256", "t2i", "imageEdit", "opdRef"
+        )}
+        fixture["stratifiedOrder4Seed42"] = stratified_4_42
     args.out.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(fixture, separators=(",", ":"), allow_nan=False)
     args.out.write_text(payload, encoding="utf-8")

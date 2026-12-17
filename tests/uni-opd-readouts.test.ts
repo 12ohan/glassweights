@@ -123,20 +123,20 @@ describe('UNI3 Slice 3B-opd — Read-Only OPD Reference (U24 / U28)', () => {
     expect(sigmasRes.steps).toBe(40);
     expect(sigmasRes.sigmaStart).toBe(0.9);
     expect(sigmasRes.sigmaEnd).toBe(0.02);
-    expect(sigmasRes.sigmas.length).toBe(40);
+    expect(sigmasRes.sigmas.length).toBe(34);
 
-    const expectedMu = 0.5 + ((1024 - 256) / (4096 - 256)) * (1.15 - 0.5);
+    const expectedMu = 0.5 + 768 * .4 / 7936;
     expect(sigmasRes.mu).toBeCloseTo(expectedMu, 12);
     expect(sigmasRes.sigmas[0]).toBeCloseTo(0.9, 6);
-    expect(sigmasRes.sigmas[39]).toBeCloseTo(0.02, 6);
+    expect(sigmasRes.sigmas[33]).toBeCloseTo(0.02, 6);
 
     for (let i = 1; i < sigmasRes.sigmas.length; i++) {
       expect(sigmasRes.sigmas[i]).toBeLessThan(sigmasRes.sigmas[i - 1]!);
     }
 
-    // Clamp behavior outside [256, 4096]
-    expect(computeMatchedSigmas(0.9, 128, 10).mu).toBe(0.5);
-    expect(computeMatchedSigmas(0.9, 8192, 10).mu).toBe(1.15);
+    // Linear extrapolation, no clamp
+    expect(computeMatchedSigmas(0.9, 128, 10).mu).toBe(.5 - 128 * .4 / 7936);
+    expect(computeMatchedSigmas(0.9, 8192, 10).mu).toBeCloseTo(.9, 12);
   });
 
   it('evaluates read-only Flow Editing OPD: x^r = 0.1*x0 + 0.9*delta and exact_ce + 0.2 * grouped_ce', () => {
@@ -270,16 +270,16 @@ describe('UNI3 Slice 3B-opd — Architectural Readouts & D5 Elastic Comparison',
     expect(t2i.miniElasticPrunedPrefixKvBytes).toBe(16 * 2 * 18 * 128);
     expect(t2i.miniSavedPrefixKvBytes).toBe(16 * 2 * 16 * 128);
     expect(t2i.wastedPrefixKvFraction).toBeCloseTo(16 / 34, 12);
-    expect(t2i.stage2UlpDiff).toBe(0);
+    expect(t2i.stage2UlpDiff).toBeNull();
 
     const edit = buildUniElasticD5Comparison('image_edit', 16);
     expect(edit.cfgBranches).toBe(3);
     expect(edit.hfFaithfulLayersExecuted).toBe(34);
     expect(edit.elasticPrunedLayersExecuted).toBe(34);
-    expect(edit.prodSavedPrefixKvBytes).toBe(16 * 2 * 16 * 4_096);
-    expect(edit.miniSavedPrefixKvBytes).toBe(16 * 2 * 16 * 128);
-    expect(edit.wastedPrefixKvFraction).toBeCloseTo((2 / 3) * (16 / 34), 12);
-    expect(edit.stage2UlpDiff).toBe(0);
+    expect(edit.prodSavedPrefixKvBytes).toBe(44 * 16 * 4_096);
+    expect(edit.miniSavedPrefixKvBytes).toBe(44 * 16 * 128);
+    expect(edit.wastedPrefixKvFraction).toBeCloseTo((44 / 48) * (16 / 34), 12);
+    expect(edit.stage2UlpDiff).toBeNull();
 
     for (const viewId of [
       'text_understanding',
@@ -293,7 +293,7 @@ describe('UNI3 Slice 3B-opd — Architectural Readouts & D5 Elastic Comparison',
       expect(cmp.prodSavedPrefixKvBytes).toBe(0);
       expect(cmp.miniSavedPrefixKvBytes).toBe(0);
       expect(cmp.wastedPrefixKvFraction).toBe(0);
-      expect(cmp.stage2UlpDiff).toBe(0);
+      expect(cmp.stage2UlpDiff).toBeNull();
     }
 
     expect(() => buildUniElasticD5Comparison('text_to_image', -1)).toThrow(RangeError);
@@ -304,7 +304,7 @@ describe('UNI3 Slice 3B-opd — Architectural Readouts & D5 Elastic Comparison',
     expect(t2iLines.length).toBeGreaterThanOrEqual(6);
     expect(t2iLines.some((line) => line.includes('GB') && line.includes('GiB'))).toBe(true);
     expect(t2iLines.some((line) => line.includes('16K (16,384)'))).toBe(true);
-    expect(t2iLines.some((line) => line.includes('elastic_pruned') && line.includes('0 ULP'))).toBe(
+    expect(t2iLines.some((line) => line.includes('elastic_pruned') && line.includes('unmeasured'))).toBe(
       true,
     );
 

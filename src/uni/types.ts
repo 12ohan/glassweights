@@ -1614,7 +1614,9 @@ export interface UniUnderstandingOpdResult {
 export interface UniMatchedSigmasResult {
   readonly r: number; // 0.9
   readonly seqLen: number;
-  readonly steps: number; // 40
+  readonly steps: number; // requested grid size
+  readonly sampleCount: number;
+  readonly selected: Float32Array;
   readonly mu: number;
   readonly sigmaStart: number; // 0.9
   readonly sigmaEnd: number; // 0.02
@@ -1801,6 +1803,7 @@ export interface UniSessionBranch {
   readonly branchId: string;
   readonly parentBranchId: string | null;
   readonly forkRecordId: string | null;
+  readonly ancestryTruncated?: boolean;
   readonly label: string;
   readonly taskMode: UniSessionTaskMode;
   readonly prefillMode: UniElasticPrefillMode;
@@ -1830,6 +1833,7 @@ export interface UniSessionRecord {
   readonly recordId: string;
   readonly branchId: string;
   readonly parentRecordId: string | null;
+  readonly ancestryTruncated?: boolean;
   readonly stepIndex: number;
   readonly kind: UniSessionRecordKind;
   readonly taskMode: UniSessionTaskMode;
@@ -1923,5 +1927,8 @@ export interface UniElasticD5ComparisonReadout {
   readonly miniElasticPrunedPrefixKvBytes: number;
   readonly miniSavedPrefixKvBytes: number;
   readonly wastedPrefixKvFraction: number;
-  readonly stage2UlpDiff: 0;
+  readonly elasticUDepth: number;
+  readonly elasticGDepth: number;
+  readonly measuredPrefixBytes: number | null;
+  readonly stage2UlpDiff: number | null;
 }

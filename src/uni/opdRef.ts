@@ -175,13 +175,9 @@ function softmaxToFloat32(logits: Float32Array): Float32Array {
  *      unseen indices from `studentTop[0..kS-1]` until `|I| === min(V, topKStudent)`
  *      (yielding `128` union indices + `1` tail bucket = `129` buckets for `V >= 128`).
  *   4. Sort `unionIndices` ascending by token index for canonical cross-runtime comparison.
- *   5. For each bucket `b in 0..|I|-1` (`idx = unionIndices[b]`):
- *        `rawP[b] = max(tailFloor, p[idx])`
- *      For the residual tail bucket `b = |I|`:
- *        `rawP[|I|] = max(tailFloor, 1.0 - sum_{v in I} p[v])`
- *      Normalize each bucket vector `pBuckets[b] = rawP[b] / sum_j rawP[j]`
- *      so both `pTargetBuckets` and `pStudentBuckets` form strictly positive
- *      probability distributions summing to `1.0`.
+ *   5. Generic selected-support KL, NOT the unsupported trainer teacher-tail
+ *      redistribution. Preserve zeros and every positive residual; only
+ *      saturated heads require rescaling (NV 16916949 loss_math.py:38–55).
  *   6. Compute `reverseKl = D_KL(p_s || p_t)` and `forwardKl = D_KL(p_t || p_s)`.
  */
 export function computeTailKlBuckets(
@@ -243,44 +239,25 @@ export function computeTailKlBuckets(
   const unionLen = unionIndices.length;
   const bucketCount = unionLen + 1;
 
-  const rawT = new Float64Array(bucketCount);
-  const rawS = new Float64Array(bucketCount);
-  let sumUnionT = 0;
-  let sumUnionS = 0;
-
-  for (let b = 0; b < unionLen; b++) {
-    const idx = unionIndices[b];
-    const pT = targetProbs[idx];
-    const pS = studentProbs[idx];
-    sumUnionT += pT;
-    sumUnionS += pS;
-    rawT[b] = Math.max(tailFloor, pT);
-    rawS[b] = Math.max(tailFloor, pS);
+  function buckets(input: Float32Array): Float64Array {
+    const result = new Float64Array(bucketCount);
+    let sum = 0;
+    for (let b = 0; b < unionLen; b++) sum += result[b] = input[unionIndices[b]];
+    result[unionLen] = sum < 1 ? 1 - sum : tailFloor;
+    if (sum >= 1) {
+      for (let b = 0; b < unionLen; b++) result[b] *= (1 - tailFloor) / sum;
+    }
+    return result;
   }
-
-  rawT[unionLen] = Math.max(tailFloor, 1.0 - sumUnionT);
-  rawS[unionLen] = Math.max(tailFloor, 1.0 - sumUnionS);
-
-  let normSumT = 0;
-  let normSumS = 0;
+  const target = buckets(targetProbs), student = buckets(studentProbs);
+  const pTargetBuckets = Float32Array.from(target);
+  const pStudentBuckets = Float32Array.from(student);
+  let reverseKl = 0, forwardKl = 0;
+  const log = (x: number) => Math.log(Math.max(2 ** -1022, x));
   for (let b = 0; b < bucketCount; b++) {
-    normSumT += rawT[b];
-    normSumS += rawS[b];
-  }
-
-  const pTargetBuckets = new Float32Array(bucketCount);
-  const pStudentBuckets = new Float32Array(bucketCount);
-  let reverseKl = 0;
-  let forwardKl = 0;
-
-  for (let b = 0; b < bucketCount; b++) {
-    const pTNorm = rawT[b] / normSumT;
-    const pSNorm = rawS[b] / normSumS;
-    pTargetBuckets[b] = Math.fround(pTNorm);
-    pStudentBuckets[b] = Math.fround(pSNorm);
-
-    reverseKl += pSNorm * Math.log(pSNorm / pTNorm);
-    forwardKl += pTNorm * Math.log(pTNorm / pSNorm);
+    const delta = log(target[b]) - log(student[b]);
+    reverseKl -= student[b] * delta;
+    forwardKl += target[b] * delta;
   }
 
   return Object.freeze({
@@ -363,50 +340,33 @@ export function evaluateUnderstandingOpdRef(
 // CONTINUOUS-FLOW EDITING OPD: MATCHED SIGMAS & HYBRID CE (§5.3, `U24`)
 // ============================================================================
 
-/**
- * Invert Qwen-Image dynamic shift `timeShift(mu, t) = exp(mu) / (exp(mu) + (1 / t - 1))`
- * between endpoints `r` (`0.9`) and `sigmaEnd` (`0.02`) for `steps` (`40`) points.
- */
+/** NV teachers.py:16–29,111–115: select raw points, then remap strength. */
 export function computeMatchedSigmas(
   r = 0.9,
   seqLen = 1024,
   steps = 40,
   sigmaEnd = 0.02,
 ): UniMatchedSigmasResult {
-  if (!Number.isFinite(r) || !Number.isFinite(sigmaEnd) || !(0 < sigmaEnd && sigmaEnd < r && r < 1)) {
-    throw new RangeError(
-      `Expected 0 < sigmaEnd < r < 1, got sigmaEnd=${String(sigmaEnd)}, r=${String(r)}`,
-    );
+  if (sigmaEnd !== .02 || !(r > .02 && r <= 1)) throw new RangeError('Expected .02 < r <= 1');
+  if (!Number.isSafeInteger(steps) || steps < 2) throw new RangeError('Expected at least two grid points');
+  if (!Number.isSafeInteger(seqLen) || seqLen < 1) throw new RangeError('Invalid sequence length');
+  const mu = .5 + (seqLen - 256) * .4 / 7936;
+  const k = Math.exp(mu);
+  const warp = (x: number) => k * x / (1 + (k - 1) * x);
+  const c = (1 - warp(1 / steps)) / .98;
+  if (!(c > 0)) throw new RangeError('Unrepresentable schedule');
+  const s = 1 - c * (1 - r);
+  const start = s / (k - (k - 1) * s);
+  const count = Math.max(0, Math.ceil((start - 1e-12) * steps) - 1);
+  const selected = new Float32Array(count + 1);
+  const sigmas = new Float32Array(count + 1);
+  for (let j = 0; j <= count; j++) {
+    const x = j === 0 ? start : (count + 1 - j) / steps;
+    selected[j] = x;
+    sigmas[j] = 1 - (1 - warp(x)) / c;
   }
-  if (!Number.isInteger(steps) || steps < 2) {
-    throw new RangeError(`steps must be an integer >= 2, got ${String(steps)}`);
-  }
-  if (!Number.isFinite(seqLen) || seqLen < 1) {
-    throw new RangeError(`seqLen must be >= 1, got ${String(seqLen)}`);
-  }
-
-  const frac = Math.min(1, Math.max(0, (seqLen - 256) / (4096 - 256)));
-  const mu = 0.5 + frac * (1.15 - 0.5);
-  const expMu = Math.exp(mu);
-
-  const tStart = r / (r + expMu * (1 - r));
-  const tEnd = sigmaEnd / (sigmaEnd + expMu * (1 - sigmaEnd));
-
-  const sigmas = new Float32Array(steps);
-  for (let k = 0; k < steps; k++) {
-    const t = tStart + (tEnd - tStart) * (k / (steps - 1));
-    sigmas[k] = Math.fround(expMu / (expMu + (1 / t - 1)));
-  }
-
-  return Object.freeze({
-    r,
-    seqLen,
-    steps,
-    mu,
-    sigmaStart: r,
-    sigmaEnd,
-    sigmas,
-  });
+  return Object.freeze({ r, seqLen, steps, sampleCount: selected.length, mu,
+    sigmaStart: r, sigmaEnd, selected, sigmas });
 }
 
 /**

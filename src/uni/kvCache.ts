@@ -145,7 +145,7 @@ export function createEmptyUniKvCache(
   const capacity = options.capacity ?? UNI_MINI_CONFIG.kvCapacity;
   assertValidCapacity(capacity);
 
-  const prefillMode: UniElasticPrefillMode = options.prefillMode ?? 'hf_faithful';
+  const prefillMode: UniElasticPrefillMode = options.downstreamTarget !== 'g' ? 'hf_faithful' : options.prefillMode ?? 'hf_faithful';
   const downstreamTarget: 'u' | 'g' = options.downstreamTarget ?? 'u';
   const slabs: readonly UniKvPositionSlab[] = Object.freeze([]);
   const wasteTelemetry = computeUniKvWasteTelemetry(
@@ -239,7 +239,7 @@ export function appendBatchKvsToCache(
   //   - Joint layers (l < 18): null is strictly forbidden on every row.
   //   - Split layers (l >= 18): null is permitted iff that row has zero G tokens;
   //     if all rows are null, store `layers[l] = null`; if some rows are non-null,
-  //     allocate `layers[l]` leaving null U-only rows zero-filled (skipped at 0 ULP).
+  //     pack only retained G positions, resolving physical rows by rank in the routing bits.
   const layerAllocated = new Uint8Array(numLayers);
   for (let l = 0; l < numLayers; l++) {
     const isSplit = l >= dualTowerLayers;
@@ -295,34 +295,42 @@ export function appendBatchKvsToCache(
     const layers: (UniLayerBatchKv | null)[] = new Array<UniLayerBatchKv | null>(numLayers).fill(
       null,
     );
+    let byteLength = 0;
     let allocatedLayerCount = 0;
+    const pruned = cache.prefillMode === 'elastic_pruned' && cache.downstreamTarget === 'g';
+    const gCount = routing.reduce((n, route) => n + route, 0);
 
     for (let l = 0; l < numLayers; l++) {
       if (layerAllocated[l] === 0) continue;
 
-      const k = new Float32Array(batchSize * kvDim);
-      const v = new Float32Array(batchSize * kvDim);
+      const compact = pruned && l >= dualTowerLayers;
+      const rows = compact ? gCount : batchSize;
+      if (!rows) continue;
+      const k = new Float32Array(rows * kvDim);
+      const v = new Float32Array(rows * kvDim);
+      let rank = 0;
       const srcOffset = t * kvDim;
 
       for (let b = 0; b < batchSize; b++) {
         const slice = perRowNewKvs[b][l];
-        if (slice === null) continue; // Null U-only split row remains zero-filled (0-ULP skipped)
-        const dstOffset = b * kvDim;
+        if (compact && routing[b] === UNI_ROUTE_U) continue;
+        if (!slice) throw new RangeError('Absent live cache row');
+        const dstOffset = rank++ * kvDim;
         for (let c = 0; c < kvDim; c++) {
           k[dstOffset + c] = slice.k[srcOffset + c];
           v[dstOffset + c] = slice.v[srcOffset + c];
         }
       }
 
+      byteLength += k.byteLength + v.byteLength;
       layers[l] = Object.freeze({
-        batchSize,
+        batchSize: rows as UniCfgBatchSize,
         k,
         v,
       });
       allocatedLayerCount += 1;
     }
 
-    const byteLength = allocatedLayerCount * KV_PAIR_COUNT * batchSize * kvDim * FLOAT32_BYTES;
 
     newSlabs[t] = Object.freeze({
       positionIndex: seqLen + t,
@@ -382,6 +390,16 @@ export function appendSingleRowKvsToCache(
  *
  * Returns `null` for any layer whose slabs are `null` (e.g. `L18..33` under `elastic_pruned` T2I).
  */
+/** Rank over the slab's existing routing bits: no extra map or retained buffer.
+ * Logical positions remain unchanged; -1 is a masked U cell, not row zero. */
+export function physicalKvRow(slab: UniKvPositionSlab, layer: number, row: number): number {
+  if (slab.prefillMode !== 'elastic_pruned' || layer < UNI_MINI_CONFIG.dualTowerLayers) return row;
+  if (slab.routing[row] !== UNI_ROUTE_G) return -1;
+  let rank = 0;
+  for (let i = 0; i < row; i++) rank += slab.routing[i];
+  return rank;
+}
+
 export function extractRowPastKvs(
   cache: UniKvCacheState,
   batchRow: number,
@@ -408,12 +426,12 @@ export function extractRowPastKvs(
     return { pastKvs, pastRouting };
   }
 
-  const rowOffset = batchRow * kvDim;
+
 
   for (let l = 0; l < numLayers; l++) {
     let anyAllocated = false;
     for (let t = 0; t < seqLen; t++) {
-      if (cache.slabs[t].layers[l] !== null) {
+      if (cache.slabs[t].layers[l] !== null && physicalKvRow(cache.slabs[t], l, batchRow) >= 0) {
         anyAllocated = true;
         break;
       }
@@ -437,6 +455,8 @@ export function extractRowPastKvs(
         // Pruned U position in split layer: masked out by split-tower routing, left zeroed.
         continue;
       }
+      const rowOffset = physicalKvRow(cache.slabs[t], l, batchRow) * kvDim;
+      if (rowOffset < 0) continue;
       const dstOffset = t * kvDim;
       for (let c = 0; c < kvDim; c++) {
         k[dstOffset + c] = layerKv.k[rowOffset + c];

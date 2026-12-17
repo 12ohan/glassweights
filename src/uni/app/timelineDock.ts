@@ -22,15 +22,12 @@ import type { UniSession } from '../session';
 import { formatSiIecBytes } from '../spec';
 import {
   UNI_MINI_CONFIG,
-  UNI_MINI_EOS_TOKEN_ID,
-  UNI_MINI_MASK_TOKEN_ID,
   type UniEditGuidanceMode,
   type UniElasticPrefillMode,
   type UniExecutionViewId,
   type UniGainPresetId,
   type UniScenePresetId,
   type UniSessionBranch,
-  type UniSessionRecord,
   type UniSessionTaskMode,
 } from '../types';
 import { handleUniTablistKeydown, syncRovingTabindex } from './a11yHelpers';
@@ -100,7 +97,6 @@ export function sessionTaskModeToDockChoice(mode: UniSessionTaskMode): UniDockTa
   }
 }
 
-const UNI_DEFAULT_UNDERSTANDING_MAX_NEW_TOKENS = 8;
 
 /**
  * Compact structural signature for `<select>` branch options so `createUniTimelineDock`
@@ -117,137 +113,20 @@ export function computeBranchOptionsSignature(
   return parts.join(';;');
 }
 
-function resolveBranchInitialPromptLen(
-  session: UniSession,
-  branch: UniSessionBranch,
-): number {
-  let cursorBranch: UniSessionBranch | undefined = branch;
-  let hops = 0;
-  while (cursorBranch && hops < 16) {
-    if (cursorBranch.recordIds.length > 0) {
-      const firstRec = session.getRecord(cursorBranch.recordIds[0]!);
-      if (firstRec && firstRec.kind === 'prefill') {
-        return firstRec.routing.length;
-      }
-    }
-    if (!cursorBranch.parentBranchId) break;
-    cursorBranch = session.getBranch(cursorBranch.parentBranchId);
-    hops += 1;
-  }
-  if (branch.recordIds.length > 0) {
-    const firstRec = session.getRecord(branch.recordIds[0]!);
-    if (firstRec) return firstRec.positionIds[0] ?? 0;
-  }
-  return 0;
-}
-
-function canBranchExecuteAnotherStep(
-  session: UniSession,
-  branch: UniSessionBranch | undefined,
-  lastRecord: UniSessionRecord | undefined,
-  tourActive: boolean,
-  maxRecords: number,
-  totalSessionRecords: number,
-  opts?: {
-    readonly maxNewTokens?: number;
-    readonly branchFinished?: boolean;
-  },
-): boolean {
-  if (!branch || tourActive) return false;
-  if (opts?.branchFinished === true) return false;
-  if (totalSessionRecords >= maxRecords) return false;
-
-  // Respect explicit completion signals if exposed by UniSession or a branch wrapper
-  const maybeFinishedFn = (
-    session as unknown as { isBranchFinished?: (branchId: string) => boolean }
-  ).isBranchFinished;
-  if (typeof maybeFinishedFn === 'function' && maybeFinishedFn.call(session, branch.branchId)) {
-    return false;
-  }
-  if ((branch as unknown as { finished?: boolean }).finished === true) {
-    return false;
-  }
-
-  if (branch.taskMode === 'text_to_image' || branch.taskMode === 'image_edit') {
-    const totalRounds = branch.schedule?.totalRounds ?? 0;
-    if (totalRounds <= 0) return false;
-    if (lastRecord?.kind === 'image_denoise' && lastRecord.imageState) {
-      return lastRecord.imageState.roundIndex + 1 < totalRounds;
-    }
-    return branch.recordIds.length < 1 + totalRounds;
-  }
-
-  if (branch.taskMode === 'object_grounding') {
-    if (!lastRecord || lastRecord.kind === 'prefill') return true;
-    const tokens = lastRecord.textState?.tokenIds;
-    if (!tokens) return false;
-    for (let i = 0; i < tokens.length; i++) {
-      if (tokens[i] === UNI_MINI_MASK_TOKEN_ID) return true;
-    }
-    return false;
-  }
-
-  // `text_understanding` | `visual_understanding`
-  const effectiveMaxNewTokens = opts?.maxNewTokens ?? UNI_DEFAULT_UNDERSTANDING_MAX_NEW_TOKENS;
-  if (effectiveMaxNewTokens <= 0) return false;
-
-  const initialPromptLen = resolveBranchInitialPromptLen(session, branch);
-  const generatedTokens = Math.max(0, branch.prefixCache.seqLen - initialPromptLen);
-
-  if (!lastRecord || lastRecord.kind === 'prefill') {
-    const defaultBlockLen = 4;
-    return (
-      generatedTokens < effectiveMaxNewTokens &&
-      branch.prefixCache.seqLen + defaultBlockLen <= branch.prefixCache.capacity
-    );
-  }
-
-  const tokens = lastRecord.textState?.tokenIds;
-  const blockLength = tokens && tokens.length > 0 ? tokens.length : 4;
-  let hasRemainingMask = false;
-  if (tokens) {
-    for (let i = 0; i < tokens.length; i++) {
-      if (tokens[i] === UNI_MINI_EOS_TOKEN_ID) return false;
-      if (tokens[i] === UNI_MINI_MASK_TOKEN_ID) {
-        hasRemainingMask = true;
-      }
-    }
-  }
-
-  // Mid-block denoising steps still have [MASK] slots to unmask within the active block
-  if (hasRemainingMask) {
-    return true;
-  }
-
-  // Block just committed: check maxNewTokens budget, partial-block budget truncation, and KV room
-  if (generatedTokens >= effectiveMaxNewTokens) {
-    return false;
-  }
-  const blockEndPos = (lastRecord.positionIds[0] ?? initialPromptLen) + blockLength;
-  if (blockEndPos > branch.prefixCache.seqLen) {
-    // Commit cropped the block short (EOS or custom maxNewTokens < blockLength boundary)
-    return false;
-  }
-  if (branch.prefixCache.seqLen + blockLength > branch.prefixCache.capacity) {
-    return false;
-  }
-  return true;
-}
-
 function buildLayerTelemetrySummary(
   executionViewId: UniExecutionViewId,
   prefillMode: UniElasticPrefillMode,
   branch: UniSessionBranch | undefined,
 ): string {
   const prefixTokens = Math.max(0, branch?.prefixCache.seqLen ?? 0);
-  const d5 = buildUniElasticD5Comparison(executionViewId, prefixTokens);
+  const d5 = buildUniElasticD5Comparison(executionViewId, prefixTokens, branch?.prefixCache);
   const wastedPct = (d5.wastedPrefixKvFraction * 100).toFixed(1);
 
   if (executionViewId === 'text_to_image' || executionViewId === 'image_edit') {
     if (prefillMode === 'elastic_pruned') {
-      return `${d5.elasticPrunedLayersExecuted}L U + 34L G · KV ${prefixTokens} tok (${formatSiIecBytes(d5.miniElasticPrunedPrefixKvBytes)}, 0 wasted)`;
+      return `${d5.elasticUDepth}L U + 34L G · KV ${prefixTokens} tok (${formatSiIecBytes(d5.measuredPrefixBytes ?? d5.miniElasticPrunedPrefixKvBytes)}, 0 wasted)`;
     }
-    return `${d5.hfFaithfulLayersExecuted}L U + 34L G · KV ${prefixTokens} tok (${wastedPct}% split-U waste)`;
+    return `${d5.hfFaithfulLayersExecuted}L U + 34L G · KV ${prefixTokens} tok (${formatSiIecBytes(d5.measuredPrefixBytes ?? d5.miniHfFaithfulPrefixKvBytes)}, ${wastedPct}% split-U waste)`;
   }
 
   return `34L U · KV ${prefixTokens}/${UNI_MINI_CONFIG.kvCapacity} tok · B_cfg=${d5.cfgBranches}`;
@@ -261,19 +140,22 @@ export function buildUniTimelineDockState(
   session: UniSession,
   opts?: {
     readonly isPlaying?: boolean;
+    readonly readOnly?: boolean;
     readonly tourActive?: boolean;
     readonly activeRecordId?: string | null;
     readonly maxNewTokens?: number;
     readonly branchFinished?: boolean;
   },
 ): UniTimelineDockState {
-  const isPlaying = opts?.isPlaying === true;
+  const readOnly = !!opts?.readOnly;
+  const isPlaying = !readOnly && opts?.isPlaying === true;
   const tourActive = opts?.tourActive === true;
   const activeRecordId =
     opts?.activeRecordId !== undefined ? opts.activeRecordId : session.getActiveRecordId();
 
   const activeRecord = activeRecordId ? session.getRecord(activeRecordId) : undefined;
-  const activeBranchId = activeRecord ? activeRecord.branchId : session.getActiveBranchId();
+  const activeBranchId = activeRecord && activeRecordId !== session.getActiveRecordId()
+    ? activeRecord.branchId : session.getActiveBranchId();
   const activeBranch = activeBranchId ? session.getBranch(activeBranchId) : undefined;
 
   const taskMode: UniSessionTaskMode = activeBranch?.taskMode ?? 'text_to_image';
@@ -292,27 +174,13 @@ export function buildUniTimelineDockState(
   const rawIdx = activeRecordId ? recordIds.indexOf(activeRecordId) : -1;
   const currentStepIndex = rawIdx >= 0 ? rawIdx : Math.max(0, totalRecordsInBranch - 1);
 
-  const canStepBack = !tourActive && totalRecordsInBranch > 0 && currentStepIndex > 0;
+  const canStepBack = !readOnly && !tourActive && totalRecordsInBranch > 0 && currentStepIndex > 0;
   const canStepForward =
-    !tourActive && totalRecordsInBranch > 0 && currentStepIndex < totalRecordsInBranch - 1;
+    !readOnly && !tourActive && totalRecordsInBranch > 0 && currentStepIndex < totalRecordsInBranch - 1;
 
-  const lastRecordId =
-    totalRecordsInBranch > 0 ? recordIds[totalRecordsInBranch - 1]! : undefined;
-  const lastRecord = lastRecordId ? session.getRecord(lastRecordId) : undefined;
   const memoryAudit = session.auditMemory();
-
-  const canExecuteStep = canBranchExecuteAnotherStep(
-    session,
-    activeBranch,
-    lastRecord,
-    tourActive,
-    memoryAudit.maxRecords,
-    memoryAudit.recordCount,
-    {
-      ...(opts?.maxNewTokens !== undefined ? { maxNewTokens: opts.maxNewTokens } : {}),
-      ...(opts?.branchFinished !== undefined ? { branchFinished: opts.branchFinished } : {}),
-    },
-  );
+  const canExecuteStep = !!activeBranch && !readOnly && !tourActive && !opts?.branchFinished &&
+    !session.isBranchFinished(activeBranch.branchId);
 
   const allBranches = session.getAllBranches();
   const branches: UniTimelineBranchSummary[] = allBranches.map((b) =>
@@ -344,7 +212,8 @@ export function buildUniTimelineDockState(
     canStepForward,
     canExecuteStep,
     isPlaying,
-    tourActive,
+    tourActive, readOnly,
+    canFork: !readOnly && !tourActive && !!activeRecordId && session.canFork(activeRecordId),
     branches: Object.freeze(branches),
     memoryAudit,
     layerSummary,
@@ -528,14 +397,14 @@ export function createUniTimelineDock(
     syncRovingTabindex(taskButtons, activeTaskIdx);
     for (let i = 0; i < taskButtons.length; i++) {
       taskButtons[i]!.classList.toggle('is-active', i === activeTaskIdx);
-      taskButtons[i]!.disabled = state.tourActive;
+      taskButtons[i]!.disabled = (state.tourActive || state.readOnly);
     }
 
-    stepBackBtn.disabled = state.tourActive || !state.canStepBack;
-    stepFwdBtn.disabled = state.tourActive || !state.canStepForward;
-    executeBtn.disabled = !state.canExecuteStep || state.tourActive;
-    forkBtn.disabled = state.tourActive || state.activeRecordId === null;
-    playBtn.disabled = state.tourActive || state.totalRecordsInBranch <= 1;
+    stepBackBtn.disabled = (state.tourActive || state.readOnly) || !state.canStepBack;
+    stepFwdBtn.disabled = (state.tourActive || state.readOnly) || !state.canStepForward;
+    executeBtn.disabled = !state.canExecuteStep || (state.tourActive || state.readOnly);
+    forkBtn.disabled = !state.canFork;
+    playBtn.disabled = (state.tourActive || state.readOnly) || state.totalRecordsInBranch <= 1;
     playBtn.textContent = state.isPlaying ? '⏸ Pause' : '▶ Play';
     playBtn.setAttribute('aria-pressed', state.isPlaying ? 'true' : 'false');
 
@@ -543,7 +412,7 @@ export function createUniTimelineDock(
     scrubber.min = '0';
     scrubber.max = String(maxIdx);
     scrubber.value = String(Math.max(0, Math.min(maxIdx, state.currentStepIndex)));
-    scrubber.disabled = state.tourActive || state.totalRecordsInBranch <= 1;
+    scrubber.disabled = (state.tourActive || state.readOnly) || state.totalRecordsInBranch <= 1;
 
     const displayCur = state.totalRecordsInBranch > 0 ? state.currentStepIndex + 1 : 0;
     stepLabel.textContent = `Step ${displayCur} / ${state.totalRecordsInBranch}`;
@@ -562,15 +431,16 @@ export function createUniTimelineDock(
       }
     }
     branchSelect.value = state.activeBranchId ?? '';
-    branchSelect.disabled = state.tourActive || state.branches.length === 0;
+    branchSelect.disabled = (state.tourActive || state.readOnly) || state.branches.length === 0;
 
     const isHf = state.prefillMode === 'hf_faithful';
     hfBtn.classList.toggle('is-active', isHf);
     hfBtn.setAttribute('aria-pressed', isHf ? 'true' : 'false');
-    hfBtn.disabled = state.tourActive;
+    hfBtn.disabled = (state.tourActive || state.readOnly);
     prunedBtn.classList.toggle('is-active', !isHf);
     prunedBtn.setAttribute('aria-pressed', !isHf ? 'true' : 'false');
-    prunedBtn.disabled = state.tourActive;
+    prunedBtn.disabled = state.tourActive || state.readOnly ||
+      (state.taskMode !== 'text_to_image' && state.taskMode !== 'image_edit');
 
     const usedMiB = (state.memoryAudit.totalRetainedBytes / (1024 * 1024)).toFixed(2);
     const maxMiB = (state.memoryAudit.maxAllowedBytes / (1024 * 1024)).toFixed(2);

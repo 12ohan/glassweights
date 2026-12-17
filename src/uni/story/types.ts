@@ -60,7 +60,7 @@ export interface UniTourBeatSpec {
   readonly takeaway: string;
   readonly narrative: string;
   readonly equation?: string;
-  readonly ledgerRefs: readonly string[];
+  readonly ledgerRefs: readonly import('../spec').UniLedgerReference[];
   readonly viewMode: UniSpatialViewMode;
   readonly taskMode: UniSessionTaskMode;
   readonly executionViewId: UniExecutionViewId;

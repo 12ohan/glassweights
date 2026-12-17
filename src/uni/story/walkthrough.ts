@@ -1,3 +1,4 @@
+import { analyzePrimeDepthFloorMismatch } from '../tree';
 /**
  * Milestone UNI6 — Slice 6A: 5-Act, 28-Beat Guided Pedagogical Tour
  * (`src/uni/story/walkthrough.ts`)
@@ -106,6 +107,10 @@ export const UNI_TOUR_ACTS: readonly UniTourActSummary[] = Object.freeze([
 // 28-BEAT PEDAGOGICAL TOUR SPECIFICATION (INDICES 0..27)
 // ============================================================================
 
+const u26Stages = analyzePrimeDepthFloorMismatch(17, 4).rows.filter(r => r.stageIndex > 0 && r.stageIndex < 4);
+const trainLevels = `[${u26Stages.map(r => r.trainLevel).join(', ')}]`;
+const inferLevels = `[${u26Stages.map(r => r.inferLevel).join(', ')}]`;
+
 export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
   // --------------------------------------------------------------------------
   // ACT I (Beats 0..4) — Unified Multimodal Challenge & Elastic MoT
@@ -123,7 +128,7 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       'Unifying visual understanding and image synthesis inside a single dense backbone forces gradients from semantic text prediction and discrete pixel modeling to fight over shared weights. NLD-Uni solves this with an Elastic Mixture-of-Transformers: parallel 34-layer U (mineral indigo) and G (emerald-teal) towers whose RMSNorm, 32Q/8KV GQA projections, and 3.5× SwiGLU MLPs share zero parameters—only the non-parametric YaRN RoPE inv_freq buffer is shared across all 1,557 BF16 checkpoint tensors.',
     equation:
       'P_ckpt = 18,267,552,262 params (36.535 GB / 34.026 GiB)  |  P_layer,1-branch = 218.11M',
-    ledgerRefs: Object.freeze(['U1', 'U2', 'D1']),
+    ledgerRefs: Object.freeze(['U1', 'U2', 'D1'] as const),
     viewMode: 'macro',
     taskMode: 'text_to_image',
     executionViewId: 'text_to_image',
@@ -153,7 +158,7 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       'While the paper describes decoupling "the final half" of layers, core.py:70-79 hardcodes dual_tower_layers = 18 (absent from config.json, U5). Layers L0..17 (18 layers, 3.926B per tower) are bridged by luminous joint-attention cross-couplers so G queries read U prompt semantics; at the L17 | L18 divider rail, layers L18..33 (16 layers, 3.490B per tower) split apart into strictly decoupled U⊥G towers.',
     equation:
       'L0..17: 18 Joint (split_tower = False, 52.94%)  |  L18..33: 16 Split (split_tower = True, 47.06%)',
-    ledgerRefs: Object.freeze(['U5', 'D1']),
+    ledgerRefs: Object.freeze(['U5', 'D1'] as const),
     viewMode: 'macro',
     taskMode: 'text_to_image',
     executionViewId: 'text_to_image',
@@ -183,7 +188,7 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       'In HF-Faithful mode (sampling.py:686), Stage-1 prompt prefill executes all 34 Understanding layers, highlighting U L18..33 in amber with protruding wasted-KV slabs. During Stage-2 image denoising, attention.py:81 sets drop_cached_understanding = True in split layers L18..33—meaning 16/34 = 47.1% of T2I prefix KV cache (and 32/102 = 31.4% across 3-branch Editing) plus 3.49B executed U parameters (16.85B eager vs 13.36B active) are computed and discarded.',
     equation:
       'KV_waste(T2I) = 16 / 34 = 47.1%  |  KV_waste(Edit, B_cfg = 3) = 32 / 102 = 31.4%',
-    ledgerRefs: Object.freeze(['U6', 'D5']),
+    ledgerRefs: Object.freeze(['U6', 'D5'] as const),
     viewMode: 'macro',
     taskMode: 'text_to_image',
     executionViewId: 'text_to_image',
@@ -210,10 +215,10 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
     takeaway:
       'Pruning U prefill at L17 (18L U + 34L G) eliminates 100% of split-layer U KV waste while matching Stage-2 outputs to 0 ULP.',
     narrative:
-      'Switching the D5 toggle to Elastic-Pruned ghosts U L18..33 immediately during T2I and Editing prefill: zero split-layer U KV slabs are allocated, reducing the causal graph cleanly to 13.36B (T2I) or 14.24B (Edit). Because L18..33 G queries never read cached U keys, our PyTorch 2.15.0 parity suite verifies exact 0-ULP equivalence between Elastic-Pruned and eager 34-layer HF-Faithful Stage-2 trajectories.',
+      'Switching the D5 toggle to Elastic-Pruned ghosts U L18..33 immediately during T2I and Editing prefill: zero split-layer U KV slabs are allocated, reducing the causal graph cleanly to 13.36B (T2I) or 14.24B (Edit). Because L18..33 G queries never read cached U keys, compare equal-variates Stage 2 against eager HF-Faithful. The view does not measure a pair of trajectories.',
     equation:
       'Elastic-Pruned(T2I) = 18L U + 34L G (0 wasted KV)  ⇒  max|Stage2_pruned − Stage2_HF| = 0 ULP',
-    ledgerRefs: Object.freeze(['U6', 'D5']),
+    ledgerRefs: Object.freeze(['U6', 'D5'] as const),
     viewMode: 'macro',
     taskMode: 'text_to_image',
     executionViewId: 'text_to_image',
@@ -238,21 +243,21 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
     beatInAct: 5,
     title: 'Task-Reactive Tower Dimming Across Execution Views',
     takeaway:
-      'Each task lights only its causal-graph towers—8.50B Text, 9.19B VLM, 13.36B T2I, 14.24B Edit, and 18.27B Interleaved (U7).',
+      'Each task lights only its causal-graph towers—8.50B Text, 9.19B VLM, 13.36B T2I, 14.24B Edit, and 17.12B mixed backbone, 18.27B full model (U7).',
     narrative:
       'NLD-Uni adapts its active compute graph by task: Understanding & Grounding dim the entire 34-layer G tower (9.19B active, matching SGLang’s selective loader; U29); T2I & Editing prune U L18..33 while lighting G L0..33; and Interleaved Mixed routing activates all 68 tower blocks (17.12B dual backbone / 18.27B full). Notice the explicit U7 honesty badge: core.py supports mixed U+G routing, while no released outer loop yet alternates multi-turn text and image decoding.',
     equation:
-      'Active Params: 8.50B Text | 9.19B VLM | 13.36B T2I | 14.24B Edit | 18.27B Mixed (U7)',
-    ledgerRefs: Object.freeze(['U6', 'U7', 'U29']),
+      'Active Params: 8.50B Text | 9.19B VLM | 13.36B T2I | 14.24B Edit | 17.12B Mixed backbone | 18.27B full including vision and codec (U7)',
+    ledgerRefs: Object.freeze(['U6', 'U7', 'U29'] as const),
     viewMode: 'macro',
     taskMode: 'visual_understanding',
     executionViewId: 'interleaved_mixed',
-    prefillMode: 'elastic_pruned',
+    prefillMode: 'hf_faithful',
     demoKey: 'visual_understanding',
     targetStepOffset: -1,
     focusPatch: Object.freeze({
       executionViewId: 'interleaved_mixed',
-      prefillMode: 'elastic_pruned',
+      prefillMode: 'hf_faithful',
       selectedLayerIndex: 17,
       hoveredPartId: 'diffusion_head',
     }),
@@ -276,7 +281,7 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       'View 2 places both visual front-ends side-by-side on the non-square 16×8 harbor panorama preset (rendered via our dedicated 2D RGB canvas inset per D4, never stuffed into 2-channel RG32F). The continuous RADIO-H lane preserves native 16×8 geometry without multi-crop tiling, while the discrete Emu3 IBQ editing lane centers the panorama inside a 16×16 square via pad_to_square_and_resize—using exact even-dimension integer centering to eliminate upstream U30 rounding drift.',
     equation:
       'RADIO-H: native (16×8) → 4×2 patches  |  Emu3VQ: pad_to_square(16×8 → 16×16) → 4×4 VQ',
-    ledgerRefs: Object.freeze(['U18', 'U30', 'D2', 'D4']),
+    ledgerRefs: Object.freeze(['U18', 'U30', 'D2', 'D4'] as const),
     viewMode: 'visual_input',
     taskMode: 'image_edit',
     executionViewId: 'image_edit',
@@ -304,7 +309,7 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       'When editing a non-square image inside a square VQ canvas, hallucinating content into the letterbox bars corrupts the final center-crop. computeSourcePaddingVqMask (padding.py:30-90, U18) marks the top and bottom letterbox rows (rows 0 and 3: 8/16 cells) with G = 1.0 on the 4×4 quantized code grid and hatched borders on the RGB inset, guaranteeing lock_source_padding_vq pins those source codes untouched at every denoising step.',
     equation:
       'lockMask[r, c] = 1 iff VQ cell (r, c) overlaps letterbox border  (8 / 16 cells locked on 16×8)',
-    ledgerRefs: Object.freeze(['U18', 'D4']),
+    ledgerRefs: Object.freeze(['U18', 'D4'] as const),
     viewMode: 'visual_input',
     taskMode: 'image_edit',
     executionViewId: 'image_edit',
@@ -332,11 +337,11 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       'On the 16×16 sunlit cat preset, the continuous Understanding lane splits RGB pixels into 16 (4×4) CLIP-normalized patches, prepends 4 [CLS/REG] skip tokens (production: 4 CLS + 6 registers = 10), runs 2 ViT self-attention blocks, strips [:, 4:], and merges 2×2 spatial neighborhoods through RadioHProjector (RMSNorm → Linear → SquaredReLU → Linear × gain; D3 0.25 mini / 0.01 prod). fix_one_prompt expands -500 (<SPECIAL_23>) with literal "\\n" tokens—leaving encoder.image_newline unread in every forward pass (U8).',
     equation:
       'y_proj = g_radio · W_2(max(0, W_1 · RMSNorm(gather_{2×2}(ViT[:, 4:])))^2)',
-    ledgerRefs: Object.freeze(['U8', 'D3', 'U25']),
+    ledgerRefs: Object.freeze(['U8', 'D3', 'U25'] as const),
     viewMode: 'visual_input',
     taskMode: 'visual_understanding',
     executionViewId: 'visual_understanding',
-    prefillMode: 'elastic_pruned',
+    prefillMode: 'hf_faithful',
     demoKey: 'visual_understanding',
     targetStepOffset: 0,
     focusPatch: Object.freeze({
@@ -360,7 +365,7 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       'Unlike standard VQ-VAEs that minimize Euclidean distance ||z − e||_2^2, Emu3/IBQ (vq.py:17-20, U14) quantizes encoder latents via raw maximum inner product argmax(z @ E^T) over the codebook (256 entries in miniature, 131,072 = 2^17 in production) to match IBQ softmax training. The RG32F IBQ score sheet visualizes the live dot-product landscape across winning and top competing codebook entries.',
     equation:
       'c_i = argmax_{k ∈ 0..V_vq−1} (z_i · E_k^T)   [IBQ maximum inner product, U14]',
-    ledgerRefs: Object.freeze(['U14', 'D2']),
+    ledgerRefs: Object.freeze(['U14', 'D2'] as const),
     viewMode: 'visual_input',
     taskMode: 'image_edit',
     executionViewId: 'image_edit',
@@ -388,7 +393,7 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       'Omitted from paper prose (U13), PackedLinearImageCodec (bridge.py:7-82) applies per-child RMSNorm (eps = 1e-6), concatenates 2×2 neighborhoods, projects 32 → 8 (production: 16,384 → 4,096), applies the factorized D3 generation gain, and adds 2D SinCos coordinates (marker_column = False for source edits). Both streams converge into one unified [S, 8] sequence ribbon carrying per-token binary routing r ∈ {0 (U), 1 (G)} into layer L0.',
     equation:
       'h_src = s_gen · W_down(concat_{2×2}(RMSNorm(E_gen[c]))) + 0.0018 · SinCos2D(marker_col = False)',
-    ledgerRefs: Object.freeze(['U13', 'D3']),
+    ledgerRefs: Object.freeze(['U13', 'D3'] as const),
     viewMode: 'visual_input',
     taskMode: 'image_edit',
     executionViewId: 'image_edit',
@@ -419,7 +424,7 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       'Inspecting layer L0 of the full editing branch (batchRow = 2, mixed U+G routing) reveals exact Elastic-MoT dispatch: U tokens flow through indigo input_layernorm, W_Q/K/V^U, W_O^U, and 3.5× SwiGLU_U (d=8 → d_ff=28), while G source-VQ tokens flow through parallel teal _gen matrices and index-copy scatter into shared sequence order. The provenance badge explicitly discloses our miniature 8 → 64/16 projection-width reversal so headDim = 8 retains all 4 YaRN planes.',
     equation:
       'H_norm = route_UG(H, r, Norm_U, Norm_G)  |  SwiGLU(x) = W_down(SiLU(W_gate x) ⊙ W_up x),  d_ff = 3.5d',
-    ledgerRefs: Object.freeze(['D1', 'U5']),
+    ledgerRefs: Object.freeze(['D1', 'U5'] as const),
     viewMode: 'joint_attn',
     taskMode: 'image_edit',
     executionViewId: 'image_edit',
@@ -449,7 +454,7 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       'In the final joint layer L17 during Editing Stage-2 denoising, the live RG32F attention plates (strictly U25-compliant with live G-channel masking) show G = 0 across the entire prefix and current target window: every target generation query absorbs continuous RADIO-H semantics (U), discrete source-VQ structure (G), and text edit instructions (U) under the asymmetric SBD window (U15).',
     equation:
       'L17 (split_tower = False): eff_mask(q, k) = base_mask(q, k)   [G = 0 across U and G keys]',
-    ledgerRefs: Object.freeze(['U5', 'U15', 'U25']),
+    ledgerRefs: Object.freeze(['U5', 'U15', 'U25'] as const),
     viewMode: 'joint_attn',
     taskMode: 'image_edit',
     executionViewId: 'image_edit',
@@ -479,7 +484,7 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       'Crossing the elastic boundary into L18 (split_tower = True) enforces eff_mask &= (r_q == r_k). Watch the RG32F score and softmax plates partition instantly: every cached U prefix column (RADIO-H + instruction) turns masked (G = 1.0), leaving target G tokens attending solely to the 4 cached is_gen_enc source-VQ tokens (r_kv = 1) plus the bidirectional target block.',
     equation:
       'L18..33 (split_tower = True): eff_mask(q, k) = base_mask(q, k) ∧ (r_q == r_k)   [U ⊥ G]',
-    ledgerRefs: Object.freeze(['U5', 'U15', 'U25']),
+    ledgerRefs: Object.freeze(['U5', 'U15', 'U25'] as const),
     viewMode: 'joint_attn',
     taskMode: 'image_edit',
     executionViewId: 'image_edit',
@@ -509,7 +514,7 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       'Both towers share the exact Ministral-3 1D YaRN rotary schedule (factor = 8.0, miniature ropeTheta = 16, origMaxPos = 16 giving exact 0-ULP dyadic frequencies [1, 9/32, 1/32, 1/64] spanning original, blended, and interpolated zones). After rotating Q and K, only query_states are scaled by Llama-4’s cache-position temperature σ(c_t): positions 0..15 stay at 1.000 while this Stage-2 token (pos ≥ 16) activates 1.069 live (U3 documents the 16K verified vs 128K configured context ceiling).',
     equation:
       'inv_freq = [1, 0.28125, 0.03125, 0.015625]  |  σ_Llama4(c_t) = 1 + 0.1·ln(1 + ⌊c_t/16⌋) ∈ {1.000, 1.069}',
-    ledgerRefs: Object.freeze(['D1', 'U3']),
+    ledgerRefs: Object.freeze(['D1', 'U3'] as const),
     viewMode: 'joint_attn',
     taskMode: 'image_edit',
     executionViewId: 'image_edit',
@@ -539,7 +544,7 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       'Instead of modifying RoPE into rotary M-RoPE, NLD-Uni injects 2D spatial coordinates once at G embedding time (positions.py:31-74, U13): canonicalContentSize = 32, scale = 0.0018, with marker_column = !isSourceEdit. Because target generation subtracts the +1 packed marker column (W_content = W − 1), content column strides match source-edit grids bit-for-bit on every content coordinate while 1D YaRN RoPE still orders the flat sequence.',
     equation:
       'c̃ = c · (32 / W_content),  r̃ = r · (32 / H),  scale = 0.0018  |  marker_column = !isSourceEdit',
-    ledgerRefs: Object.freeze(['U13', 'D1']),
+    ledgerRefs: Object.freeze(['U13', 'D1'] as const),
     viewMode: 'joint_attn',
     taskMode: 'image_edit',
     executionViewId: 'image_edit',
@@ -569,7 +574,7 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       'Switching to T2I at split layer L18 exposes the D5 waste directly inside the attention cutaway: because T2I’s prefix contains zero G tokens (cached_has_generation = False), every HF-Faithful L18..33 U prefix KV slice sits dead behind a wall of G = 1 masks. Under Elastic-Pruned, those 16 U prefix KV layers are never allocated, yet the attention output, O-proj, and SwiGLU residual match HF-Faithful to 0 ULP.',
     equation:
       'T2I L18..33: cached_has_generation = False ⇒ drop_cached_understanding = True (0-ULP prune)',
-    ledgerRefs: Object.freeze(['U6', 'D5', 'U25']),
+    ledgerRefs: Object.freeze(['U6', 'D5', 'U25'] as const),
     viewMode: 'joint_attn',
     taskMode: 'text_to_image',
     executionViewId: 'text_to_image',
@@ -602,7 +607,7 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       'View 4 projects all 256 Emu3 VQ codebook vectors into 3D PCA space, colored by leaf order 0..255 and wrapped in wireframe shells from the 255 monotone heap_radii (recursive_centered_pca_rank_median_v1). At checkpoint default refinement_steps = 4 (U11; paper claimed N = 8), each code narrows monotonically through power-of-two subtrees—256 → 64 → 16 → 4 → 1—sampled in O(1) via leaf-index bit shifts while allowing unconstrained self-correction across coarse commits.',
     equation:
       'ℓ(a) = ⌊a · D / N⌋,  |N_ℓ(ĉ)| = 2^{D − ℓ}  →  [256, 64, 16, 4, 1]  (D = 8, N = 4)',
-    ledgerRefs: Object.freeze(['U11', 'U14', 'D2']),
+    ledgerRefs: Object.freeze(['U11', 'U14', 'D2'] as const),
     viewMode: 'ball_tree',
     taskMode: 'text_to_image',
     executionViewId: 'text_to_image',
@@ -631,7 +636,7 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       'When N = 1, every unactivated token sits at the root ball (|N_0| = 256, η = 1.0) and commits directly to a singleton leaf (|N_8| = 1, η = 0.0) in one pass with N − 1 = 0 flush rounds. Progressive self-refining diffusion therefore strictly generalizes binary Masked Diffusion Modeling: increasing N ∈ {1, 2, 4, 8} trades extra coarse-to-fine revisable passes for smoother semantic trajectories.',
     equation:
       'N = 1: ℓ(0) = 0 (|N| = 256, η = 1)  →  ℓ(1) = D (|N| = 1, η = 0)  ≡  Binary MDM',
-    ledgerRefs: Object.freeze(['U11', 'D2']),
+    ledgerRefs: Object.freeze(['U11', 'D2'] as const),
     viewMode: 'ball_tree',
     taskMode: 'text_to_image',
     executionViewId: 'text_to_image',
@@ -655,12 +660,12 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
     beatInAct: 3,
     title: 'U26 Production D = 17 Prime-Depth Floor-Rounding Mismatch',
     takeaway:
-      'Because D = 17 is prime, production inference [12, 8, 4] draws from 2× wider subtrees than training [13, 9, 5] at every internal stage.',
+      `At K = 4, each inference stage draws from a 2× wider subtree: inference ${inferLevels}, training ${trainLevels}.`,
     narrative:
-      'Enabling the U26 comparison reveals a subtle verified bug in production’s prime depth D = 17: minimal_training/corruption.py:58 computes train split levels 17 − ⌊a_trn · 17 / 4⌋ = [13, 9, 5] (ball sizes 16, 256, 4096), whereas tree.py:243 computes inference split levels ⌊a_inf · 17 / 4⌋ = [12, 8, 4] (ball sizes 32, 512, 8192)—2× wider candidate subtrees at 3/3 internal stages for K = 4 (7/7 for K = 8, 15/15 for K = 16). Our divisible D = 8 miniature exhibits 0 mismatch.',
+      'At internal stages s = 1, 2, 3 training uses the remaining age K − s (minimal_training/corruption.py:58). Inference advances from the root (tree.py:243). The floors differ by one level at all three stages for production D = 17; D = 8 divides evenly in the miniature.',
     equation:
-      'D = 17, K = 4: train 17 − ⌊a·17/4⌋ = [13, 9, 5]  ≠  infer ⌊a·17/4⌋ = [12, 8, 4]  (2× wider subtrees)',
-    ledgerRefs: Object.freeze(['U26', 'U11']),
+      `D = 17, K = 4, s = 1, 2, 3: train D − ⌊(K−s)D/K⌋ = ${trainLevels}; infer ⌊sD/K⌋ = ${inferLevels}`,
+    ledgerRefs: Object.freeze(['U26', 'U11'] as const),
     viewMode: 'ball_tree',
     taskMode: 'text_to_image',
     executionViewId: 'text_to_image',
@@ -689,7 +694,7 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       'View 5 inspects the live 4×6 marked VQ child canvas (4×4 content + 2 structural row/end marker columns) mid-trajectory. Two critical paper-vs-code findings sit side-by-side: U9 reverses age polarity (unstarted stage = -1, refining 0..N-1, finalized stage = N clean vs paper a = N − max(0, stage)), and U10 adds continuous mask-noise weight η_i = 1 − max(stage_i, 0)/N times E_gen[IMAGE_MASK] directly in embedding space—the sole noise-level signal, since call_gen_predictor ignores timesteps with zero AdaLN gates (U17).',
     equation:
       'a_paper = N − max(0, stage)  (U9)  |  ẽ_i = E_gen[u_i] + (1 − max(stage_i, 0)/N) · E_gen[MASK]  (U10)',
-    ledgerRefs: Object.freeze(['U9', 'U10', 'U17']),
+    ledgerRefs: Object.freeze(['U9', 'U10', 'U17'] as const),
     viewMode: 'refinement',
     taskMode: 'text_to_image',
     executionViewId: 'text_to_image',
@@ -717,7 +722,7 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       'Advancing to the final flush round shows how every content cell reached stage = N (immutable once committed; edit_threshold = -1). Rather than stochastic τ_i intervals, released inference uses flipped shift = 5.0 quotas, hardcoded stratified_random(4, seed=42) quadtree spatial ordering, and N − 1 zero-activation flush rounds (U12, U23). 2×2 PackedLinearImageCodec brackets bridge the 24 child cells into 6 (2×3) parent tokens prepended by 4 fixed-prefix tokens (10 G tokens total, U13), with overflow-safe log-domain Gumbel proposals (U22) and U30 B=1 short-circuit when w_txt = 0.',
     equation:
       '24 marked cells (4×6) → 6 parents (2×3) + 4 fixed prefix = 10 G tokens  |  rounds = S_act + (N − 1)',
-    ledgerRefs: Object.freeze(['U12', 'U13', 'U22', 'U23', 'U30']),
+    ledgerRefs: Object.freeze(['U12', 'U13', 'U22', 'U23', 'U30'] as const),
     viewMode: 'refinement',
     taskMode: 'text_to_image',
     executionViewId: 'text_to_image',
@@ -742,10 +747,10 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
     takeaway:
       'Row 1 drops only discrete source VQ (keeping RADIO-H!), and default legacy mode averages before extrapolating text guidance.',
     narrative:
-      'View 6 enters Image Editing mode on the 3-branch Dual-CFG batch [uncond, vq_dropped, full]. Contrary to standard InstructPix2Pix extrapolation, default legacy mode (edit_mode = 1, w_txt = 1.6, w_img = 2.0, U16) keeps continuous RADIO-H active in row 1, forms the weighted average (full + w_img · vq_dropped) / (1 + w_img), and then extrapolates away from uncond. Live RG32F top-32 logit plates compare legacy, independent, and ip2p side-by-side from exact 0-ULP reconstructed branch logits.',
+      'View 6 enters Image Editing mode on the 3-branch Dual-CFG batch [uncond, vq_dropped, full]. Contrary to standard InstructPix2Pix extrapolation, default legacy mode (edit_mode = 1, w_txt = 1.6, w_img = 2.0, U16) keeps continuous RADIO-H active in row 1, forms the weighted average (full + w_img · vq_dropped) / (1 + w_img), and then extrapolates away from uncond. Only legacy and independent can share this middle row. IP2P needs an image-only prefill and matched replay.',
     equation:
       'legacy (U16): ℓ_cond = (ℓ_full + w_img·ℓ_vq_drop)/(1 + w_img),   ℓ_guided = (1 + w_txt)ℓ_cond − w_txt·ℓ_unc',
-    ledgerRefs: Object.freeze(['U16', 'D4']),
+    ledgerRefs: Object.freeze(['U16', 'D4'] as const),
     viewMode: 'output_edit',
     taskMode: 'image_edit',
     executionViewId: 'image_edit',
@@ -773,7 +778,7 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       'At the end of the editing pipeline, PackedLinearImageCodec.expand unpacks the 6 parent states back to 24 child logits, gen_predictor scores all 256 VQ codes, stripGenerationRowMarkers removes the +2 marker columns, and MiniEmu3VQ.decode reconstructs the 16×16 RGB preview (badged "Miniature 16×16 Mechanics Sim"). The U18 lock plate confirms all 8/16 padding cells remained locked to source VQ codes before cropPaddedImageToSource restores the exact native 16×8 panorama aspect.',
     equation:
       'expand(6 → 24) → gen_predictor → strip(+2 cols → 16) → Emu3VQ.decode(16×16) → crop(16×8)',
-    ledgerRefs: Object.freeze(['U18', 'U30', 'D4']),
+    ledgerRefs: Object.freeze(['U18', 'U30', 'D4'] as const),
     viewMode: 'output_edit',
     taskMode: 'image_edit',
     executionViewId: 'image_edit',
@@ -781,7 +786,7 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
     demoKey: 'edit_panorama_elastic',
     targetStepOffset: -1,
     focusPatch: Object.freeze({
-      editGuidanceMode: 'ip2p',
+      editGuidanceMode: 'legacy',
       cropToSource: true,
       showPaddingLockOverlay: true,
     }),
@@ -804,11 +809,11 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       'View 6 switches reactively to Visual Understanding: the 34-layer U tower (stateless forward, U20; zero LoRA or linear speculative modes, U19) unmasks B = 4 token blocks via generate_with_prefix_cache_block_diff. Under FLARE shifted logits (shift_logits = true), slot 0 is predicted from the prior causal context tail output.logits[:, -1, :], high-confidence tokens (p ≥ 0.9) unmask in parallel with our U21 [MASK]-suppression guard, and finished blocks commit causally into the KV cache.',
     equation:
       'ℓ_shifted[0] = ℓ_ctx_tail,  ℓ_shifted[1..B−1] = ℓ_block[0..B−2]  |  commit KV causally on block end',
-    ledgerRefs: Object.freeze(['U19', 'U20', 'U21', 'U25']),
+    ledgerRefs: Object.freeze(['U19', 'U20', 'U21', 'U25'] as const),
     viewMode: 'output_edit',
     taskMode: 'visual_understanding',
     executionViewId: 'visual_understanding',
-    prefillMode: 'elastic_pruned',
+    prefillMode: 'hf_faithful',
     demoKey: 'visual_understanding',
     targetStepOffset: -1,
     focusPatch: Object.freeze({
@@ -831,11 +836,11 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       'Object Grounding runs the identical 34-layer U path to iteratively unmask <LOC_BEGIN>[MASK]*4<LOC_END> slots into <LOC_0..16> coordinates (production: 1,025 <LOC_0..1024> bins extending vocab_size to 132,101, U4) with a domain guard preventing U21 crashes, then un-letterboxes each box onto the RGB inset via pixel_box. Crucially, U27 documents a verified production trap: tokenizer_config.json marks all 1,029 <LOC_*>/box tokens as "special": true, so model.generate()’s skip_special_tokens=True silently erases every predicted bounding box unless token IDs are read directly.',
     equation:
       'pixel_box(v) = clip(v · max(W, H)/16 − (max(W, H) − D_axis)/2, 0, D_axis)   [U27: read raw IDs]',
-    ledgerRefs: Object.freeze(['U4', 'U21', 'U27']),
+    ledgerRefs: Object.freeze(['U4', 'U21', 'U27'] as const),
     viewMode: 'output_edit',
     taskMode: 'object_grounding',
     executionViewId: 'object_grounding',
-    prefillMode: 'elastic_pruned',
+    prefillMode: 'hf_faithful',
     demoKey: 'object_grounding',
     targetStepOffset: -1,
     focusPatch: Object.freeze({
@@ -858,11 +863,11 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       'View 7 is strictly quarantined from live inference and badged READ-ONLY · NO GRADIENTS: it executes zero backward passes, zero optimizer steps, and loads zero teacher checkpoints. Instead, it evaluates exact closed-form distillation math across two bays—Left Bay (Indigo U): AR VLM teacher → unified discrete DLLM student via dual-stream SBD masking; Right Bay (Teal G): continuous-flow editing teacher (Qwen-Image) → discrete VQ student via partial flow noising and ODE re-quantization.',
     equation:
       'Left (U): AR Teacher → Student AR → stopgrad → Student Diff  |  Right (G): Flow ODE → Re-Quant VQ',
-    ledgerRefs: Object.freeze(['U24', 'U25']),
+    ledgerRefs: Object.freeze(['U24', 'U25'] as const),
     viewMode: 'opd_readonly',
     taskMode: 'text_understanding',
     executionViewId: 'text_understanding',
-    prefillMode: 'elastic_pruned',
+    prefillMode: 'hf_faithful',
     demoKey: 'text_understanding',
     targetStepOffset: -1,
     focusPatch: Object.freeze({
@@ -888,11 +893,11 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       'Copying an autoregressive teacher’s next-token score directly onto a bidirectional masked diffusion student fails on coupled phrases ("New [MASK]" vs "[MASK] Francisco" yielding "New Francisco"). NLD-Uni breaks the bridge into two 129-bucket tail_kl steps (Top-64 ∪ Top-128 + residual tail, U24): 4.0× reverse KL from AR teacher to student’s AR view, plus stop-gradient forward self-consistency KL into the dual-stream SBD diffusion view. The diagnostic card surfaces all 3 verified U28 bugs in minimal_training/: ~6.915× (1,000× spike) SFT double-normalization, accidental <|im_end|> unmasking, and 132,101 − 64 <LOC_*> tail leakage.',
     equation:
       'L_OPD = 4.0 · KL_129(p_s^AR ∥ sg(p_t^AR)) + KL_129(sg(p_s^AR) ∥ p_s^Diff) / (0.5005 · R)',
-    ledgerRefs: Object.freeze(['U24', 'U28']),
+    ledgerRefs: Object.freeze(['U24', 'U28'] as const),
     viewMode: 'opd_readonly',
     taskMode: 'text_understanding',
     executionViewId: 'text_understanding',
-    prefillMode: 'elastic_pruned',
+    prefillMode: 'hf_faithful',
     demoKey: 'text_understanding',
     targetStepOffset: -1,
     focusPatch: Object.freeze({
@@ -918,7 +923,7 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
       'Closing in the right OPD bay, NLD-Uni bridges continuous-flow editing teachers into its discrete ball-tree student without differentiable VQ relaxation: decode the student’s discrete rollout into RGB, encode into continuous VAE latent x^0, mix to x^r = (1 − r)x^0 + r·δ at r = 0.9, invert Qwen-Image’s dynamic shift schedule via matched_sigmas(0.9, seqLen = 1024, steps = 40) (0.9 → 0.02), run multi-step teacher ODE denoising, and re-quantize into stop-gradient discrete targets supervised by exact_ce + 0.2 · grouped_ce (U24).',
     equation:
       'x^r = (1 − r)x^0 + r·δ  (r = 0.9, matched_sigmas → 0.02)  ⇒  L_edit = exact_ce + 0.2 · grouped_ce',
-    ledgerRefs: Object.freeze(['U24']),
+    ledgerRefs: Object.freeze(['U24'] as const),
     viewMode: 'opd_readonly',
     taskMode: 'image_edit',
     executionViewId: 'image_edit',
@@ -1021,7 +1026,7 @@ const TOUR_DEMO_CONFIGS: Readonly<Record<UniTourDemoKey, TourDemoBranchConfig>> 
       taskMode: 'visual_understanding',
       label: 'Tour · Visual Understanding (RADIO-H)',
       scenePresetId: 'sunlit_cat_16x16',
-      prefillMode: 'elastic_pruned',
+      prefillMode: 'hf_faithful',
       gainPresetId: 'mini_default',
       blockLength: 4,
       stepsPerBlock: 4,
@@ -1037,7 +1042,7 @@ const TOUR_DEMO_CONFIGS: Readonly<Record<UniTourDemoKey, TourDemoBranchConfig>> 
     startOptions: Object.freeze({
       taskMode: 'text_understanding',
       label: 'Tour · Text Understanding (FLARE B=4)',
-      prefillMode: 'elastic_pruned',
+      prefillMode: 'hf_faithful',
       gainPresetId: 'mini_default',
       blockLength: 4,
       stepsPerBlock: 4,
@@ -1054,7 +1059,7 @@ const TOUR_DEMO_CONFIGS: Readonly<Record<UniTourDemoKey, TourDemoBranchConfig>> 
       taskMode: 'object_grounding',
       label: 'Tour · Object Grounding (<LOC_0..16>)',
       scenePresetId: 'sunlit_cat_16x16',
-      prefillMode: 'elastic_pruned',
+      prefillMode: 'hf_faithful',
       gainPresetId: 'mini_default',
       groundingTags: Object.freeze(['cat', 'sun']),
       groundingSteps: 2,

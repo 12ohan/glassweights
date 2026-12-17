@@ -22,11 +22,13 @@ import { GlassSlabPass, StudioFloorPass } from '../../render/glassPasses';
 import type { CameraPose } from '../../render/camera';
 import {
   buildCameraSnapshot,
+  projectWorldToClientCss,
   fitOpBoundsCamera,
   makeViewportMetrics,
   type CameraSnapshot,
   type ViewportMetrics,
 } from '../../render/camera';
+import { localToWorldOnFrame } from '../../render/sheetFrame';
 import { RenderDevice } from '../../render/device';
 import { LinesPass } from '../../render/lines';
 import { clientPointToRay, pickMacroBay } from '../../render/pick';
@@ -55,7 +57,8 @@ import {
   formatSiIecBytes,
   UNI_CANONICAL_REFS,
   UNI_CONTEXT_TIERS,
-  UNI_DISCREPANCY_LEDGER,
+  UNI_MIXED_COUNTS,
+  searchUniLedger,
 } from '../spec';
 import type { UniFreeExploreRestoreState, UniTourState } from '../story/types';
 import { createUniGuidedTour } from '../story/walkthrough';
@@ -361,6 +364,7 @@ type LedgerFilterCategory =
   | 'all'
   | 'browser_guard'
   | 'architecture_elastic'
+  | 'diffusion_tree'
   | 'multimodal_codec'
   | 'training_serving'
   | 'provenance_license';
@@ -369,7 +373,8 @@ const LEDGER_FILTERS: readonly {
   readonly id: LedgerFilterCategory;
   readonly label: string;
 }[] = [
-  { id: 'all', label: 'All (30)' },
+  { id: 'all', label: 'All (35)' },
+  { id: 'diffusion_tree', label: 'Diffusion/tree' },
   { id: 'browser_guard', label: 'Guards' },
   { id: 'architecture_elastic', label: 'Elastic' },
   { id: 'multimodal_codec', label: 'Multimodal' },
@@ -494,6 +499,8 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     const btn = el('button', 'uni-view-tab');
     btn.type = 'button';
     btn.setAttribute('role', 'tab');
+    btn.id = `uni-view-${desc.id}`;
+    btn.setAttribute('aria-controls', 'uni-stage-panel');
     btn.dataset.viewMode = desc.id;
     btn.dataset.testid = `uni-view-tab-${desc.id}`;
     btn.title = `${desc.viewNumber}. ${desc.label} — ${desc.description}`;
@@ -566,6 +573,13 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   // Main Workspace
   const workspace = el('div', 'uni-workspace');
   const stageColumn = el('div', 'uni-stage-column');
+  stageColumn.id = 'uni-stage-panel';
+  stageColumn.tabIndex = 0;
+  stageColumn.setAttribute('role', 'tabpanel');
+  const status = el('div', 'uni-live-status');
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-atomic', 'true');
+  stageColumn.appendChild(status);
   const viewportHost = el('div', 'uni-viewport-host');
   viewportHost.dataset.testid = 'uni-viewport-host';
 
@@ -577,6 +591,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   const glFallback = el('div', 'uni-webgl-fallback');
   glFallback.dataset.testid = 'uni-webgl-fallback';
   glFallback.hidden = true;
+  glFallback.setAttribute('role', 'alert');
   viewportHost.appendChild(glFallback);
 
   // Floating Stage Title & Provenance Badges HUD
@@ -704,7 +719,11 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     onSwitchBranch: (branchId) => switchToBranch(branchId),
   });
 
-  stageColumn.append(viewportHost, dockHost);
+  const stage = el('div', 'uni-stage-main');
+  const panels = el('div', 'uni-stage-panels');
+  panels.append(tourHud, rgbInsetHost);
+  stage.append(viewportHost, panels);
+  stageColumn.append(stage, dockHost);
 
   // Collapsible Right 3-Tab Inspector Drawer
   const inspectorDrawer = el('aside', 'uni-inspector-drawer');
@@ -722,6 +741,8 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     const btn = el('button', 'uni-inspector-tab', tab.label);
     btn.type = 'button';
     btn.setAttribute('role', 'tab');
+    btn.id = `uni-tab-${tab.id}`;
+    btn.setAttribute('aria-controls', 'uni-inspector-panel');
     btn.dataset.testid = `uni-inspector-tab-${tab.id}`;
     btn.addEventListener('click', () => {
       inspectorTab = tab.id;
@@ -742,6 +763,9 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   syncRovingTabindex(inspectorTabButtons, 0);
 
   const inspectorBody = el('div', 'uni-inspector-body');
+  inspectorBody.id = 'uni-inspector-panel';
+  inspectorBody.tabIndex = 0;
+  inspectorBody.setAttribute('role', 'tabpanel');
   inspectorBody.dataset.testid = 'uni-inspector-body';
 
   inspectorDrawer.append(inspectorTablist, inspectorBody);
@@ -765,29 +789,45 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     }
   }
 
-  function initWebGl(): void {
+  type Owner = { dispose(): void };
+  let gpuOwners: Owner[] = [];
+  function releaseGpu(): void {
+    glBundle = null;
+    for (const owner of gpuOwners.reverse()) owner.dispose();
+    gpuOwners = [];
+  }
+
+  function initWebGl(restoring = false): boolean {
+    // Publish only a complete set. Phase 0A constructors clean up their own
+    // partial allocations; the owner rolls back earlier successful passes.
+    const claim = <T extends Owner>(resource: T): T => {
+      gpuOwners.push(resource);
+      return resource;
+    };
     try {
-      const device = new RenderDevice(canvas);
+      const device = claim(new RenderDevice(canvas));
       const gl = device.gl;
       glBundle = {
         device,
-        glass: new GlassSlabPass(gl),
-        floor: new StudioFloorPass(gl),
-        solids: new SolidsPass(gl),
-        lines: new LinesPass(gl),
-        ribbons: new RibbonsPass(gl),
-        flatFlow: new FlatFlowRibbonsPass(gl),
-        sheets: new SheetsPass(gl),
+        glass: claim(new GlassSlabPass(gl)),
+        floor: claim(new StudioFloorPass(gl)),
+        solids: claim(new SolidsPass(gl)),
+        lines: claim(new LinesPass(gl)),
+        ribbons: claim(new RibbonsPass(gl)),
+        flatFlow: claim(new FlatFlowRibbonsPass(gl)),
+        sheets: claim(new SheetsPass(gl)),
       };
+      atlasTracker.reset();
+      sceneDirtyForGl = true;
       glFallback.hidden = true;
       drainGlErrors();
+      return true;
     } catch (err) {
-      glBundle = null;
+      releaseGpu();
       glFallback.hidden = false;
-      glFallback.textContent =
-        err instanceof Error
-          ? `WebGL2 renderer unavailable (${err.message}). 2D RGB insets, 28-beat tour, and architectural inspectors remain interactive.`
-          : 'WebGL2 renderer unavailable.';
+      const reason = err instanceof Error ? err.message : 'resource allocation failed';
+      glFallback.textContent = `WebGL2 ${restoring ? 'restore failed' : 'unavailable'}: ${reason}. The inspector and RGB previews remain available.`;
+      return false;
     }
   }
 
@@ -795,39 +835,18 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
 
   const onContextLost = (ev: Event): void => {
     ev.preventDefault();
-    if (glBundle) {
-      glBundle.device.markLost(true);
-    }
+    glBundle?.device.markLost(true);
+    releaseGpu();
     stopPlayback();
     camera.snap(camera.pose);
+    lastCameraFrameMs = null;
     glFallback.hidden = false;
     glFallback.textContent = 'WebGL2 context lost — waiting for GPU restoration…';
   };
 
   const onContextRestored = (): void => {
-    if (!glBundle) {
-      initWebGl();
-    } else {
-      glBundle.device.markLost(false);
-      try {
-        glBundle.glass = new GlassSlabPass(glBundle.device.gl);
-        glBundle.floor = new StudioFloorPass(glBundle.device.gl);
-        glBundle.solids.init();
-        glBundle.lines.init();
-        glBundle.ribbons.init();
-        glBundle.flatFlow.init();
-        glBundle.sheets.init();
-        atlasTracker.reset();
-        sceneDirtyForGl = true;
-        glFallback.hidden = true;
-        drainGlErrors();
-      } catch (err) {
-        glFallback.hidden = false;
-        glFallback.textContent =
-          err instanceof Error ? `WebGL2 restore failed: ${err.message}` : 'WebGL2 restore failed.';
-      }
-    }
-    scheduler.requestFrame();
+    if (disposed || glBundle) return;
+    if (initWebGl(true)) scheduler.requestFrame();
   };
 
   canvas.addEventListener('webglcontextlost', onContextLost);
@@ -838,13 +857,13 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   // --------------------------------------------------------------------------
 
   function readViewportMetrics(): ViewportMetrics {
-    const rect = viewportHost.getBoundingClientRect();
-    const w = Math.max(320, rect.width || viewportHost.clientWidth || 960);
-    const h = Math.max(240, rect.height || viewportHost.clientHeight || 600);
+    const rect = canvas.getBoundingClientRect();
+    const { width: w, height: h } = rect;
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
     return makeViewportMetrics(rect.left, rect.top, w, h, dpr, 0, 0);
   }
 
+  const separatePanels = window.matchMedia('(max-height: 650px), (width < 900px)');
   function computePresetPose(
     metrics = readViewportMetrics(),
     azimuthDeg = currentScene.glass?.cloud && metrics.innerWidth < 600 ? 81 : currentScene.cameraPreset.azimuthDeg,
@@ -854,11 +873,14 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     if (studio?.cloud) {
       return fitBallTree(studio.cloud, studio.slabs, metrics, azimuthDeg, elevationDeg, tour.isActive());
     }
+    const shortStage = metrics.innerHeight < 360;
+    const overlayTour = tour.isActive() && !separatePanels.matches;
+    const overlayRgb = currentScene.rgbPreviews.length > 0 && !separatePanels.matches;
     return fitOpBoundsCamera(currentScene.cameraPreset.fitBounds, metrics, {
       azimuthDeg,
       elevationDeg,
-      topInsetPx: tour.isActive() ? 116 : studio && metrics.innerWidth < 600 ? 88 : 56,
-      bottomInsetPx: currentScene.rgbPreviews.length > 0 ? 180 : studio ? 18 : 40,
+      topInsetPx: shortStage ? Math.min(48, metrics.innerHeight / 5) : overlayTour ? 116 : studio && metrics.innerWidth < 600 ? 88 : 56,
+      bottomInsetPx: shortStage ? 8 : overlayRgb ? 180 : studio ? 18 : 40,
       fillFraction: studio ? 0.97 : 0.82,
       fovDeg: studio ? 26 : undefined,
     });
@@ -869,6 +891,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
 
   function flyToCurrentScenePreset(animate: boolean): void {
     const target = computePresetPose();
+    lastCameraFrameMs = null;
     if (animate) camera.preset(target);
     else camera.snap(target);
     if (camera.moving) scheduler.requestFrame();
@@ -912,7 +935,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     const addElementRect = (node: HTMLElement | null): void => {
       if (!node || node.hidden) return;
       const r = node.getBoundingClientRect();
-      if (r.width <= 0 || r.height <= 0) return;
+      if (r.width <= 0 || r.height <= 0 || r.left >= hostX + metrics.hostWidth || r.top >= hostY + metrics.hostHeight) return;
       avoid.push({
         x0: r.left - hostX,
         y0: r.top - hostY,
@@ -929,7 +952,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   }
 
   function renderFrameNow(): void {
-    if (disposed) return;
+    if (disposed || !canvas.clientWidth || !canvas.clientHeight) return;
     const metrics = readViewportMetrics();
     const snapshot = buildCameraSnapshot(camera.pose, currentScene.fitBounds, metrics);
     cameraSnapshot = snapshot;
@@ -958,7 +981,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
       hoveredCell,
       selectedPartId,
       topInsetPx: 52,
-      bottomInsetPx: currentScene.rgbPreviews.length > 0 ? 156 : 18,
+      bottomInsetPx: separatePanels.matches ? 8 : currentScene.rgbPreviews.length > 0 ? 156 : 18,
       avoidRects: computeOverlayAvoidRects(metrics),
     });
   }
@@ -1014,7 +1037,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     }
     pixelPanel.renderDescriptors(currentScene.rgbPreviews, {
       scale: 8,
-      showPaddingLock: focus.showPaddingLockOverlay,
+      showPaddingLock: viewMode === 'output_edit' ? focus.showPaddingLockOverlay : true,
       showGroundingBoxes: true,
     });
   }
@@ -1044,6 +1067,9 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   }
 
   function syncTopViewTabs(): void {
+    stageColumn.setAttribute('aria-labelledby', `uni-view-${viewMode}`);
+    const label = tour.isActive() ? `Beat ${tour.getState().beatIndex + 1}: ${currentScene.title}` : currentScene.title;
+    if (status.textContent !== label) status.textContent = label;
     const idx = UNI_SPATIAL_VIEW_MODES.findIndex((v) => v.id === viewMode);
     syncRovingTabindex(viewTabButtons, idx >= 0 ? idx : 0);
     for (let i = 0; i < viewTabButtons.length; i++) {
@@ -1054,6 +1080,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   }
 
   function syncInspectorTabs(): void {
+    inspectorBody.setAttribute('aria-labelledby', `uni-tab-${inspectorTab}`);
     const idx = INSPECTOR_TABS.findIndex((t) => t.id === inspectorTab);
     syncRovingTabindex(inspectorTabButtons, idx >= 0 ? idx : 0);
     for (let i = 0; i < inspectorTabButtons.length; i++) {
@@ -1068,6 +1095,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     const activeBranchId = sess.getActiveBranchId();
     const dockState = buildUniTimelineDockState(sess, {
       isPlaying,
+      readOnly: viewMode === 'opd_readonly',
       tourActive: tour.isActive(),
       ...(activeBranchId && exhaustedBranchIds.has(activeBranchId)
         ? { branchFinished: true }
@@ -1076,6 +1104,12 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     timelineDock.update(dockState);
   }
 
+  // The initial scene is already mounted before the first rebuild. Seed its
+  // identity here, or a first click would invalidate its own selection.
+  function pickScope(): string {
+    return [viewMode, freeSession.getActiveRecordId(), focus.batchRow, focus.jointLayerIndex].join(':');
+  }
+  let lastPickScope = pickScope();
   function rebuildSceneAndRefresh(opts?: {
     readonly refitCamera?: boolean;
     readonly animateCamera?: boolean;
@@ -1093,6 +1127,12 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
       const activeRecId = activeSess.getActiveRecordId();
       const activeBranchId = activeSess.getActiveBranchId();
       const activeBranch = activeBranchId ? activeSess.getBranch(activeBranchId) : undefined;
+      const scope = pickScope();
+      if (scope !== lastPickScope) {
+        hoveredCell = selectedCell = null;
+        selectedPartId = null;
+        lastPickScope = scope;
+      }
       const clampedRow = Math.max(
         0,
         Math.min((activeBranch?.cfgBatchSize ?? 1) - 1, focus.batchRow),
@@ -1135,7 +1175,10 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   // VIEW, TASK, D5 PREFILL & TRAJECTORY ACTIONS
   // --------------------------------------------------------------------------
 
+  function locked(): boolean { return tour.isActive() || viewMode === 'opd_readonly'; }
+
   function setViewInternal(nextView: UniSpatialViewMode, animateCamera: boolean): void {
+    if (nextView === 'opd_readonly') stopPlayback();
     viewMode = nextView;
     hoveredCell = null;
     selectedCell = null;
@@ -1152,8 +1195,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     prefillMode: UniElasticPrefillMode,
   ): void {
     const isGenTask = taskMode === 'text_to_image' || taskMode === 'image_edit';
-    const existing = freeSession
-      .getAllBranches()
+    const existing = [...freeSession.getAllBranches()].reverse()
       .find((b) => b.taskMode === taskMode && (!isGenTask || b.prefillMode === prefillMode));
     if (existing && existing.recordIds.length > 0) {
       freeSession.setActiveRecord(existing.recordIds[existing.recordIds.length - 1]!);
@@ -1184,6 +1226,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   }
 
   function setTaskModeInternal(taskMode: UniSessionTaskMode, syncRender = false): void {
+    if (!tour.isActive() && locked()) return;
     stopPlayback();
     if (tour.isActive()) {
       exitTourInternal(false);
@@ -1199,6 +1242,8 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     focus = {
       ...focus,
       executionViewId: taskMode,
+      prefillMode: activeBranch?.prefillMode ?? 'hf_faithful',
+      editGuidanceMode: activeBranch?.guidanceMode ?? focus.editGuidanceMode,
       batchRow: highestRow,
       cfgBranchRow: highestRow,
       scenePresetId: nextScenePresetId,
@@ -1213,42 +1258,26 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     setTaskModeInternal(taskChoiceToSessionTaskMode(choice), false);
   }
 
+  function compareGeneration(change: {prefillMode?: UniElasticPrefillMode; guidanceMode?: UniEditGuidanceMode}, syncRender = false): void {
+    if (locked()) return;
+    const id = freeSession.getActiveBranchId();
+    const current = id && freeSession.getBranch(id);
+    if (!current || !current.schedule || (change.guidanceMode && current.taskMode !== 'image_edit')) return;
+    if (change.prefillMode === current.prefillMode || change.guidanceMode && change.guidanceMode === current.guidanceMode) return;
+    const next = freeSession.compareGeneration(change);
+    stopPlayback();
+    focus = { ...focus, prefillMode: next.prefillMode,
+      editGuidanceMode: next.guidanceMode ?? focus.editGuidanceMode };
+    selectedCell = hoveredCell = null;
+    rebuildSceneAndRefresh({refitCamera: false, syncRender});
+  }
+
   function setPrefillModeInternal(mode: UniElasticPrefillMode, syncRender = false): void {
-    if (tour.isActive()) return;
-    focus = {
-      ...focus,
-      prefillMode: mode,
-    };
-
-    const curBranchId = freeSession.getActiveBranchId();
-    const curBranch = curBranchId ? freeSession.getBranch(curBranchId) : undefined;
-    if (
-      curBranch &&
-      curBranch.prefillMode !== mode &&
-      (curBranch.taskMode === 'text_to_image' || curBranch.taskMode === 'image_edit')
-    ) {
-      const match = freeSession
-        .getAllBranches()
-        .find((b) => b.taskMode === curBranch.taskMode && b.prefillMode === mode);
-      if (match && match.recordIds.length > 0) {
-        freeSession.setActiveRecord(match.recordIds[match.recordIds.length - 1]!);
-      } else {
-        const curRecId = freeSession.getActiveRecordId();
-        if (curRecId) {
-          const forked = freeSession.forkBranch(curRecId, {
-            label: `${curBranch.taskMode} · ${mode}`,
-            prefillMode: mode,
-          });
-          freeSession.stepBranch(forked.branchId);
-        }
-      }
-    }
-
-    rebuildSceneAndRefresh({ refitCamera: false, syncRender });
+    compareGeneration({prefillMode: mode}, syncRender);
   }
 
   function stepCursorBy(delta: number): void {
-    if (tour.isActive()) return;
+    if (locked()) return;
     const sess = getActiveSession();
     const branchId = sess.getActiveBranchId();
     const branch = branchId ? sess.getBranch(branchId) : undefined;
@@ -1264,7 +1293,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   }
 
   function scrubToRecordIndex(indexInBranch: number): void {
-    if (tour.isActive()) return;
+    if (locked()) return;
     const sess = getActiveSession();
     const branchId = sess.getActiveBranchId();
     const branch = branchId ? sess.getBranch(branchId) : undefined;
@@ -1278,7 +1307,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   }
 
   function executeNextStep(): void {
-    if (tour.isActive()) return;
+    if (locked()) return;
     const activeBranchId = freeSession.getActiveBranchId();
     const rec = freeSession.stepBranch();
     if (rec) {
@@ -1291,9 +1320,9 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   }
 
   function forkCurrentBranch(): void {
-    if (tour.isActive()) return;
+    if (locked()) return;
     const activeRecId = freeSession.getActiveRecordId();
-    if (!activeRecId) return;
+    if (!activeRecId || !freeSession.canFork(activeRecId)) return;
     const forked = freeSession.forkBranch(activeRecId, {
       prefillMode: focus.prefillMode,
     });
@@ -1302,16 +1331,18 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   }
 
   function switchToBranch(branchId: string): void {
-    if (tour.isActive()) return;
+    if (locked()) return;
     const branch = freeSession.getBranch(branchId);
-    if (!branch || branch.recordIds.length === 0) return;
-    freeSession.setActiveRecord(branch.recordIds[branch.recordIds.length - 1]!);
+    if (!branch) return;
+    if (branch.recordIds.length === 0 && (!branch.forkRecordId || !freeSession.getRecord(branch.forkRecordId))) return;
+    freeSession.activateBranch(branchId);
     const nextScenePresetId: UniScenePresetId =
       branch.scenePresetId ??
       (branch.taskMode === 'image_edit' ? 'harbor_panorama_16x8' : 'sunlit_cat_16x16');
     focus = {
       ...focus,
       executionViewId: branch.taskMode,
+      editGuidanceMode: branch.guidanceMode ?? focus.editGuidanceMode,
       prefillMode: branch.prefillMode,
       batchRow: Math.max(0, branch.cfgBatchSize - 1),
       cfgBranchRow: Math.max(0, branch.cfgBatchSize - 1),
@@ -1329,7 +1360,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   }
 
   function togglePlayback(): void {
-    if (tour.isActive()) return;
+    if (locked()) return;
     if (isPlaying) {
       stopPlayback();
       return;
@@ -1345,6 +1376,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   }
 
   function advancePlaybackStep(): void {
+    if (!isPlaying || locked()) return;
     const sess = getActiveSession();
     const branchId = sess.getActiveBranchId();
     const branch = branchId ? sess.getBranch(branchId) : undefined;
@@ -1401,6 +1433,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
         ledgerQuery = refId;
         syncInspectorTabs();
         renderInspectorBody();
+        inspectorBody.scrollTop = 0;
       });
       tourRefsEl.appendChild(chip);
     }
@@ -1411,6 +1444,10 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   }
 
   function startTourInternal(beatIndex = 0, syncRender = false): void {
+    if (tour.isActive()) {
+      goToTourBeatInternal(beatIndex, syncRender);
+      return;
+    }
     stopPlayback();
     const restore: UniFreeExploreRestoreState = {
       viewMode,
@@ -1463,12 +1500,15 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     selectedCell = null;
     selectedPartId = null;
 
-    if (restoreFreeExplore && restored) {
+    lastCameraFrameMs = null;
+    camera.snap(camera.pose);
+    if (restored) {
+      // Free session is isolated. Reselecting the parent's record here would
+      // silently steal a detached continuation from its child.
       viewMode = restored.viewMode;
       focus = { ...restored.focus };
-      if (restored.activeRecordId && freeSession.getRecord(restored.activeRecordId)) {
-        freeSession.setActiveRecord(restored.activeRecordId);
-      }
+    }
+    if (restoreFreeExplore && restored) {
       rebuildSceneAndRefresh({
         refitCamera: true,
         animateCamera: !syncRender,
@@ -1498,6 +1538,8 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   }
 
   function renderViewControlsSection(container: HTMLElement, cfgSize: number): () => void {
+    const session = getActiveSession();
+    const task = session.getBranch(session.getActiveBranchId() ?? '')?.taskMode;
     const tourLocked = tour.isActive();
     const sec = el('section', 'uni-inspector-section');
     sec.appendChild(
@@ -1697,20 +1739,24 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
       );
       const discCb = el('input');
       discCb.type = 'checkbox';
-      discCb.disabled = tourLocked;
+      discCb.disabled = tourLocked || task === 'image_edit';
       discCb.addEventListener('change', () => {
         if (tour.isActive()) return;
         focus = { ...focus, includeDiscreteStream: discCb.checked };
         rebuildSceneAndRefresh({ preserveViewControlsDom: true });
       });
       syncFns.push(() => {
-        discCb.checked = focus.includeDiscreteStream !== false;
+        discCb.checked = task === 'image_edit' || focus.includeDiscreteStream === true;
       });
-      discLabel.append(discCb, document.createTextNode('Show Emu3 IBQ + Packed Codec Stream (G)'));
+      discLabel.append(discCb, document.createTextNode(task === 'image_edit' ? 'G stream required for Edit' : 'Show Emu3 IBQ + Packed Codec Stream (G)'));
       sec.appendChild(discLabel);
     }
 
     if (viewMode === 'joint_attn') {
+      const activeSessForCfg = getActiveSession();
+      const activeBranchForCfg = activeSessForCfg.getActiveBranchId()
+        ? activeSessForCfg.getBranch(activeSessForCfg.getActiveBranchId()!)
+        : undefined;
       const cfgRow = el('div', 'uni-control-row');
       cfgRow.appendChild(el('div', 'uni-control-label', `CFG Batch Row (B_cfg = ${cfgSize})`));
       const cfgChips = el('div', 'uni-chip-group');
@@ -1721,7 +1767,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
             ? r === 0
               ? 'Row 0 (Uncond)'
               : r === 1
-                ? 'Row 1 (VQ-Drop)'
+                ? (activeBranchForCfg?.guidanceMode === 'ip2p' ? 'Row 1 (Image-Only)' : 'Row 1 (VQ-Drop)')
                 : 'Row 2 (Full)'
             : cfgSize === 2
               ? r === 0
@@ -1930,7 +1976,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
       sec.appendChild(cellRow);
     }
 
-    if (viewMode === 'output_edit') {
+    if (viewMode === 'output_edit' && task === 'image_edit') {
       const modeRow = el('div', 'uni-control-row');
       modeRow.appendChild(el('div', 'uni-control-label', 'Dual-CFG Edit Guidance Mode (U16)'));
       const mChips = el('div', 'uni-chip-group');
@@ -1941,8 +1987,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
         b.disabled = tourLocked;
         b.addEventListener('click', () => {
           if (tour.isActive()) return;
-          focus = { ...focus, editGuidanceMode: m };
-          rebuildSceneAndRefresh({ preserveViewControlsDom: true });
+          compareGeneration({guidanceMode: m});
         });
         modeBtns.push({ mode: m, btn: b });
         mChips.appendChild(b);
@@ -2115,6 +2160,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     } else if (cell.tokenIndex !== null) {
       addKvRow(grid, 'Token / Code', `#${cell.tokenIndex}`);
     }
+    if (cell.keyIndex != null) addKvRow(grid, 'Key', String(cell.keyIndex));
     if (cell.absPosition !== null) addKvRow(grid, 'Abs Pos', String(cell.absPosition));
     if (cell.semanticTag) addKvRow(grid, 'Semantic Tag', cell.semanticTag);
 
@@ -2197,7 +2243,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
       addKvRow(
         grid,
         'Flow matched_sigmas',
-        `${opd.flowEditingOpd.matchedSigmas.sigmaStart.toFixed(2)} → ${opd.flowEditingOpd.matchedSigmas.sigmaEnd.toFixed(2)} (mu=${opd.flowEditingOpd.matchedSigmas.mu.toFixed(3)}, ${opd.flowEditingOpd.matchedSigmas.steps} steps)`,
+        `${opd.flowEditingOpd.matchedSigmas.sigmaStart.toFixed(2)} → ${opd.flowEditingOpd.matchedSigmas.sigmaEnd.toFixed(2)} (mu=${opd.flowEditingOpd.matchedSigmas.mu.toFixed(3)}, ${opd.flowEditingOpd.matchedSigmas.sampleCount} samples)`,
       );
       addKvRow(
         grid,
@@ -2246,7 +2292,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
         grid,
         'U Layers Executed',
         focus.prefillMode === 'elastic_pruned'
-          ? `${d5.elasticPrunedLayersExecuted} / 34`
+          ? `${d5.elasticUDepth} / 34`
           : `${d5.hfFaithfulLayersExecuted} / 34`,
       );
       addKvRow(
@@ -2267,7 +2313,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
             : d5.prodHfFaithfulPrefixKvBytes,
         ),
       );
-      addKvRow(grid, 'Stage-2 Parity', `${d5.stage2UlpDiff} ULP (exact match)`);
+      addKvRow(grid, 'Stage-2 Parity', `${d5.stage2UlpDiff === null ? 'Not measured' : d5.stage2UlpDiff + ' ULP'}`);
       sec.appendChild(grid);
       container.appendChild(sec);
     }
@@ -2300,25 +2346,25 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
       tbody.appendChild(tr);
     }
     table.append(thead, tbody);
-    viewsSec.appendChild(table);
+    viewsSec.append(table, el('p', 'uni-note-text', UNI_MIXED_COUNTS));
     container.appendChild(viewsSec);
 
     // Live D5 comparison
     const sess = getActiveSession();
     const branch = sess.getActiveBranchId() ? sess.getBranch(sess.getActiveBranchId()!) : undefined;
     const prefixLen = Math.max(1, branch?.prefixCache.seqLen ?? 16);
-    const d5 = buildUniElasticD5Comparison(activeViewId, prefixLen);
+    const d5 = buildUniElasticD5Comparison(activeViewId, prefixLen, branch?.prefixCache);
     const d5Sec = el('section', 'uni-inspector-section');
     d5Sec.appendChild(el('h3', 'uni-section-heading', `D5 KV Footprint (${prefixLen} prefix tok)`));
     const d5Grid = el('div', 'uni-kv-grid');
-    addKvRow(d5Grid, 'HF-Faithful (Prod)', formatSiIecBytes(d5.prodHfFaithfulPrefixKvBytes));
-    addKvRow(d5Grid, 'Elastic-Pruned (Prod)', formatSiIecBytes(d5.prodElasticPrunedPrefixKvBytes));
+    addKvRow(d5Grid, 'HF-Faithful (Prod estimate)', formatSiIecBytes(d5.prodHfFaithfulPrefixKvBytes));
+    addKvRow(d5Grid, 'Elastic-Pruned (Prod estimate)', formatSiIecBytes(d5.prodElasticPrunedPrefixKvBytes));
     addKvRow(
       d5Grid,
       'Saved Prefix KV',
       `${formatSiIecBytes(d5.prodSavedPrefixKvBytes)} (${(d5.wastedPrefixKvFraction * 100).toFixed(1)}%)`,
     );
-    addKvRow(d5Grid, 'Mini FP32 Pruned', formatSiIecBytes(d5.miniElasticPrunedPrefixKvBytes));
+    addKvRow(d5Grid, 'Live Mini FP32', formatSiIecBytes(d5.measuredPrefixBytes ?? d5.miniElasticPrunedPrefixKvBytes));
     d5Sec.appendChild(d5Grid);
     container.appendChild(d5Sec);
 
@@ -2345,10 +2391,11 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
 
   function renderLedgerTab(container: HTMLElement): void {
     const filterSec = el('section', 'uni-inspector-section');
-    filterSec.appendChild(el('h3', 'uni-section-heading', 'Discrepancy & Guard Ledger (U1–U30)'));
+    filterSec.appendChild(el('h3', 'uni-section-heading', 'Discrepancies U1–U30 · design D1–D5'));
 
     const search = el('input', 'uni-ledger-search');
     search.type = 'search';
+    search.setAttribute('aria-label', 'Search ledger by reference or keyword');
     search.placeholder = 'Filter by ID (U6, U18, U26) or keyword…';
     search.value = ledgerQuery;
     search.dataset.testid = 'uni-ledger-search';
@@ -2384,8 +2431,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
       tour.isActive() ? tour.getState().currentBeat.ledgerRefs : [],
     );
 
-    for (let i = 0; i < UNI_DISCREPANCY_LEDGER.length; i++) {
-      const entry = UNI_DISCREPANCY_LEDGER[i]!;
+    for (const entry of searchUniLedger(q)) {
       if (ledgerFilter === 'browser_guard' && !entry.isBrowserGuard) continue;
       if (
         ledgerFilter !== 'all' &&
@@ -2394,12 +2440,6 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
       ) {
         continue;
       }
-      if (q.length > 0) {
-        const hay =
-          `${entry.id} ${entry.topic} ${entry.paperOrConfigClaim} ${entry.verifiedGroundTruth} ${entry.browserResolution}`.toLowerCase();
-        if (!hay.includes(q)) continue;
-      }
-
       const card = el(
         'article',
         `uni-ledger-card${activeTourRefs.has(entry.id) ? ' is-referenced' : ''}`,
@@ -2415,10 +2455,17 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
 
       card.append(
         head,
+        el('div', 'uni-ledger-detail', `Claim: ${entry.paperOrConfigClaim}`),
         el('div', 'uni-ledger-detail', `Verified: ${entry.verifiedGroundTruth}`),
         el('div', 'uni-ledger-detail', `Resolution: ${entry.browserResolution}`),
       );
       listWrap.appendChild(card);
+    }
+    if (!listWrap.childElementCount) {
+      const empty = el('p', 'uni-note-text', 'No matching ledger entries. Try another term or category.');
+      empty.dataset.testid = 'uni-ledger-empty';
+      empty.setAttribute('role', 'status');
+      listWrap.appendChild(empty);
     }
   }
 
@@ -2461,7 +2508,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
         ? activeSess.getBranch(activeSess.getActiveBranchId()!)
         : undefined;
       const cfgSize = activeBranch?.cfgBatchSize ?? 1;
-      const nextControlsKey = `${viewMode}|${tour.isActive() ? '1' : '0'}|${cfgSize}`;
+      const nextControlsKey = `${activeBranch?.taskMode}|${activeBranch?.guidanceMode ?? ''}|${viewMode}|${tour.isActive() ? '1' : '0'}|${cfgSize}`;
 
       if (!opts?.preserveViewControlsDom && mountedControlsKey !== nextControlsKey) {
         viewControlsSlot.innerHTML = '';
@@ -2526,6 +2573,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
 
   function selectAt(point: Point): void {
     const picked = pickAtClientPoint(point.clientX, point.clientY);
+    hoveredCell = null;
     selectedCell = picked;
     selectedPartId = picked?.partId ?? null;
 
@@ -2536,7 +2584,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
         return;
       }
       if (viewMode === 'joint_attn' && picked.qHeadIndex !== null) {
-        focus = { ...focus, selectedQHead: picked.qHeadIndex };
+        focus = { ...focus, selectedQHead: picked.qHeadIndex, ...(picked.tokenIndex != null ? { selectedTokenRow: picked.row ?? 0 } : {}) };
         rebuildSceneAndRefresh({ preserveViewControlsDom: true });
         return;
       }
@@ -2595,7 +2643,10 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   // --------------------------------------------------------------------------
 
   const onWindowKeydown = (ev: KeyboardEvent): void => {
-    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey || ev.isComposing) return;
+    const target = ev.target instanceof Element ? ev.target : null;
+    if (target?.closest('[role=dialog], [role=menu], [role=tablist], [contenteditable]') ||
+        document.querySelector('[aria-modal=true]:not([hidden]), dialog[open]')) return;
     if (shouldDeferGlobalShortcut(ev.target as HTMLElement | null)) return;
 
     if (tour.isActive()) {
@@ -2660,6 +2711,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   if (typeof ResizeObserver === 'function') {
     resizeObserver = new ResizeObserver(() => {
       // Keep the user's orbit and relative zoom when the inspector changes the stage width.
+      if (!canvas.clientWidth || !canvas.clientHeight) return;
       const old = cameraSnapshot?.metrics;
       const next = readViewportMetrics();
       if (old && (old.hostWidth !== next.hostWidth || old.hostHeight !== next.hostHeight)) {
@@ -2677,7 +2729,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
       }
       scheduler.requestFrame();
     });
-    resizeObserver.observe(viewportHost);
+    resizeObserver.observe(canvas);
   }
 
   // --------------------------------------------------------------------------
@@ -2757,6 +2809,16 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     get memoryAudit() {
       return getDebugSnapshot().memoryAudit;
     },
+    continuationKey: () => freeSession.continuationKey(),
+    projectCell(partId: string, row = 0, fractionX = 0.5) {
+      const b = currentScene.pickBoxes.find(item => item.partId === partId);
+      if (!cameraSnapshot || !b) return null;
+      const point = b.frame
+        ? localToWorldOnFrame(b.frame, fractionX - 0.5, 0.5, (row + 0.5) / (b.gridRows ?? 1) - 0.5)
+        : [(b.min[0] + b.max[0]) / 2, (b.min[1] + b.max[1]) / 2, b.max[2]] as [number, number, number];
+      const {x, y} = projectWorldToClientCss(point, cameraSnapshot);
+      return {x, y};
+    },
     getSnapshot(): UniSpatialDebugSnapshot {
       return getDebugSnapshot();
     },
@@ -2835,17 +2897,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     timelineDock.dispose();
     modelSwitcher.destroy();
 
-    if (glBundle) {
-      glBundle.glass.dispose();
-      glBundle.floor.dispose();
-      glBundle.solids.dispose();
-      glBundle.lines.dispose();
-      glBundle.ribbons.dispose();
-      glBundle.flatFlow.dispose();
-      glBundle.sheets.dispose();
-      glBundle.device.dispose();
-      glBundle = null;
-    }
+    releaseGpu();
 
     if (shell.parentNode === root) {
       root.removeChild(shell);

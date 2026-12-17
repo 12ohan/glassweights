@@ -90,6 +90,8 @@ export interface UniTimelineBranchSummary {
 }
 
 export interface UniTimelineDockState {
+  readonly readOnly: boolean;
+  readonly canFork: boolean;
   readonly taskChoice: UniDockTaskChoice;
   readonly taskMode: UniSessionTaskMode;
   readonly executionViewId: UniExecutionViewId;
@@ -162,6 +164,8 @@ export interface UniSpatialDebugSnapshot {
 /** E2E & diagnostic debug handle attached to `window.__uniSpatialDebug` in UNI6/UNI7. */
 export interface UniSpatialDebugHandle extends UniSpatialDebugSnapshot {
   getSnapshot(): UniSpatialDebugSnapshot;
+  continuationKey(): string;
+  projectCell(partId: string, row?: number, fractionX?: number): {x: number; y: number} | null;
   setView(viewMode: UniSpatialViewMode): UniSpatialDebugSnapshot;
   setTaskMode(taskMode: UniSessionTaskMode): UniSpatialDebugSnapshot;
   setPrefillMode(mode: UniElasticPrefillMode): UniSpatialDebugSnapshot;

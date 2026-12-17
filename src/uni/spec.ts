@@ -12,6 +12,7 @@
  * `src/diffusion/`, or `src/ui/controls.ts` imports.
  */
 
+import { UNI_MINI_FULL_FLOAT_COUNT, UNI_MINI_IMAGE_NEWLINE_FLOAT_COUNT } from './types';
 import { formatGiB, formatKiB, formatMiB } from '../shared/format';
 import type {
   UniAtlasBudgetSpec,
@@ -671,7 +672,7 @@ export const UNI_CONTEXT_TIERS: readonly UniContextTierSpec[] = Object.freeze([
     tier: 1,
     label: 'Tokenizer Config Default Ceiling',
     tokens: 8_192,
-    source: 'nvidia/NLD-Uni tokenizer_config.json:164 (`model_max_length`)',
+    source: 'nvidia/NLD-Uni@5db755a2/tokenizer_config.json:17278 (`model_max_length`)',
     notes:
       'Conservative tokenizer truncation limit; task-dependent effective limits noted in HF README.md:105.',
   }),
@@ -744,7 +745,7 @@ export const UNI_DISCREPANCY_LEDGER: readonly UniDiscrepancyEntry[] = Object.fre
     paperOrConfigClaim:
       'config.json:9,14 sets max_position_embeddings=131072, factor=8.0 (vs. NLD-8B 262144, factor=16.0).',
     verifiedGroundTruth:
-      'tokenizer_config.json:164 sets model_max_length=8192; sglang/demo_sglang.py:50 sets context_length=16384; HF/README.md:105 notes limits are task-dependent.',
+      'nvidia/NLD-Uni@5db755a2/tokenizer_config.json:17278 sets model_max_length=8192; sglang/demo_sglang.py:50 sets context_length=16384; HF/README.md:105 notes limits are task-dependent.',
     browserResolution:
       'Surface 4-Tier Context Honesty table (16K verified SGLang/Llama-4 unit scale vs 128K configured YaRN ceiling).',
     epistemicStatus: 'VERIFIED',
@@ -770,7 +771,7 @@ export const UNI_DISCREPANCY_LEDGER: readonly UniDiscrepancyEntry[] = Object.fre
     category: 'architecture_elastic',
     isBrowserGuard: false,
     paperOrConfigClaim:
-      'Paper (intro.tex:30, appendix.tex:453, t2i.tex:226) describes decoupling "the final half" (4B + 8B).',
+      'Paper architectural overview describes decoupling "the final half". The 12B* shorthand appears in arXiv:2610.36466v1 tables/t2i.tex:35; it is not a split-layer count.',
     verifiedGroundTruth:
       'core.py:70-79 hardcodes configured = 18 (L0..17 joint = 3.926B [52.94%], L18..33 split = 3.490B [47.06%]); omitted from config.json & configuration_nlduni.py.',
     browserResolution:
@@ -786,9 +787,9 @@ export const UNI_DISCREPANCY_LEDGER: readonly UniDiscrepancyEntry[] = Object.fre
     paperOrConfigClaim:
       'Paper Fig. 2 claims "Each view loads only the parameters needed for its task" (8B VLM, 12B T2I).',
     verifiedGroundTruth:
-      'modeling_nlduni.py:82-91 loads all 1,557 tensors (18.27B = 34.03 GiB), and sampling.py:686 runs all 34 U layers + encoder.norm on the prompt in step 0 (3,489,796,096 wasted params), caching L18..33 U KVs (16/34 = 47.1% of prefix KV) that attention.py:81,129 drops; only SGLang (nlduni_radio_h.py:1806) skips non-U weights (9.19B).',
+      'modeling_nlduni.py:82-91 loads all 1,557 tensors (18.27B = 34.03 GiB), and sampling.py:686 runs all 34 U layers + encoder.norm on the prompt in step 0 (3,489,796,096 wasted params), caching L18..33 U KVs (16/34 = 47.1% of prefix KV) that attention.py:81,129 drops; only SGLang (NVlabs@16916949/sglang/sglang_nlduni/models/nlduni_radio_h.py:184–193) skips non-U weights (9.19B).',
     browserResolution:
-      'Distinguish Active Causal Graph (13.36B T2I / 14.24B Edit) vs Eager HF Executed (16.85B / 17.73B) vs Resident (18.27B); expose D5 live HF-Faithful vs Elastic-Pruned toggle verified to 0-ULP output equivalence.',
+      'Distinguish Active Causal Graph (13.36B T2I / 14.24B Edit) vs Eager HF Executed (16.85B / 17.73B) vs Resident (18.27B); D5 compares actual retained KV. A trajectory comparison requires matching inputs and variates.',
     epistemicStatus: 'VERIFIED',
   }),
   Object.freeze({
@@ -814,7 +815,7 @@ export const UNI_DISCREPANCY_LEDGER: readonly UniDiscrepancyEntry[] = Object.fre
     paperOrConfigClaim:
       'Registered in modeling_nlduni.py:30 and vision.py:22 (8,216 B combined).',
     verifiedGroundTruth:
-      'Never read in any forward method; fix_one_prompt (image_utils.py:45-52) tokenizes literal "\\n" instead; nlduni_radio_h.py:1634,1806 ignores both.',
+      'Never read in any forward method; fix_one_prompt (image_utils.py:45-52) tokenizes literal "\\n" instead; see NVlabs@16916949/sglang/sglang_nlduni/models/nlduni_radio_h.py:20,184–193 for selective loading.',
     browserResolution:
       'Account for all 4,099 dead elements in 0 B safetensors reconciliation; retain image_newline in miniature parameter table with unusedInForward: true provenance.',
     epistemicStatus: 'VERIFIED',
@@ -1338,7 +1339,7 @@ export const UNI_SGLANG_PROVENANCE = Object.freeze({
   ] as const),
   loadedParams: 9_187_382_784,
   residentBytes: UNI_SGLANG_VLM_RESIDENT_BYTES,
-  loaderReference: 'sglang/sglang_nlduni/nlduni_radio_h.py:1806',
+  loaderReference: 'NVlabs@16916949/sglang/sglang_nlduni/models/nlduni_radio_h.py:184–193',
   skippedSubsystems: Object.freeze([
     'encoder.layers.*.*_gen',
     'encoder.norm_gen',
@@ -1365,3 +1366,42 @@ export const UNI_SGLANG_PROVENANCE = Object.freeze({
     }),
   ] as const),
 });
+
+
+export type UniLedgerReference = UniDiscrepancyEntry['id'] | 'D1' | 'D2' | 'D3' | 'D4' | 'D5';
+type LedgerCard = Omit<UniDiscrepancyEntry, 'id' | 'numericId' | 'epistemicStatus'> & { readonly id: UniLedgerReference };
+
+// Design choices are not new upstream discrepancies. Keep U1–U30 stable.
+export const UNI_MIXED_COUNTS = `Mixed backbone + I/O including the packing codec: 17.12B production / 139,552 mini. With vision and VQ: ${(UNI_INTERLEAVED_FULL_MULTIMODAL_PARAMS / 1e9).toFixed(2)}B production (excludes 4,099 dormant elements) / ${(UNI_MINI_FULL_FLOAT_COUNT - UNI_MINI_IMAGE_NEWLINE_FLOAT_COUNT).toLocaleString('en-US')} active mini floats. The mini export contains ${UNI_MINI_FULL_FLOAT_COUNT.toLocaleString('en-US')} including 8 unused image_newline floats. HF resident bytes include dormant weights, not just the active graph.`;
+
+const DESIGN_CARDS: readonly LedgerCard[] = [
+  { id: 'D1', topic: 'Elastic routing and dimensional reduction', category: 'architecture_elastic',
+    isBrowserGuard: false, paperOrConfigClaim: 'Production has 34 layers and separate understanding and generation projections.',
+    verifiedGroundTruth: 'The mini preserves 18 joint and 16 isolated layers with 8 query heads sharing 2 KV heads. ' + UNI_MIXED_COUNTS,
+    browserResolution: 'Inspect L17 and L18 at the same query and compare the per-head mask.' },
+  { id: 'D2', topic: 'Mini image and tree', category: 'diffusion_tree',
+    isBrowserGuard: false, paperOrConfigClaim: 'Production uses 131,072 visual codes in a depth-17 tree.',
+    verifiedGroundTruth: 'The miniature uses a 4×4 content grid and 256 codes (depth 8).',
+    browserResolution: 'The U26 comparison is an analytic production readout, not a change to the miniature tree.' },
+  { id: 'D3', topic: 'Projection and embedding gains', category: 'multimodal_codec',
+    isBrowserGuard: false, paperOrConfigClaim: 'Visual projector and generation embeddings use different scale factors.',
+    verifiedGroundTruth: 'Mini default projector gain is 0.25 and generation gain is 1. Production-exact uses 0.01 and 0.005357294692673304.',
+    browserResolution: 'Gain applies to packed generation children and the four fixed generation prefix embeddings.' },
+  { id: 'D4', topic: 'RGB previews versus scalar atlas', category: 'browser_guard',
+    isBrowserGuard: true, paperOrConfigClaim: 'A two-channel RG32F buffer does not encode RGB.',
+    verifiedGroundTruth: 'The R channel carries scalar values. G identifies excluded cells on mask-aware plates.',
+    browserResolution: 'Inspect source pixels, letterbox, decoded and cropped previews on the separate RGB canvases.' },
+  { id: 'D5', topic: 'HF-Faithful versus Elastic-Pruned prefix', category: 'architecture_elastic',
+    isBrowserGuard: false, paperOrConfigClaim: 'A generation query cannot use cached U positions in the 16 split layers.',
+    verifiedGroundTruth: 'Pruned generation retains only G positions there; mixed rows remain logically aligned with the full prefix.',
+    browserResolution: 'Compare measured mini K+V bytes at the same cursor. U-head calls keep all 34 layers.' },
+];
+
+export function searchUniLedger(query: string): readonly LedgerCard[] {
+  const term = query.trim().toLowerCase();
+  const exact = /^[ud]\d+$/.test(term);
+  return [...UNI_DISCREPANCY_LEDGER, ...DESIGN_CARDS].filter(entry =>
+    exact ? entry.id.toLowerCase() === term :
+      [entry.id, entry.category, entry.topic, entry.paperOrConfigClaim, entry.verifiedGroundTruth, entry.browserResolution]
+        .join(' ').toLowerCase().includes(term));
+}

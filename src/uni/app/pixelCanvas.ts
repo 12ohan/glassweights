@@ -36,6 +36,15 @@ const HATCH_SLATE_R = 51;
 const HATCH_SLATE_G = 65;
 const HATCH_SLATE_B = 85;
 
+export function groundingBounds(raw: readonly [number, number, number, number]) {
+  const [x1, y1, x2, y2] = raw;
+  const drawable = raw.every(Number.isFinite) && x1 !== x2 && y1 !== y2;
+  const status = !drawable ? 'degenerate/invalid · not drawn' :
+    x2 < x1 || y2 < y1 ? 'inverted · normalized for display' : '';
+  const bounds = [Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2)] as const;
+  return { drawable, status, bounds };
+}
+
 function clampUnitToByte(v: number): number {
   if (!Number.isFinite(v)) return 0;
   if (v <= 0) return 0;
@@ -160,17 +169,9 @@ export function renderRgbDescriptorToRgba(
 
     for (let b = 0; b < boxes.length; b++) {
       const box = boxes[b]!;
-      const [rawX1, rawY1, rawX2, rawY2] = box.pixelBox;
-      const fx1 = Number.isFinite(rawX1) ? rawX1 : 0;
-      const fy1 = Number.isFinite(rawY1) ? rawY1 : 0;
-      const fx2 = Number.isFinite(rawX2) ? rawX2 : fx1;
-      const fy2 = Number.isFinite(rawY2) ? rawY2 : fy1;
-
-      const minX = Math.min(fx1, fx2);
-      const maxX = Math.max(fx1, fx2);
-      const minY = Math.min(fy1, fy2);
-      const maxY = Math.max(fy1, fy2);
-
+      const display = groundingBounds(box.pixelBox);
+      if (!display.drawable) continue;
+      const [minX, minY, maxX, maxY] = display.bounds;
       const x0 = Math.max(0, Math.min(outW - 1, Math.round(minX * scale)));
       const y0 = Math.max(0, Math.min(outH - 1, Math.round(minY * scale)));
       const x1 = Math.max(x0, Math.min(outW - 1, Math.round(maxX * scale) - 1));
@@ -311,15 +312,23 @@ export function createUniPixelCanvasPanel(container: HTMLElement): UniRgbPreview
         pillsRow.appendChild(lockPill);
       }
 
+      for (const [i, label] of (desc.groundingSlotLabels ?? []).entries()) {
+        const pill = document.createElement('span');
+        pill.className = 'uni-pixel-pill uni-pixel-pill--loc';
+        pill.dataset.testid = `uni-pixel-loc-pill-${desc.id}-slot-${i}`;
+        pill.textContent = label;
+        pillsRow.appendChild(pill);
+      }
       if (desc.groundingBoxes && desc.groundingBoxes.length > 0 && options?.showGroundingBoxes !== false) {
         for (let b = 0; b < desc.groundingBoxes.length; b++) {
           const box = desc.groundingBoxes[b]!;
           const boxPill = document.createElement('span');
           boxPill.className = 'uni-pixel-pill uni-pixel-pill--loc';
           boxPill.dataset.testid = `uni-pixel-loc-pill-${desc.id}-${b}`;
-          const [x1, y1, x2, y2] = box.pixelBox;
+          const {bounds, status} = groundingBounds(box.pixelBox);
+          const [x1, y1, x2, y2] = bounds;
           const locRange = box.locTokenStrings.join('');
-          boxPill.textContent = `${box.tag}: ${locRange} [${x1.toFixed(0)},${y1.toFixed(0)},${x2.toFixed(0)},${y2.toFixed(0)}]`;
+          boxPill.textContent = `${box.tag}: ${locRange} [${x1.toFixed(0)},${y1.toFixed(0)},${x2.toFixed(0)},${y2.toFixed(0)}] ${status}`;
           pillsRow.appendChild(boxPill);
         }
       }
