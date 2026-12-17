@@ -432,14 +432,14 @@ export function materializeLayerPastKv(
 
 /**
  * Guards against silently reusing a `'block_bidirectional'` KV snapshot in a
- * `'token_causal'` path (or vice versa) whenever `snapshot.seqLen > 0`.
+ * `'token_causal'` path (or vice versa) even before the first append.
  */
 export function assertKvProvenanceCompatible(
   snapshot: PersistentKvSnapshot,
   requiredProvenance: KvMaskProvenance,
   contextLabel: string,
 ): void {
-  if (snapshot.seqLen > 0 && snapshot.kvMaskProvenance !== requiredProvenance) {
+  if (snapshot.kvMaskProvenance !== requiredProvenance) {
     throw new KvProvenanceMismatchError(
       `[${contextLabel}] KV provenance mismatch: snapshot holds ${snapshot.seqLen} '${snapshot.kvMaskProvenance}' token(s), but '${requiredProvenance}' is required`,
       snapshot.kvMaskProvenance,

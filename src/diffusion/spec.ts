@@ -96,6 +96,8 @@ export const DIFFUSION_CANONICAL_REFS = Object.freeze({
 // APPROVED SPEC CLARIFICATIONS (DF1–DF3)
 // ============================================================================
 
+// Local offsets include the supplied seed. The HF verifier output is shifted
+// by one; unlike a matched EOS, a correction EOS has no corresponding slot.
 export function computeSpecCropProvenance(
   cacheLenBeforeVerify: number,
   acceptedCount: number,
@@ -148,7 +150,7 @@ export const DIFFUSION_SPEC_CLARIFICATIONS = Object.freeze({
   eosCropParity: Object.freeze({
     id: 'C1',
     ref: 'D19 / DF0 §5.5 vs Cat 9',
-    rule: 'Keep clean browser post-EOS KV crop (`browserPostEosCropLen = cache_len + first_eos + 1`) while recording `upstreamPreEosCropLen = cache_len + accepted` in provenance.',
+    rule: 'Keep clean browser post-EOS KV crop (`browserPostEosCropLen = cache_len + localEOS + 1`) while recording `upstreamPreEosCropLen = cache_len + accepted` in provenance.',
   }),
   kvCapacityTailBlockBoundary: Object.freeze({
     id: 'C2',
@@ -621,7 +623,8 @@ export const DIFFUSION_FAMILY_SPECS: readonly DiffusionVariantSpec[] = Object.fr
     llama4Beta: 0.1,
     maxPositionEmbeddings: 262144,
     bosTokenId: 1,
-    configEosTokenId: Object.freeze([11, 2] as const),
+    configEosTokenId: 11,
+    generationEosTokenIds: Object.freeze([11, 2] as const),
     tokenizerEosTokenId: 11,
     maskTokenId: 100,
     padTokenId: 11,
@@ -1022,9 +1025,9 @@ export const DIFFUSION_DISCREPANCY_LEDGER: readonly DiffusionDiscrepancyEntry[] 
     topic: 'Verify-Crop-Before-EOS Cache Length Desync (Clarification #1)',
     claimedOrExpected: 'past_key_values length matches truncated generated sequence on EOS.',
     verifiedGroundTruth:
-      '_crop_dynamic_cache(past_key_values, cache_len + accepted) runs at L775 before EOS truncation at L778-784, leaving accepted-(first_eos+1) post-EOS KVs in cache.',
+      '_crop_dynamic_cache(past_key_values, cache_len + accepted) runs at L775 before EOS truncation at L778-784, leaving accepted-(localEOS+1) post-EOS KVs in cache.',
     resolution:
-      'Clarification #1: Keep clean browser post-EOS KV crop (browserPostEosCropLen = cache_len + first_eos + 1) while recording upstreamPreEosCropLen = cache_len + accepted in provenance.',
+      'Matched EOS at local draft j>=1 maps to verifier j-1. Seed j=0 has no shifted row; correction EOS is emitted without a draft KV. Keep clean browser post-EOS KV crop (browserPostEosCropLen = cache_len + localEOS + 1) while recording upstreamPreEosCropLen = cache_len + accepted in provenance.',
     sourceRef: 'modeling_nemotron_labs_diffusion.py L775-784',
   }),
   Object.freeze({

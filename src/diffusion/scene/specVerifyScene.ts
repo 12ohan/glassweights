@@ -1,3 +1,4 @@
+import { inspectSheet } from './inspection';
 /**
  * Speculative Verification & Coupled 0..31 KV Cache Lifecycle Scene
  * (`src/diffusion/scene/specVerifyScene.ts`)
@@ -76,7 +77,7 @@ import type { DimensionCaliper, KvDepthTickAnchor, LandmarkAnchor } from '../../
 import type { ActiveSheetCellGrid, CellPopoverSpec } from '../../shared/overlayLayout';
 import { runDiffusionForwardPass } from '../forward';
 import { cropKvSnapshot, materializePastKvs } from '../kvCache';
-import { createXoshiro128ss, mixSeed32 } from '../prng';
+import { recordKey } from './identity';
 import { runLinearSpecCycle } from '../speculative';
 import type {
   CroppedKvProvenance,
@@ -213,38 +214,32 @@ interface SpecDataCacheEntry {
  * 2–6 full 40-layer forward passes while replacing the single slot on record/config change
  * (zero unbounded memory growth).
  */
-let lastResolvedSpecData: SpecDataCacheEntry | null = null;
+const specCache = new WeakMap<DiffusionResolvedSessionContext['session'], SpecDataCacheEntry>();
+
+export function clearSpecPreview(session: DiffusionResolvedSessionContext['session']): void {
+  specCache.delete(session);
+}
 
 function buildSpecDataCacheKey(ctx: DiffusionResolvedSessionContext): string {
-  const { model, record, kvSnapshot, parentRecord } = ctx;
-  const cfg = record.configAtStep;
-  return [
-    model.combinedFingerprint,
-    record.recordId,
-    kvSnapshot.snapshotDigest,
-    cfg.mode,
-    cfg.blockLength,
-    cfg.temperature,
-    cfg.samplerBThreshold,
-    cfg.samplingSeed,
-    record.pendingSeedToken ?? 'none',
-    parentRecord?.kvSnapshot.snapshotDigest ?? 'root',
-  ].join('|');
+  const { record } = ctx;
+  const cfg = record.specMeta ? record.configAtStep : ctx.executionConfig;
+  return JSON.stringify([recordKey(record), cfg, record.prngStateAfter, record.pendingSeedToken]);
 }
 
 function resolveSpecData(ctx: DiffusionResolvedSessionContext): ResolvedSpecData {
   const cacheKey = buildSpecDataCacheKey(ctx);
+  const lastResolvedSpecData = specCache.get(ctx.session);
   if (lastResolvedSpecData && lastResolvedSpecData.key === cacheKey) {
     return lastResolvedSpecData.data;
   }
   const computed = computeSpecDataUncached(ctx);
-  lastResolvedSpecData = { key: cacheKey, data: computed };
+  specCache.set(ctx.session, { key: cacheKey, data: computed });
   return computed;
 }
 
 function computeSpecDataUncached(ctx: DiffusionResolvedSessionContext): ResolvedSpecData {
   const { model, record, kvSnapshot } = ctx;
-  const cfg = record.configAtStep;
+  const cfg = record.specMeta ? record.configAtStep : ctx.executionConfig;
   const V = model.config.vocabSize;
 
   // Case 1: Active record is a real `spec_cycle`
@@ -321,21 +316,10 @@ function computeSpecDataUncached(ctx: DiffusionResolvedSessionContext): Resolved
 
   // Case 2: Non-spec record with compatible causal KV & capacity -> pure non-mutating live preview (LoRA OFF & ON)
   const B = cfg.blockLength;
-  const canPreview =
-    kvSnapshot.kvMaskProvenance === 'token_causal' &&
-    kvSnapshot.seqLen + B <= kvSnapshot.capacity;
-
-  if (canPreview) {
-    const seedToken =
-      record.pendingSeedToken ??
-      (kvSnapshot.seqLen > 0
-        ? kvSnapshot.committedTokenIds[kvSnapshot.seqLen - 1]!
-        : model.config.bosTokenId);
-
-    const previewSeed = mixSeed32(cfg.samplingSeed, record.recordIndex, kvSnapshot.seqLen);
-    const prngOff = createXoshiro128ss(previewSeed);
+  const projection = ctx.session.projectSpec(record, cfg);
+  if (projection) {
+    const { seedToken, maxEmissions, prng: prngOff } = projection;
     const prngOn = prngOff.clone();
-
     const samplerBConfig = {
       temperature: cfg.temperature,
       threshold: cfg.samplerBThreshold,
@@ -345,7 +329,7 @@ function computeSpecDataUncached(ctx: DiffusionResolvedSessionContext): Resolved
 
     const previewOff = runLinearSpecCycle(model, {
       kvSnapshot,
-      seedToken,
+      seedToken, maxEmissions,
       blockLength: B,
       loraEnabled: false,
       samplerBConfig,
@@ -355,7 +339,7 @@ function computeSpecDataUncached(ctx: DiffusionResolvedSessionContext): Resolved
     });
     const previewOn = runLinearSpecCycle(model, {
       kvSnapshot,
-      seedToken,
+      seedToken, maxEmissions,
       blockLength: B,
       loraEnabled: true,
       samplerBConfig,
@@ -399,7 +383,7 @@ function computeSpecDataUncached(ctx: DiffusionResolvedSessionContext): Resolved
     return {
       isLiveSpecRecord: false,
       hasActiveCycle: true,
-      statusBanner: 'Live Speculative Preview on Current Causal KV',
+      statusBanner: cfg.mode.startsWith('linear_spec') ? 'Projected next Spec cycle' : 'What if: Spec on current KV',
       blockLength: B,
       cacheLenBeforeVerify: kvSnapshot.seqLen,
       draftedBlockTokens: chosen.draftedBlockTokens,
@@ -424,8 +408,9 @@ function computeSpecDataUncached(ctx: DiffusionResolvedSessionContext): Resolved
   return {
     isLiveSpecRecord: false,
     hasActiveCycle: false,
-    statusBanner:
-      'Bidir KV / Capacity Boundary — Switch to Causal Mode or Reset to Run Spec Verify',
+    statusBanner: kvSnapshot.kvMaskProvenance !== 'token_causal'
+      ? 'Bidir KV: switch to causal mode to project Spec'
+      : 'No runnable Spec cycle: check pending seed, terminal status, budget and capacity',
     blockLength: B,
     cacheLenBeforeVerify: kvSnapshot.seqLen,
     draftedBlockTokens: new Int32Array(0),
@@ -454,6 +439,11 @@ export function buildDiffusionSpecVerifyScene(
   const V = model.config.vocabSize; // 36
   const capacity = kvSnapshot.capacity; // 32
   const spec = resolveSpecData(ctx);
+  const kept = spec.postCropKvSnapshot.seqLen - spec.cacheLenBeforeVerify;
+  const hasCorrection = spec.hasActiveCycle && spec.cropProvenance?.firstEosOffset === null &&
+    kept === spec.acceptedCount && (spec.isLiveSpecRecord
+      ? ctx.record.specMeta?.correctionEmitted
+      : (spec.loraEnabled ? spec.loraOnPreview : spec.loraOffPreview)!.emittedTokens.length > spec.matchedDraftCount);
 
   const size = DIFFUSION_SPEC_ATLAS_SIZE;
   const writer = createRg32fAtlas(size, size);
@@ -652,8 +642,8 @@ export function buildDiffusionSpecVerifyScene(
 
       // Draft status: seed, accepted match, first mismatch, then discarded.
       const isSeed = i === 0;
-      const isAcceptedDraft = i >= 1 && i <= spec.matchedDraftCount;
-      const isFirstMismatch = i === spec.matchedDraftCount + 1;
+      const isAcceptedDraft = i >= 1 && i < kept;
+      const isFirstMismatch = hasCorrection && i === spec.matchedDraftCount + 1;
       slabs.push({
         center: [x, tileH / 2, draftZ], extent: [tileW, tileH, tileD],
         tint: isSeed ? GLASS.sapphire : isAcceptedDraft ? GLASS.teal : isFirstMismatch ? GLASS.coral : GLASS.slate,
@@ -695,8 +685,8 @@ export function buildDiffusionSpecVerifyScene(
       });
 
       // Verify tile at row i (at position p+i, predicting p+i+1 -> arTokens[i])
-      const isCorrectionRow = i === spec.matchedDraftCount;
-      const isMatchRow = i < spec.matchedDraftCount;
+      const isCorrectionRow = hasCorrection && i === spec.matchedDraftCount;
+      const isMatchRow = i + 1 < kept;
       slabs.push({
         center: [x, tileH / 2, verifyZ], extent: [tileW, tileH, tileD],
         tint: isCorrectionRow ? GLASS.amber : isMatchRow ? GLASS.teal : GLASS.ice,
@@ -744,9 +734,9 @@ export function buildDiffusionSpecVerifyScene(
         const midZ = (startPt.z + endPt.z) * 0.5;
 
         const connColor =
-          i < spec.matchedDraftCount
+          i + 1 < kept
             ? COLOR_ACCEPT_EMERALD
-            : i === spec.matchedDraftCount
+            : isCorrectionRow
               ? COLOR_SCISSOR_RED
               : COLOR_DISCARD_MUTED;
 
@@ -756,7 +746,7 @@ export function buildDiffusionSpecVerifyScene(
           { x: endPt.x, z: midZ - 0.25 },
           endPt,
           connY,
-          i <= spec.matchedDraftCount ? 0.14 : 0.08,
+          isMatchRow || isCorrectionRow ? 0.14 : 0.08,
           connColor,
           true,
           20,
@@ -764,7 +754,7 @@ export function buildDiffusionSpecVerifyScene(
         shiftedConnectorsCount++;
 
         // Explicit oxide-red scissor X marker at first mismatch (i === matchedDraftCount < B - 1)
-        if (i === spec.matchedDraftCount) {
+        if (isCorrectionRow) {
           const sx = (startPt.x + endPt.x) * 0.5;
           const sz = midZ;
           const r = 0.28;
@@ -783,46 +773,49 @@ export function buildDiffusionSpecVerifyScene(
     }
 
     // Warm gold correction / bonus token badge tile to the right of Rail B
-    const corrRow = spec.matchedDraftCount;
-    const corrTok = spec.verifyArTokens[corrRow]!;
-    const corrX = railStartX + B * pitch + 0.55;
-    const corrZ = verifyZ;
-    slabs.push({
-      center: [corrX, tileH * 1.15 / 2, corrZ], extent: [1.55, tileH * 1.15, tileD],
-      tint: GLASS.amber, signal: verifySignal(corrRow), opacity: emphasis('spec_correction_bonus', 2),
-    });
-    contacts.push([corrX, corrZ, 1.55, tileD]);
-    flow.addCubicXZ(
-      { x: railStartX + corrRow * pitch, z: verifyZ + tileD * 0.5 + 0.06 },
-      { x: railStartX + corrRow * pitch + 0.4, z: verifyZ + 1.05 },
-      { x: corrX - 0.3, z: verifyZ + 1.05 },
-      { x: corrX, z: corrZ + tileD * 0.5 + 0.06 },
-      tileH * 0.5 + 0.08,
-      0.14,
-      COLOR_BONUS_GOLD,
-      true,
-      20,
-    );
-    landmarks.push({
-      id: 'spec-gold-emitted',
-      label:
-        spec.matchedDraftCount === B - 1
-          ? `★ Bonus Token: ${tokenText(model.vocab, corrTok)}`
-          : `★ Correction Token: ${tokenText(model.vocab, corrTok)}`,
-      sublabel: `arTokens[${corrRow}] · accepted=${spec.acceptedCount} tok(s)`,
-      world: [corrX, tileH + 0.24, corrZ - tileD * 0.5 - 0.14],
-      partId: 'spec_correction_bonus',
-      tone: 'gold',
-      tier: 'primary',
-    });
-    solidPickBoxes.push({
-      bayId: 0,
-      partId: 'spec_correction_bonus',
-      tensorKey: 'spec_correction_bonus',
-      tokenIndex: corrRow,
-      min: [corrX - 0.78, 0, corrZ - tileD * 0.5],
-      max: [corrX + 0.78, tileH * 1.15, corrZ + tileD * 0.5],
-    });
+    if (hasCorrection) {
+      const corrRow = spec.matchedDraftCount;
+      const corrTok = spec.verifyArTokens[corrRow]!;
+      const corrX = railStartX + B * pitch + 0.55;
+      const corrZ = verifyZ;
+      slabs.push({
+        center: [corrX, tileH * 1.15 / 2, corrZ], extent: [1.55, tileH * 1.15, tileD],
+        tint: GLASS.amber, signal: verifySignal(corrRow), opacity: emphasis('spec_correction_bonus', 2),
+      });
+      contacts.push([corrX, corrZ, 1.55, tileD]);
+      flow.addCubicXZ(
+        { x: railStartX + corrRow * pitch, z: verifyZ + tileD * 0.5 + 0.06 },
+        { x: railStartX + corrRow * pitch + 0.4, z: verifyZ + 1.05 },
+        { x: corrX - 0.3, z: verifyZ + 1.05 },
+        { x: corrX, z: corrZ + tileD * 0.5 + 0.06 },
+        tileH * 0.5 + 0.08,
+        0.14,
+        COLOR_BONUS_GOLD,
+        true,
+        20,
+      );
+      landmarks.push({
+        id: 'spec-gold-emitted',
+        label:
+          spec.matchedDraftCount === B - 1
+            ? `★ Bonus Token: ${tokenText(model.vocab, corrTok)}`
+            : `★ Correction Token: ${tokenText(model.vocab, corrTok)}`,
+        sublabel: `arTokens[${corrRow}] · accepted=${spec.acceptedCount} tok(s)`,
+        world: [corrX, tileH + 0.24, corrZ - tileD * 0.5 - 0.14],
+        partId: 'spec_correction_bonus',
+        tone: 'gold',
+        tier: 'primary',
+      });
+      solidPickBoxes.push({
+        bayId: 0,
+        partId: 'spec_correction_bonus',
+        tensorKey: 'spec_correction_bonus',
+        tokenIndex: corrRow,
+        min: [corrX - 0.78, 0, corrZ - tileD * 0.5],
+        max: [corrX + 0.78, tileH * 1.15, corrZ + tileD * 0.5],
+      });
+
+    }
 
     // 4. LoRA ON vs OFF Draft Logit Diff Sheet [B × 36] & Causal Verify Mask Sheet [B × kvLen]
     const deltaEx = 8.3;
@@ -871,7 +864,7 @@ export function buildDiffusionSpecVerifyScene(
       solidPickBoxes.push({
         bayId: 0,
         partId: 'draft_lora_delta',
-        tensorKey: 'draft_lora_delta',
+        tensorKey: 'draft_lora_delta', absoluteTokenOffset: spec.cacheLenBeforeVerify,
         gridCols: V,
         gridRows: B,
         min: dAabb.min,
@@ -938,7 +931,7 @@ export function buildDiffusionSpecVerifyScene(
     solidPickBoxes.push({
       bayId: 0,
       partId: 'verify_causal_mask',
-      tensorKey: 'verify_causal_mask',
+      tensorKey: 'verify_causal_mask', absoluteTokenOffset: spec.cacheLenBeforeVerify,
       gridCols: verifyKvLen,
       gridRows: B,
       min: mAabb.min,
@@ -1010,7 +1003,7 @@ export function buildDiffusionSpecVerifyScene(
       opacity: stateTag === 'empty_capacity' ? 0.23 : emphasis(`kv_slot_${pos}`, 3),
     });
 
-    if (pos % 4 === 0 || pos === capacity - 1) {
+    if (pos % 4 === 0 || pos === capacity - 1 || pos === kvSnapshot.seqLen - 1) {
       kvDepthTicks.push({
         token: pos,
         world: [x, 0.08, kvStripZ + slotD * 0.5 + 0.22],
@@ -1055,6 +1048,18 @@ export function buildDiffusionSpecVerifyScene(
     frame: normStripFrame,
   });
 
+  solidPickBoxes.push({
+    bayId: 0, partId: 'kv_slot_norms', tensorKey: 'kv_slot_norms',
+    gridCols: capacity, gridRows: 2, frame: normStripFrame,
+    ...sheetFrameWorldAabb(normStripFrame),
+  });
+  partCatalog.kv_slot_norms = { id:'kv_slot_norms', title:'KV slot norms',
+    badge:'K / V', summary:'L2 norm over all layers at each slot', specs:['row 0 K','row 1 V'] };
+  if (spec.hasActiveCycle) partCatalog.verify_causal_mask = {
+    id:'verify_causal_mask', title:'Causal verify mask', badge:'LoRA OFF',
+    summary:'Prefix and visible verify positions; G=1 for masked future slots', specs:['Query × key'],
+  };
+
   // Floating Transient Draft KV (use_cache=False) ghost rail aligned over active block positions
   if (spec.hasActiveCycle) {
     const B = spec.blockLength;
@@ -1068,7 +1073,7 @@ export function buildDiffusionSpecVerifyScene(
       FRAME_XZ_AXES.axisU,
       FRAME_XZ_AXES.axisN,
     );
-    plate(ghostFrame, GLASS.cyan, spec.acceptedCount / B, 0.29);
+    plate(ghostFrame, GLASS.cyan, kept / B, 0.29);
     sheets.push({
       cx: tCenterX,
       cy: 0.68,
@@ -1096,7 +1101,7 @@ export function buildDiffusionSpecVerifyScene(
 
   landmarks.push({
     id: 'spec-lm-kv-strip',
-    label: `KV ${postCropLen}/${capacity} live · ${spec.croppedSuffixSlabs.length} cropped`,
+    label: `KV ${kvSnapshot.seqLen}/${capacity} live${!spec.isLiveSpecRecord && spec.hasActiveCycle ? ' · projected '+postCropLen : ''} · ${spec.croppedSuffixSlabs.length} cropped`,
     sublabel:
       spec.cropProvenance !== null
         ? `Provenance: ${spec.postCropKvSnapshot.kvMaskProvenance} · D19 browser=${spec.cropProvenance.browserPostEosCropLen} / upstream=${spec.cropProvenance.upstreamPreEosCropLen}`
@@ -1112,7 +1117,7 @@ export function buildDiffusionSpecVerifyScene(
     id: 'spec-cal-kv-cap',
     aWorld: [kvStartX - slotW * 0.5, 0.12, kvStripZ + 1.32],
     bWorld: [kvStartX + (capacity - 1) * slotPitch + slotW * 0.5, 0.12, kvStripZ + 1.32],
-    label: `kvCapacity = ${capacity} (20.00 KiB/tok across 40L · ${postCropLen * 20} KiB active)`,
+    label: `kvCapacity = ${capacity} (20.00 KiB/tok across 40L · ${kvSnapshot.seqLen * 20} KiB live${!spec.isLiveSpecRecord && spec.hasActiveCycle ? ' · '+postCropLen*20+' KiB projected' : ''})`,
     partIds: ['kv_lifecycle_strip'],
   });
 
@@ -1177,10 +1182,12 @@ export function buildDiffusionSpecVerifyScene(
       tensorLabel: 'Linear Self-Speculation Verification',
       coordLabel: `cacheLen=${spec.cacheLenBeforeVerify} · B=${spec.blockLength} · matched=${spec.matchedDraftCount}/${spec.blockLength - 1}`,
       headBadge: spec.loraEnabled ? 'LoRA ON (Draft)' : 'LoRA OFF',
-      value: spec.acceptedCount,
+      value: kept,
       isMasked: false,
-      valueText: `accepted = ${spec.acceptedCount} tok(s)`,
-      equation: `accepted = matched(${spec.matchedDraftCount}) + 1 = ${spec.acceptedCount} · emit ar[${corrIdx}] = ${tokenText(model.vocab, corrTok)}`,
+      valueText: `committed = ${kept} tok(s)`,
+      equation: !hasCorrection
+        ? `Raw accepted=${spec.acceptedCount}; kept=${kept} (seed included); stop at ${kept > 1 ? 'ar['+(kept-2)+']' : 'seed'}`
+        : `accepted = matched(${spec.matchedDraftCount}) + 1 = ${spec.acceptedCount} · emit ar[${corrIdx}] = ${tokenText(model.vocab, corrTok)}`,
       subEquation:
         spec.cropProvenance !== null
           ? `D19 crop: browser=${spec.cropProvenance.browserPostEosCropLen} · upstream=${spec.cropProvenance.upstreamPreEosCropLen} · croppedSuffix=${spec.croppedSuffixSlabs.length} slab(s)`
@@ -1202,12 +1209,12 @@ export function buildDiffusionSpecVerifyScene(
   partCatalog.kv_lifecycle_strip = {
     id: 'kv_lifecycle_strip',
     title: '0..31 Persistent KV Cache Lifecycle Strip',
-    badge: `${postCropLen}/${capacity} live · ${spec.postCropKvSnapshot.kvMaskProvenance}`,
+    badge: `${kvSnapshot.seqLen}/${capacity} live${!spec.isLiveSpecRecord && spec.hasActiveCycle ? ' · projected '+postCropLen : ''} · ${spec.postCropKvSnapshot.kvMaskProvenance}`,
     summary:
       'Immutable per-position shared KV slabs (20.00 KiB/tok across 40 layers). Shows prefix, accepted verified, real cropped suffix norms, transient draft ghost, and empty capacity.',
     specs: [
       `Persistent prefix: 0..${Math.max(0, spec.cacheLenBeforeVerify - 1)} (${spec.cacheLenBeforeVerify} tok)`,
-      `Accepted verified: ${spec.acceptedCount} tok · Cropped suffix: ${spec.croppedSuffixSlabs.length} slab(s)`,
+      `Committed verified: ${kept} tok · Cropped suffix: ${spec.croppedSuffixSlabs.length} slab(s)`,
       spec.cropProvenance
         ? `D19 Dual-Crop: browserPostEos=${spec.cropProvenance.browserPostEosCropLen} vs upstreamPreEos=${spec.cropProvenance.upstreamPreEosCropLen}`
         : 'No speculative crop on current record',
@@ -1234,6 +1241,17 @@ export function buildDiffusionSpecVerifyScene(
     );
   }
 
+  if (activeCell?.tensorKey === 'verify_causal_mask' || activeCell?.tensorKey === 'kv_slot_norms') {
+    const col = activeCell.col ?? 0;
+    const state = col < postCropLen ? (spec.isLiveSpecRecord || col < kvSnapshot.seqLen ? 'committed' : 'projected')
+      : croppedByPos.has(col) ? 'cropped' : 'empty';
+    const picked = inspectSheet(activeCell, solidPickBoxes, regions, writer.data, size, flow,
+      activeCell.tensorKey === 'kv_slot_norms' ? state : 'Causal verify · LoRA OFF');
+    if (picked) {
+      activeFormula = picked.formula;
+      cellPopover = picked.popover;
+    }
+  }
   const linePacked = lines.pack();
   const sheetPacked = sheets.pack();
   const flowPacked = flow.pack();
@@ -1289,7 +1307,10 @@ export function buildDiffusionSpecVerifyScene(
       matchedDraftCount: spec.matchedDraftCount,
       acceptedCount: spec.acceptedCount,
       croppedSuffixCount: spec.croppedSuffixSlabs.length,
-      kvSeqLen: postCropLen,
+      kvSeqLen: kvSnapshot.seqLen,
+      projectedKvLen: !spec.isLiveSpecRecord && spec.hasActiveCycle ? postCropLen : null,
+      draftIds: Array.from(spec.draftedBlockTokens),
+      verifyIds: Array.from(spec.verifyArTokens),
       kvMaskProvenance: spec.postCropKvSnapshot.kvMaskProvenance,
       isLiveSpecRecord: spec.isLiveSpecRecord,
       hasPreviewCycle: !spec.isLiveSpecRecord && spec.hasActiveCycle,

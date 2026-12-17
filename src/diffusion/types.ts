@@ -323,7 +323,9 @@ export interface DiffusionVariantSpec {
   readonly llama4Beta: number;
   readonly maxPositionEmbeddings: number;
   readonly bosTokenId: number;
-  readonly configEosTokenId: number | readonly number[];
+  readonly configEosTokenId: number;
+  /** Separate generation_config.json list, where verified for a sibling. */
+  readonly generationEosTokenIds?: readonly number[];
   readonly tokenizerEosTokenId: number;
   readonly maskTokenId: number;
   readonly padTokenId: number | null;
@@ -676,6 +678,8 @@ export interface SamplerAConfig {
 
 export interface SamplerATransferInput {
   readonly logits: Float32Array;
+  /** A supplied seed is immutable even when its sampled vocabulary ID is MASK. */
+  readonly seedLocked?: boolean;
   readonly blockTokens: Int32Array;
   readonly seqLen: number;
   readonly vocabSize: number;
@@ -706,6 +710,8 @@ export interface SamplerBConfig {
 
 export interface SamplerBDraftInput {
   readonly draftLogits: Float32Array;
+  /** A supplied seed is immutable even when its sampled vocabulary ID is MASK. */
+  readonly seedLocked?: boolean;
   readonly blockTokens: Int32Array;
   readonly seqLen: number;
   readonly vocabSize: number;
@@ -738,6 +744,8 @@ export interface LinearSpecDraftPassSummary {
 
 export interface LinearSpecCycleInput {
   readonly kvSnapshot: PersistentKvSnapshot;
+  /** Output budget after the seed, not the number of verifier queries. */
+  readonly maxEmissions?: number;
   readonly seedToken: number;
   readonly blockLength: number;
   readonly loraEnabled: boolean;
@@ -918,6 +926,11 @@ export interface DiffusionSessionRecord {
   readonly kvSnapshot: PersistentKvSnapshot;
   readonly generatedTokenIds: Int32Array;
   readonly stepEmittedTokenIds: Int32Array;
+  readonly segment: {
+    readonly counters: ForwardCounters;
+    readonly generatedTokens: number;
+    readonly includesPrefill: boolean;
+  };
   readonly pendingSeedToken: number | null;
   readonly counters: ForwardCounters;
   readonly guardFlags: BrowserGuardFlags;
@@ -925,6 +938,7 @@ export interface DiffusionSessionRecord {
   readonly prngStateAfter: Xoshiro128ssState;
   readonly primaryPassCheckpoint: DiffusionPassCheckpointData;
   readonly specMeta?: {
+    readonly correctionEmitted: boolean;
     readonly draftedBlockTokens: Int32Array;
     readonly draftPassCount: number;
     readonly verifyArTokens: Int32Array;

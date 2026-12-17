@@ -225,7 +225,7 @@ function mergeSessionConfig(
 ): DiffusionSessionConfig {
   if (!patch) return base;
   const mode = validateMode(patch.mode ?? base.mode);
-  const causalContext = patch.causalContext ?? base.causalContext;
+  const causalContext = mode === 'dlm' ? patch.causalContext ?? base.causalContext : true;
   const blockLength = validateBlockLength(patch.blockLength ?? base.blockLength);
   const maxNewTokens = patch.maxNewTokens ?? base.maxNewTokens;
   if (!Number.isInteger(maxNewTokens) || maxNewTokens < 1) {
@@ -286,7 +286,7 @@ function validatePromptTokens(
   kvCapacity: number,
 ): Int32Array {
   const len = promptTokenIds.length;
-  if (len < 1) {
+  if (!Number.isSafeInteger(len) || len < 1) {
     throw new RangeError('promptTokenIds must contain at least 1 token');
   }
   if (len > kvCapacity) {
@@ -412,9 +412,9 @@ export class DiffusionSession {
   private config: DiffusionSessionConfig;
   private promptTokenIds: Int32Array;
 
-  private readonly branches = new Map<string, MutableBranch>();
-  private readonly records = new Map<string, DiffusionSessionRecord>();
-  private readonly prngSnapshots = new Map<string, Xoshiro128ssGenerator>();
+  private branches = new Map<string, MutableBranch>();
+  private records = new Map<string, DiffusionSessionRecord>();
+  private prngSnapshots = new Map<string, Xoshiro128ssGenerator>();
 
   private activeBranchId: string;
   private activeRecordId: string | null = null;
@@ -451,6 +451,27 @@ export class DiffusionSession {
   // --------------------------------------------------------------------------
   // READ-ONLY QUERIES
   // --------------------------------------------------------------------------
+
+  // Stage mutable ownership, ordinals and cursor. Checkpoints and slabs are
+  // persistent; every consumer of a saved generator clones it before drawing.
+  private transaction<T>(apply: (candidate: DiffusionSession) => T): T {
+    const candidate: DiffusionSession = Object.assign(Object.create(DiffusionSession.prototype), this);
+    candidate.records = new Map(this.records);
+    candidate.branches = new Map(Array.from(this.branches, ([id, b]) =>
+      [id, { ...b, recordIds: b.recordIds.slice() }]));
+    candidate.prngSnapshots = new Map(this.prngSnapshots);
+    const result = apply(candidate);
+    candidate.enforceRetentionBounds();
+    Object.assign(this, candidate);
+    if (result && typeof result === 'object' && 'recordId' in result) {
+      const id = (result as { readonly recordId?: unknown }).recordId;
+      if (typeof id === 'string') {
+        const refreshed = this.records.get(id);
+        if (refreshed) return refreshed as unknown as T;
+      }
+    }
+    return result;
+  }
 
   getState(): DiffusionSessionState {
     return Object.freeze({
@@ -507,10 +528,14 @@ export class DiffusionSession {
   // --------------------------------------------------------------------------
 
   updateConfig(patch: DiffusionSessionConfigPatch): DiffusionSessionConfig {
+    return this.transaction(s => s.updateConfigStaged(patch));
+  }
+
+  private updateConfigStaged(patch: DiffusionSessionConfigPatch): DiffusionSessionConfig {
     const nextConfig = mergeSessionConfig(this.config, patch);
     const active = this.getActiveRecord();
 
-    if (active !== null && active.kvSnapshot.seqLen > 0) {
+    if (active !== null) {
       const requiredProvenance = requiredKvProvenanceForConfig(nextConfig);
       if (active.kvSnapshot.kvMaskProvenance !== requiredProvenance) {
         if (!patch.allowExplicitRePrefill) {
@@ -536,6 +561,10 @@ export class DiffusionSession {
   // --------------------------------------------------------------------------
 
   step(explicitVariates?: DiffusionStepExplicitVariates): DiffusionSessionRecord {
+    return this.transaction(s => s.stepStaged(explicitVariates));
+  }
+
+  private stepStaged(explicitVariates?: DiffusionStepExplicitVariates): DiffusionSessionRecord {
     const active = this.getActiveRecord();
 
     // Initial prefill transition
@@ -545,7 +574,6 @@ export class DiffusionSession {
 
     // Check if already terminal (allow continuation if maxNewTokens was raised)
     const isMaxTokensStillReached =
-      active.lifecyclePhase === 'completed_max_tokens' &&
       active.generatedTokenIds.length >= this.config.maxNewTokens;
     if (
       active.lifecyclePhase === 'completed_eos' ||
@@ -565,6 +593,24 @@ export class DiffusionSession {
     assertKvSnapshotIntegrity(active.kvSnapshot);
 
     const prng = this.derivePrngFromRecord(active, this.config);
+
+    // A stopped, fully committed prefix has no pending token. Resume from
+    // its final committed logits, not a duplicate of its last input. Cropped
+    // verifier and DLM checkpoints can extend past that position.
+    if (requiredProvenance === 'token_causal' && active.pendingSeedToken === null) {
+      const cp = active.primaryPassCheckpoint;
+      const row = cp.cachePositions.indexOf(active.kvSnapshot.seqLen - 1);
+      if (row < 0) throw new Error('Missing committed-prefix logits');
+      const v = this.model.config.vocabSize;
+      const next = sampleCausalToken(cp.logits.subarray(row*v, (row+1)*v),
+        this.config.temperature, prng, explicitVariates?.arUniform);
+      return this.publishSeed(active, next.tokenId, prng);
+    }
+    if (active.pendingSeedToken !== null && !this.isSeedAlreadyEmitted(active) &&
+        this.config.mode !== 'dlm' && (active.pendingSeedToken === this.model.config.eosTokenId ||
+          active.generatedTokenIds.length + 1 === this.config.maxNewTokens)) {
+      return this.publishSeed(active, active.pendingSeedToken, prng);
+    }
 
     switch (this.config.mode) {
       case 'ar':
@@ -620,13 +666,17 @@ export class DiffusionSession {
   // NAVIGATION, BRANCH MANAGEMENT & RESET
   // --------------------------------------------------------------------------
 
-  seekRecord(recordId: string): DiffusionSessionRecord {
+  seekRecord(recordId: string, lane?: string): DiffusionSessionRecord {
+    return this.transaction(s => s.seekRecordStaged(recordId, lane));
+  }
+
+  private seekRecordStaged(recordId: string, lane?: string): DiffusionSessionRecord {
     const existing = this.records.get(recordId);
     if (!existing) {
       throw new RangeError(`Unknown recordId: "${recordId}"`);
     }
 
-    const targetBranch = this.findBranchContainingRecord(recordId, existing.branchId);
+    const targetBranch = this.findBranchContainingRecord(recordId, lane);
     if (targetBranch) {
       this.activeBranchId = targetBranch.branchId;
       targetBranch.lastActiveSeq = ++this.mutationSeq;
@@ -657,11 +707,15 @@ export class DiffusionSession {
   }
 
   deleteBranch(branchId: string): boolean {
+    return this.transaction(s => s.deleteBranchStaged(branchId));
+  }
+
+  private deleteBranchStaged(branchId: string): boolean {
     if (!this.branches.has(branchId)) return false;
     if (this.branches.size <= 1) return false;
 
     const wasActive = this.activeBranchId === branchId;
-    this.branches.delete(branchId);
+    this.removeBranch(branchId);
 
     if (wasActive) {
       let bestBranch: MutableBranch | null = null;
@@ -682,7 +736,6 @@ export class DiffusionSession {
       }
     }
 
-    this.garbageCollectUnreferencedRecords();
     this.evictNonActiveCaches();
     if (this.activeRecordId !== null) {
       this.rehydrateActiveRecordCaches(this.activeRecordId);
@@ -691,6 +744,13 @@ export class DiffusionSession {
   }
 
   reset(
+    promptTokenIds?: ArrayLike<number>,
+    configPatch?: DiffusionSessionConfigPatch,
+  ): void {
+    return this.transaction(s => s.resetStaged(promptTokenIds, configPatch));
+  }
+
+  private resetStaged(
     promptTokenIds?: ArrayLike<number>,
     configPatch?: DiffusionSessionConfigPatch,
   ): void {
@@ -958,6 +1018,36 @@ export class DiffusionSession {
   // INTERNAL TRANSITION IMPLEMENTATIONS
   // --------------------------------------------------------------------------
 
+  // Projection shares the exact next transition's seed-change rule. Neither
+  // comparison consumes a generator from history or changes the active cursor.
+  projectSpec(record: DiffusionSessionRecord, config: DiffusionSessionConfig) {
+    const seedToken = record.pendingSeedToken;
+    const { kvSnapshot } = record;
+    if (seedToken === null || seedToken === this.model.config.eosTokenId ||
+        record.lifecyclePhase === 'completed_eos' || record.lifecyclePhase === 'capacity_exhausted' ||
+        kvSnapshot.kvMaskProvenance !== 'token_causal' ||
+        requiredKvProvenanceForConfig(config) !== 'token_causal' ||
+        kvSnapshot.seqLen + config.blockLength > kvSnapshot.capacity) return null;
+    const maxEmissions = config.maxNewTokens - record.generatedTokenIds.length -
+      Number(!this.isSeedAlreadyEmitted(record));
+    if (maxEmissions < 1) return null;
+    return { seedToken, maxEmissions, prng: this.derivePrngFromRecord(record, config) };
+  }
+
+  // Independent method examples share the timeline, never a generated prefix.
+  startPromptLane(patch: DiffusionSessionConfigPatch): DiffusionSessionRecord {
+    return this.transaction(s => {
+      s.config = mergeSessionConfig(s.config, patch);
+      s.activeBranchId = `branch-${s.nextBranchOrdinal++}`;
+      s.branches.set(s.activeBranchId, {
+        branchId: s.activeBranchId, parentBranchId: null, forkRecordId: null,
+        recordIds: [], createdAtSeq: ++s.mutationSeq, lastActiveSeq: s.mutationSeq,
+      });
+      s.activeRecordId = null;
+      return s.executeInitialPrefill();
+    });
+  }
+
   private derivePrngFromRecord(
     parent: DiffusionSessionRecord,
     config: DiffusionSessionConfig,
@@ -1119,9 +1209,11 @@ export class DiffusionSession {
     let stepEmittedTokenIds = new Int32Array(0);
     let pendingSeedToken: number | null = null;
     let lifecyclePhase: DiffusionLifecyclePhase =
-      parent.lifecyclePhase === 'completed_eos' ? 'completed_eos' : 'running';
+      parent.lifecyclePhase === 'completed_eos' ? 'completed_eos'
+        : parent.generatedTokenIds.length >= nextConfig.maxNewTokens ? 'completed_max_tokens'
+        : 'running';
 
-    if (isCausal && lifecyclePhase !== 'completed_eos') {
+    if (isCausal && lifecyclePhase === 'running') {
       const sample = sampleCausalToken(
         sliceLastLogitsRow(prefillForward, vocabSize),
         nextConfig.temperature,
@@ -1185,6 +1277,27 @@ export class DiffusionSession {
     );
   }
 
+  private publishSeed(parent: DiffusionSessionRecord, seed: number, prng: Xoshiro128ssGenerator) {
+    const isDlm = this.config.mode === 'dlm';
+    const emitted = isDlm ? new Int32Array() : Int32Array.of(seed);
+    const generatedTokenIds = appendInt32(parent.generatedTokenIds, emitted);
+    const eos = !isDlm && seed === this.model.config.eosTokenId;
+    return this.commitNewRecord(parent, {
+      ...parent,
+      kind: isDlm ? 'dlm_block' : this.config.mode === 'ar' ? 'ar_step' : 'spec_cycle',
+      configAtStep: this.config,
+      lifecyclePhase: eos ? 'completed_eos' :
+        generatedTokenIds.length >= this.config.maxNewTokens ? 'completed_max_tokens' : 'running',
+      generatedTokenIds,
+      stepEmittedTokenIds: emitted,
+      pendingSeedToken: eos ? null : seed,
+      specMeta: undefined,
+      dlmMeta: undefined,
+      cropProvenance: null,
+      activeCroppedSuffixSlabs: null,
+    }, prng);
+  }
+
   private executeArStep(
     parent: DiffusionSessionRecord,
     prng: Xoshiro128ssGenerator,
@@ -1210,36 +1323,7 @@ export class DiffusionSession {
     }
 
     const seedAlreadyEmitted = this.isSeedAlreadyEmitted(parent);
-    const inputToken =
-      parent.pendingSeedToken ??
-      (parent.generatedTokenIds.length > 0
-        ? parent.generatedTokenIds[parent.generatedTokenIds.length - 1]!
-        : this.promptTokenIds[this.promptTokenIds.length - 1]!);
-
-    // If transitioning from DLM causalContext=true where pendingSeedToken was EOS
-    if (!seedAlreadyEmitted && inputToken === eosTokenId) {
-      const emitted = Int32Array.of(eosTokenId);
-      return this.commitNewRecord(
-        parent,
-        {
-          kind: 'ar_step',
-          configAtStep: cfg,
-          lifecyclePhase: 'completed_eos',
-          kvMaskProvenance: 'token_causal',
-          kvSnapshot: parent.kvSnapshot,
-          generatedTokenIds: appendInt32(parent.generatedTokenIds, emitted),
-          stepEmittedTokenIds: emitted,
-          pendingSeedToken: null,
-          counters: parent.counters,
-          guardFlags: parent.guardFlags,
-          cropProvenance: null,
-          primaryPassCheckpoint: parent.primaryPassCheckpoint,
-          eagerLayerTraces: EMPTY_LAYER_TRACE_MAP,
-          activeCroppedSuffixSlabs: null,
-        },
-        prng,
-      );
-    }
+    const inputToken = parent.pendingSeedToken!;
 
     const pastKvs = materializePastKvs(parent.kvSnapshot);
     const stepForward = runDiffusionForwardPass(this.model, {
@@ -1335,6 +1419,7 @@ export class DiffusionSession {
       blockIndex: parent.recordIndex,
       blockLength: cfg.blockLength,
       causalContext: cfg.causalContext,
+      maxEmissions: cfg.maxNewTokens - parent.generatedTokenIds.length + Number(seedAlreadyEmitted),
       initialSeedToken: cfg.causalContext ? parent.pendingSeedToken : null,
       temperature: cfg.temperature,
       samplerAThreshold: cfg.samplerAThreshold,
@@ -1400,39 +1485,11 @@ export class DiffusionSession {
     const loraEnabled = cfg.mode === 'linear_spec_lora';
     const eosTokenId = this.model.config.eosTokenId;
     const seedAlreadyEmitted = this.isSeedAlreadyEmitted(parent);
-    const seedToken =
-      parent.pendingSeedToken ??
-      (parent.generatedTokenIds.length > 0
-        ? parent.generatedTokenIds[parent.generatedTokenIds.length - 1]!
-        : this.promptTokenIds[this.promptTokenIds.length - 1]!);
-
-    // If transitioning from DLM causalContext=true where pendingSeedToken was EOS
-    if (!seedAlreadyEmitted && seedToken === eosTokenId) {
-      const emitted = Int32Array.of(eosTokenId);
-      return this.commitNewRecord(
-        parent,
-        {
-          kind: 'spec_cycle',
-          configAtStep: cfg,
-          lifecyclePhase: 'completed_eos',
-          kvMaskProvenance: 'token_causal',
-          kvSnapshot: parent.kvSnapshot,
-          generatedTokenIds: appendInt32(parent.generatedTokenIds, emitted),
-          stepEmittedTokenIds: emitted,
-          pendingSeedToken: null,
-          counters: parent.counters,
-          guardFlags: parent.guardFlags,
-          cropProvenance: null,
-          primaryPassCheckpoint: parent.primaryPassCheckpoint,
-          eagerLayerTraces: EMPTY_LAYER_TRACE_MAP,
-          activeCroppedSuffixSlabs: null,
-        },
-        prng,
-      );
-    }
+    const seedToken = parent.pendingSeedToken!;
 
     const cycle = runLinearSpecCycle(this.model, {
       kvSnapshot: parent.kvSnapshot,
+      maxEmissions: cfg.maxNewTokens - parent.generatedTokenIds.length - Number(!seedAlreadyEmitted),
       seedToken,
       blockLength: cfg.blockLength,
       loraEnabled,
@@ -1488,6 +1545,7 @@ export class DiffusionSession {
         cropProvenance: cycle.cropProvenance,
         primaryPassCheckpoint: extractPassCheckpoint(cycle.verifyForward),
         specMeta: Object.freeze({
+          correctionEmitted: cycle.emittedTokens.length > cycle.matchedDraftCount,
           draftedBlockTokens: cycle.draftedBlockTokens,
           draftPassCount: cycle.draftPassCount,
           verifyArTokens: cycle.verifyArTokens,
@@ -1595,6 +1653,20 @@ export class DiffusionSession {
 
     const recordIndex = parent === null ? 0 : parent.recordIndex + 1;
     const recordId = `${targetBranch.branchId}:rec-${this.nextRecordOrdinal++}:${payload.kind}`;
+    const previous = parent && parent.configAtStep.mode === payload.configAtStep.mode &&
+      parent.configAtStep.causalContext === payload.configAtStep.causalContext &&
+      payload.kind !== 'prefill' ? parent.segment : null;
+    const delta = (key: keyof ForwardCounters) => payload.counters[key] -
+      (parent?.counters[key] ?? 0) + (previous?.counters[key] ?? 0);
+    const segment = Object.freeze({
+      counters: Object.freeze({
+        actualForwardPasses: delta('actualForwardPasses'),
+        decodeForwardPasses: delta('decodeForwardPasses'),
+        referenceMethodNfe: delta('referenceMethodNfe'),
+      }),
+      generatedTokens: (previous?.generatedTokens ?? 0) + payload.stepEmittedTokenIds.length,
+      includesPrefill: previous?.includesPrefill ?? (payload.kind === 'prefill'),
+    });
     const record: DiffusionSessionRecord = Object.freeze({
       recordId,
       parentRecordId: parent === null ? null : parent.recordId,
@@ -1608,6 +1680,7 @@ export class DiffusionSession {
       generatedTokenIds: payload.generatedTokenIds,
       stepEmittedTokenIds: payload.stepEmittedTokenIds,
       pendingSeedToken: payload.pendingSeedToken,
+      segment,
       counters: payload.counters,
       guardFlags: payload.guardFlags,
       cropProvenance: payload.cropProvenance,
@@ -1627,8 +1700,6 @@ export class DiffusionSession {
 
     // Immediately evict eager traces & cropped suffix slabs from all historical records
     this.evictNonActiveCaches();
-    // Enforce maxBranches & maxRecords while protecting the active ancestor chain
-    this.enforceRetentionBounds();
 
     return this.records.get(recordId) ?? record;
   }
@@ -1648,27 +1719,12 @@ export class DiffusionSession {
     return chain;
   }
 
-  private findBranchContainingRecord(
-    recordId: string,
-    preferredBranchId: string,
-  ): MutableBranch | null {
-    const activeBranch = this.branches.get(this.activeBranchId);
-    if (activeBranch && activeBranch.recordIds.includes(recordId)) {
-      return activeBranch;
-    }
-    const preferred = this.branches.get(preferredBranchId);
-    if (preferred && preferred.recordIds.includes(recordId)) {
-      return preferred;
-    }
-    let best: MutableBranch | null = null;
-    for (const b of this.branches.values()) {
-      if (b.recordIds.includes(recordId)) {
-        if (best === null || b.lastActiveSeq > best.lastActiveSeq) {
-          best = b;
-        }
-      }
-    }
-    return best;
+  private findBranchContainingRecord(recordId: string, lane?: string): MutableBranch | undefined {
+    const requested = lane && this.branches.get(lane);
+    if (requested && requested.recordIds.includes(recordId)) return requested;
+    const active = this.branches.get(this.activeBranchId);
+    if (active?.recordIds.includes(recordId)) return active;
+    return Array.from(this.branches.values()).find(b => b.recordIds.includes(recordId));
   }
 
   private evictNonActiveCaches(): void {
@@ -1750,101 +1806,41 @@ export class DiffusionSession {
     }
   }
 
-  private computeProtectedRecordIds(): Set<string> {
-    const protectedIds = new Set<string>();
-    if (this.activeRecordId === null) return protectedIds;
-    const activeBranch = this.branches.get(this.activeBranchId);
-    if (activeBranch) {
-      const idx = activeBranch.recordIds.indexOf(this.activeRecordId);
-      if (idx >= 0) {
-        for (let i = 0; i <= idx; i++) {
-          protectedIds.add(activeBranch.recordIds[i]!);
-        }
-        return protectedIds;
+  private removeBranch(id: string): void {
+    this.branches.delete(id);
+    for (const [key, branch] of this.branches) {
+      if (branch.parentBranchId === id) {
+        this.branches.set(key, { ...branch, parentBranchId: null, forkRecordId: null });
       }
     }
-    const chain = this.collectAncestorChain(this.activeRecordId);
-    for (let i = 0; i < chain.length; i++) {
-      protectedIds.add(chain[i]!);
-    }
-    return protectedIds;
+    this.garbageCollectUnreferencedRecords();
   }
 
   private enforceRetentionBounds(): void {
-    // 1. Prune oldest inactive branches until branches.size <= maxBranches
-    while (this.branches.size > this.bounds.maxBranches) {
-      let victim: MutableBranch | null = null;
-      for (const b of this.branches.values()) {
-        if (b.branchId === this.activeBranchId) continue;
-        if (
-          victim === null ||
-          b.lastActiveSeq < victim.lastActiveSeq ||
-          (b.lastActiveSeq === victim.lastActiveSeq &&
-            b.createdAtSeq < victim.createdAtSeq)
-        ) {
-          victim = b;
-        }
-      }
-      if (victim === null) break;
-      this.branches.delete(victim.branchId);
-      this.garbageCollectUnreferencedRecords();
-    }
-
-    // 2. Prune records until records.size <= maxRecords while preserving active ancestor chain
-    while (this.records.size > this.bounds.maxRecords) {
-      const protectedIds = this.computeProtectedRecordIds();
-
-      // Prefer deleting the oldest inactive branch that owns non-protected records
-      let victimBranch: MutableBranch | null = null;
-      for (const b of this.branches.values()) {
-        if (b.branchId === this.activeBranchId) continue;
-        const ownsUnprotected = b.recordIds.some((id) => !protectedIds.has(id));
-        if (!ownsUnprotected) continue;
-        if (
-          victimBranch === null ||
-          b.lastActiveSeq < victimBranch.lastActiveSeq ||
-          (b.lastActiveSeq === victimBranch.lastActiveSeq &&
-            b.createdAtSeq < victimBranch.createdAtSeq)
-        ) {
-          victimBranch = b;
-        }
-      }
-
-      if (victimBranch !== null) {
-        this.branches.delete(victimBranch.branchId);
-        this.garbageCollectUnreferencedRecords();
+    // Each iteration removes an owner or record. Recount unique backing
+    // buffers after rehydration: shared slabs cannot be charged per lane.
+    while (this.branches.size > this.bounds.maxBranches ||
+           this.records.size > this.bounds.maxRecords ||
+           !this.measureMemory().withinBudget) {
+      const victim = Array.from(this.branches.values())
+        .filter(b => b.branchId !== this.activeBranchId)
+        .sort((a,b) => a.lastActiveSeq - b.lastActiveSeq)[0];
+      if (victim) {
+        this.removeBranch(victim.branchId);
         continue;
       }
-
-      // Otherwise evict a single unprotected record (e.g. redo tail beyond cursor)
-      let victimRecordId: string | null = null;
-      for (const id of this.records.keys()) {
-        if (!protectedIds.has(id)) {
-          victimRecordId = id;
-          break;
-        }
+      const ids = this.branches.get(this.activeBranchId)!.recordIds;
+      if (ids.length <= 1) {
+        throw new RangeError('maxRetainedBytes cannot accommodate the active session');
       }
-
-      // Last resort (single branch with > maxRecords ancestors): drop oldest ancestor != activeRecordId
-      if (victimRecordId === null) {
-        for (const id of this.records.keys()) {
-          if (id !== this.activeRecordId) {
-            victimRecordId = id;
-            break;
-          }
-        }
+      if (ids[ids.length - 1] !== this.activeRecordId) {
+        ids.pop();
+      } else {
+        ids.shift();
+        const first = this.records.get(ids[0])!;
+        this.records.set(first.recordId, Object.freeze({ ...first, parentRecordId: null }));
       }
-
-      if (victimRecordId === null) break;
-
-      this.records.delete(victimRecordId);
-      this.prngSnapshots.delete(victimRecordId);
-      for (const b of this.branches.values()) {
-        const idx = b.recordIds.indexOf(victimRecordId);
-        if (idx >= 0) {
-          b.recordIds.splice(idx, 1);
-        }
-      }
+      this.garbageCollectUnreferencedRecords();
     }
   }
 }

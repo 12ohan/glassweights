@@ -19,7 +19,6 @@ import {
   type Rg32fAtlasWriter,
   type Rg32fValueAtlas,
 } from '../../scene/atlasPacker';
-import { linearProject } from '../attention';
 import { dualHashHex } from '../prng';
 import {
   computeLlama4AttnScale,
@@ -201,36 +200,10 @@ export function buildDiffusionGqaRopeAtlas(
     }
   }
 
-  // Resolve LoRA branch tensors: use trace tensors when present, or compute exact
-  // draft adapter delta when `options.loraEnabled` is requested on a verify checkpoint.
-  let loraHidden: Float32Array;
-  let loraDelta: Float32Array;
-  if (attn.loraHidden && attn.loraDelta) {
-    loraHidden = attn.loraHidden;
-    loraDelta = attn.loraDelta;
-  } else if (options.loraEnabled) {
-    loraHidden = linearProject(
-      attn.attnConcat,
-      S,
-      qDim,
-      layerWeights.lora.loraA,
-      loraRank,
-    );
-    const loraRaw = linearProject(
-      loraHidden,
-      S,
-      loraRank,
-      layerWeights.lora.loraB,
-      d,
-    );
-    loraDelta = new Float32Array(S * d);
-    for (let i = 0; i < S * d; i++) {
-      loraDelta[i] = Math.fround(config.loraScale * loraRaw[i]!);
-    }
-  } else {
-    loraHidden = new Float32Array(S * loraRank);
-    loraDelta = new Float32Array(S * d);
-  }
+  // Verify is a real causal pass: an absent adapter is a bypass, not an
+  // invitation to synthesize a different pass from the same activations.
+  const loraHidden = attn.loraHidden ?? new Float32Array(S * loraRank);
+  const loraDelta = attn.loraDelta ?? new Float32Array(S * d);
 
   // Precompute 32-position YaRN cos/sin (planes 0..3) and Llama-4 scales (pos 0..31)
   const yarn = computeYarnInvFreq(config.rope);
@@ -691,7 +664,7 @@ export function buildDiffusionGqaRopeAtlas(
       `Q${clampedQHead}`,
       `KV${clampedKvHead}`,
       options.maskMode,
-      options.loraEnabled ? 'lora1' : 'lora0',
+      attn.loraEnabled ? 'lora1' : 'lora0',
       `S${S}`,
       `K${K}`,
       Array.from(options.positionIds).join(','),

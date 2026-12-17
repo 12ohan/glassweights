@@ -313,7 +313,7 @@ export function runSamplerATransferStep(
   const confidences = new Float32Array(seqLen);
   const maskedIndices: number[] = [];
   for (let t = 0; t < seqLen; t++) {
-    if (blockTokens[t] === maskTokenId) {
+    if ((!input.seedLocked || t !== 0) && blockTokens[t] === maskTokenId) {
       confidences[t] = unscaledProbs[t * vocabSize + candidateTokens[t]!]!;
       maskedIndices.push(t);
     } else {
@@ -364,7 +364,7 @@ export function runSamplerATransferStep(
     } else {
       updatedBlock[t] = blockTokens[t]!;
     }
-    if (updatedBlock[t] === maskTokenId) {
+    if ((!input.seedLocked || t !== 0) && updatedBlock[t] === maskTokenId) {
       remainingMaskCount++;
     }
   }
@@ -492,7 +492,7 @@ export function runSamplerBDraftStep(
   let bestMaskedConf = -Infinity;
 
   for (let t = 0; t < seqLen; t++) {
-    if (blockTokens[t] === maskTokenId) {
+    if ((!input.seedLocked || t !== 0) && blockTokens[t] === maskTokenId) {
       maskedCount++;
       const c = confidences[t]!;
       if (c > bestMaskedConf) {
@@ -521,7 +521,7 @@ export function runSamplerBDraftStep(
     if (nextTok !== blockTokens[t]!) {
       changed = true;
     }
-    if (nextTok === maskTokenId) {
+    if ((!input.seedLocked || t !== 0) && nextTok === maskTokenId) {
       remainingMaskCount++;
     }
   }

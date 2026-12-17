@@ -90,6 +90,11 @@ describe('DF4 Headless Architecture Readouts, Context KV Scaling & D1–D24 Ledg
     );
     expect(bundle.familyVariants.filter((v) => v.isCanonical)).toHaveLength(1);
 
+    const vlm = DIFFUSION_FAMILY_SPECS.find(v => v.id === 'VLM-8B')!;
+    expect(vlm).toMatchObject({ configEosTokenId: 11, generationEosTokenIds: [11, 2], tokenizerEosTokenId: 11 });
+    expect(bundle.familyVariants.find(v => v.id === 'VLM-8B')!.eosSummary).toBe('cfg=11 · gen=[11,2] · tok=11');
+    expect(bundle.familyVariants.find(v => v.id === '14B')!.eosSummary).toBe('cfg=11 · tok=11');
+
     // 12 backbone + 1 LoRA rows
     expect(bundle.components14B).toHaveLength(13);
     const backboneRows = bundle.components14B.filter((r) => r.dtype === 'BF16');
@@ -137,6 +142,8 @@ describe('DF4 Headless Architecture Readouts, Context KV Scaling & D1–D24 Ledg
       65536,
       131072,
       262144,
+      524288,
+      1048576,
     ]);
     expect(DIFFUSION_CONTEXT_SCALING_PRESETS).toEqual([
       4096,
@@ -145,7 +152,12 @@ describe('DF4 Headless Architecture Readouts, Context KV Scaling & D1–D24 Ledg
       65536,
       131072,
       262144,
+      524288,
+      1048576,
     ]);
+
+    expect(defaultRows.slice(6).map(r => [r.tier, r.prodBf16Kv.bytes / 2**30])).toEqual([[4, 80], [4, 160]]);
+    expect(defaultRows[7].transitionNote).toMatch(/theoretical/i);
 
     const fullSweep = buildDiffusionContextKvScalingRows([
       4096,
@@ -456,4 +468,14 @@ describe('DF4 Headless Architecture Readouts, Context KV Scaling & D1–D24 Ledg
     });
     expect(findInvalidUiNumericStrings(safeBundle)).toEqual([]);
   });
+});
+
+it('D12 separates lifetime from the current method segment', () => {
+  const s=createDiffusionSession(createDefaultDiffusionModel());
+  s.step();
+  s.updateConfig({mode:'dlm'});
+  const r=s.step();
+  expect(r.counters.referenceMethodNfe).toBe(5);
+  expect(r.segment.counters.referenceMethodNfe).toBe(4);
+  expect(r.segment.generatedTokens).toBe(3);
 });

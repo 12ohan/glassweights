@@ -372,6 +372,10 @@ describe('DF4 Unified Tri-Mode Event Timeline View-Model & WAI-ARIA A11y', () =>
       parentNode: makeDomTargetStub({ tagName: 'DIV', role: 'tablist' }),
     });
 
+    const sliderChild = makeDomTargetStub({
+      tagName: 'SPAN', parentNode: makeDomTargetStub({ tagName: 'DIV', role: 'slider' }),
+    });
+
     // Escape precedence: inspector -> pinned cell -> tour -> none
     expect(
       resolveDiffusionGlobalKeyAction('Escape', {
@@ -432,7 +436,7 @@ describe('DF4 Unified Tri-Mode Event Timeline View-Model & WAI-ARIA A11y', () =>
       }),
     ).toBe('none');
 
-    for (const blockedTarget of [inputStub, textareaStub, selectStub, tabStub, tablistChildStub]) {
+    for (const blockedTarget of [inputStub, textareaStub, selectStub, tabStub, tablistChildStub, sliderChild]) {
       expect(
         resolveDiffusionGlobalKeyAction('ArrowRight', {
           target: blockedTarget,

@@ -77,7 +77,6 @@ function clamp(v: number, lo: number, hi: number): number {
 // The tower has free space on either side, while the sheet cutaways have it
 // above and below. Reserve the projected silhouette only at overview scale.
 function projectLabelExclusion(scene: DiffusionSpatialScene, snapshot: CameraSnapshot): OverlayRect | null {
-  const macro = scene.viewMode === 'macro';
   // A single AABB would reserve the macro KV shelf's depth across the spine,
   // or the entire verification table around a sparse group of token tiles.
   const corners = scene.glass
@@ -87,13 +86,16 @@ function projectLabelExclusion(scene: DiffusionSpatialScene, snapshot: CameraSna
     for (const cal of scene.calipers ?? []) corners.push(cal.aWorld, cal.bWorld);
   }
   const points = corners.map(p => projectWorldToHostCss(p, snapshot));
-  if (points.some(p => !p.visible)) return null;
-  const xs = points.map(p => p.x);
-  const ys = points.map(p => p.y);
-  const rect = { x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys) };
   const { hostWidth, hostHeight } = snapshot.metrics;
-  const fits = macro ? rect.x1 - rect.x0 < hostWidth - 150 : rect.y1 - rect.y0 < hostHeight - 150;
-  return fits ? rect : null;
+  if (points.length === 0) return null;
+  // A corner behind the eye has no finite projection. Reserve the visible
+  // host in that case instead of placing low-priority labels over a close-up.
+  if (points.some(p => p.x === -9999 || !Number.isFinite(p.x + p.y))) {
+    return { x0: 0, x1: hostWidth, y0: 0, y1: hostHeight };
+  }
+  const xs = points.map(p => clamp(p.x, 0, hostWidth));
+  const ys = points.map(p => clamp(p.y, 0, hostHeight));
+  return { x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys) };
 }
 
 function compactLabel(lm: LandmarkAnchor, scene: DiffusionSpatialScene): string {
@@ -462,13 +464,14 @@ export class DiffusionSpatialOverlay {
 
       const isDetail = lm.tier === 'detail';
       const font = isSheetCutaway ? (isDetail ? monoFont : sheetFont) : pillFont;
-      const maxLabelW = Math.max(180, Math.min(540, hostWidth - 20));
+      const maxLabelW = Math.max(1, Math.min(540, hostWidth - 20));
       const text = hostWidth < 620 ? compactLabel(lm, scene) : lm.label;
       const rawW = this.measureText(text, font) + (isSheetCutaway ? 14 : 16);
       const w = Math.min(rawW, maxLabelW);
       const h = isSheetCutaway ? 19 : 21;
       const gap = isSheetCutaway ? 4 : 6;
 
+      if (h > maxY - minY) continue;
       let idealLx = pt.x - w * 0.5;
       let idealLy = pt.y - h - gap;
       if (exclusion && scene.viewMode === 'macro') {
@@ -509,7 +512,7 @@ export class DiffusionSpatialOverlay {
       let ly = clamp(idealLy, minY, maxTopY);
 
       if (overlapsAny(occupied, lx, ly, lx + w, ly + h)) {
-        const nudges: readonly [number, number][] = [
+        const nudges: [number, number][] = [
           [lx, clamp(ly - 8, minY, maxTopY)],
           [lx, clamp(ly + 8, minY, maxTopY)],
           [lx, clamp(ly - (h + 3), minY, maxTopY)],
@@ -521,6 +524,16 @@ export class DiffusionSpatialOverlay {
           [lx, clamp(ly - (h * 3 + 9), minY, maxTopY)],
           [lx, clamp(ly + (h * 3 + 9), minY, maxTopY)],
         ];
+        if (exclusion) {
+          const gutters = [exclusion.x0 - w - gap, exclusion.x1 + gap];
+          if (pt.x > hostWidth / 2) gutters.reverse();
+          for (const x of gutters) {
+            if (x < padX || x > maxX) continue;
+            for (const offset of [0, -1, 1, -2, 2]) {
+              nudges.push([x, clamp(pt.y - h / 2 + offset * (h + 3), minY, maxTopY)]);
+            }
+          }
+        }
         let placed = false;
         for (const [cx, cy] of nudges) {
           if (!overlapsAny(occupied, cx, cy, cx + w, cy + h)) {
@@ -586,7 +599,7 @@ export class DiffusionSpatialOverlay {
     );
 
     // KV Depth Ticks (0..31 / 1..32, highlighting active seqLen and p=16 Llama-4 scale boundary)
-    const activeKv = input.activeKvSeqLen ?? 0;
+    const activeKv = (input.activeKvSeqLen ?? 0) - 1;
     // In macro the KV rail runs into depth. At overview scale its ticks would
     // stack over the selected layer rather than the cache.
     const tickThreshold = scene.viewMode === 'macro' ? 45 : 22;
@@ -602,10 +615,10 @@ export class DiffusionSpatialOverlay {
         if (!pt.visible || pt.x < 10 || pt.x > hostWidth - 28 || pt.y < minY || pt.y > maxY) {
           continue;
         }
-        const isCur = tick.token === activeKv && activeKv > 0;
+        const isCur = tick.token === activeKv && activeKv >= 0;
         const isBoundary = tick.token === 16;
         const text = isCur
-          ? `KV=${tick.token}`
+          ? `p=${tick.token}·live${isBoundary ? '·L4' : ''}`
           : isBoundary
             ? `p=16·L4`
             : `${tick.token}`;
@@ -1037,14 +1050,6 @@ export class DiffusionSpatialOverlay {
       remainingPerGrid.push({ pg, coords: rest });
     }
 
-    for (const item of remainingPerGrid) {
-      if (cellNumCursor >= MAX_OVERLAY_CELL_NUM_NODES) break;
-      for (const [c, r] of item.coords) {
-        if (cellNumCursor >= MAX_OVERLAY_CELL_NUM_NODES) break;
-        placeCellNum(item.pg, c, r);
-      }
-    }
-
     let headerCursor = 0;
     const placeExteriorHeader = (
       text: string,
@@ -1091,8 +1096,15 @@ export class DiffusionSpatialOverlay {
       lx = clamp(lx, 8, Math.max(8, hostWidth - w - 8));
       ly = clamp(ly, minY, Math.max(minY, maxY - h));
 
-      if (overlapsAny(occupied, lx, ly, lx + w, ly + h)) return;
-      if (overlapsAny(cellNumRects, lx, ly, lx + w, ly + h)) return;
+      const blocked = (x: number, y: number) =>
+        overlapsAny(occupied, x, y, x + w, y + h) || overlapsAny(cellNumRects, x, y, x + w, y + h);
+      if (blocked(lx, ly)) {
+        if (!isDim && !isActive) return;
+        const candidate = [12, 24, 36].map(d => [lx + nx * d, ly + ny * d])
+          .find(([x, y]) => x >= 8 && x + w <= hostWidth - 8 && y >= minY && y + h <= maxY && !blocked(x, y));
+        if (!candidate) return;
+        [lx, ly] = candidate;
+      }
 
       const el = this.axisHeaderNodes[headerCursor++]!;
       el.textContent = text;
@@ -1195,6 +1207,15 @@ export class DiffusionSpatialOverlay {
             false,
           );
         }
+      }
+    }
+
+    // Let dimension headers reserve space before non-active numeric pills.
+    for (const item of remainingPerGrid) {
+      if (cellNumCursor >= MAX_OVERLAY_CELL_NUM_NODES) break;
+      for (const [c, r] of item.coords) {
+        if (cellNumCursor >= MAX_OVERLAY_CELL_NUM_NODES) break;
+        placeCellNum(item.pg, c, r);
       }
     }
   }

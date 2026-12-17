@@ -209,6 +209,7 @@ export interface DiffusionArchReadoutsInput {
   readonly causalContext: boolean;
   readonly counters: ForwardCounters;
   readonly generatedTokens: number;
+  readonly includesPrefill?: boolean;
   readonly memoryReport: DiffusionSessionMemoryReport;
   readonly activeAtlasBytes?: number;
   readonly activeAtlasWidth?: number;

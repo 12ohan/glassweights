@@ -301,10 +301,17 @@ describe('DF4 Guided Tour — Structure, Coverage, Isolation & Live Scene Verifi
       expect(ctx.branchId).toBe(beat.branchId);
       expect(ctx.modeAtRecord).toBe(beat.mode);
       expect(ctx.causalContextAtRecord).toBe(beat.causalContext);
+      if (beat.mode === 'dlm') {
+        expect(ctx.record.counters.referenceMethodNfe).toBe(ctx.record.counters.decodeForwardPasses);
+        expect(ctx.record.counters.actualForwardPasses).toBe(1+ctx.record.counters.decodeForwardPasses);
+      }
       expect(ctx.kvIntegrityValid).toBe(true);
 
       // Build actual WebGL2 spatial scene and verify finite geometry & atlas non-overlap
       const scene = buildDiffusionSpatialScene(ctx, beat.focus);
+      const title = scene.stepperSteps?.[beat.focus.activeStepperStep]?.title;
+      if (i === 21) expect.soft(title).toMatch(/Output Projection/);
+      if (i === 23) expect.soft(title).toMatch(/Rollback Crop/);
       const geomCheck = validateSceneGeometryFinite(scene);
       expect(geomCheck.valid, `beat ${beat.beatId}: ${geomCheck.errors.join('; ')}`).toBe(true);
 

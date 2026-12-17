@@ -545,16 +545,11 @@ export function buildDiffusionMacroScene(
     );
   }
 
-  // KV depth ticks (1-based token ticks matching overlay conventions)
-  const tickSet = new Set<number>([1, 8, 16, 24, kvCapacity]);
-  if (kvSeqLen > 0 && kvSeqLen <= kvCapacity) {
-    tickSet.add(kvSeqLen);
-  }
-  const sortedTicks = Array.from(tickSet).sort((a, b) => a - b);
-  for (const tok of sortedTicks) {
+  const tickSet = new Set([0, 7, 15, 16, 23, kvCapacity - 1, kvSeqLen - 1]);
+  for (const tok of [...tickSet].filter(t => t >= 0 && t < kvCapacity).sort((a,b) => a-b)) {
     kvDepthTicks.push({
       token: tok,
-      world: [KV_RAIL_X + KV_SLAB_EX * 0.5 + 0.32, kvRailY, kvSlotCenterZ(tok - 1)],
+      world: [KV_RAIL_X + KV_SLAB_EX * 0.5 + 0.32, kvRailY, kvSlotCenterZ(tok)],
     });
   }
 

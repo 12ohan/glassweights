@@ -255,7 +255,7 @@ interface ForwardRunFixture {
 }
 
 const FX: DiffusionBlocksParityFixture = JSON.parse(
-  readFileSync(resolve(__dirname, 'fixtures/pytorch-diffusion-blocks-parity.json'), 'utf-8'),
+  readFileSync(resolve(__dirname, 'fixtures/pytorch-diffusion-blocks-parity.json'), 'utf8'),
 );
 
 // ============================================================================
@@ -401,6 +401,7 @@ describe('Independent PyTorch 2.15.0 Reference Parity — Nemotron-Labs-Diffusio
           e.lfsSha256Prefix === refEntry.lfsSha256Prefix,
       );
       expect(match, `Missing LFS entry ${refEntry.repoId}:${refEntry.lfsSha256Prefix}`).toBeDefined();
+      expect(match!.file).toBe(refEntry.file);
       expect(match!.dtype).toBe(refEntry.dtype);
       expect(match!.tensors).toBe(refEntry.tensors);
       expect(match!.parameters).toBe(refEntry.parameters);
@@ -417,6 +418,22 @@ describe('Independent PyTorch 2.15.0 Reference Parity — Nemotron-Labs-Diffusio
   // --------------------------------------------------------------------------
   // Category 2: Dyadic YaRN RoPE & Llama-4 Scale
   // --------------------------------------------------------------------------
+  it('keeps the generalized YaRN high bound independent of the number of frequency planes', () => {
+    // dim=8, theta=16, L=64: the continuous upper bound is log2(64 / 2π),
+    // not capped at plane 3. Extrapolation weights are 1, 3/4, 1/2, 1/4.
+    const config = { ...DIFFUSION_MINI_CONFIG.rope, originalMaxPositionEmbeddings: 64 };
+    const result = computeYarnInvFreq(config);
+    expect.soft(result.high).toBe(4);
+    expect.soft(Array.from(result.invFreq)).toEqual([1, .40625, .15625, .0546875]);
+    expect(computeYarnInvFreq({ ...config, truncate: false }).high).toBeCloseTo(Math.log2(64 / (2 * Math.PI)), 12);
+  });
+
+  it('names each PyTorch adapter file, not its directory', () => {
+    const generator = readFileSync(resolve(__dirname, '../scripts/reference/generate_diffusion_pytorch_fixtures.py'), 'utf8');
+    expect(Array.from(generator.matchAll(/"file":\s*"(linear_spec_lora[^"]*)"/g), m => m[1]))
+      .toEqual(Array(3).fill('linear_spec_lora/adapter_model.safetensors'));
+  });
+
   it('Category 2: verifies 0-ULP dyadic YaRN inv_freq, cos/sin, half-split rotation, relative invariance, and Llama-4 step jump', () => {
     const fx = FX.cat2YarnRopeAndLlama4;
 

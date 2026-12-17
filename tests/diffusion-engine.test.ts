@@ -1182,3 +1182,75 @@ describe('Independent PyTorch 2.15.0 Trajectory Parity — Nemotron-Labs-Diffusi
     );
   });
 });
+
+import { createDiffusionSession, materializePastKvs } from '../src/diffusion';
+import { buildDiffusionSpatialScene, DEFAULT_DIFFUSION_FOCUS_STATE, resolveDiffusionSessionContext } from '../src/diffusion/scene';
+
+// Invert the CDF at interval midpoints, not by replacing sampler results.
+function forceRow(p: Float32Array, i: number, id: number) {
+  return p.subarray(i*36,i*36+id).reduce((a,b)=>a+b,0) + p[i*36+id]/2;
+}
+
+describe('seed ownership and D19 emitted prefix', () => {
+  const m = createDefaultDiffusionModel();
+  for (const B of [4,8] as const) {
+    it('locks supplied ID32 without suppressing an unseeded slot B='+B, () => {
+      const blockTokens = new Int32Array(B).fill(32);
+      const logits = new Float32Array(B*36);
+      for(let i=0;i<B;i++) logits[i*36+5]=15;
+      for(const seedLocked of [false,true]) for (const temperature of [0,1]) {
+        const args={blockTokens,seqLen:B,vocabSize:36,seedLocked};
+        for (const threshold of [null,0.2]) {
+          const a=runSamplerATransferStep({...args,logits,numTransferTokens:B,config:{temperature,threshold},
+            explicitGumbelUniforms:new Float64Array(B*36).fill(0.5)});
+          const b=runSamplerBDraftStep({...args,draftLogits:logits,config:{temperature,threshold:threshold??0},
+            explicitUniforms:new Float64Array(B).fill(0.5)});
+          for (const step of [a,b]) {
+            expect([...step.updatedBlock]).toEqual([seedLocked ? 32 : 5,...new Array(B-1).fill(5)]);
+            expect(step.remainingMaskCount).toBe(0);
+          }
+        }
+      }
+    });
+    it('browser exception: upstream value scan includes ID32 seed B='+B, () => {
+      for (const mode of ['dlm','linear_spec'] as const) {
+        const s=createDiffusionSession(m,{config:{temperature:1,blockLength:B}});
+        const root=s.step({prefillUniform:0.9299317846204367});
+        expect(root.pendingSeedToken).toBe(32);
+        s.updateConfig({mode,temperature:0});
+        const r=s.step();
+        expect(r.kvSnapshot.committedTokenIds[8]).toBe(32);
+        expect(r.generatedTokenIds[0]).toBe(32);
+        expect([...r.generatedTokenIds.slice(0,r.kvSnapshot.seqLen-8)]).toEqual([...r.kvSnapshot.committedTokenIds.slice(8)]);
+        expect(r.guardFlags.residualMasksCommittedCount).toBe(0);
+        expect(r.prngStateAfter).toEqual(root.prngStateAfter);
+      }
+    });
+    for(const j of [1,Math.floor(B/2),B-1,0,-1,-2]) {
+      it('uses real emitted rows, EOS offset '+j+' B='+B, () => {
+        const s=createDiffusionSession(m,{config:{mode:'linear_spec',temperature:1,blockLength:B}});
+        const p=runDiffusionForwardPass(m,{tokenIds:[0,1,2,3,4,5,6,7],maskMode:'causal',loraEnabled:false,useCache:false});
+        const seed=j===-2 ? 32 : 5;
+        const root=s.step({prefillUniform:forceRow(p.probs,7,seed)});
+        const pastKvs=materializePastKvs(root.kvSnapshot);
+        const block:number[]=Array.from({length:B},(_,i)=>i===0?seed:i===j?33:7);
+        const draft=runDiffusionForwardPass(m,{tokenIds:[seed,...new Array(B-1).fill(32)],pastKvs,maskMode:'bidirectional',loraEnabled:false,useCache:false});
+        const verify=runDiffusionForwardPass(m,{tokenIds:block,pastKvs,maskMode:'causal',loraEnabled:false,useCache:true});
+        const target=block.slice(1).concat(9);
+        if(j===0)target[0]=33;
+        const r=s.step({
+          specDraftUniforms:[Float64Array.from(block,(id,i)=>forceRow(draft.probs,i,i===0?33:id))],
+          specVerifyUniforms:Float64Array.from(target,(id,i)=>forceRow(verify.probs,i,id)),
+        });
+        expect([...r.specMeta!.draftedBlockTokens]).toEqual(block);
+        expect(r.lifecyclePhase).toBe(j<0?'running':'completed_eos');
+        expect(r.kvSnapshot.seqLen).toBe(8+(j<0?B:j+1));
+        expect([...r.generatedTokenIds]).toEqual(j<0?[...block,9]:j===0?[seed,33]:block.slice(0,j+1));
+        const scene=buildDiffusionSpatialScene(resolveDiffusionSessionContext(s),{...DEFAULT_DIFFUSION_FOCUS_STATE,viewMode:'spec_verify'});
+        expect(scene.solidPickBoxes.some(b=>b.partId==='spec_correction_bonus')).toBe(j<=0);
+        expect(scene.solidPickBoxes.filter(b=>b.semanticTag==='accepted_draft')).toHaveLength(j<0?B-1:j);
+        expect(r.prngStateAfter).toEqual(root.prngStateAfter);
+      });
+    }
+  }
+});

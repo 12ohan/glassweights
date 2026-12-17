@@ -28,6 +28,8 @@ import {
   SHEET_INSTANCE_FLOATS,
   SHEET_KIND_CAUSAL_SCORES,
   SHEET_KIND_CAUSAL_SOFTMAX,
+  SHEET_REVEAL_UNCOMPUTED,
+  SHEET_REVEAL_NONE,
   SHEET_REVEAL_FLOATS,
   SHEET_REVEAL_ROW_MAJOR,
 } from '../src/render/sheets';
@@ -88,6 +90,34 @@ describe('DF3 Spatial Views: SwiGLU, 5-Tab Mask Explorer, Spec Verify, Bookends 
   });
 
   describe('1. Dense SwiGLU Cutaway (`swiglu`)', () => {
+    it('matches shader and inspector at zero, one cell, half and full, including static weights', () => {
+      const s = createDiffusionSession(model, { promptTokenIds: prompt });
+      s.step();
+      const ctx = resolveDiffusionSessionContext(s);
+      function at(fraction: number, partId = 'gated', col = 0) {
+        const base = { ...DEFAULT_DIFFUSION_FOCUS_STATE, viewMode: 'swiglu' as const };
+        const scene = buildDiffusionSpatialScene(ctx, base);
+        const box = scene.solidPickBoxes.find(b => b.partId === partId)!;
+        const hit = pickMacroBay(makeDirectRayAtBoxCell(box, 0, col), [box], []);
+        return buildDiffusionSpatialScene(ctx, {
+          ...base, swigluAccumReveal: fraction, hoveredCell: pickHitToDiffusionCell(hit, 'swiglu'),
+        });
+      }
+      const grid = at(1).activeCellGrids!.find(g => g.activeCol === 0)!;
+      const n = grid.rows * grid.cols;
+      for (const count of [0, 1, n / 2, n]) {
+        const scene = at(count / n);
+        const g = scene.activeCellGrids!.find(g => g.activeCol === 0)!;
+        expect.soft(g.revealMode).toBe(count === 0 ? SHEET_REVEAL_UNCOMPUTED :
+          count === n ? SHEET_REVEAL_NONE : SHEET_REVEAL_ROW_MAJOR);
+        if (count > 0) expect.soft(g.revealRowFrontier! * g.cols + g.revealColFrontier!).toBe(count - 1);
+        expect.soft(scene.cellPopover!.valueText.includes('uncomputed')).toBe(!count);
+        expect.soft(scene.activeFormula!.valueText).toBe(scene.cellPopover!.valueText);
+      }
+      expect.soft(at(1 / n, 'gated', 1).activeFormula!.equation).toMatch(/uncomputed/i);
+      expect.soft(at(0, 'w_gate').cellPopover!.isAccumulating).toBe(false);
+    });
+
     it('verifies 64×64 non-overlapping atlas, live cell-hover formula, progressive accumulation reveal, OBB picking round-trip, and finite geometry', () => {
       const session = createDiffusionSession(model, {
         promptTokenIds: prompt,
@@ -577,5 +607,160 @@ describe('DF3 Spatial Views: SwiGLU, 5-Tab Mask Explorer, Spec Verify, Bookends 
       expect(scenes.length).toBe(7);
       expect(sweptAtlasStats.size).toBe(7);
     });
+  });
+});
+
+describe('projection and atlas identity', () => {
+  const m = createDefaultDiffusionModel();
+  function build(s:ReturnType<typeof createDiffusionSession>, viewMode:typeof DEFAULT_DIFFUSION_FOCUS_STATE.viewMode='spec_verify') {
+    return buildDiffusionSpatialScene(resolveDiffusionSessionContext(s),{...DEFAULT_DIFFUSION_FOCUS_STATE,viewMode});
+  }
+  it('projects without consuming seed 101; terminal replay is not a prediction', () => {
+    const s=createDiffusionSession(m,{config:{mode:'linear_spec',samplingSeed:101,temperature:1,maxNewTokens:2}});
+    const root=s.step();
+    const preview=build(s);
+    expect(preview.diagnostics?.kvSeqLen).toBe(8);
+    expect(preview.landmarks.find(l=>l.id==='spec-lm-kv-strip')!.label).toMatch(/8\/32 live.*projected/i);
+    expect(s.getActiveRecord()).toBe(root);
+    const next=s.step();
+    expect(preview.diagnostics?.draftIds).toEqual([...next.specMeta!.draftedBlockTokens]);
+    expect(preview.diagnostics?.verifyIds).toEqual([...next.specMeta!.verifyArTokens]);
+    expect(build(s).diagnostics?.isLiveSpecRecord).toBe(true);
+    s.reset(undefined,{mode:'ar',maxNewTokens:1});
+    s.step();
+    expect(build(s).diagnostics?.hasPreviewCycle).toBe(false);
+  });
+  it('tracks only executed draft passes; pins zero-based current KV at both views', () => {
+    const s=createDiffusionSession(m,{bounds:{kvCapacity:9},config:{mode:'linear_spec_lora'}});
+    s.step();s.step();
+    expect(resolveDiffusionSessionContext(s).loraActiveOnDraft).toBe(false);
+    const t=createDiffusionSession(m,{config:{maxNewTokens:64}});
+    for(let i=8;i<=32;i++) {
+      t.step();
+      if(![8,16,17,32].includes(i)) continue;
+      for(const view of ['macro','spec_verify'] as const) {
+        const ticks=build(t,view).kvDepthTicks.map(t=>t.token);
+        expect(ticks).toContain(i-1);
+        expect(ticks).toContain(16);
+        expect([...new Set(ticks)].sort((a,b)=>a-b)).toEqual(ticks);
+      }
+    }
+  });
+  it('distinguishes equal record IDs, reset and each warm/cold V10 pair', () => {
+    const s=createDiffusionSession(m);
+    for (const view of ['gqa_rope','swiglu','embedding','output','spec_verify'] as const) {
+      function run(id:number) {
+        if(view==='embedding'||view==='output') {
+          s.reset(undefined,{mode:'dlm',causalContext:id===0,temperature:0,blockLength:4});
+          s.step();s.step();
+        } else if(view==='spec_verify'){
+          s.reset(undefined,{mode:'linear_spec',blockLength:8,samplerBThreshold:.99,maxDraftPassesPerCycle:id?8:1});
+          s.step();
+        } else {
+          s.reset(undefined,{mode:'ar',temperature:0,blockLength:4,samplingSeed:91});
+          s.step();s.updateConfig({mode:'linear_spec',temperature:.9,samplingSeed:101+id});s.step();
+        }
+        const warm=build(s,view);
+        expect(build(s,view).atlasKey).toBe(warm.atlasKey);
+        return warm;
+      }
+      const a=run(0),b=run(1),cold=run(0);
+      expect(a.atlasKey,view).not.toBe(b.atlasKey);
+      expect(a.valueAtlas!.data.some((v,i)=>v!==b.valueAtlas!.data[i]),view).toBe(true);
+      expect(a.valueAtlas!.data.every((v,i)=>v===cold.valueAtlas!.data[i]),view).toBe(true);
+    }
+  });
+});
+
+describe('pass-accurate inspection', () => {
+  const m=createDefaultDiffusionModel();
+  for(const [viewMode,n] of [['gqa_rope',41],['embedding',3],['output',5],['swiglu',11],['spec_verify',3],['mask_explorer',9]] as const) {
+    it('decodes physical corners and interior of every '+viewMode+' sheet', () => {
+      const s=createDiffusionSession(m,{config:{mode:'linear_spec_lora'}});
+      s.step();s.step();
+      const ctx=resolveDiffusionSessionContext(s);
+      const t=ctx.resolveLayerTrace(0), a=t.attention, w=m.layers[0], cp=ctx.record.primaryPassCheckpoint;
+      const raw:Record<string,Float32Array>={
+        input_x:cp.residualCheckpoints[0],rmsnorm_u:t.inputNorm, q_pre:a.qPre,q_rot:a.qRot,q_scaled:a.qScaled,
+        k_pre:a.kPre,k_rot:a.kRot,k_full:a.kFull,v_full:a.vFull,attn_concat:a.attnConcat,
+        w_q:w.selfAttn.qProj,w_k:w.selfAttn.kProj,w_v:w.selfAttn.vProj,w_o:w.selfAttn.oProj,
+        o_proj_base:a.oProjBase,lora_a:w.lora.loraA,lora_b:w.lora.loraB,attn_out:a.output,post_attn_resid:t.postAttentionResidual,
+        norm2:t.postAttentionNorm,w_gate:w.mlp.gateProj,w_up:w.mlp.upProj,w_down:w.mlp.downProj,
+        gate_pre:t.swiglu.gatePre,gate_silu:t.swiglu.gateSilu,up_val:t.swiglu.upVal,gated:t.swiglu.gated,
+        swiglu_out:t.swiglu.output,layer_out:t.output, final_norm:cp.finalNorm,logits:cp.logits,probs:cp.probs,
+        diffusion_head:m.diffusionHead,embed_tokens:m.embedTokens,active_embeddings:cp.residualCheckpoints[0],
+        special_embeddings:m.embedTokens.subarray(32*8),
+      };
+      const tabs:DiffusionExplorerMaskMode[]=viewMode==='mask_explorer'
+        ? ['joint_training','ar_causal','block_bidir','causal_commit_verify','vlm_quadratic_ss'] : ['joint_training'];
+      let checks=0;
+      for(const selectedMaskTab of tabs) {
+        const focus={...DEFAULT_DIFFUSION_FOCUS_STATE,viewMode,selectedMaskTab,selectedQHead:31,selectedKvHead:7};
+        const scene=buildDiffusionSpatialScene(ctx,focus);
+        expect(scene.atlasAudit?.hasOverlap).toBe(false);
+        expect(scene.atlasAudit?.outOfBoundsIds).toEqual([]);
+        for(const b of scene.solidPickBoxes) {
+          if (!b.frame || !b.gridRows || !b.gridCols) continue;
+          if (viewMode==='mask_explorer' && !b.tensorKey?.startsWith('coord_')) continue;
+          checks++;
+          const id=b.tensorKey==='scores'||b.tensorKey==='softmax'?b.tensorKey+'_g'+b.groupIndex:b.tensorKey;
+          const region=scene.atlasAudit!.regions.find(v=>v.id===id||v.id===b.partId)!;
+          expect(region,b.tensorKey).toBeDefined();
+          expect(scene.partCatalog[b.partId!],b.tensorKey).toBeDefined();
+          for (const [r,c] of [[0,0],[b.gridRows-1,b.gridCols-1],[Math.min(2,b.gridRows-1),Math.min(b.gridCols>120?122:7,b.gridCols-1)]]) {
+            const hit=pickMacroBay(makeDirectRayAtBoxCell(b,r,c),[b],[]);
+            const cell=pickHitToDiffusionCell(hit,viewMode)!;
+            if(id==='q_pre') {
+              expect(cell.qHeadIndex).toBe(Math.floor(c/8));
+              expect(cell.kvHeadIndex).toBe(Math.floor(c/32));
+              expect(cell.rotaryPlane).toBe(c%4);
+            }
+            if(id?.startsWith('w_')) expect(cell.absPosition).toBeNull();
+            const picked=buildDiffusionSpatialScene(ctx,{...focus,hoveredCell:cell});
+            const [v,g]=readAtlasTexel(scene.valueAtlas!.data,scene.valueAtlas!.width,region.x0+c,region.y0+r);
+            const key=b.tensorKey+' '+r+','+c;
+            if (id && raw[id]) {
+              const transposed = ['w_q','w_k','w_v','w_gate','w_up','w_down'].includes(id);
+              expect(v,key).toBe(raw[id][transposed ? c*b.gridRows+r : r*b.gridCols+c]);
+            }
+            if (b.tensorKey==='scores'||b.tensorKey==='softmax') {
+              const idx=(b.headIndex!*a.seqLen+r)*a.kvLen+c;
+              expect(g,key).toBe(Number(!Number.isFinite(a.scores[idx])));
+              if (!g) expect(v,key).toBe((b.tensorKey==='scores'?a.scores:a.probs)[idx]);
+            }
+            if(g===1)expect(picked.activeFormula?.isMasked,key).toBe(true);
+            else expect(picked.activeFormula?.value,key).toBeCloseTo(v,6);
+            expect(picked.cellPopover,key).toBeTruthy();
+            const expected=localToWorldOnFrame(b.frame,(c+.5)/b.gridCols-.5,.5,(r+.5)/b.gridRows-.5);
+            for(const axis of [0,2])expect(picked.cellPopover!.world[axis],key).toBeCloseTo(expected[axis],5);
+          }
+        }
+      }
+      expect(checks).toBe(n);
+    },30000);
+  }
+
+  for(const len of [17,24,32]) it('shows final query page while keeping full K at '+len, () => {
+    const s=createDiffusionSession(m,{promptTokenIds:Array.from({length:len},(_,i)=>i%8)});
+    const rec=s.step(),ctx=resolveDiffusionSessionContext(s);
+    const trace=ctx.resolveLayerTrace(0);
+    for(const [viewMode,key,source,width] of [
+      ['gqa_rope','q_pre',trace.attention.qPre,256],['swiglu','gate_pre',trace.swiglu.gatePre,24],
+      ['embedding','active_embeddings',rec.primaryPassCheckpoint.residualCheckpoints[0],8],
+      ['output','logits',rec.primaryPassCheckpoint.logits,36],
+    ] as const) {
+      const focus={...DEFAULT_DIFFUSION_FOCUS_STATE,viewMode,selectedLayerIndex:0,selectedTokenRow:len-1};
+      const scene=buildDiffusionSpatialScene(ctx,focus);
+      expect(scene.atlasKey).not.toBe(buildDiffusionSpatialScene(ctx,{...focus,selectedTokenRow:0}).atlasKey);
+      expect(scene.atlasAudit?.hasOverlap).toBe(false);
+      expect(scene.atlasAudit?.outOfBoundsIds).toEqual([]);
+      if(viewMode==='gqa_rope') expect(scene.solidPickBoxes.find(b=>b.tensorKey==='k_full')!.gridRows).toBe(len);
+      const b=scene.solidPickBoxes.find(b=>b.tensorKey===key)!;
+      expect(b.gridRows).toBe(len-16);
+      const cell=pickHitToDiffusionCell(pickMacroBay(makeDirectRayAtBoxCell(b,len-17,1),[b],[]),viewMode)!;
+      expect(cell.absPosition).toBe(len-1);
+      const clicked=buildDiffusionSpatialScene(ctx,{...focus,pinnedCell:cell});
+      expect(clicked.activeFormula!.value).toBeCloseTo(source[(len-1)*width+1],6);
+    }
   });
 });

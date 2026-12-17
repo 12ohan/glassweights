@@ -91,6 +91,10 @@ export function ensureSessionHasActiveRecord(
   return session.step();
 }
 
+export function draftRanWithLora(record: DiffusionSessionRecord): boolean {
+  return !!record.specMeta?.loraEnabled && record.specMeta.draftPassCount > 0;
+}
+
 export function buildDiffusionProvenanceBadges(
   record: DiffusionSessionRecord,
   kvIntegrityValid: boolean,
@@ -122,7 +126,7 @@ export function buildDiffusionProvenanceBadges(
   });
 
   const loraDraftActive =
-    cfg.mode === 'linear_spec_lora' && record.kind === 'spec_cycle';
+    draftRanWithLora(record);
   badges.push({
     label: loraDraftActive
       ? 'o_proj LoRA: ON (draft only; verify OFF)'
@@ -177,6 +181,7 @@ export function buildDiffusionProvenanceBadges(
 export function resolveDiffusionSessionContext(
   session: DiffusionSession,
   recordId?: string,
+  frozen = false,
 ): DiffusionResolvedSessionContext {
   const record =
     recordId !== undefined
@@ -187,7 +192,9 @@ export function resolveDiffusionSessionContext(
   }
 
   const state = session.getState();
-  const branchRecords = session.getBranchRecords(record.branchId);
+  const owners = state.branches.filter(b => b.recordIds.includes(record.recordId));
+  const branchId = (owners.find(b => b.branchId === state.activeBranchId) ?? owners[0]).branchId;
+  const branchRecords = session.getBranchRecords(branchId);
   const recordIdxInBranch = branchRecords.findIndex((r) => r.recordId === record.recordId);
   const isHistoricalCursor =
     branchRecords.length > 0 &&
@@ -215,18 +222,19 @@ export function resolveDiffusionSessionContext(
   let resolvedSuffixCache: readonly KvPositionSlab[] | null = null;
 
   return {
+    executionConfig: !frozen && state.activeRecordId === record.recordId ? state.config : record.configAtStep,
     model: session.model,
     session,
     record,
     parentRecord,
-    branchId: record.branchId,
+    branchId,
     recordIndex: record.recordIndex,
     branchRecordCount: branchRecords.length,
     isHistoricalCursor,
     modeAtRecord: record.configAtStep.mode,
     causalContextAtRecord: record.configAtStep.causalContext,
     loraActiveOnDraft:
-      record.configAtStep.mode === 'linear_spec_lora' && record.kind === 'spec_cycle',
+      draftRanWithLora(record),
     kvSnapshot: record.kvSnapshot,
     kvIntegrityValid: integrity.valid,
     kvIntegrityError: integrity.reason,
@@ -302,7 +310,7 @@ export function pickHitToDiffusionCell(
       hit.tensorKey === 'q_scaled' ||
       hit.tensorKey === 'attn_concat' ||
       hit.tensorKey === 'w_q' ||
-      hit.tensorKey === 'w_o') &&
+      hit.tensorKey === 'w_o' || hit.tensorKey === 'lora_a') &&
     hit.hitCol !== undefined
   ) {
     const inferredQ = Math.floor(hit.hitCol / DIFFUSION_MINI_CONFIG.headDim);
@@ -343,23 +351,20 @@ export function pickHitToDiffusionCell(
       hit.tensorKey === 'q_scaled' ||
       hit.tensorKey === 'k_pre' ||
       hit.tensorKey === 'k_rot' ||
+      hit.tensorKey === 'k_full' ||
       hit.tensorKey === 'rope_cos' ||
       hit.tensorKey === 'rope_sin')
   ) {
     rotaryPlane = hit.hitCol % (DIFFUSION_MINI_CONFIG.headDim / 2);
   }
 
-  const tokenIndex =
-    hit.tokenIndex !== undefined
-      ? hit.tokenIndex
-      : hit.hitRow !== undefined
-        ? hit.hitRow
-        : null;
-
-  const absPosition =
-    hit.absoluteTokenOffset !== undefined
-      ? hit.absoluteTokenOffset + (tokenIndex ?? 0)
-      : tokenIndex;
+  const key = hit.tensorKey ?? '';
+  if (key === 'yarn_inv_freq') rotaryPlane = hit.hitRow ?? null;
+  const parameter = key.startsWith('w_') || ['embed_tokens','special_embeddings','diffusion_head',
+    'lora_a','lora_b','yarn_inv_freq'].includes(key);
+  const colTime = key.startsWith('coord_') || key === 'kv_slot_norms';
+  const tokenIndex = parameter ? null : hit.tokenIndex ?? (colTime ? hit.hitCol : hit.hitRow) ?? null;
+  const absPosition = tokenIndex === null ? null : (hit.absoluteTokenOffset ?? 0) + tokenIndex;
 
   return {
     viewMode,

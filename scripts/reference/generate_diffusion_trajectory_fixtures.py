@@ -180,10 +180,10 @@ def compute_yarn_inv_freq_ref(rope_cfg: dict[str, Any]) -> tuple[torch.Tensor, f
     raw_high = find_correction_dim(beta_slow)
     if truncate:
         low = max(math.floor(raw_low), 0)
-        high = min(math.ceil(raw_high), half_dim - 1)
+        high = min(math.ceil(raw_high), dim - 1)
     else:
         low = max(raw_low, 0.0)
-        high = min(raw_high, float(half_dim - 1))
+        high = min(raw_high, float(dim - 1))
 
     denom = 0.001 if high == low else (high - low)
     linear = (torch.arange(half_dim, dtype=torch.float32) - float(low)) / float(denom)
@@ -748,6 +748,9 @@ def run_dlm_ref(
         if causal_context and pending_seed is not None:
             block[0] = pending_seed
 
+        # HF oracle: value scan intentionally counts a seed equal to mask_id.
+        # Browser exception (diffusion-engine.test.ts): a supplied slot 0 is
+        # immutable, so e.g. [32,32,32,32] starts with quota pool 3, not 4.
         init_masked = sum(1 for tok in block if tok == mask_id)
         quotas = compute_static_transfer_quota_ref(init_masked, block_length) if threshold is None else None
         denoise_steps_out: list[dict[str, Any]] = []
@@ -906,6 +909,8 @@ def run_linear_spec_ref(
             first_draft_logits: torch.Tensor | None = None
 
             for _ in range(block_length):
+                # Preserve upstream eligibility here, not the browser's locked
+                # seed rule: T=1 candidate [33,7,7,7] on [32]*4 replaces ID32.
                 if mask_id not in block:
                     break
                 draft_fwd = forward_40_layers_ref(

@@ -1,3 +1,4 @@
+import { inspectSheet } from './inspection';
 /**
  * Input Embedding & Output `diffusion_head` Bookend Cutaways
  * (`src/diffusion/scene/bookendCutaways.ts`)
@@ -25,6 +26,8 @@
  * Pure headless TypeScript — zero DOM, WebGL, `Math.random()`, or `src/twotower/` imports.
  */
 
+import { queryWindow } from './queryWindow';
+import { recordKey } from './identity';
 import type { LayerFormulaReadout, StepperStepDef } from '../../math/formulaFormat';
 import { fmtSigned } from '../../shared/format';
 import type { AABB } from '../../render/camera';
@@ -37,7 +40,6 @@ import type { PickBox } from '../../render/pick';
 import { FlowRibbonBuilder, type FlowRibbonColor } from '../../render/ribbons';
 import {
   FRAME_XZ_AXES,
-  localToWorldOnFrame,
   makeSheetFrame3D,
   sheetFrameWorldAabb,
 } from '../../render/sheetFrame';
@@ -61,13 +63,8 @@ import {
 } from '../../scene/atlasPacker';
 import type { CutawayPartInfo } from '../../scene/cutaways';
 import {
-  CELL_TARGET_FILL,
-  CELL_TARGET_FRAME,
-  drawCellHighlight3D,
   RIBBON_ACTIVE,
   RIBBON_QUIET,
-  spanFromSheetGrid,
-  type SheetGeomRecord,
 } from '../../scene/sheetInspector';
 import {
   CELL_ACTIVATION_GREEN,
@@ -222,7 +219,8 @@ export function buildDiffusionEmbeddingCutaway(
   const { model, record } = ctx;
   const d = model.config.hiddenSize; // 8
   const V = model.config.vocabSize; // 36
-  const cp = record.primaryPassCheckpoint;
+  const page = queryWindow(record.primaryPassCheckpoint, focus.selectedTokenRow);
+  const cp = page.checkpoint;
   const S = Math.max(1, Math.min(cp.inputTokenIds.length, MAX_BOOKEND_SEQ));
 
   const size = DIFFUSION_BOOKEND_ATLAS_SIZE;
@@ -279,17 +277,6 @@ export function buildDiffusionEmbeddingCutaway(
     FRAME_XZ_AXES.axisU,
     FRAME_XZ_AXES.axisN,
   );
-  const tableGeom: SheetGeomRecord = {
-    cx: tableCx,
-    cy: 0.0,
-    cz: tableCz,
-    ex: tableEx,
-    ey: 0.072,
-    ez: tableEz,
-    gridCols: d,
-    gridRows: V,
-    frame: tableFrame,
-  };
   sheets.push({
     cx: tableCx,
     cy: 0.0,
@@ -328,17 +315,6 @@ export function buildDiffusionEmbeddingCutaway(
     FRAME_XZ_AXES.axisU,
     FRAME_XZ_AXES.axisN,
   );
-  const actGeom: SheetGeomRecord = {
-    cx: actCx,
-    cy: 0.0,
-    cz: actCz,
-    ex: actEx,
-    ey: 0.072,
-    ez: actEz,
-    gridCols: d,
-    gridRows: S,
-    frame: actFrame,
-  };
   sheets.push({
     cx: actCx,
     cy: 0.0,
@@ -406,7 +382,7 @@ export function buildDiffusionEmbeddingCutaway(
   });
 
   // Lookup ribbons from each active pass token's row in embed_tokens to its row in active_embeddings
-  const selRow = clampInt(focus.selectedTokenRow, 0, S - 1);
+  const selRow = clampInt(page.row, 0, S - 1);
   for (let t = 0; t < S; t++) {
     const tokId = cp.inputTokenIds[t]!;
     const srcZ = tableCz - tableEz * 0.5 + ((tokId + 0.5) / V) * tableEz;
@@ -556,15 +532,11 @@ export function buildDiffusionEmbeddingCutaway(
   const focusTokId = cp.inputTokenIds[focusTokRow]!;
   const val = activeEmb[focusTokRow * d + focusCol] ?? 0;
 
-  if (activeCell !== null) {
-    const geom = activeCell.tensorKey === 'embed_tokens' ? tableGeom : actGeom;
-    const r = clampInt(activeCell.row ?? focusTokRow, 0, geom.gridRows - 1);
-    const c = clampInt(activeCell.col ?? focusCol, 0, geom.gridCols - 1);
-    drawCellHighlight3D(flow, spanFromSheetGrid(geom, r, r, c, c), CELL_TARGET_FILL, CELL_TARGET_FRAME, 0.022, true);
-  }
+  const picked = inspectSheet(activeCell, solidPickBoxes, regions, writer.data, size, flow, 'Untied embedding',
+    activeCell?.tensorKey === 'active_embeddings' ? `embed_tokens[${focusTokId},${focusCol}] · ${model.vocab[focusTokId]}` : undefined);
 
   const equation = `h_0[t=${focusTokRow}, d=${focusCol}] = embed_tokens[id=${focusTokId} (${model.vocab[focusTokId]}), ${focusCol}] = ${fmtSigned(val)}`;
-  const activeFormula: LayerFormulaReadout = {
+  const activeFormula: LayerFormulaReadout = picked?.formula ?? {
     tensorLabel: 'encoder.embed_tokens Lookup',
     coordLabel: `${activeRowLabels[focusTokRow]}, d=${focusCol}`,
     headBadge: 'Untied · Zero Pos Emb',
@@ -575,23 +547,7 @@ export function buildDiffusionEmbeddingCutaway(
     subEquation: 'Positional encoding is injected exclusively via per-layer YaRN RoPE inside attention (zero learned positional table).',
   };
 
-  const cellPopover: CellPopoverSpec | null =
-    activeCell !== null
-      ? {
-          world: localToWorldOnFrame(
-            activeCell.tensorKey === 'embed_tokens' ? tableFrame : actFrame,
-            -0.5 + (focusCol + 0.5) / d,
-            0.5 + 0.08 / 0.072,
-            -0.5 + ((activeCell.row ?? focusTokRow) + 0.5) / (activeCell.tensorKey === 'embed_tokens' ? V : S),
-          ),
-          tensorLabel: activeCell.tensorKey === 'embed_tokens' ? 'encoder.embed_tokens' : 'Active Embeddings h_0',
-          coordLabel: `id=${focusTokId} (${model.vocab[focusTokId]}), d=${focusCol}`,
-          badge: 'Untied',
-          equation,
-          valueText: `= ${fmtSigned(val)}`,
-          operandColors: ['indigo'],
-        }
-      : null;
+  const cellPopover: CellPopoverSpec | null = picked?.popover ?? null;
 
   const partCatalog: Record<string, CutawayPartInfo> = {
     embed_tokens: {
@@ -645,7 +601,7 @@ export function buildDiffusionEmbeddingCutaway(
   return {
     viewMode: 'embedding',
     title: 'Input Embedding Bookend Cutaway (encoder.embed_tokens)',
-    subtitle: `Untied V=${V} × d=${d} lookup highlighting 32 [MASK], 33 <|im_end|>, 34 <s>, 35 </think> · Positional encoding via per-layer YaRN RoPE only`,
+    subtitle: `${page.label} · Untied V=${V} × d=${d} lookup highlighting 32 [MASK], 33 <|im_end|>, 34 <s>, 35 </think> · Positional encoding via per-layer YaRN RoPE only`,
     layerIndex: null,
     solidData: solidPacked.data,
     solidCount: solidPacked.count,
@@ -664,7 +620,7 @@ export function buildDiffusionEmbeddingCutaway(
       height: size,
       data: writer.data,
     },
-    atlasKey: `embedding|rec=${record.recordId}|S=${S}`,
+    atlasKey: `embedding|rec=${recordKey(record)}|page=${page.start}|S=${S}`,
     atlasAudit: audit,
     fitBounds,
     defaultCameraAzimuthDeg: 22,
@@ -703,7 +659,8 @@ export function buildDiffusionOutputCutaway(
   const { model, record } = ctx;
   const d = model.config.hiddenSize; // 8
   const V = model.config.vocabSize; // 36
-  const cp = record.primaryPassCheckpoint;
+  const page = queryWindow(record.primaryPassCheckpoint, focus.selectedTokenRow);
+  const cp = page.checkpoint;
   const S = Math.max(1, Math.min(cp.inputTokenIds.length, MAX_BOOKEND_SEQ));
   const cfg = record.configAtStep;
 
@@ -789,6 +746,7 @@ export function buildDiffusionOutputCutaway(
   solidPickBoxes.push({
     bayId: 0,
     partId: 'final_norm',
+    absoluteTokenOffset: cp.positionIds[0] ?? 0,
     tensorKey: 'final_norm',
     gridCols: d,
     gridRows: S,
@@ -842,17 +800,6 @@ export function buildDiffusionOutputCutaway(
     FRAME_XZ_AXES.axisU,
     FRAME_XZ_AXES.axisN,
   );
-  const logitsGeom: SheetGeomRecord = {
-    cx: logitsCx,
-    cy: 0.0,
-    cz: logitsCz,
-    ex: vocabEx,
-    ey: 0.068,
-    ez: seqEz,
-    gridCols: V,
-    gridRows: S,
-    frame: logitsFrame,
-  };
   sheets.push({
     cx: logitsCx,
     cy: 0.0,
@@ -872,6 +819,7 @@ export function buildDiffusionOutputCutaway(
   solidPickBoxes.push({
     bayId: 0,
     partId: 'logits',
+    absoluteTokenOffset: cp.positionIds[0] ?? 0,
     tensorKey: 'logits',
     gridCols: V,
     gridRows: S,
@@ -889,17 +837,6 @@ export function buildDiffusionOutputCutaway(
     FRAME_XZ_AXES.axisU,
     FRAME_XZ_AXES.axisN,
   );
-  const probsGeom: SheetGeomRecord = {
-    cx: probsCx,
-    cy: 0.0,
-    cz: probsCz,
-    ex: vocabEx,
-    ey: 0.068,
-    ez: seqEz,
-    gridCols: V,
-    gridRows: S,
-    frame: probsFrame,
-  };
   sheets.push({
     cx: probsCx,
     cy: 0.0,
@@ -919,6 +856,7 @@ export function buildDiffusionOutputCutaway(
   solidPickBoxes.push({
     bayId: 0,
     partId: 'probs',
+    absoluteTokenOffset: cp.positionIds[0] ?? 0,
     tensorKey: 'probs',
     gridCols: V,
     gridRows: S,
@@ -955,6 +893,7 @@ export function buildDiffusionOutputCutaway(
   solidPickBoxes.push({
     bayId: 0,
     partId: 'temp_scaled_probs',
+    absoluteTokenOffset: cp.positionIds[0] ?? 0,
     tensorKey: 'temp_scaled_probs',
     gridCols: V,
     gridRows: S,
@@ -966,7 +905,14 @@ export function buildDiffusionOutputCutaway(
   // --------------------------------------------------------------------------
   // 3D PROBABILITY BAR HISTOGRAM + SAMPLER A vs B THRESHOLD PLANES (z = 4.25)
   // --------------------------------------------------------------------------
-  const selRow = clampInt(focus.selectedTokenRow, 0, S - 1);
+  const activeCell: DiffusionPickIdentity | null =
+    focus.pinnedCell && focus.pinnedCell.viewMode === 'output'
+      ? focus.pinnedCell
+      : focus.hoveredCell && focus.hoveredCell.viewMode === 'output'
+        ? focus.hoveredCell
+        : null;
+
+  const selRow = clampInt(activeCell?.absPosition != null ? activeCell.row ?? page.row : page.row, 0, S - 1);
   const barZ = 4.25;
   const barPitch = vocabEx / V;
   const barStartX = probsCx - vocabEx * 0.5 + barPitch * 0.5;
@@ -1193,13 +1139,6 @@ export function buildDiffusionOutputCutaway(
     },
   );
 
-  const activeCell: DiffusionPickIdentity | null =
-    focus.pinnedCell && focus.pinnedCell.viewMode === 'output'
-      ? focus.pinnedCell
-      : focus.hoveredCell && focus.hoveredCell.viewMode === 'output'
-        ? focus.hoveredCell
-        : null;
-
   const inspectRow = clampInt(
     activeCell && (activeCell.tensorKey === 'logits' || activeCell.tensorKey === 'probs' || activeCell.tensorKey === 'temp_scaled_probs')
       ? (activeCell.row ?? selRow)
@@ -1218,24 +1157,17 @@ export function buildDiffusionOutputCutaway(
   const cellProbA = rawProbs[inspectRow * V + inspectCol]!;
   const cellProbB = tempScaledProbs[inspectRow * V + inspectCol]!;
 
-  if (activeCell !== null && (activeCell.tensorKey === 'logits' || activeCell.tensorKey === 'probs')) {
-    const geom = activeCell.tensorKey === 'logits' ? logitsGeom : probsGeom;
-    drawCellHighlight3D(
-      flow,
-      spanFromSheetGrid(geom, inspectRow, inspectRow, inspectCol, inspectCol),
-      CELL_TARGET_FILL,
-      CELL_TARGET_FRAME,
-      0.022,
-      true,
-    );
-  }
-
   const alignNote = isCausalPass
     ? `Causal Shifted (+1): row ${inspectRow} at p=${selAbsPos} predicts p=${selAbsPos + 1}`
     : `Diffusion Same-Position (+0): row ${inspectRow} at p=${selAbsPos} predicts p=${selAbsPos}`;
 
   const equation = `tok=${inspectCol} (${model.vocab[inspectCol]}): logit=${fmtSigned(cellLogit)}, P_A=${(cellProbA * 100).toFixed(2)}%, P_B(T=${compareTemp.toFixed(2)})=${(cellProbB * 100).toFixed(2)}%`;
-  const activeFormula: LayerFormulaReadout = {
+  const picked = inspectSheet(activeCell, solidPickBoxes, regions, writer.data, size, flow, 'Untied head',
+    activeCell?.tensorKey === 'diffusion_head' ? 'Vocabulary × hidden (not tied to input)' :
+    activeCell?.tensorKey === 'final_norm' ? 'RMSNorm before projection' :
+    `${alignNote} · ${equation} · P([MASK])=${(maskProb*100).toFixed(2)}%`);
+
+  const activeFormula: LayerFormulaReadout = picked?.formula ?? {
     tensorLabel: 'Untied diffusion_head Output',
     coordLabel: `row=${inspectRow} (p=${selAbsPos}), vocab=${inspectCol} (${model.vocab[inspectCol]})`,
     headBadge: isCausalPass ? 'Causal Shifted (+1)' : 'Diffusion Same-Pos (+0)',
@@ -1246,23 +1178,7 @@ export function buildDiffusionOutputCutaway(
     subEquation: `${alignNote} · Live P([MASK] id=32) = ${(maskProb * 100).toFixed(2)}% (un-suppressed)`,
   };
 
-  const cellPopover: CellPopoverSpec | null =
-    activeCell !== null && (activeCell.tensorKey === 'logits' || activeCell.tensorKey === 'probs')
-      ? {
-          world: localToWorldOnFrame(
-            activeCell.tensorKey === 'logits' ? logitsFrame : probsFrame,
-            -0.5 + (inspectCol + 0.5) / V,
-            0.5 + 0.08 / 0.068,
-            -0.5 + (inspectRow + 0.5) / S,
-          ),
-          tensorLabel: activeCell.tensorKey === 'logits' ? 'Raw Logits' : 'Unscaled Softmax (Sampler A)',
-          coordLabel: `r=${inspectRow}, ${model.vocab[inspectCol]} (id=${inspectCol})`,
-          badge: inspectCol === DIFFUSION_MINI_MASK_TOKEN_ID ? '[MASK] Live' : undefined,
-          equation,
-          valueText: activeCell.tensorKey === 'logits' ? `= ${fmtSigned(cellLogit)}` : `= ${(cellProbA * 100).toFixed(2)}%`,
-          operandColors: ['indigo', 'teal'],
-        }
-      : null;
+  const cellPopover: CellPopoverSpec | null = picked?.popover ?? null;
 
   const partCatalog: Record<string, CutawayPartInfo> = {
     final_norm: {
@@ -1337,7 +1253,7 @@ export function buildDiffusionOutputCutaway(
   return {
     viewMode: 'output',
     title: 'Output diffusion_head Bookend Cutaway',
-    subtitle: `Untied diffusion_head [${V}×${d}] · Causal (+1) vs Diffusion (+0) alignment · Sampler A (unscaled) vs Sampler B (T-scaled) · Live [MASK]=${(maskProb * 100).toFixed(2)}%`,
+    subtitle: `${page.label} · Untied diffusion_head [${V}×${d}] · Causal (+1) vs Diffusion (+0) alignment · Sampler A (unscaled) vs Sampler B (T-scaled) · Live [MASK]=${(maskProb * 100).toFixed(2)}%`,
     layerIndex: null,
     solidData: solidPacked.data,
     solidCount: solidPacked.count,
@@ -1356,7 +1272,7 @@ export function buildDiffusionOutputCutaway(
       height: size,
       data: writer.data,
     },
-    atlasKey: `output|rec=${record.recordId}|S=${S}|T=${compareTemp.toFixed(3)}`,
+    atlasKey: `output|rec=${recordKey(record)}|page=${page.start}|S=${S}|T=${compareTemp}`,
     atlasAudit: audit,
     fitBounds,
     defaultCameraAzimuthDeg: 24,

@@ -16,6 +16,8 @@
  * Pure headless TypeScript — zero DOM, WebGL, `Math.random()`, or `src/twotower/` imports.
  */
 
+import { queryWindow } from './queryWindow';
+import { recordKey } from './identity';
 import type { LayerFormulaReadout, StepperStepDef } from '../../math/formulaFormat';
 import { fmtSigned } from '../../shared/format';
 import type { AABB } from '../../render/camera';
@@ -37,6 +39,7 @@ import {
   SHEET_HL_OPERAND_B,
   SHEET_HL_PATHWAY,
   SHEET_KIND_STANDARD,
+  SHEET_REVEAL_UNCOMPUTED,
   SHEET_REVEAL_NONE,
   SHEET_REVEAL_ROW_MAJOR,
   SHEET_ROLE_ACTIVATION,
@@ -205,21 +208,22 @@ export function buildDiffusionSwigluCutaway(
   ctx: DiffusionResolvedSessionContext,
   focus: DiffusionFocusState,
 ): DiffusionSpatialScene {
-  const { model, record } = ctx;
+  const { model } = ctx;
   const config = model.config;
   const d = config.hiddenSize; // 8
   const dFf = config.intermediateSize; // 24
   const layerIndex = clampInt(focus.selectedLayerIndex, 0, config.numLayers - 1);
   const layerWeights = model.layers[layerIndex]!;
-  const trace = ctx.resolveLayerTrace(layerIndex);
+  const page = queryWindow(ctx.record.primaryPassCheckpoint, focus.selectedTokenRow);
+  const trace = page.trace(ctx.resolveLayerTrace(layerIndex));
 
   const atlasResult = buildDiffusionSwigluAtlas(trace, layerWeights, config, {
     layerIndex,
-    snapshotDigest: ctx.kvSnapshot.snapshotDigest,
+    snapshotDigest: recordKey(ctx.record) + ':' + page.start,
   });
   const S = atlasResult.queryTokens;
 
-  const cp = record.primaryPassCheckpoint;
+  const cp = page.checkpoint;
   const tokenLabels = buildRowTokenLabels(cp.inputTokenIds, cp.positionIds, model.vocab, S);
   const dLabels = makeRangeLabels('d', d);
   const fLabels = makeRangeLabels('f', dFf);
@@ -464,7 +468,10 @@ export function buildDiffusionSwigluCutaway(
 
   // Progressive accumulation reveal state (`focus.swigluAccumReveal < 0.999`)
   const clampedReveal = Math.max(0, Math.min(1, focus.swigluAccumReveal));
-  const useReveal = clampedReveal < 0.999;
+  const useReveal = clampedReveal < 1;
+  function visibleCells(p: SwigluSheetPlacement): number {
+    return Math.floor(clampedReveal * (p.gridCols * p.gridRows));
+  }
 
   const solids = new SolidBufferBuilder();
   const lines = new LineBufferBuilder();
@@ -530,8 +537,9 @@ export function buildDiffusionSwigluCutaway(
 
     if (useReveal && p.progressive) {
       const totalCells = p.gridCols * p.gridRows;
-      const cellCursor = Math.min(totalCells - 1, Math.floor(clampedReveal * totalCells));
-      revealMode = SHEET_REVEAL_ROW_MAJOR;
+      const count = visibleCells(p);
+      const cellCursor = Math.max(0, count - 1);
+      revealMode = count === 0 ? SHEET_REVEAL_UNCOMPUTED : SHEET_REVEAL_ROW_MAJOR;
       revealRowFrontier = Math.floor(cellCursor / p.gridCols);
       revealColFrontier = cellCursor % p.gridCols;
       revealPulsePhase = (clampedReveal * totalCells) % 1;
@@ -784,7 +792,7 @@ export function buildDiffusionSwigluCutaway(
   );
 
   // Cell-level formula inspector, popover & 3D dependency threads
-  const defaultRow = clampInt(focus.selectedTokenRow, 0, S - 1);
+  const defaultRow = clampInt(page.row, 0, S - 1);
   const targetTensorKey = activeCell?.tensorKey ?? 'gated';
   const targetEntry = sheetMap.get(targetTensorKey) ?? sheetMap.get('gated')!;
   const targetRow = clampInt(
@@ -989,9 +997,14 @@ export function buildDiffusionSwigluCutaway(
     equation = `${targetTensorKey}[r=${targetRow}, c=${targetCol}] = ${fmtSigned(targetVal)}`;
   }
 
-  if (useReveal) {
-    subEquation = `Accumulation reveal: ${(clampedReveal * 100).toFixed(0)}% · Layer ${layerIndex + 1}/${config.numLayers}`;
+  const target = targetEntry.placement;
+  const accumulating = useReveal && target.progressive;
+  const hidden = accumulating && targetRow * target.gridCols + targetCol >= visibleCells(target);
+  if (accumulating) {
+    subEquation = `Accumulation reveal: ${visibleCells(target)}/${target.gridRows * target.gridCols} cells · Layer ${layerIndex + 1}/${config.numLayers}`;
   }
+  if (hidden) equation = `${targetTensorKey}[${targetRow}, ${targetCol}] · uncomputed`;
+  const valueText = hidden ? 'uncomputed' : `= ${fmtSigned(targetVal)}`;
 
   const coordLabel =
     targetEntry.placement.gridRows === S
@@ -1004,7 +1017,7 @@ export function buildDiffusionSwigluCutaway(
     headBadge: `L${String(layerIndex + 1).padStart(2, '0')} SwiGLU`,
     value: targetVal,
     isMasked: false,
-    valueText: `= ${fmtSigned(targetVal)}`,
+    valueText,
     equation,
     subEquation,
   };
@@ -1022,8 +1035,8 @@ export function buildDiffusionSwigluCutaway(
           coordLabel,
           badge: `L${String(layerIndex + 1).padStart(2, '0')} · SwiGLU`,
           equation,
-          valueText: `= ${fmtSigned(targetVal)}`,
-          isAccumulating: useReveal,
+          valueText,
+          isAccumulating: accumulating,
           operandColors,
           sourceWorlds,
         }
@@ -1150,7 +1163,7 @@ export function buildDiffusionSwigluCutaway(
   return {
     viewMode: 'swiglu',
     title: `Layer ${String(layerIndex + 1).padStart(2, '0')} Dense SwiGLU Cutaway`,
-    subtitle: `Norm₂ → parallel W_gate→SiLU (indigo) & W_up (teal) → Hadamard ⊙ → W_down → Residual Add · S=${S}, d=${d}, dFf=${dFf}`,
+    subtitle: `${page.label} · Norm₂ → parallel W_gate→SiLU (indigo) & W_up (teal) → Hadamard ⊙ → W_down → Residual Add · S=${S}, d=${d}, dFf=${dFf}`,
     layerIndex,
     solidData: solidPacked.data,
     solidCount: solidPacked.count,

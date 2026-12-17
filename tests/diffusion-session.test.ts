@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   assertKvSnapshotIntegrity,
@@ -346,5 +346,176 @@ describe('DiffusionSession — Step-by-Step Parity, Copy-on-Step Branching, Prov
     expect(rehydrated.activeCroppedSuffixSlabs?.length).toBe(expectedSuffixSlabs.length);
     expect(session.getRecord(cycle1.recordId)!.eagerLayerTraces.size).toBe(0);
     expect(session.getRecord(cycle1.recordId)!.activeCroppedSuffixSlabs).toBeNull();
+  });
+});
+
+import { resolveDiffusionSessionContext } from '../src/diffusion/scene/provenance';
+
+describe('transactional history', () => {
+  const m = createDefaultDiffusionModel();
+  it('retains shared nodes on live lanes through explicit and LRU deletion', () => {
+    const s = createDiffusionSession(m, {bounds:{maxBranches:3}});
+    const root = s.step();
+    s.step();
+    for (let i=0;i<3;i++) {
+      s.seekRecord(root.recordId);
+      s.step();
+    }
+    expect(s.getBranches().map(b => b.branchId)).toEqual(['branch-2','branch-3','branch-4']);
+    s.seekRecord(root.recordId, 'branch-3');
+    expect(resolveDiffusionSessionContext(s).branchId).toBe('branch-3');
+    s.deleteBranch('branch-2');
+    expect(s.stepForward()!.branchId).toBe('branch-3');
+    s.stepBack();
+    expect(s.getActiveRecord()!.branchId).toBe('branch-1');
+    for (const lane of s.getBranches()) {
+      expect(lane.parentBranchId).toBe(lane.branchId === 'branch-4' ? 'branch-3' : null);
+      for (const id of lane.recordIds) expect(resolveDiffusionSessionContext(s,id)).toBeDefined();
+    }
+  });
+
+  it('publishes no failed reset or injected re-prefill; preserves RNG and ordinals', () => {
+    const options = {config: {temperature:1, samplingSeed:101}};
+    const s = createDiffusionSession(m, options);
+    const other = createDiffusionSession(m, options);
+    s.step(); other.step();
+    const before = s.getState();
+    const bidir = {mode:'dlm' as const, causalContext:false, allowExplicitRePrefill:true};
+    expect(() => s.reset([],bidir)).toThrow();
+    expect(s.getState()).toEqual(before);
+    const fail = vi.spyOn(Object.getPrototypeOf(s), 'measureMemory').mockImplementationOnce(() => { throw Error('injected'); });
+    expect(() => s.updateConfig(bidir)).toThrow('injected');
+    fail.mockRestore();
+    expect(s.getState()).toEqual(before);
+    const result = s.step(), expected = other.step();
+    expect(result.recordId).toEqual(expected.recordId);
+    expect(result.prngStateAfter).toEqual(expected.prngStateAfter);
+    expect(result.generatedTokenIds).toEqual(expected.generatedTokenIds);
+    s.updateConfig(bidir);
+    expect(s.updateConfig({mode:'ar',allowExplicitRePrefill:true}).causalContext).toBe(true);
+  });
+});
+
+describe('seed and limit boundaries', () => {
+  const m=createDefaultDiffusionModel();
+  it('Gen16 switches fold once; raising the limit samples the full committed prefix', () => {
+    const s=createDiffusionSession(m);
+    s.runToCompletion();
+    const tokens=s.getActiveRecord()!.generatedTokenIds;
+    expect(tokens.length).toBe(16);
+    for(const mode of ['dlm','ar'] as const) {
+      s.updateConfig({mode,causalContext:false,allowExplicitRePrefill:true});
+      expect(s.step().lifecyclePhase).toBe('completed_max_tokens');
+      expect(s.step().generatedTokenIds).toEqual(tokens);
+    }
+    s.updateConfig({maxNewTokens:17});
+    const resumed=s.step();
+    expect(resumed.kvSnapshot.seqLen).toBe(24);
+    expect([...resumed.generatedTokenIds]).toEqual([...runDiffusionExecution(m,{mode:'ar',maxNewTokens:17,promptTokenIds:[0,1,2,3,4,5,6,7]}).generatedTokenIds]);
+  });
+  for (const mode of ['ar','linear_spec'] as const) {
+    it(mode+' un-emitted seed before capacity, no duplicate on resume', () => {
+      for (const id of [5,33]) {
+        const s=createDiffusionSession(m,{bounds:{kvCapacity:id===33?8:32},config:{mode:'dlm',temperature:1,maxNewTokens:1}});
+        const p=runDiffusionForwardPass(m,{tokenIds:[0,1,2,3,4,5,6,7],maskMode:'causal',loraEnabled:false,useCache:false}).probs.slice(-36);
+        const root=s.step({prefillUniform:p.slice(0,id).reduce((a,b)=>a+b,0)+p[id]/2});
+        s.updateConfig({mode,temperature:0});
+        const r=s.step();
+        expect([...r.generatedTokenIds]).toEqual([id]);
+        expect(r.kvSnapshot.seqLen).toBe(8);
+        expect(r.lifecyclePhase).toBe(id===33?'completed_eos':'completed_max_tokens');
+        expect(r.prngStateAfter).toEqual(root.prngStateAfter);
+        s.updateConfig({maxNewTokens:2});
+        expect(s.step().generatedTokenIds.length).toBe(id===33?1:2);
+      }
+    });
+  }
+});
+
+describe('Diffusion polish regressions (budget-cropped EOS, maxRecords=1 return ref, includesPrefill readout)', () => {
+  it('clears firstEosOffset and trailingMasksAfterEosCount when maxEmissions crops before matched EOS', async () => {
+    const { runLinearSpecCycle } = await import('../src/diffusion/speculative');
+    const { appendNewKvsToSnapshot, createEmptyKvSnapshot } = await import('../src/diffusion/kvCache');
+    const m = createDefaultDiffusionModel();
+    const promptTokens = [1, 2, 3, 4];
+    const pref = runDiffusionForwardPass(m, {
+      tokenIds: promptTokens,
+      maskMode: 'causal',
+      loraEnabled: false,
+      useCache: true,
+    });
+    const kvSnap = appendNewKvsToSnapshot(
+      createEmptyKvSnapshot('token_causal', 32),
+      pref.newKvs,
+      promptTokens,
+      'token_causal',
+    );
+    const seed = 5;
+    // Construct a draft whose slot 1 matches causal verify greedy token and slot 2 is EOS (33),
+    // and use verify logits from an actual pass or choose verify via greedy argmax of seed -> tok1 -> EOS.
+    // Even cleaner: run verify on [5, tok1, 33, 32, 9, 9, 9, 9] with temperature=1 & explicitVerifyUniforms
+    // targeting tok1 at pos 0, EOS (33) at pos 1, and MASK (32) at pos 2!
+    const V = m.config.vocabSize;
+    const draftTokens = [seed, 7, 33, 32, 9, 9, 9, 9];
+    const verifyPass = runDiffusionForwardPass(m, {
+      tokenIds: draftTokens,
+      maskMode: 'causal',
+      pastKvs: pref.newKvs,
+      loraEnabled: false,
+      useCache: false,
+    });
+    // Pick exact CDF midpoints for verifyTargets = [7, 33, 32, 9, 9, 9, 9, 4] at T=1
+    const verifyTargets = [7, 33, 32, 9, 9, 9, 9, 4];
+    const verifyUniforms = Float64Array.from(verifyTargets, (target, pos) => {
+      const row = verifyPass.probs.subarray(pos * V, (pos + 1) * V);
+      let cdf = 0;
+      for (let id = 0; id < target; id++) cdf += row[id]!;
+      return Math.min(1 - 1e-12, cdf + row[target]! * 0.5);
+    });
+    const draftLogits = new Float32Array(draftTokens.length * V).fill(-10);
+    draftTokens.forEach((tok, i) => { draftLogits[i * V + tok] = 10; });
+    const cycle = runLinearSpecCycle(m, {
+      kvSnapshot: kvSnap,
+      seedToken: seed,
+      blockLength: 8,
+      maxEmissions: 1,
+      loraEnabled: false,
+      samplerBConfig: { temperature: 0, threshold: 0 },
+      verifyTemperature: 1,
+      explicitVerifyUniforms: verifyUniforms,
+      overrideDraftForward: (blk) => ({
+        ...verifyPass,
+        tokenIds: Int32Array.from(blk),
+        seqLen: blk.length,
+        logits: draftLogits,
+      }),
+    });
+    expect(cycle.lifecyclePhase).toBe('completed_max_tokens');
+    expect(cycle.eosHit).toBe(false);
+    expect(cycle.cropProvenance.firstEosOffset).toBeNull();
+    expect(cycle.guardFlags.trailingMasksAfterEosCount).toBe(0);
+  });
+
+  it('returns the post-eviction active record reference from step() when maxRecords=1', () => {
+    const s = createDiffusionSession(createDefaultDiffusionModel(), { bounds: { maxRecords: 1 } });
+    s.step();
+    const r2 = s.step();
+    expect(r2).toBe(s.getActiveRecord());
+    expect(r2.parentRecordId).toBeNull();
+  });
+
+  it('forwards includesPrefill=false through buildDiffusionArchReadouts', async () => {
+    const { buildDiffusionArchReadouts } = await import('../src/diffusion/archReadouts');
+    const s = createDiffusionSession(createDefaultDiffusionModel());
+    s.step();
+    const bundle = buildDiffusionArchReadouts({
+      mode: 'dlm',
+      causalContext: true,
+      counters: { actualForwardPasses: 4, decodeForwardPasses: 4, referenceMethodNfe: 4 },
+      generatedTokens: 4,
+      includesPrefill: false,
+      memoryReport: s.measureMemory(),
+    });
+    expect(bundle.nfeTpf.methodNote).not.toContain('includes prefill (+1)');
   });
 });
