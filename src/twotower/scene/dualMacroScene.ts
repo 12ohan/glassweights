@@ -280,12 +280,36 @@ export interface TwoTowerMacroDiagnostics extends Readonly<Record<string, unknow
 // PUBLIC WORLD ANCHOR & BOUNDS HELPERS
 // ============================================================================
 
-export function macroKvSliceCenterZ(slotZeroBased: number): number {
-  return MACRO_KV_START_Z + MACRO_KV_SLICE_PITCH * slotZeroBased + MACRO_KV_SLICE_DEPTH * 0.5;
+export function macroKvSlicePitchForCapacity(kvCapacity: number = TWOTOWER_MINI_CONFIG.kvCapacity): number {
+  const cap = Math.max(1, kvCapacity);
+  return cap > TWOTOWER_MINI_CONFIG.kvCapacity
+    ? (TWOTOWER_MINI_CONFIG.kvCapacity * MACRO_KV_SLICE_PITCH) / cap
+    : MACRO_KV_SLICE_PITCH;
 }
 
-export function macroKvSliceFrontZ(slotZeroBased: number): number {
-  return MACRO_KV_START_Z + MACRO_KV_SLICE_PITCH * slotZeroBased + MACRO_KV_SLICE_DEPTH;
+export function macroKvSliceDepthForCapacity(kvCapacity: number = TWOTOWER_MINI_CONFIG.kvCapacity): number {
+  const cap = Math.max(1, kvCapacity);
+  return cap > TWOTOWER_MINI_CONFIG.kvCapacity
+    ? (TWOTOWER_MINI_CONFIG.kvCapacity * MACRO_KV_SLICE_DEPTH) / cap
+    : MACRO_KV_SLICE_DEPTH;
+}
+
+export function macroKvSliceCenterZ(
+  slotZeroBased: number,
+  kvCapacity: number = TWOTOWER_MINI_CONFIG.kvCapacity,
+): number {
+  const pitch = macroKvSlicePitchForCapacity(kvCapacity);
+  const depth = macroKvSliceDepthForCapacity(kvCapacity);
+  return MACRO_KV_START_Z + pitch * slotZeroBased + depth * 0.5;
+}
+
+export function macroKvSliceFrontZ(
+  slotZeroBased: number,
+  kvCapacity: number = TWOTOWER_MINI_CONFIG.kvCapacity,
+): number {
+  const pitch = macroKvSlicePitchForCapacity(kvCapacity);
+  const depth = macroKvSliceDepthForCapacity(kvCapacity);
+  return MACRO_KV_START_Z + pitch * slotZeroBased + depth;
 }
 
 /** Unobstructed front-face world probe on Context Tower bay `1..52` (for ray-picking & camera focus). */
@@ -1985,7 +2009,9 @@ export function buildTwoTowerMacroScene(
   // 4. 52 HORIZONTALLY PAIRED, VERTICALLY ALIGNED BAYS (1..52) + CENTRAL BRIDGE
   // ============================================================================
 
-  const kvCapacityLength = kvCapacity * MACRO_KV_SLICE_PITCH;
+  const kvSlicePitch = macroKvSlicePitchForCapacity(kvCapacity);
+  const kvSliceDepth = macroKvSliceDepthForCapacity(kvCapacity);
+  const kvCapacityLength = kvCapacity * kvSlicePitch;
   const kvTrackCenterZ = MACRO_KV_START_Z + kvCapacityLength * 0.5;
   const ephemeralKvCount = isDiffusionMode ? activeBlockSize : isMockArMode ? 1 : 0;
 
@@ -2690,10 +2716,10 @@ export function buildTwoTowerMacroScene(
           pushSolid({
             cx: rx,
             cy: cy - 0.03,
-            cz: macroKvSliceCenterZ(p),
+            cz: macroKvSliceCenterZ(p, kvCapacity),
             ex: 0.34,
             ey: 0.50,
-            ez: MACRO_KV_SLICE_DEPTH,
+            ez: kvSliceDepth,
             cellFamily: isK ? CELL_ACTIVATION_GREEN : CELL_SSM_CYAN,
             fp8Flag: ctxDimmed || isMockArExcludedLast ? 1 : 0,
             phase: p + id * 0.17 + r * 0.5,
@@ -2722,12 +2748,13 @@ export function buildTwoTowerMacroScene(
         }
       }
 
-      // Ghost capacity slot tick frames along `P .. kvCapacity - 1` so all 24 allocated slots read clearly
+      // Ghost capacity slot tick frames along `P .. kvCapacity - 1` so all allocated slots read clearly
       const ghostLeftX = CONTEXT_TOWER_X + MACRO_KV_RAIL_OFFSETS_X[0] - 0.18;
       const ghostRightX = CONTEXT_TOWER_X + MACRO_KV_RAIL_OFFSETS_X[3] + 0.18;
       const ghostY = cy - 0.34;
-      for (let slot = clampedPrefix; slot < kvCapacity; slot++) {
-        const zFront = macroKvSliceFrontZ(slot);
+      const ghostStep = kvCapacity > 32 ? 2 : 1;
+      for (let slot = clampedPrefix; slot < kvCapacity; slot += ghostStep) {
+        const zFront = macroKvSliceFrontZ(slot, kvCapacity);
         const isMajorTick = slot === kvCapacity - 1 || (slot + 1) % 4 === 0;
         pushFreeLine(
           ghostLeftX,
@@ -2886,7 +2913,7 @@ export function buildTwoTowerMacroScene(
         ribbons.push({
           cx: CONTEXT_TOWER_X,
           cy: cy + 0.24,
-          cz: macroKvSliceCenterZ(Math.max(0, clampedPrefix - 1)),
+          cz: macroKvSliceCenterZ(Math.max(0, clampedPrefix - 1), kvCapacity),
           ex: 0.50,
           ey: 0.36,
           ez: 0.85,
@@ -3528,7 +3555,7 @@ export function buildTwoTowerMacroScene(
   for (const token of tickTokens) {
     kvDepthTicks.push({
       token,
-      world: [CONTEXT_TOWER_X + 1.65, refGqaY, macroKvSliceFrontZ(token - 1)],
+      world: [CONTEXT_TOWER_X + 1.65, refGqaY, macroKvSliceFrontZ(token - 1, kvCapacity)],
     });
   }
 

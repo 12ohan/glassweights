@@ -41,8 +41,9 @@ import {
 import {
   getActiveBranch,
   getActiveRecord,
-  getLatestContextExecution,
   getSessionCapabilities,
+  hasContextExecutionAtOrBeforeCursor,
+  hasReleasedOrEvictedContextTraces,
   measureTwoTowerSessionRetainedBytes,
   type TwoTowerActiveBlockConfig,
   type TwoTowerSession,
@@ -1933,30 +1934,6 @@ function buildTimelineNode(
   });
 }
 
-function detectReleasedEagerContextTraces(session: TwoTowerSession): boolean {
-  for (let i = 0; i < session.branches.length; i++) {
-    const recs = session.branches[i].records;
-    for (let j = 0; j < recs.length; j++) {
-      const exec = recs[j].contextExecution;
-      if (!exec) continue;
-      for (let s = 0; s < exec.segments.length; s++) {
-        if (exec.segments[s].retainedTraceBayIds().length === 0) {
-          return true;
-        }
-      }
-    }
-  }
-  return false;
-}
-
-/**
- * Build the persistent nested generation timeline view-model for the active branch of `session`.
- *
- * Groups records into top-level `TimelineSegment`s (`prefill`, `ar_step`, `mock_ar_step`, or
- * `diffusion_block` containing nested child `TimelineNode`s), covering all 7 explicit lifecycle
- * milestones, `completed_uncommitted`, `eos_terminated`, `capacity_exhausted`, branch roster,
- * retained-history / pruning metadata, and navigation capabilities.
- */
 export function buildTwoTowerTimelineModel(
   session: TwoTowerSession,
   memoryBreakdown = measureTwoTowerSessionRetainedBytes(session),
@@ -1964,7 +1941,7 @@ export function buildTwoTowerTimelineModel(
   const activeBranch = getActiveBranch(session);
   const activeRecord = getActiveRecord(session);
   const caps = getSessionCapabilities(session);
-  const latestCtx = getLatestContextExecution(session);
+  const hasLatestCtx = hasContextExecutionAtOrBeforeCursor(session);
 
   const records = activeBranch.records;
   const flatNodes: TimelineNode[] = new Array(records.length);
@@ -2150,8 +2127,8 @@ export function buildTwoTowerTimelineModel(
     branchCount: session.branches.length,
     maxBranches: session.bounds.maxBranches,
     prunedRecordCount,
-    hasPrunedContextTraces: latestCtx === null,
-    hasReleasedEagerTraces: detectReleasedEagerContextTraces(session),
+    hasPrunedContextTraces: !hasLatestCtx,
+    hasReleasedEagerTraces: hasReleasedOrEvictedContextTraces(session),
     retainedBytes: memoryBreakdown.totalRetainedBytes,
     retainedBytesDisplay: formatBytesAdaptive(memoryBreakdown.totalRetainedBytes),
     memoryBreakdown,

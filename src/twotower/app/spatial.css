@@ -914,6 +914,43 @@ body {
   outline-offset: 1px;
 }
 
+/* Axis B: Compact Single-Row 36-Sub-Step Micro-Reveal Scrubber (O(1) DOM, 0 B RAM) */
+.sp-substep-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 5px;
+  height: 24px;
+  border-radius: 5px;
+  background: var(--sp-surface-muted);
+  border: 1px solid var(--sp-border);
+  flex-shrink: 0;
+}
+
+.sp-substep-range {
+  width: 78px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--sp-ctx);
+  cursor: pointer;
+}
+
+.sp-substep-range:focus-visible {
+  outline: 2px solid var(--sp-ctx);
+  outline-offset: 1px;
+}
+
+.sp-substep-readout {
+  font-family: var(--sp-font-mono);
+  font-size: 9.8px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--sp-ink-secondary);
+  min-width: 54px;
+  text-align: right;
+  white-space: nowrap;
+}
+
 /* WebGL2 Fallback Card */
 .tt-webgl-fallback {
   position: absolute;
@@ -2027,6 +2064,17 @@ body {
   max-width: 132px;
 }
 
+.sp-tl-controls .sp-select--kv {
+  max-width: 68px;
+  padding: 0 4px;
+}
+
+.sp-tl-controls .sp-btn.is-active {
+  background: var(--sp-navy);
+  border-color: var(--sp-navy);
+  color: #FFFFFF;
+}
+
 .sp-tl-retention {
   font-size: 9.8px;
 }
@@ -2660,6 +2708,11 @@ body {
     padding: 0 5px;
     font-size: 10px;
   }
+
+  .sp-tl-controls .sp-select--kv {
+    max-width: 62px;
+    font-size: 10px;
+  }
 }
 
 @media (max-width: 1023px) {
@@ -2786,6 +2839,15 @@ body {
     padding: 0 6px;
   }
 
+  .sp-substep-wrap {
+    height: 32px;
+    padding: 0 6px;
+  }
+
+  .sp-substep-range {
+    width: 96px;
+  }
+
   .sp-tour-act-btn {
     min-height: 32px;
     height: 32px;
@@ -2860,6 +2922,23 @@ body {
   }
 }
 @media (max-height: 420px) {
+  .sp-topbar {
+    min-height: 36px;
+    padding: 2px 8px;
+  }
+  .sp-session-strip {
+    min-height: 32px;
+    padding: 2px 8px;
+  }
+  .sp-timeline-dock {
+    min-height: 32px;
+    padding: 2px 8px;
+  }
+  .sp-bottom-dock {
+    bottom: 4px;
+    padding: 2px 6px;
+    gap: 3px 5px;
+  }
   .sp-tour-card {
     padding: 4px;
     gap: 2px;

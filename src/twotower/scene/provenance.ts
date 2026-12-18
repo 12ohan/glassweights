@@ -46,6 +46,7 @@ import {
   getActiveBranch,
   getActiveRecord,
   getLatestContextExecution,
+  isRecordContextSnapshotResident,
   type TwoTowerActiveDiffusionBlock,
   type TwoTowerLatestContextExecution,
   type TwoTowerRecordIdentity,
@@ -654,9 +655,14 @@ export function resolveTwoTowerSessionViewState(session: TwoTowerSession): TwoTo
     const before = currentCtxPrefixLen - Number(mock);
     const executedPrefix = before - Number(mock);
     const parent = branch.records[branch.cursorIndex - 1];
+    const parentSnapshotDigest = parent
+      ? isRecordContextSnapshotResident(parent)
+        ? parent.contextSnapshot.snapshotDigest
+        : parent.identity.resultSnapshotDigest
+      : null;
     const sourceIntegrityValid = snapshotIntegrity.valid &&
       (!parent || (parent.identity.recordId === record.identity.parentRecordId &&
-        parent.contextSnapshot.snapshotDigest === record.identity.sourceSnapshotDigest)) &&
+        parentSnapshotDigest === record.identity.sourceSnapshotDigest)) &&
       cond !== null && cond.ownerRole === 'context_tower' && cond.consumerRole === 'denoiser_tower' &&
       cond.sourceModelId === session.model.contextModel.modelId &&
       cond.targetModelId === session.model.denoiserModel.modelId &&
@@ -706,7 +712,12 @@ export function resolveTwoTowerSessionViewState(session: TwoTowerSession): TwoTo
 
     for (let idx = branch.cursorIndex - 1; idx >= 0; idx--) {
       const candidate = branch.records[idx];
-      if (candidate.denoiserPass !== null) {
+      if (
+        (candidate.kind === 'mock_ar_step' ||
+          candidate.kind === 'diffusion_refinement' ||
+          candidate.kind === 'diffusion_confidence_commit') &&
+        candidate.denoiserPass !== null
+      ) {
         priorPass = candidate.denoiserPass;
         priorCond = candidate.conditioning;
         priorRecordId = candidate.identity.recordId;

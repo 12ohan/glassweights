@@ -27,8 +27,10 @@
 import { DEFAULT_RETAINED_TRACE_BAYS } from '../math/hybridFlow';
 import {
   buildBlockConditioningBase,
+  buildContextConditioningState,
   deriveRefinementConditioningView,
   measureConditioningTypedArrayBytes,
+  validateContextSnapshot,
   type TwoTowerBlockConditioningBase,
   type TwoTowerContextConditioningState,
   type TwoTowerContextSnapshot,
@@ -65,11 +67,33 @@ import type { TwoTowerExecutionMode } from './spec';
 
 export const DEFAULT_TWOTOWER_SESSION_MAX_BRANCHES = 12 as const;
 export const DEFAULT_TWOTOWER_SESSION_MAX_RECORDS = 128 as const;
+/** Default byte budget (`3.00 MiB`) for the bounded checkpoint & trace-handle LRU pool. */
+export const DEFAULT_TWOTOWER_CHECKPOINT_POOL_MAX_BYTES = 3 * 1024 * 1024;
+/** Default stride for retained Context checkpoint anchors along each branch. */
+export const DEFAULT_TWOTOWER_CHECKPOINT_STRIDE = 4 as const;
+/** Maximum supported browser-simulator KV horizon (`kvCapacity <= 64`). */
+export const TWOTOWER_MAX_KV_CAPACITY = 64 as const;
+/** Supported UI horizon presets (default stays `24` in `TWOTOWER_MINI_CONFIG`). */
+export const TWOTOWER_SUPPORTED_KV_CAPACITIES = Object.freeze([24, 40, 64] as const);
 export const DEFAULT_TWOTOWER_SESSION_ID = 'twotower-session-1' as const;
 export const DEFAULT_TWOTOWER_SESSION_SAMPLING_SEED = 20260701 as const;
 export const DEFAULT_TWOTOWER_PROMPT_TOKENS: readonly number[] = Object.freeze([
   0, 1, 2, 3, 4, 5, 6, 7,
 ]);
+
+export interface TwoTowerCheckpointPoolStats {
+  readonly maxPoolBytes: number;
+  readonly usedBytes: number;
+  readonly checkpointStride: number;
+  readonly residentSnapshotCount: number;
+  readonly residentExecutionCount: number;
+  readonly residentConditioningBaseCount: number;
+  readonly residentDenoiserPassCount: number;
+  readonly hitCount: number;
+  readonly missCount: number;
+  readonly evictionCount: number;
+  readonly replayCount: number;
+}
 
 // ============================================================================
 // PUBLIC TYPES
@@ -430,6 +454,8 @@ export interface CreateTwoTowerSessionOptions {
   readonly samplingSeed?: number;
   readonly maxBranches?: number;
   readonly maxRecords?: number;
+  readonly maxCheckpointPoolBytes?: number;
+  readonly checkpointStride?: number;
   readonly retainedTraceBays?: readonly number[];
   readonly maxRetainedTraces?: number;
   readonly retainEagerTracesOnHistory?: boolean;
@@ -444,6 +470,8 @@ export interface RestartTwoTowerSessionOptions {
   readonly configPatch?: TwoTowerSessionConfigPatch;
   readonly maxBranches?: number;
   readonly maxRecords?: number;
+  readonly maxCheckpointPoolBytes?: number;
+  readonly checkpointStride?: number;
   readonly retainedTraceBays?: readonly number[];
   readonly maxRetainedTraces?: number;
   readonly retainEagerTracesOnHistory?: boolean;
@@ -507,6 +535,927 @@ const privatePendingRefinementCache = new WeakMap<
   TwoTowerActiveDiffusionBlock,
   PrivatePendingRefinementBuffers
 >();
+
+// ============================================================================
+// BOUNDED CHECKPOINT LRU POOL (`<= 3.00 MiB`) & DETERMINISTIC LAZY REPLAY
+// ============================================================================
+
+type RecordReplayRecipe =
+  | {
+      readonly kind: 'context_prefill';
+      readonly promptTokenIds: readonly number[];
+      readonly promptTokenLabels: readonly string[];
+      readonly kvCapacity: number;
+    }
+  | {
+      readonly kind: 'ar_step';
+      readonly selectedTokenId: number;
+      readonly selectedTokenLabel: string;
+    }
+  | {
+      readonly kind: 'mock_ar_step';
+      readonly selectedTokenId: number;
+      readonly selectedTokenLabel: string;
+    }
+  | {
+      readonly kind: 'diffusion_block_init';
+      readonly blockId: number;
+    }
+  | {
+      readonly kind: 'diffusion_refinement';
+      readonly blockId: number;
+      readonly refinementIndex: number;
+      readonly xtInput: readonly number[];
+      readonly xtInputLabels: readonly string[];
+      readonly tOverride: number | undefined;
+    }
+  | {
+      readonly kind: 'diffusion_confidence_commit';
+      readonly blockId: number;
+      readonly refinementIndex: number;
+    }
+  | {
+      readonly kind: 'diffusion_block_commit';
+      readonly blockId: number;
+      readonly committedBlockTokens: readonly number[];
+      readonly committedBlockLabels: readonly string[];
+    };
+
+interface RecordCheckpointSlot {
+  readonly pool: SessionCheckpointPool;
+  readonly record: TwoTowerSessionRecord;
+  readonly recordId: string;
+  readonly recordIndex: number;
+  readonly branchId: string;
+  readonly kind: TwoTowerSessionTransitionKind;
+  readonly parentRecord: TwoTowerSessionRecord | null;
+  readonly snapshotOwnerRecord: TwoTowerSessionRecord;
+  readonly blockInitRecord: TwoTowerSessionRecord | null;
+  readonly refinementOwnerRecord: TwoTowerSessionRecord | null;
+  readonly expectedSnapshotDigest: string;
+  readonly contextOrdinal: number;
+  readonly isStrideAnchor: boolean;
+  readonly replayRecipe: RecordReplayRecipe;
+
+  contextSnapshot: TwoTowerContextSnapshot | null;
+  contextExecution: TwoTowerContextExecutionResult | null;
+  conditioningBase: TwoTowerBlockConditioningBase | null;
+  conditioning: TwoTowerContextConditioningState | null;
+  denoiserPass: TwoTowerDenoiserPassResult | null;
+  contextTracesReleasedOrEvicted: boolean;
+
+  snapshotLastUsedSeq: number;
+  executionLastUsedSeq: number;
+  condBaseLastUsedSeq: number;
+  denoiserLastUsedSeq: number;
+}
+
+const recordSlots = new WeakMap<TwoTowerSessionRecord, RecordCheckpointSlot>();
+const sessionPools = new WeakMap<TwoTowerSession, SessionCheckpointPool>();
+
+function measureSnapshotUniqueBytes(
+  seen: Set<ArrayBufferLike>,
+  snap: TwoTowerContextSnapshot,
+): number {
+  let bytes = addUniqueBufferBytes(seen, snap.ctxState.prefixTokenIds);
+  for (const m of snap.ctxState.mambaStates.values()) {
+    bytes += addUniqueBufferBytes(seen, m.convState) + addUniqueBufferBytes(seen, m.ssmState);
+  }
+  for (const g of snap.ctxState.gqaCaches.values()) {
+    bytes += addUniqueBufferBytes(seen, g.K) + addUniqueBufferBytes(seen, g.V);
+  }
+  for (const m of snap.mambaS2.values()) {
+    bytes += addUniqueBufferBytes(seen, m.convState) + addUniqueBufferBytes(seen, m.ssmState);
+  }
+  bytes += addUniqueBufferBytes(seen, snap.arLogits) + addUniqueBufferBytes(seen, snap.arProbs);
+  return bytes;
+}
+
+function measureConditioningUniqueBytes(
+  seen: Set<ArrayBufferLike>,
+  cond: TwoTowerContextConditioningState,
+): number {
+  let bytes = 0;
+  for (const m of cond.mambaSeedStates.values()) {
+    bytes += addUniqueBufferBytes(seen, m.convState) + addUniqueBufferBytes(seen, m.ssmState);
+  }
+  for (const g of cond.gqaPrefixCaches.values()) {
+    bytes += addUniqueBufferBytes(seen, g.K) + addUniqueBufferBytes(seen, g.V);
+  }
+  return bytes;
+}
+
+class SessionCheckpointPool {
+  readonly model: TwoTowerModelParameters;
+  readonly kvCapacity: number;
+  readonly promptTokenIds: readonly number[];
+  readonly promptTokenLabels: readonly string[];
+  readonly traceRetention: TwoTowerSessionTraceRetention;
+  readonly maxPoolBytes: number;
+  readonly checkpointStride: number;
+
+  private seq = 0;
+  private readonly trackedSlots = new Set<RecordCheckpointSlot>();
+  private activeCursorSlot: RecordCheckpointSlot | null = null;
+  private rootAnchorSlot: RecordCheckpointSlot | null = null;
+
+  hitCount = 0;
+  missCount = 0;
+  evictionCount = 0;
+  replayCount = 0;
+
+  constructor(params: {
+    readonly model: TwoTowerModelParameters;
+    readonly kvCapacity: number;
+    readonly promptTokenIds: readonly number[];
+    readonly promptTokenLabels: readonly string[];
+    readonly traceRetention: TwoTowerSessionTraceRetention;
+    readonly maxPoolBytes: number;
+    readonly checkpointStride: number;
+  }) {
+    this.model = params.model;
+    this.kvCapacity = params.kvCapacity;
+    this.promptTokenIds = params.promptTokenIds;
+    this.promptTokenLabels = params.promptTokenLabels;
+    this.traceRetention = params.traceRetention;
+    this.maxPoolBytes = params.maxPoolBytes;
+    this.checkpointStride = params.checkpointStride;
+  }
+
+  nextSeq(): number {
+    this.seq += 1;
+    return this.seq;
+  }
+
+  registerSlot(slot: RecordCheckpointSlot): void {
+    this.trackedSlots.add(slot);
+    if (this.rootAnchorSlot === null && slot.kind === 'context_prefill') {
+      this.rootAnchorSlot = slot;
+    }
+  }
+
+  setActiveState(
+    activeRecord: TwoTowerSessionRecord,
+    liveBranches: readonly TwoTowerSessionBranch[],
+  ): void {
+    const activeSlot = recordSlots.get(activeRecord) ?? null;
+    this.activeCursorSlot = activeSlot;
+
+    const liveSlotSet = new Set<RecordCheckpointSlot>();
+    let earliestActiveSnapOwner: RecordCheckpointSlot | null = null;
+    for (let i = 0; i < liveBranches.length; i++) {
+      const recs = liveBranches[i].records;
+      for (let j = 0; j < recs.length; j++) {
+        const sl = recordSlots.get(recs[j]);
+        if (sl) {
+          liveSlotSet.add(sl);
+          const snapOwner = recordSlots.get(sl.snapshotOwnerRecord);
+          if (snapOwner) liveSlotSet.add(snapOwner);
+          if (sl.blockInitRecord) {
+            const bInit = recordSlots.get(sl.blockInitRecord);
+            if (bInit) liveSlotSet.add(bInit);
+          }
+          if (sl.refinementOwnerRecord) {
+            const rOwner = recordSlots.get(sl.refinementOwnerRecord);
+            if (rOwner) liveSlotSet.add(rOwner);
+          }
+        }
+      }
+      if (recs.length > 0) {
+        const firstOwner = recordSlots.get(
+          recordSlots.get(recs[0])?.snapshotOwnerRecord ?? recs[0],
+        );
+        if (
+          firstOwner &&
+          (earliestActiveSnapOwner === null ||
+            firstOwner.recordIndex < earliestActiveSnapOwner.recordIndex)
+        ) {
+          earliestActiveSnapOwner = firstOwner;
+        }
+      }
+    }
+    if (earliestActiveSnapOwner !== null) {
+      this.rootAnchorSlot = earliestActiveSnapOwner;
+    }
+
+    // Evict heavy payloads from slots no longer referenced by any live branch (trimmed/deleted)
+    for (const sl of Array.from(this.trackedSlots)) {
+      if (!liveSlotSet.has(sl)) {
+        this.clearSlotHeavyPayloads(sl);
+        this.trackedSlots.delete(sl);
+      }
+    }
+
+    if (activeSlot) {
+      const now = this.nextSeq();
+      const snapOwner = recordSlots.get(activeSlot.snapshotOwnerRecord);
+      if (snapOwner) snapOwner.snapshotLastUsedSeq = now;
+      if (activeSlot.contextExecution !== null) activeSlot.executionLastUsedSeq = now;
+      if (activeSlot.blockInitRecord) {
+        const bInit = recordSlots.get(activeSlot.blockInitRecord);
+        if (bInit) bInit.condBaseLastUsedSeq = now;
+      }
+      const denOwner = activeSlot.refinementOwnerRecord
+        ? recordSlots.get(activeSlot.refinementOwnerRecord)
+        : activeSlot;
+      if (denOwner && denOwner.denoiserPass !== null) denOwner.denoiserLastUsedSeq = now;
+    }
+
+    this.enforceBudget();
+  }
+
+  private clearSlotHeavyPayloads(sl: RecordCheckpointSlot): void {
+    if (sl.contextExecution !== null) {
+      sl.contextExecution.releaseEagerTraces();
+      sl.contextExecution = null;
+      sl.contextTracesReleasedOrEvicted = true;
+      this.evictionCount += 1;
+    }
+    if (sl.denoiserPass !== null) {
+      sl.denoiserPass.releaseEagerTraces();
+      sl.denoiserPass = null;
+      sl.conditioning = null;
+      this.evictionCount += 1;
+    }
+    if (sl.conditioningBase !== null) {
+      sl.conditioningBase = null;
+      this.evictionCount += 1;
+    }
+    if (sl.contextSnapshot !== null) {
+      sl.contextSnapshot = null;
+      this.evictionCount += 1;
+    }
+  }
+
+  measureUsedBytes(): number {
+    const seen = new Set<ArrayBufferLike>();
+    const seenPrivateCondMapKeys = new Set<object>();
+    let total = 0;
+
+    for (const sl of this.trackedSlots) {
+      if (sl.contextSnapshot !== null) {
+        total += measureSnapshotUniqueBytes(seen, sl.contextSnapshot);
+      }
+      if (sl.conditioningBase !== null) {
+        total += measureConditioningUniqueBytes(seen, sl.conditioningBase.baseConditioning);
+      }
+      if (sl.conditioning !== null) {
+        total += measureConditioningUniqueBytes(seen, sl.conditioning);
+      }
+      if (sl.contextExecution !== null) {
+        total += sl.contextExecution.retainedTypedArrayBytes();
+      }
+      if (sl.denoiserPass !== null) {
+        let passBytes = sl.denoiserPass.retainedTypedArrayBytes();
+        if (sl.conditioning !== null) {
+          if (seenPrivateCondMapKeys.has(sl.conditioning.gqaPrefixCaches)) {
+            passBytes = Math.max(0, passBytes - measureConditioningTypedArrayBytes(sl.conditioning));
+          } else {
+            seenPrivateCondMapKeys.add(sl.conditioning.gqaPrefixCaches);
+          }
+        }
+        total += passBytes;
+      }
+    }
+
+    return total;
+  }
+
+  private collectPinnedSlots(extraPinned?: ReadonlySet<RecordCheckpointSlot>): {
+    readonly pinnedSnapshot: Set<RecordCheckpointSlot>;
+    readonly pinnedExecution: Set<RecordCheckpointSlot>;
+    readonly pinnedCondBase: Set<RecordCheckpointSlot>;
+    readonly pinnedDenoiser: Set<RecordCheckpointSlot>;
+  } {
+    const pinnedSnapshot = new Set<RecordCheckpointSlot>();
+    const pinnedExecution = new Set<RecordCheckpointSlot>();
+    const pinnedCondBase = new Set<RecordCheckpointSlot>();
+    const pinnedDenoiser = new Set<RecordCheckpointSlot>();
+
+    const pinRecordSlot = (sl: RecordCheckpointSlot | null | undefined) => {
+      if (!sl) return;
+      const snapOwner = recordSlots.get(sl.snapshotOwnerRecord);
+      if (snapOwner) pinnedSnapshot.add(snapOwner);
+      if (sl.contextExecution !== null) pinnedExecution.add(sl);
+      if (sl.blockInitRecord) {
+        const bInit = recordSlots.get(sl.blockInitRecord);
+        if (bInit) pinnedCondBase.add(bInit);
+      }
+      const denOwner = sl.refinementOwnerRecord
+        ? recordSlots.get(sl.refinementOwnerRecord)
+        : sl;
+      if (denOwner && denOwner.denoiserPass !== null) pinnedDenoiser.add(denOwner);
+    };
+
+    pinRecordSlot(this.activeCursorSlot);
+    if (extraPinned) {
+      for (const sl of extraPinned) {
+        pinRecordSlot(sl);
+      }
+    }
+    return { pinnedSnapshot, pinnedExecution, pinnedCondBase, pinnedDenoiser };
+  }
+
+  enforceBudget(extraPinned?: ReadonlySet<RecordCheckpointSlot>): void {
+    if (this.measureUsedBytes() <= this.maxPoolBytes) return;
+
+    const { pinnedSnapshot, pinnedExecution, pinnedCondBase, pinnedDenoiser } =
+      this.collectPinnedSlots(extraPinned);
+
+    // Tier 1: Evict oldest non-pinned Context execution trace handles first (~97-201 KiB each)
+    while (this.measureUsedBytes() > this.maxPoolBytes) {
+      let victim: RecordCheckpointSlot | null = null;
+      for (const sl of this.trackedSlots) {
+        if (sl.contextExecution === null || pinnedExecution.has(sl)) continue;
+        if (victim === null || sl.executionLastUsedSeq < victim.executionLastUsedSeq) {
+          victim = sl;
+        }
+      }
+      if (victim === null) break;
+      victim.contextExecution!.releaseEagerTraces();
+      victim.contextExecution = null;
+      victim.contextTracesReleasedOrEvicted = true;
+      this.evictionCount += 1;
+    }
+
+    // Tier 2: Evict oldest non-pinned Denoiser passes & conditioning views (~20-115 KiB each)
+    while (this.measureUsedBytes() > this.maxPoolBytes) {
+      let victim: RecordCheckpointSlot | null = null;
+      for (const sl of this.trackedSlots) {
+        if (sl.denoiserPass === null || pinnedDenoiser.has(sl)) continue;
+        if (victim === null || sl.denoiserLastUsedSeq < victim.denoiserLastUsedSeq) {
+          victim = sl;
+        }
+      }
+      if (victim === null) break;
+      victim.denoiserPass!.releaseEagerTraces();
+      victim.denoiserPass = null;
+      victim.conditioning = null;
+      this.evictionCount += 1;
+    }
+
+    // Tier 3: Evict oldest non-pinned block conditioning bases (~78-95 KiB each)
+    while (this.measureUsedBytes() > this.maxPoolBytes) {
+      let victim: RecordCheckpointSlot | null = null;
+      for (const sl of this.trackedSlots) {
+        if (sl.conditioningBase === null || pinnedCondBase.has(sl)) continue;
+        if (victim === null || sl.condBaseLastUsedSeq < victim.condBaseLastUsedSeq) {
+          victim = sl;
+        }
+      }
+      if (victim === null) break;
+      victim.conditioningBase = null;
+      this.evictionCount += 1;
+    }
+
+    // Tier 4: Evict oldest non-pinned, NON-stride Context snapshots (~151-166 KiB each)
+    while (this.measureUsedBytes() > this.maxPoolBytes) {
+      let victim: RecordCheckpointSlot | null = null;
+      for (const sl of this.trackedSlots) {
+        if (
+          sl.contextSnapshot === null ||
+          sl.isStrideAnchor ||
+          sl === this.rootAnchorSlot ||
+          pinnedSnapshot.has(sl)
+        ) {
+          continue;
+        }
+        if (victim === null || sl.snapshotLastUsedSeq < victim.snapshotLastUsedSeq) {
+          victim = sl;
+        }
+      }
+      if (victim === null) break;
+      victim.contextSnapshot = null;
+      this.evictionCount += 1;
+    }
+
+    // Tier 5: Evict oldest non-pinned stride-N anchor snapshots (keeping rootAnchorSlot for last)
+    while (this.measureUsedBytes() > this.maxPoolBytes) {
+      let victim: RecordCheckpointSlot | null = null;
+      for (const sl of this.trackedSlots) {
+        if (
+          sl.contextSnapshot === null ||
+          sl === this.rootAnchorSlot ||
+          pinnedSnapshot.has(sl)
+        ) {
+          continue;
+        }
+        if (victim === null || sl.snapshotLastUsedSeq < victim.snapshotLastUsedSeq) {
+          victim = sl;
+        }
+      }
+      if (victim === null) break;
+      victim.contextSnapshot = null;
+      this.evictionCount += 1;
+    }
+
+    // Tier 6 (extreme pressure): Evict rootAnchorSlot if still over budget & not pinned
+    if (
+      this.measureUsedBytes() > this.maxPoolBytes &&
+      this.rootAnchorSlot !== null &&
+      this.rootAnchorSlot.contextSnapshot !== null &&
+      !pinnedSnapshot.has(this.rootAnchorSlot)
+    ) {
+      this.rootAnchorSlot.contextSnapshot = null;
+      this.evictionCount += 1;
+    }
+  }
+
+  private isSnapshotIntactForReplay(sl: RecordCheckpointSlot): boolean {
+    if (sl.contextSnapshot === null) return false;
+    try {
+      validateContextSnapshot(sl.contextSnapshot, this.model.contextModel);
+      return sl.contextSnapshot.snapshotDigest === sl.expectedSnapshotDigest;
+    } catch {
+      return false;
+    }
+  }
+
+  resolveContextSnapshot(slot: RecordCheckpointSlot): TwoTowerContextSnapshot {
+    const owner = recordSlots.get(slot.snapshotOwnerRecord) ?? slot;
+    if (owner.contextSnapshot !== null) {
+      this.hitCount += 1;
+      owner.snapshotLastUsedSeq = this.nextSeq();
+      return owner.contextSnapshot;
+    }
+
+    this.missCount += 1;
+    this.replayCount += 1;
+
+    // Walk backward through Context-producing owners to find the nearest valid resident anchor
+    const replayChain: RecordCheckpointSlot[] = [];
+    let anchorSnap: TwoTowerContextSnapshot | null = null;
+    let cur: RecordCheckpointSlot | null = owner;
+    while (cur !== null) {
+      if (cur !== owner && this.isSnapshotIntactForReplay(cur)) {
+        anchorSnap = cur.contextSnapshot!;
+        cur.snapshotLastUsedSeq = this.nextSeq();
+        break;
+      }
+      replayChain.push(cur);
+      const prevRec = cur.parentRecord;
+      if (prevRec === null) break;
+      const prevSlot = recordSlots.get(prevRec);
+      if (!prevSlot) break;
+      const prevOwner = recordSlots.get(prevSlot.snapshotOwnerRecord) ?? prevSlot;
+      if (prevOwner === cur) break;
+      cur = prevOwner;
+    }
+
+    replayChain.reverse();
+
+    let runningSnap: TwoTowerContextSnapshot | null = anchorSnap;
+    for (let i = 0; i < replayChain.length; i++) {
+      const stepSlot = replayChain[i];
+      const recipe = stepSlot.replayRecipe;
+      if (recipe.kind === 'context_prefill') {
+        const prefillExec = runTwoTowerContextPrefillWithTrace(
+          this.model,
+          recipe.promptTokenIds,
+          {
+            kvCapacity: recipe.kvCapacity,
+            promptTokenLabels: recipe.promptTokenLabels,
+            branchId: stepSlot.branchId,
+            retainedTraceBays: [],
+            maxRetainedTraces: this.traceRetention.maxRetainedTraces,
+          },
+        );
+        runningSnap = prefillExec.snapshot;
+      } else if (recipe.kind === 'ar_step' || recipe.kind === 'mock_ar_step') {
+        if (runningSnap === null) {
+          throw new Error(`Missing anchor Context snapshot while replaying ${stepSlot.recordId}`);
+        }
+        const exec = commitTwoTowerBlockToContextWithTrace(
+          this.model,
+          runningSnap,
+          [recipe.selectedTokenId],
+          {
+            blockTokenLabels: [recipe.selectedTokenLabel],
+            branchId: stepSlot.branchId,
+            retainedTraceBays: [],
+            maxRetainedTraces: this.traceRetention.maxRetainedTraces,
+          },
+        );
+        runningSnap = exec.snapshot;
+      } else if (recipe.kind === 'diffusion_block_commit') {
+        if (runningSnap === null) {
+          throw new Error(`Missing anchor Context snapshot while replaying ${stepSlot.recordId}`);
+        }
+        const exec = commitTwoTowerBlockToContextWithTrace(
+          this.model,
+          runningSnap,
+          recipe.committedBlockTokens,
+          {
+            blockTokenLabels: recipe.committedBlockLabels,
+            branchId: stepSlot.branchId,
+            retainedTraceBays: [],
+            maxRetainedTraces: this.traceRetention.maxRetainedTraces,
+          },
+        );
+        runningSnap = exec.snapshot;
+      }
+    }
+
+    if (runningSnap === null) {
+      throw new Error(`Deterministic replay failed to materialize snapshot for ${owner.recordId}`);
+    }
+
+    owner.contextSnapshot = runningSnap;
+    owner.snapshotLastUsedSeq = this.nextSeq();
+    this.trackedSlots.add(owner);
+    this.enforceBudget(new Set([owner]));
+    return runningSnap;
+  }
+
+  resolveContextExecution(slot: RecordCheckpointSlot): TwoTowerContextExecutionResult {
+    if (slot.contextExecution !== null) {
+      this.hitCount += 1;
+      slot.executionLastUsedSeq = this.nextSeq();
+      return slot.contextExecution;
+    }
+
+    this.missCount += 1;
+    this.replayCount += 1;
+
+    const recipe = slot.replayRecipe;
+    let exec: TwoTowerContextExecutionResult;
+    if (recipe.kind === 'context_prefill') {
+      exec = runTwoTowerContextPrefillWithTrace(this.model, recipe.promptTokenIds, {
+        kvCapacity: recipe.kvCapacity,
+        promptTokenLabels: recipe.promptTokenLabels,
+        branchId: slot.branchId,
+        retainedTraceBays: [],
+        maxRetainedTraces: this.traceRetention.maxRetainedTraces,
+      });
+    } else if (recipe.kind === 'ar_step' || recipe.kind === 'mock_ar_step') {
+      const parentSlot = slot.parentRecord ? recordSlots.get(slot.parentRecord) : null;
+      if (!parentSlot) {
+        throw new Error(`Missing parent record for Context execution replay on ${slot.recordId}`);
+      }
+      const parentSnap = this.resolveContextSnapshot(parentSlot);
+      exec = commitTwoTowerBlockToContextWithTrace(
+        this.model,
+        parentSnap,
+        [recipe.selectedTokenId],
+        {
+          blockTokenLabels: [recipe.selectedTokenLabel],
+          branchId: slot.branchId,
+          retainedTraceBays: [],
+          maxRetainedTraces: this.traceRetention.maxRetainedTraces,
+        },
+      );
+    } else if (recipe.kind === 'diffusion_block_commit') {
+      const parentSlot = slot.parentRecord ? recordSlots.get(slot.parentRecord) : null;
+      if (!parentSlot) {
+        throw new Error(`Missing parent record for block commit replay on ${slot.recordId}`);
+      }
+      const parentSnap = this.resolveContextSnapshot(parentSlot);
+      exec = commitTwoTowerBlockToContextWithTrace(
+        this.model,
+        parentSnap,
+        recipe.committedBlockTokens,
+        {
+          blockTokenLabels: recipe.committedBlockLabels,
+          branchId: slot.branchId,
+          retainedTraceBays: [],
+          maxRetainedTraces: this.traceRetention.maxRetainedTraces,
+        },
+      );
+    } else {
+      throw new TypeError(`Record kind "${slot.kind}" does not own a Context execution`);
+    }
+
+    slot.contextExecution = exec;
+    slot.executionLastUsedSeq = this.nextSeq();
+    if (slot.contextSnapshot === null) {
+      slot.contextSnapshot = exec.snapshot;
+      slot.snapshotLastUsedSeq = this.nextSeq();
+    }
+    this.trackedSlots.add(slot);
+    this.enforceBudget(new Set([slot]));
+    return exec;
+  }
+
+  resolveConditioningBase(slot: RecordCheckpointSlot): TwoTowerBlockConditioningBase {
+    const owner = slot.blockInitRecord ? recordSlots.get(slot.blockInitRecord) ?? slot : slot;
+    if (owner.conditioningBase !== null) {
+      this.hitCount += 1;
+      owner.condBaseLastUsedSeq = this.nextSeq();
+      return owner.conditioningBase;
+    }
+
+    this.missCount += 1;
+    this.replayCount += 1;
+    if (owner.replayRecipe.kind !== 'diffusion_block_init') {
+      throw new TypeError(`Cannot rebuild conditioningBase for kind "${owner.kind}"`);
+    }
+    const snap = this.resolveContextSnapshot(owner);
+    const base = buildBlockConditioningBase(this.model, snap, owner.replayRecipe.blockId);
+    owner.conditioningBase = base;
+    owner.condBaseLastUsedSeq = this.nextSeq();
+    this.trackedSlots.add(owner);
+    this.enforceBudget(new Set([owner]));
+    return base;
+  }
+
+  resolveDenoiserEntry(slot: RecordCheckpointSlot): {
+    readonly conditioning: TwoTowerContextConditioningState;
+    readonly denoiserPass: TwoTowerDenoiserPassResult;
+  } {
+    const owner = slot.refinementOwnerRecord
+      ? recordSlots.get(slot.refinementOwnerRecord) ?? slot
+      : slot;
+    if (owner.conditioning !== null && owner.denoiserPass !== null) {
+      this.hitCount += 1;
+      owner.denoiserLastUsedSeq = this.nextSeq();
+      return { conditioning: owner.conditioning, denoiserPass: owner.denoiserPass };
+    }
+
+    this.missCount += 1;
+    this.replayCount += 1;
+
+    const recipe = owner.replayRecipe;
+    let conditioning: TwoTowerContextConditioningState;
+    let denoiserPass: TwoTowerDenoiserPassResult;
+
+    if (recipe.kind === 'diffusion_refinement') {
+      const base = this.resolveConditioningBase(owner);
+      conditioning = deriveRefinementConditioningView(base, recipe.refinementIndex);
+      denoiserPass = runTwoTowerDenoiserPass(this.model, conditioning, recipe.xtInput, {
+        tOverride: recipe.tOverride,
+        tokenLabels: recipe.xtInputLabels,
+        retainedTraceBays: [],
+        maxRetainedTraces: this.traceRetention.maxRetainedTraces,
+      });
+    } else if (recipe.kind === 'mock_ar_step') {
+      const parentSlot = owner.parentRecord ? recordSlots.get(owner.parentRecord) : null;
+      if (!parentSlot) {
+        throw new Error(`Missing parent record for Mock-AR Denoiser replay on ${owner.recordId}`);
+      }
+      const parentSnap = this.resolveContextSnapshot(parentSlot);
+      conditioning = buildContextConditioningState(this.model, parentSnap, {
+        mode: 'mock_ar',
+        blockId: 0,
+        refinementIndex: 0,
+      });
+      denoiserPass = runTwoTowerDenoiserPass(this.model, conditioning, [parentSnap.lastTokenId], {
+        tokenLabels: [parentSnap.lastTokenLabel],
+        retainedTraceBays: [],
+        maxRetainedTraces: this.traceRetention.maxRetainedTraces,
+      });
+    } else {
+      throw new TypeError(`Record kind "${owner.kind}" does not own a Denoiser pass`);
+    }
+
+    owner.conditioning = conditioning;
+    owner.denoiserPass = denoiserPass;
+    owner.denoiserLastUsedSeq = this.nextSeq();
+    this.trackedSlots.add(owner);
+    this.enforceBudget(new Set([owner]));
+    return { conditioning, denoiserPass };
+  }
+
+  getRevisionCount(): number {
+    return this.evictionCount + this.replayCount;
+  }
+
+  getStats(): TwoTowerCheckpointPoolStats {
+    let residentSnapshotCount = 0;
+    let residentExecutionCount = 0;
+    let residentConditioningBaseCount = 0;
+    let residentDenoiserPassCount = 0;
+    for (const sl of this.trackedSlots) {
+      if (sl.contextSnapshot !== null) residentSnapshotCount += 1;
+      if (sl.contextExecution !== null) residentExecutionCount += 1;
+      if (sl.conditioningBase !== null) residentConditioningBaseCount += 1;
+      if (sl.denoiserPass !== null) residentDenoiserPassCount += 1;
+    }
+    return Object.freeze({
+      maxPoolBytes: this.maxPoolBytes,
+      usedBytes: this.measureUsedBytes(),
+      checkpointStride: this.checkpointStride,
+      residentSnapshotCount,
+      residentExecutionCount,
+      residentConditioningBaseCount,
+      residentDenoiserPassCount,
+      hitCount: this.hitCount,
+      missCount: this.missCount,
+      evictionCount: this.evictionCount,
+      replayCount: this.replayCount,
+    });
+  }
+}
+
+function getOrCreatePoolForSession(session: TwoTowerSession): SessionCheckpointPool {
+  const existing = sessionPools.get(session);
+  if (existing) return existing;
+  const fallback = new SessionCheckpointPool({
+    model: session.model,
+    kvCapacity: session.kvCapacity,
+    promptTokenIds: session.promptTokenIds,
+    promptTokenLabels: session.promptTokenLabels,
+    traceRetention: session.traceRetention,
+    maxPoolBytes: DEFAULT_TWOTOWER_CHECKPOINT_POOL_MAX_BYTES,
+    checkpointStride: DEFAULT_TWOTOWER_CHECKPOINT_STRIDE,
+  });
+  sessionPools.set(session, fallback);
+  return fallback;
+}
+
+function attachLazyRecordProperties<T extends TwoTowerSessionRecord>(
+  recordObj: Record<string, unknown>,
+  slot: RecordCheckpointSlot,
+  flags: {
+    readonly hasContextExecution: boolean;
+    readonly hasConditioningBase: boolean;
+    readonly hasDenoiserPass: boolean;
+  },
+): T {
+  const descriptors: PropertyDescriptorMap = {
+    contextSnapshot: {
+      enumerable: true,
+      configurable: false,
+      get: () => slot.pool.resolveContextSnapshot(slot),
+    },
+    contextExecution: flags.hasContextExecution
+      ? {
+          enumerable: true,
+          configurable: false,
+          get: () => slot.pool.resolveContextExecution(slot),
+        }
+      : {
+          enumerable: true,
+          configurable: false,
+          value: null,
+          writable: false,
+        },
+    conditioning: flags.hasDenoiserPass
+      ? {
+          enumerable: true,
+          configurable: false,
+          get: () => slot.pool.resolveDenoiserEntry(slot).conditioning,
+        }
+      : {
+          enumerable: true,
+          configurable: false,
+          value: null,
+          writable: false,
+        },
+    denoiserPass: flags.hasDenoiserPass
+      ? {
+          enumerable: true,
+          configurable: false,
+          get: () => slot.pool.resolveDenoiserEntry(slot).denoiserPass,
+        }
+      : {
+          enumerable: true,
+          configurable: false,
+          value: null,
+          writable: false,
+        },
+  };
+  if (flags.hasConditioningBase) {
+    descriptors.conditioningBase = {
+      enumerable: true,
+      configurable: false,
+      get: () => slot.pool.resolveConditioningBase(slot),
+    };
+  }
+  Object.defineProperties(recordObj, descriptors);
+  const frozen = Object.freeze(recordObj) as unknown as T;
+  recordSlots.set(frozen, slot);
+  slot.pool.registerSlot(slot);
+  return frozen;
+}
+
+function buildLazyActiveBlock(
+  baseFields: Omit<
+    TwoTowerActiveDiffusionBlock,
+    'conditioningBase' | 'pendingConditioning' | 'pendingDenoiserPass'
+  >,
+  getOwnerSlot: () => RecordCheckpointSlot,
+  hasPendingDenoiser: boolean,
+): TwoTowerActiveDiffusionBlock {
+  const obj: Record<string, unknown> = { ...baseFields };
+  Object.defineProperties(obj, {
+    conditioningBase: {
+      enumerable: true,
+      configurable: false,
+      get: () => {
+        const sl = getOwnerSlot();
+        return sl.pool.resolveConditioningBase(sl);
+      },
+    },
+    pendingConditioning: hasPendingDenoiser
+      ? {
+          enumerable: true,
+          configurable: false,
+          get: () => {
+            const sl = getOwnerSlot();
+            return sl.pool.resolveDenoiserEntry(sl).conditioning;
+          },
+        }
+      : {
+          enumerable: true,
+          configurable: false,
+          value: null,
+          writable: false,
+        },
+    pendingDenoiserPass: hasPendingDenoiser
+      ? {
+          enumerable: true,
+          configurable: false,
+          get: () => {
+            const sl = getOwnerSlot();
+            return sl.pool.resolveDenoiserEntry(sl).denoiserPass;
+          },
+        }
+      : {
+          enumerable: true,
+          configurable: false,
+          value: null,
+          writable: false,
+        },
+  });
+  return Object.freeze(obj) as unknown as TwoTowerActiveDiffusionBlock;
+}
+
+function getContextOrdinalForRecord(record: TwoTowerSessionRecord): number {
+  const sl = recordSlots.get(record);
+  return sl ? sl.contextOrdinal : 0;
+}
+
+function getSnapshotOwnerForRecord(record: TwoTowerSessionRecord): TwoTowerSessionRecord {
+  const sl = recordSlots.get(record);
+  return sl ? sl.snapshotOwnerRecord : record;
+}
+
+function getBlockInitRecordForRecord(record: TwoTowerSessionRecord): TwoTowerSessionRecord | null {
+  const sl = recordSlots.get(record);
+  return sl ? sl.blockInitRecord : null;
+}
+
+/** Return true if `record`'s Context snapshot is currently resident in memory (does NOT trigger replay). */
+export function isRecordContextSnapshotResident(record: TwoTowerSessionRecord): boolean {
+  const sl = recordSlots.get(record);
+  if (!sl) return true;
+  const owner = recordSlots.get(sl.snapshotOwnerRecord);
+  return owner ? owner.contextSnapshot !== null : true;
+}
+
+/** Return true if any retained Context execution trace has been released or evicted (does NOT trigger replay). */
+export function hasReleasedOrEvictedContextTraces(session: TwoTowerSession): boolean {
+  for (let i = 0; i < session.branches.length; i++) {
+    const recs = session.branches[i].records;
+    for (let j = 0; j < recs.length; j++) {
+      const rec = recs[j];
+      const sl = recordSlots.get(rec);
+      if (sl) {
+        if (sl.contextTracesReleasedOrEvicted) return true;
+        if (sl.contextExecution !== null) {
+          for (let s = 0; s < sl.contextExecution.segments.length; s++) {
+            if (sl.contextExecution.segments[s].retainedTraceBayIds().length === 0) {
+              return true;
+            }
+          }
+        }
+      } else {
+        const exec = rec.contextExecution;
+        if (!exec) continue;
+        for (let s = 0; s < exec.segments.length; s++) {
+          if (exec.segments[s].retainedTraceBayIds().length === 0) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/** Return true if a Context-executing record exists at or before the active branch cursor (no replay). */
+export function hasContextExecutionAtOrBeforeCursor(session: TwoTowerSession): boolean {
+  const branch = getActiveBranch(session);
+  for (let idx = branch.cursorIndex; idx >= 0; idx--) {
+    const k = branch.records[idx].kind;
+    if (
+      k === 'context_prefill' ||
+      k === 'ar_step' ||
+      k === 'mock_ar_step' ||
+      k === 'diffusion_block_commit'
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Inspect bounded checkpoint LRU pool utilization, hits, misses, evictions, and replays. */
+export function getTwoTowerCheckpointPoolStats(
+  session: TwoTowerSession,
+): TwoTowerCheckpointPoolStats {
+  return getOrCreatePoolForSession(session).getStats();
+}
 
 function computeExplicitVariateDigest(variates: Float32Array): string {
   let h1 = 0x811c9dc5 >>> 0;
@@ -883,8 +1832,14 @@ function releaseTracesExceptActive(
   branches: readonly TwoTowerSessionBranch[],
   activeRecord: TwoTowerSessionRecord,
 ): void {
-  const activeContextExec = activeRecord.contextExecution;
-  const activeDenoiserPass = activeRecord.denoiserPass;
+  const activeSlot = recordSlots.get(activeRecord);
+  const activeContextExec = activeSlot ? activeSlot.contextExecution : activeRecord.contextExecution;
+  const activeDenOwner = activeSlot?.refinementOwnerRecord
+    ? recordSlots.get(activeSlot.refinementOwnerRecord)
+    : activeSlot;
+  const activeDenoiserPass = activeDenOwner
+    ? activeDenOwner.denoiserPass
+    : activeRecord.denoiserPass;
   const visitedContext = new Set<TwoTowerContextExecutionResult>();
   const visitedDenoiser = new Set<TwoTowerDenoiserPassResult>();
 
@@ -893,21 +1848,26 @@ function releaseTracesExceptActive(
     for (let j = 0; j < recs.length; j++) {
       const rec = recs[j];
       if (rec === activeRecord) continue;
+      const sl = recordSlots.get(rec);
+      const ctxExec = sl ? sl.contextExecution : rec.contextExecution;
       if (
-        rec.contextExecution !== null &&
-        rec.contextExecution !== activeContextExec &&
-        !visitedContext.has(rec.contextExecution)
+        ctxExec !== null &&
+        ctxExec !== activeContextExec &&
+        !visitedContext.has(ctxExec)
       ) {
-        visitedContext.add(rec.contextExecution);
-        rec.contextExecution.releaseEagerTraces();
+        visitedContext.add(ctxExec);
+        ctxExec.releaseEagerTraces();
+        if (sl) sl.contextTracesReleasedOrEvicted = true;
       }
+      const denSlot = sl?.refinementOwnerRecord ? recordSlots.get(sl.refinementOwnerRecord) : sl;
+      const denPass = denSlot ? denSlot.denoiserPass : rec.denoiserPass;
       if (
-        rec.denoiserPass !== null &&
-        rec.denoiserPass !== activeDenoiserPass &&
-        !visitedDenoiser.has(rec.denoiserPass)
+        denPass !== null &&
+        denPass !== activeDenoiserPass &&
+        !visitedDenoiser.has(denPass)
       ) {
-        visitedDenoiser.add(rec.denoiserPass);
-        rec.denoiserPass.releaseEagerTraces();
+        visitedDenoiser.add(denPass);
+        denPass.releaseEagerTraces();
       }
     }
   }
@@ -996,13 +1956,18 @@ function commitAppendedRecord(
     releaseTracesExceptActive(boundedBranches, newRecord);
   }
 
-  return Object.freeze({
+  const pool = getOrCreatePoolForSession(session);
+  pool.setActiveState(newRecord, boundedBranches);
+
+  const nextSession: TwoTowerSession = Object.freeze({
     ...session,
     branches: boundedBranches,
     activeBranchId: targetBranchId,
     nextBranchOrdinal,
     mutationSeq: nextSeq,
   });
+  sessionPools.set(nextSession, pool);
+  return nextSession;
 }
 
 // ============================================================================
@@ -1161,6 +2126,28 @@ export function createTwoTowerSession(
   const vocabSize = model.contextModel.config.vocabSize;
   const kvCapacity = options?.kvCapacity ?? TWOTOWER_DEFAULT_KV_CAPACITY;
   const promptTokenIds = options?.promptTokenIds ?? DEFAULT_TWOTOWER_PROMPT_TOKENS;
+  if (
+    !Number.isInteger(kvCapacity) ||
+    kvCapacity < promptTokenIds.length ||
+    kvCapacity > TWOTOWER_MAX_KV_CAPACITY
+  ) {
+    throw new RangeError(
+      `kvCapacity (${kvCapacity}) must be an integer in [${promptTokenIds.length}..${TWOTOWER_MAX_KV_CAPACITY}]`,
+    );
+  }
+  const maxCheckpointPoolBytes =
+    options?.maxCheckpointPoolBytes ?? DEFAULT_TWOTOWER_CHECKPOINT_POOL_MAX_BYTES;
+  if (!Number.isInteger(maxCheckpointPoolBytes) || maxCheckpointPoolBytes < 0) {
+    throw new RangeError(
+      `maxCheckpointPoolBytes must be an integer >= 0, received ${maxCheckpointPoolBytes}`,
+    );
+  }
+  const checkpointStride = options?.checkpointStride ?? DEFAULT_TWOTOWER_CHECKPOINT_STRIDE;
+  if (!Number.isInteger(checkpointStride) || checkpointStride < 1) {
+    throw new RangeError(
+      `checkpointStride must be an integer >= 1, received ${checkpointStride}`,
+    );
+  }
   const bounds = validateBounds(
     options?.maxBranches ?? DEFAULT_TWOTOWER_SESSION_MAX_BRANCHES,
     options?.maxRecords ?? DEFAULT_TWOTOWER_SESSION_MAX_RECORDS,
@@ -1229,23 +2216,67 @@ export function createTwoTowerSession(
     absoluteTokenRange: [0, P - 1],
   });
 
-  const prefillRecord: TwoTowerSessionContextPrefillRecord = Object.freeze({
+  const pool = new SessionCheckpointPool({
+    model,
+    kvCapacity,
+    promptTokenIds: prefillExec.committedTokenIds,
+    promptTokenLabels: prefillExec.committedTokenLabels,
+    traceRetention,
+    maxPoolBytes: maxCheckpointPoolBytes,
+    checkpointStride,
+  });
+
+  const prefillObj: Record<string, unknown> = {
     kind: 'context_prefill',
     identity,
     configAtStep: pendingConfig,
     lifecyclePhase,
-    contextSnapshot: snapshot,
     committedPrefixLen: P,
     kvCapacity,
     nextBlockId: 0,
     activeBlock: null,
     termination,
-    contextExecution: prefillExec,
-    conditioning: null,
-    denoiserPass: null,
     promptTokenIds: prefillExec.committedTokenIds,
     promptTokenLabels: prefillExec.committedTokenLabels,
-  });
+  };
+  const prefillRef = prefillObj as unknown as TwoTowerSessionContextPrefillRecord;
+  const nowSeq = pool.nextSeq();
+  const prefillSlot: RecordCheckpointSlot = {
+    pool,
+    record: prefillRef,
+    recordId: identity.recordId,
+    recordIndex: 0,
+    branchId: initialBranchId,
+    kind: 'context_prefill',
+    parentRecord: null,
+    snapshotOwnerRecord: prefillRef,
+    blockInitRecord: null,
+    refinementOwnerRecord: null,
+    expectedSnapshotDigest: snapshot.snapshotDigest,
+    contextOrdinal: 0,
+    isStrideAnchor: true,
+    replayRecipe: Object.freeze({
+      kind: 'context_prefill' as const,
+      promptTokenIds: prefillExec.committedTokenIds,
+      promptTokenLabels: prefillExec.committedTokenLabels,
+      kvCapacity,
+    }),
+    contextSnapshot: snapshot,
+    contextExecution: prefillExec,
+    conditioningBase: null,
+    conditioning: null,
+    denoiserPass: null,
+    contextTracesReleasedOrEvicted: false,
+    snapshotLastUsedSeq: nowSeq,
+    executionLastUsedSeq: nowSeq,
+    condBaseLastUsedSeq: 0,
+    denoiserLastUsedSeq: 0,
+  };
+  const prefillRecord = attachLazyRecordProperties<TwoTowerSessionContextPrefillRecord>(
+    prefillObj,
+    prefillSlot,
+    { hasContextExecution: true, hasConditioningBase: false, hasDenoiserPass: false },
+  );
 
   const branch0: TwoTowerSessionBranch = Object.freeze({
     branchId: initialBranchId,
@@ -1260,7 +2291,10 @@ export function createTwoTowerSession(
     cursorIndex: 0,
   });
 
-  return Object.freeze({
+  const branches = Object.freeze([branch0]);
+  pool.setActiveState(prefillRecord, branches);
+
+  const createdSession: TwoTowerSession = Object.freeze({
     sessionId,
     model,
     kvCapacity,
@@ -1269,11 +2303,13 @@ export function createTwoTowerSession(
     bounds,
     traceRetention,
     pendingConfig,
-    branches: Object.freeze([branch0]),
+    branches,
     activeBranchId: initialBranchId,
     nextBranchOrdinal: 1,
     mutationSeq: 0,
   });
+  sessionPools.set(createdSession, pool);
+  return createdSession;
 }
 
 /**
@@ -1292,10 +2328,13 @@ export function updateTwoTowerSessionConfig(
       current.confidenceThreshold === nextPendingConfig.confidenceThreshold && current.samplingSeed === nextPendingConfig.samplingSeed &&
       current.eosTokenIds.length === nextPendingConfig.eosTokenIds.length &&
       current.eosTokenIds.every((id, i) => nextPendingConfig.eosTokenIds[i] === id)) return session;
-  return Object.freeze({
+  const pool = getOrCreatePoolForSession(session);
+  const nextSession: TwoTowerSession = Object.freeze({
     ...session,
     pendingConfig: nextPendingConfig,
   });
+  sessionPools.set(nextSession, pool);
+  return nextSession;
 }
 
 export function restartTwoTowerSession(
@@ -1315,6 +2354,7 @@ export function restartTwoTowerSession(
       : options?.promptTokenIds !== undefined
         ? undefined
         : session.promptTokenLabels;
+  const existingPool = sessionPools.get(session);
 
   return createTwoTowerSession(session.model, {
     sessionId: options?.sessionId ?? session.sessionId,
@@ -1330,6 +2370,14 @@ export function restartTwoTowerSession(
     samplingSeed: mergedConfig.samplingSeed,
     maxBranches: options?.maxBranches ?? session.bounds.maxBranches,
     maxRecords: options?.maxRecords ?? session.bounds.maxRecords,
+    maxCheckpointPoolBytes:
+      options?.maxCheckpointPoolBytes ??
+      existingPool?.maxPoolBytes ??
+      DEFAULT_TWOTOWER_CHECKPOINT_POOL_MAX_BYTES,
+    checkpointStride:
+      options?.checkpointStride ??
+      existingPool?.checkpointStride ??
+      DEFAULT_TWOTOWER_CHECKPOINT_STRIDE,
     retainedTraceBays: options?.retainedTraceBays ?? session.traceRetention.retainedTraceBays,
     maxRetainedTraces: options?.maxRetainedTraces ?? session.traceRetention.maxRetainedTraces,
     retainEagerTracesOnHistory:
@@ -1371,7 +2419,8 @@ export function stepTwoTowerSessionAr(
     mode: 'ar',
   });
 
-  const arRes = runTwoTowerArStep(session.model, sourceRecord.contextSnapshot, {
+  const sourceSnapshot = sourceRecord.contextSnapshot;
+  const arRes = runTwoTowerArStep(session.model, sourceSnapshot, {
     nextTokenId: options?.nextTokenId,
     nextTokenLabel: options?.nextTokenLabel,
     branchId: targetBranchId,
@@ -1409,8 +2458,8 @@ export function stepTwoTowerSessionAr(
     parentRecordId: sourceRecord.identity.recordId,
     recordIndex: sourceRecord.identity.recordIndex + 1,
     kind: 'ar_step',
-    sourceCacheDigest: sourceRecord.contextSnapshot.ctxState.stateDigest,
-    sourceSnapshotDigest: sourceRecord.contextSnapshot.snapshotDigest,
+    sourceCacheDigest: sourceSnapshot.ctxState.stateDigest,
+    sourceSnapshotDigest: sourceSnapshot.snapshotDigest,
     resultSnapshot: arRes.nextSnapshot,
     blockId: null,
     refinementIndex: null,
@@ -1418,25 +2467,60 @@ export function stepTwoTowerSessionAr(
     absoluteTokenRange: [P, P],
   });
 
-  const record: TwoTowerSessionArStepRecord = Object.freeze({
+  const pool = getOrCreatePoolForSession(session);
+  const contextOrdinal = getContextOrdinalForRecord(sourceRecord) + 1;
+  const arObj: Record<string, unknown> = {
     kind: 'ar_step',
     identity,
     configAtStep,
     lifecyclePhase,
-    contextSnapshot: arRes.nextSnapshot,
     committedPrefixLen: nextP,
     kvCapacity: session.kvCapacity,
     nextBlockId: sourceRecord.nextBlockId,
     activeBlock: null,
     termination,
-    contextExecution: arRes.contextExecution,
-    conditioning: null,
-    denoiserPass: null,
     selectionLogits: arRes.logits,
     selectionProbs: arRes.probs,
     selectedTokenId: arRes.tokenId,
     selectedTokenLabel: arRes.tokenLabel,
     wasExplicitTokenOverride: options?.nextTokenId !== undefined,
+  };
+  const arRef = arObj as unknown as TwoTowerSessionArStepRecord;
+  const nowSeq = pool.nextSeq();
+  const arSlot: RecordCheckpointSlot = {
+    pool,
+    record: arRef,
+    recordId: identity.recordId,
+    recordIndex: identity.recordIndex,
+    branchId: targetBranchId,
+    kind: 'ar_step',
+    parentRecord: sourceRecord,
+    snapshotOwnerRecord: arRef,
+    blockInitRecord: null,
+    refinementOwnerRecord: null,
+    expectedSnapshotDigest: arRes.nextSnapshot.snapshotDigest,
+    contextOrdinal,
+    isStrideAnchor: contextOrdinal % pool.checkpointStride === 0,
+    replayRecipe: Object.freeze({
+      kind: 'ar_step' as const,
+      selectedTokenId: arRes.tokenId,
+      selectedTokenLabel: arRes.tokenLabel,
+    }),
+    contextSnapshot: arRes.nextSnapshot,
+    contextExecution: arRes.contextExecution,
+    conditioningBase: null,
+    conditioning: null,
+    denoiserPass: null,
+    contextTracesReleasedOrEvicted: false,
+    snapshotLastUsedSeq: nowSeq,
+    executionLastUsedSeq: nowSeq,
+    condBaseLastUsedSeq: 0,
+    denoiserLastUsedSeq: 0,
+  };
+  const record = attachLazyRecordProperties<TwoTowerSessionArStepRecord>(arObj, arSlot, {
+    hasContextExecution: true,
+    hasConditioningBase: false,
+    hasDenoiserPass: false,
   });
 
   return commitAppendedRecord(session, target, record);
@@ -1471,7 +2555,8 @@ export function stepTwoTowerSessionMockAr(
     mode: 'mock_ar',
   });
 
-  const mockRes = runTwoTowerMockArStep(session.model, sourceRecord.contextSnapshot, {
+  const sourceSnapshot = sourceRecord.contextSnapshot;
+  const mockRes = runTwoTowerMockArStep(session.model, sourceSnapshot, {
     nextTokenId: options?.nextTokenId,
     nextTokenLabel: options?.nextTokenLabel,
     branchId: targetBranchId,
@@ -1509,8 +2594,8 @@ export function stepTwoTowerSessionMockAr(
     parentRecordId: sourceRecord.identity.recordId,
     recordIndex: sourceRecord.identity.recordIndex + 1,
     kind: 'mock_ar_step',
-    sourceCacheDigest: sourceRecord.contextSnapshot.ctxState.stateDigest,
-    sourceSnapshotDigest: sourceRecord.contextSnapshot.snapshotDigest,
+    sourceCacheDigest: sourceSnapshot.ctxState.stateDigest,
+    sourceSnapshotDigest: sourceSnapshot.snapshotDigest,
     resultSnapshot: mockRes.nextSnapshot,
     blockId: null,
     refinementIndex: null,
@@ -1518,25 +2603,60 @@ export function stepTwoTowerSessionMockAr(
     absoluteTokenRange: [P, P],
   });
 
-  const record: TwoTowerSessionMockArStepRecord = Object.freeze({
+  const pool = getOrCreatePoolForSession(session);
+  const contextOrdinal = getContextOrdinalForRecord(sourceRecord) + 1;
+  const mockObj: Record<string, unknown> = {
     kind: 'mock_ar_step',
     identity,
     configAtStep,
     lifecyclePhase,
-    contextSnapshot: mockRes.nextSnapshot,
     committedPrefixLen: nextP,
     kvCapacity: session.kvCapacity,
     nextBlockId: sourceRecord.nextBlockId,
     activeBlock: null,
     termination,
-    contextExecution: mockRes.contextExecution,
-    conditioning: mockRes.conditioning,
-    denoiserPass: mockRes.denoiserPass,
     selectionLogits: new Float32Array(mockRes.denoiserPass.logits),
     selectionProbs: new Float32Array(mockRes.denoiserPass.probs),
     selectedTokenId: mockRes.tokenId,
     selectedTokenLabel: mockRes.tokenLabel,
     wasExplicitTokenOverride: options?.nextTokenId !== undefined,
+  };
+  const mockRef = mockObj as unknown as TwoTowerSessionMockArStepRecord;
+  const nowSeq = pool.nextSeq();
+  const mockSlot: RecordCheckpointSlot = {
+    pool,
+    record: mockRef,
+    recordId: identity.recordId,
+    recordIndex: identity.recordIndex,
+    branchId: targetBranchId,
+    kind: 'mock_ar_step',
+    parentRecord: sourceRecord,
+    snapshotOwnerRecord: mockRef,
+    blockInitRecord: null,
+    refinementOwnerRecord: null,
+    expectedSnapshotDigest: mockRes.nextSnapshot.snapshotDigest,
+    contextOrdinal,
+    isStrideAnchor: contextOrdinal % pool.checkpointStride === 0,
+    replayRecipe: Object.freeze({
+      kind: 'mock_ar_step' as const,
+      selectedTokenId: mockRes.tokenId,
+      selectedTokenLabel: mockRes.tokenLabel,
+    }),
+    contextSnapshot: mockRes.nextSnapshot,
+    contextExecution: mockRes.contextExecution,
+    conditioningBase: null,
+    conditioning: mockRes.conditioning,
+    denoiserPass: mockRes.denoiserPass,
+    contextTracesReleasedOrEvicted: false,
+    snapshotLastUsedSeq: nowSeq,
+    executionLastUsedSeq: nowSeq,
+    condBaseLastUsedSeq: 0,
+    denoiserLastUsedSeq: nowSeq,
+  };
+  const record = attachLazyRecordProperties<TwoTowerSessionMockArStepRecord>(mockObj, mockSlot, {
+    hasContextExecution: true,
+    hasConditioningBase: false,
+    hasDenoiserPass: true,
   });
 
   return commitAppendedRecord(session, target, record);
@@ -1610,9 +2730,10 @@ export function initTwoTowerDiffusionBlock(
   });
 
   // Allocate the read-only ~78 KiB conditioning payload ONCE for this entire block
+  const sourceSnapshot = sourceRecord.contextSnapshot;
   const conditioningBase = buildBlockConditioningBase(
     session.model,
-    sourceRecord.contextSnapshot,
+    sourceSnapshot,
     blockId,
   );
 
@@ -1636,28 +2757,6 @@ export function initTwoTowerDiffusionBlock(
     : 'block_initialized';
 
   const absoluteTokenRange = Object.freeze([P, P + blockSize - 1] as const);
-  const activeBlock: TwoTowerActiveDiffusionBlock = Object.freeze({
-    blockId,
-    status,
-    blockConfig,
-    absoluteTokenStart: P,
-    absoluteTokenRange,
-    conditioningBase,
-    currentTokens: initialBlockTokens,
-    currentTokenLabels: initialBlockLabels,
-    nMasked,
-    completedRefinements: 0,
-    pendingRefinementIndex: null,
-    pendingConditioning: null,
-    pendingDenoiserPass: null,
-    latestUnmaskStep: null,
-    latestSamplerPresentation: null,
-    contextCommitted: false as const,
-    pendingEosInBlock: pendingEosTokenIds.length > 0,
-    pendingEosTokenIds,
-    nfe: 0,
-    earlyCompleted: alreadyComplete,
-  });
 
   const identity = buildRecordIdentity({
     model: session.model,
@@ -1666,34 +2765,91 @@ export function initTwoTowerDiffusionBlock(
     parentRecordId: sourceRecord.identity.recordId,
     recordIndex: sourceRecord.identity.recordIndex + 1,
     kind: 'diffusion_block_init',
-    sourceCacheDigest: sourceRecord.contextSnapshot.ctxState.stateDigest,
-    sourceSnapshotDigest: sourceRecord.contextSnapshot.snapshotDigest,
-    resultSnapshot: sourceRecord.contextSnapshot,
+    sourceCacheDigest: sourceSnapshot.ctxState.stateDigest,
+    sourceSnapshotDigest: sourceSnapshot.snapshotDigest,
+    resultSnapshot: sourceSnapshot,
     blockId,
     refinementIndex: null,
     absoluteTokenStart: P,
     absoluteTokenRange,
   });
 
-  const record: TwoTowerSessionDiffusionBlockInitRecord = Object.freeze({
+  const pool = getOrCreatePoolForSession(session);
+  let initSlot!: RecordCheckpointSlot;
+  const activeBlock = buildLazyActiveBlock(
+    {
+      blockId,
+      status,
+      blockConfig,
+      absoluteTokenStart: P,
+      absoluteTokenRange,
+      currentTokens: initialBlockTokens,
+      currentTokenLabels: initialBlockLabels,
+      nMasked,
+      completedRefinements: 0,
+      pendingRefinementIndex: null,
+      latestUnmaskStep: null,
+      latestSamplerPresentation: null,
+      contextCommitted: false as const,
+      pendingEosInBlock: pendingEosTokenIds.length > 0,
+      pendingEosTokenIds,
+      nfe: 0,
+      earlyCompleted: alreadyComplete,
+    },
+    () => initSlot,
+    false,
+  );
+
+  const initObj: Record<string, unknown> = {
     kind: 'diffusion_block_init',
     identity,
     configAtStep,
     lifecyclePhase,
-    contextSnapshot: sourceRecord.contextSnapshot,
     committedPrefixLen: P,
     kvCapacity: session.kvCapacity,
     nextBlockId: sourceRecord.nextBlockId,
     activeBlock,
     termination: null,
-    contextExecution: null,
-    conditioning: null,
-    denoiserPass: null,
     blockConfig,
-    conditioningBase,
     initialBlockTokens,
     initialBlockLabels,
-  });
+  };
+  const initRef = initObj as unknown as TwoTowerSessionDiffusionBlockInitRecord;
+  const nowSeq = pool.nextSeq();
+  initSlot = {
+    pool,
+    record: initRef,
+    recordId: identity.recordId,
+    recordIndex: identity.recordIndex,
+    branchId: targetBranchId,
+    kind: 'diffusion_block_init',
+    parentRecord: sourceRecord,
+    snapshotOwnerRecord: getSnapshotOwnerForRecord(sourceRecord),
+    blockInitRecord: initRef,
+    refinementOwnerRecord: null,
+    expectedSnapshotDigest: sourceSnapshot.snapshotDigest,
+    contextOrdinal: getContextOrdinalForRecord(sourceRecord),
+    isStrideAnchor: false,
+    replayRecipe: Object.freeze({
+      kind: 'diffusion_block_init' as const,
+      blockId,
+    }),
+    contextSnapshot: null,
+    contextExecution: null,
+    conditioningBase,
+    conditioning: null,
+    denoiserPass: null,
+    contextTracesReleasedOrEvicted: false,
+    snapshotLastUsedSeq: 0,
+    executionLastUsedSeq: 0,
+    condBaseLastUsedSeq: nowSeq,
+    denoiserLastUsedSeq: 0,
+  };
+  const record = attachLazyRecordProperties<TwoTowerSessionDiffusionBlockInitRecord>(
+    initObj,
+    initSlot,
+    { hasContextExecution: false, hasConditioningBase: true, hasDenoiserPass: false },
+  );
 
   return commitAppendedRecord(session, target, record);
 }
@@ -1736,6 +2892,7 @@ export function runTwoTowerDiffusionRefinement(
   }
 
   // Share the immutable ~78 KiB conditioning payload via lightweight refinement view
+  const sourceSnapshot = sourceRecord.contextSnapshot;
   const conditioning = deriveRefinementConditioningView(activeBlock.conditioningBase, r);
   const denoiserPass = runTwoTowerDenoiserPass(
     session.model,
@@ -1748,22 +2905,6 @@ export function runTwoTowerDiffusionRefinement(
       maxRetainedTraces: session.traceRetention.maxRetainedTraces,
     },
   );
-
-  // Leave xt unchanged so Denoiser pass is individually inspectable prior to sampler unmasking
-  const nextActiveBlock: TwoTowerActiveDiffusionBlock = Object.freeze({
-    ...activeBlock,
-    status: 'awaiting_confidence_commit' as const,
-    pendingRefinementIndex: r,
-    pendingConditioning: conditioning,
-    pendingDenoiserPass: denoiserPass,
-    nfe: activeBlock.nfe + 1,
-  });
-
-  // Isolate pending logits/probs so mutating denoiserPass.logits before confidence commit cannot corrupt sampler
-  privatePendingRefinementCache.set(nextActiveBlock, {
-    logits: new Float32Array(denoiserPass.logits),
-    probs: new Float32Array(denoiserPass.probs),
-  });
 
   const configAtStep: TwoTowerSessionConfig = Object.freeze({
     ...session.pendingConfig,
@@ -1779,36 +2920,104 @@ export function runTwoTowerDiffusionRefinement(
     parentRecordId: sourceRecord.identity.recordId,
     recordIndex: sourceRecord.identity.recordIndex + 1,
     kind: 'diffusion_refinement',
-    sourceCacheDigest: sourceRecord.contextSnapshot.ctxState.stateDigest,
-    sourceSnapshotDigest: sourceRecord.contextSnapshot.snapshotDigest,
-    resultSnapshot: sourceRecord.contextSnapshot,
+    sourceCacheDigest: sourceSnapshot.ctxState.stateDigest,
+    sourceSnapshotDigest: sourceSnapshot.snapshotDigest,
+    resultSnapshot: sourceSnapshot,
     blockId,
     refinementIndex: r,
     absoluteTokenStart: activeBlock.absoluteTokenStart,
     absoluteTokenRange: activeBlock.absoluteTokenRange,
   });
 
-  const record: TwoTowerSessionDiffusionRefinementRecord = Object.freeze({
+  const pool = getOrCreatePoolForSession(session);
+  let refSlot!: RecordCheckpointSlot;
+  // Leave xt unchanged so Denoiser pass is individually inspectable prior to sampler unmasking
+  const nextActiveBlock = buildLazyActiveBlock(
+    {
+      blockId: activeBlock.blockId,
+      status: 'awaiting_confidence_commit' as const,
+      blockConfig: activeBlock.blockConfig,
+      absoluteTokenStart: activeBlock.absoluteTokenStart,
+      absoluteTokenRange: activeBlock.absoluteTokenRange,
+      currentTokens: activeBlock.currentTokens,
+      currentTokenLabels: activeBlock.currentTokenLabels,
+      nMasked: activeBlock.nMasked,
+      completedRefinements: activeBlock.completedRefinements,
+      pendingRefinementIndex: r,
+      latestUnmaskStep: activeBlock.latestUnmaskStep,
+      latestSamplerPresentation: activeBlock.latestSamplerPresentation,
+      contextCommitted: false as const,
+      pendingEosInBlock: activeBlock.pendingEosInBlock,
+      pendingEosTokenIds: activeBlock.pendingEosTokenIds,
+      nfe: activeBlock.nfe + 1,
+      earlyCompleted: activeBlock.earlyCompleted,
+    },
+    () => refSlot,
+    true,
+  );
+
+  // Isolate pending logits/probs so mutating denoiserPass.logits before confidence commit cannot corrupt sampler
+  privatePendingRefinementCache.set(nextActiveBlock, {
+    logits: new Float32Array(denoiserPass.logits),
+    probs: new Float32Array(denoiserPass.probs),
+  });
+
+  const refObj: Record<string, unknown> = {
     kind: 'diffusion_refinement',
     identity,
     configAtStep,
     lifecyclePhase: 'refinement_denoised',
-    contextSnapshot: sourceRecord.contextSnapshot,
     committedPrefixLen: sourceRecord.committedPrefixLen,
     kvCapacity: session.kvCapacity,
     nextBlockId: sourceRecord.nextBlockId,
     activeBlock: nextActiveBlock,
     termination: null,
-    contextExecution: null,
-    conditioning,
-    denoiserPass,
     blockConfig: activeBlock.blockConfig,
-    conditioningBase: activeBlock.conditioningBase,
     refinementIndex: r,
     xtInput: activeBlock.currentTokens,
     xtInputLabels: activeBlock.currentTokenLabels,
     tModel: denoiserPass.tModel ?? activeBlock.nMasked / blockSize,
-  });
+  };
+  const refRef = refObj as unknown as TwoTowerSessionDiffusionRefinementRecord;
+  const nowSeq = pool.nextSeq();
+  refSlot = {
+    pool,
+    record: refRef,
+    recordId: identity.recordId,
+    recordIndex: identity.recordIndex,
+    branchId: targetBranchId,
+    kind: 'diffusion_refinement',
+    parentRecord: sourceRecord,
+    snapshotOwnerRecord: getSnapshotOwnerForRecord(sourceRecord),
+    blockInitRecord: getBlockInitRecordForRecord(sourceRecord),
+    refinementOwnerRecord: null,
+    expectedSnapshotDigest: sourceSnapshot.snapshotDigest,
+    contextOrdinal: getContextOrdinalForRecord(sourceRecord),
+    isStrideAnchor: false,
+    replayRecipe: Object.freeze({
+      kind: 'diffusion_refinement' as const,
+      blockId,
+      refinementIndex: r,
+      xtInput: activeBlock.currentTokens,
+      xtInputLabels: activeBlock.currentTokenLabels,
+      tOverride: options?.tOverride,
+    }),
+    contextSnapshot: null,
+    contextExecution: null,
+    conditioningBase: null,
+    conditioning,
+    denoiserPass,
+    contextTracesReleasedOrEvicted: false,
+    snapshotLastUsedSeq: 0,
+    executionLastUsedSeq: 0,
+    condBaseLastUsedSeq: 0,
+    denoiserLastUsedSeq: nowSeq,
+  };
+  const record = attachLazyRecordProperties<TwoTowerSessionDiffusionRefinementRecord>(
+    refObj,
+    refSlot,
+    { hasContextExecution: false, hasConditioningBase: true, hasDenoiserPass: true },
+  );
 
   return commitAppendedRecord(session, target, record);
 }
@@ -1962,11 +3171,12 @@ export function commitTwoTowerRefinementConfidence(
   options?: CommitTwoTowerRefinementConfidenceOptions,
 ): TwoTowerSession {
   const {
-    target, sourceRecord, targetBranchId, activeBlock, blockId, r, pendingPass,
-    pendingConditioning, unmaskStep, samplerPresentation, variateProvenance,
+    target, sourceRecord, targetBranchId, activeBlock, blockId, r,
+    unmaskStep, samplerPresentation, variateProvenance,
     configAtStep, nextTokens, nextLabels, pendingEosTokenIds,
   } = planTwoTowerRefinementConfidence(session, options);
   const isComplete = unmaskStep.isBlockComplete;
+  const sourceSnapshot = sourceRecord.contextSnapshot;
 
   const nextStatus: TwoTowerActiveBlockStatus = isComplete
     ? 'completed_uncommitted'
@@ -1975,29 +3185,6 @@ export function commitTwoTowerRefinementConfidence(
     ? 'completed_uncommitted'
     : 'block_refining';
 
-  const nextActiveBlock: TwoTowerActiveDiffusionBlock = Object.freeze({
-    blockId,
-    status: nextStatus,
-    blockConfig: activeBlock.blockConfig,
-    absoluteTokenStart: activeBlock.absoluteTokenStart,
-    absoluteTokenRange: activeBlock.absoluteTokenRange,
-    conditioningBase: activeBlock.conditioningBase,
-    currentTokens: nextTokens,
-    currentTokenLabels: nextLabels,
-    nMasked: unmaskStep.nMaskedAfter,
-    completedRefinements: r + 1,
-    pendingRefinementIndex: null,
-    pendingConditioning: null,
-    pendingDenoiserPass: null,
-    latestUnmaskStep: unmaskStep,
-    latestSamplerPresentation: samplerPresentation,
-    contextCommitted: false as const,
-    pendingEosInBlock: pendingEosTokenIds.length > 0,
-    pendingEosTokenIds,
-    nfe: activeBlock.nfe,
-    earlyCompleted: isComplete ? unmaskStep.earlyCompleted : false,
-  });
-
   const identity = buildRecordIdentity({
     model: session.model,
     sessionId: session.sessionId,
@@ -2005,36 +3192,93 @@ export function commitTwoTowerRefinementConfidence(
     parentRecordId: sourceRecord.identity.recordId,
     recordIndex: sourceRecord.identity.recordIndex + 1,
     kind: 'diffusion_confidence_commit',
-    sourceCacheDigest: sourceRecord.contextSnapshot.ctxState.stateDigest,
-    sourceSnapshotDigest: sourceRecord.contextSnapshot.snapshotDigest,
-    resultSnapshot: sourceRecord.contextSnapshot,
+    sourceCacheDigest: sourceSnapshot.ctxState.stateDigest,
+    sourceSnapshotDigest: sourceSnapshot.snapshotDigest,
+    resultSnapshot: sourceSnapshot,
     blockId,
     refinementIndex: r,
     absoluteTokenStart: activeBlock.absoluteTokenStart,
     absoluteTokenRange: activeBlock.absoluteTokenRange,
   });
 
-  const record: TwoTowerSessionDiffusionConfidenceCommitRecord = Object.freeze({
+  const pool = getOrCreatePoolForSession(session);
+  let confSlot!: RecordCheckpointSlot;
+  const nextActiveBlock = buildLazyActiveBlock(
+    {
+      blockId,
+      status: nextStatus,
+      blockConfig: activeBlock.blockConfig,
+      absoluteTokenStart: activeBlock.absoluteTokenStart,
+      absoluteTokenRange: activeBlock.absoluteTokenRange,
+      currentTokens: nextTokens,
+      currentTokenLabels: nextLabels,
+      nMasked: unmaskStep.nMaskedAfter,
+      completedRefinements: r + 1,
+      pendingRefinementIndex: null,
+      latestUnmaskStep: unmaskStep,
+      latestSamplerPresentation: samplerPresentation,
+      contextCommitted: false as const,
+      pendingEosInBlock: pendingEosTokenIds.length > 0,
+      pendingEosTokenIds,
+      nfe: activeBlock.nfe,
+      earlyCompleted: isComplete ? unmaskStep.earlyCompleted : false,
+    },
+    () => confSlot,
+    false,
+  );
+
+  const confObj: Record<string, unknown> = {
     kind: 'diffusion_confidence_commit',
     identity,
     configAtStep,
     lifecyclePhase,
-    contextSnapshot: sourceRecord.contextSnapshot,
     committedPrefixLen: sourceRecord.committedPrefixLen,
     kvCapacity: session.kvCapacity,
     nextBlockId: sourceRecord.nextBlockId,
     activeBlock: nextActiveBlock,
     termination: null,
-    contextExecution: null,
-    conditioning: pendingConditioning,
-    denoiserPass: pendingPass,
     blockConfig: activeBlock.blockConfig,
-    conditioningBase: activeBlock.conditioningBase,
     refinementIndex: r,
     unmaskStep,
     samplerPresentation,
     variateProvenance,
-  });
+  };
+  const confRef = confObj as unknown as TwoTowerSessionDiffusionConfidenceCommitRecord;
+  confSlot = {
+    pool,
+    record: confRef,
+    recordId: identity.recordId,
+    recordIndex: identity.recordIndex,
+    branchId: targetBranchId,
+    kind: 'diffusion_confidence_commit',
+    parentRecord: sourceRecord,
+    snapshotOwnerRecord: getSnapshotOwnerForRecord(sourceRecord),
+    blockInitRecord: getBlockInitRecordForRecord(sourceRecord),
+    refinementOwnerRecord: sourceRecord,
+    expectedSnapshotDigest: sourceSnapshot.snapshotDigest,
+    contextOrdinal: getContextOrdinalForRecord(sourceRecord),
+    isStrideAnchor: false,
+    replayRecipe: Object.freeze({
+      kind: 'diffusion_confidence_commit' as const,
+      blockId,
+      refinementIndex: r,
+    }),
+    contextSnapshot: null,
+    contextExecution: null,
+    conditioningBase: null,
+    conditioning: null,
+    denoiserPass: null,
+    contextTracesReleasedOrEvicted: false,
+    snapshotLastUsedSeq: 0,
+    executionLastUsedSeq: 0,
+    condBaseLastUsedSeq: 0,
+    denoiserLastUsedSeq: 0,
+  };
+  const record = attachLazyRecordProperties<TwoTowerSessionDiffusionConfidenceCommitRecord>(
+    confObj,
+    confSlot,
+    { hasContextExecution: false, hasConditioningBase: true, hasDenoiserPass: true },
+  );
 
   return commitAppendedRecord(session, target, record);
 }
@@ -2077,9 +3321,10 @@ export function commitTwoTowerActiveBlockToContext(
     eosTokenIds,
   });
 
+  const sourceSnapshot = sourceRecord.contextSnapshot;
   const commitExec = commitTwoTowerBlockToContextWithTrace(
     session.model,
-    sourceRecord.contextSnapshot,
+    sourceSnapshot,
     activeBlock.currentTokens,
     {
       blockTokenLabels: activeBlock.currentTokenLabels,
@@ -2122,8 +3367,8 @@ export function commitTwoTowerActiveBlockToContext(
     parentRecordId: sourceRecord.identity.recordId,
     recordIndex: sourceRecord.identity.recordIndex + 1,
     kind: 'diffusion_block_commit',
-    sourceCacheDigest: sourceRecord.contextSnapshot.ctxState.stateDigest,
-    sourceSnapshotDigest: sourceRecord.contextSnapshot.snapshotDigest,
+    sourceCacheDigest: sourceSnapshot.ctxState.stateDigest,
+    sourceSnapshotDigest: sourceSnapshot.snapshotDigest,
     resultSnapshot: nextSnapshot,
     blockId,
     refinementIndex: null,
@@ -2131,27 +3376,63 @@ export function commitTwoTowerActiveBlockToContext(
     absoluteTokenRange: activeBlock.absoluteTokenRange,
   });
 
-  const record: TwoTowerSessionDiffusionBlockCommitRecord = Object.freeze({
+  const pool = getOrCreatePoolForSession(session);
+  const contextOrdinal = getContextOrdinalForRecord(sourceRecord) + 1;
+  const commitObj: Record<string, unknown> = {
     kind: 'diffusion_block_commit',
     identity,
     configAtStep,
     lifecyclePhase,
-    contextSnapshot: nextSnapshot,
     committedPrefixLen: nextP,
     kvCapacity: session.kvCapacity,
     nextBlockId: blockId + 1,
     activeBlock: null,
     termination,
-    contextExecution: commitExec,
-    conditioning: null,
-    denoiserPass: null,
     blockConfig: activeBlock.blockConfig,
     committedBlockTokens: activeBlock.currentTokens,
     committedBlockLabels: activeBlock.currentTokenLabels,
     nfe: activeBlock.nfe,
     earlyCompleted: activeBlock.earlyCompleted,
     stoppedByEos,
-  });
+  };
+  const commitRef = commitObj as unknown as TwoTowerSessionDiffusionBlockCommitRecord;
+  const nowSeq = pool.nextSeq();
+  const commitSlot: RecordCheckpointSlot = {
+    pool,
+    record: commitRef,
+    recordId: identity.recordId,
+    recordIndex: identity.recordIndex,
+    branchId: targetBranchId,
+    kind: 'diffusion_block_commit',
+    parentRecord: sourceRecord,
+    snapshotOwnerRecord: commitRef,
+    blockInitRecord: null,
+    refinementOwnerRecord: null,
+    expectedSnapshotDigest: nextSnapshot.snapshotDigest,
+    contextOrdinal,
+    isStrideAnchor: contextOrdinal % pool.checkpointStride === 0,
+    replayRecipe: Object.freeze({
+      kind: 'diffusion_block_commit' as const,
+      blockId,
+      committedBlockTokens: activeBlock.currentTokens,
+      committedBlockLabels: activeBlock.currentTokenLabels,
+    }),
+    contextSnapshot: nextSnapshot,
+    contextExecution: commitExec,
+    conditioningBase: null,
+    conditioning: null,
+    denoiserPass: null,
+    contextTracesReleasedOrEvicted: false,
+    snapshotLastUsedSeq: nowSeq,
+    executionLastUsedSeq: nowSeq,
+    condBaseLastUsedSeq: 0,
+    denoiserLastUsedSeq: 0,
+  };
+  const record = attachLazyRecordProperties<TwoTowerSessionDiffusionBlockCommitRecord>(
+    commitObj,
+    commitSlot,
+    { hasContextExecution: true, hasConditioningBase: false, hasDenoiserPass: false },
+  );
 
   return commitAppendedRecord(session, target, record);
 }
@@ -2216,11 +3497,15 @@ export function navigateTwoTowerSession(
   const nextBranches = Object.freeze(
     session.branches.map((b) => (b.branchId === branch.branchId ? updatedBranch : b)),
   );
-  return Object.freeze({
+  const nextSession: TwoTowerSession = Object.freeze({
     ...session,
     branches: nextBranches,
     mutationSeq: nextSeq,
   });
+  const pool = getOrCreatePoolForSession(session);
+  sessionPools.set(nextSession, pool);
+  pool.setActiveState(updatedBranch.records[cursorIndex], nextBranches);
+  return nextSession;
 }
 
 export function navigateTwoTowerSessionBack(session: TwoTowerSession): TwoTowerSession {
@@ -2297,7 +3582,7 @@ export function forkTwoTowerSessionBranch(
     bounds: session.bounds,
   });
 
-  return Object.freeze({
+  const nextSession: TwoTowerSession = Object.freeze({
     ...session,
     pendingConfig: nextPendingConfig,
     branches: boundedBranches,
@@ -2305,6 +3590,13 @@ export function forkTwoTowerSessionBranch(
     nextBranchOrdinal: ordinal + 1,
     mutationSeq: nextSeq,
   });
+  const pool = getOrCreatePoolForSession(session);
+  sessionPools.set(nextSession, pool);
+  const activeNextBranch = boundedBranches.find((b) => b.branchId === nextActiveBranchId);
+  if (activeNextBranch) {
+    pool.setActiveState(activeNextBranch.records[activeNextBranch.cursorIndex], boundedBranches);
+  }
+  return nextSession;
 }
 
 export function switchTwoTowerSessionBranch(
@@ -2321,12 +3613,16 @@ export function switchTwoTowerSessionBranch(
       b.branchId === branchId ? Object.freeze({ ...b, lastActiveSeq: nextSeq }) : b,
     ),
   );
-  return Object.freeze({
+  const nextSession: TwoTowerSession = Object.freeze({
     ...session,
     branches: nextBranches,
     activeBranchId: branchId,
     mutationSeq: nextSeq,
   });
+  const pool = getOrCreatePoolForSession(session);
+  sessionPools.set(nextSession, pool);
+  pool.setActiveState(target.records[target.cursorIndex], nextBranches);
+  return nextSession;
 }
 
 export function deleteTwoTowerSessionBranch(
@@ -2344,11 +3640,15 @@ export function deleteTwoTowerSessionBranch(
     throw new RangeError('Cannot delete the only remaining branch in a session');
   }
   const nextBranches = Object.freeze(session.branches.filter((b) => b.branchId !== branchId));
-  return Object.freeze({
+  const nextSession: TwoTowerSession = Object.freeze({
     ...session,
     branches: nextBranches,
     mutationSeq: session.mutationSeq + 1,
   });
+  const pool = getOrCreatePoolForSession(session);
+  sessionPools.set(nextSession, pool);
+  pool.setActiveState(getActiveRecord(nextSession), nextBranches);
+  return nextSession;
 }
 
 /**
@@ -2358,10 +3658,14 @@ export function deleteTwoTowerSessionBranch(
 export function pruneInactiveSessionTraces(session: TwoTowerSession): TwoTowerSession {
   const activeRecord = getActiveRecord(session);
   releaseTracesExceptActive(session.branches, activeRecord);
-  return Object.freeze({
+  const nextSession: TwoTowerSession = Object.freeze({
     ...session,
     mutationSeq: session.mutationSeq + 1,
   });
+  const pool = getOrCreatePoolForSession(session);
+  sessionPools.set(nextSession, pool);
+  pool.setActiveState(activeRecord, session.branches);
+  return nextSession;
 }
 
 // ============================================================================
@@ -2397,22 +3701,53 @@ export function measureTwoTowerSessionRetainedBytes(
       const rec = recs[j];
       if (uniqueRecords.has(rec)) continue;
       uniqueRecords.add(rec);
-      uniqueContextSnapshots.add(rec.contextSnapshot);
-      if (rec.contextExecution !== null) {
-        uniqueContextExecutions.add(rec.contextExecution);
-      }
-      if (rec.conditioning !== null) {
-        uniqueConditionings.add(rec.conditioning);
-      }
-      if (rec.denoiserPass !== null) {
-        uniqueDenoiserPasses.add(rec.denoiserPass);
-        if (rec.conditioning !== null) {
-          denoiserPassConditionings.set(rec.denoiserPass, rec.conditioning);
+      const sl = recordSlots.get(rec);
+      if (sl) {
+        // Inspect ONLY currently resident slot payloads (never trigger lazy checkpoint replay!)
+        const snapOwner = recordSlots.get(sl.snapshotOwnerRecord) ?? sl;
+        if (snapOwner.contextSnapshot !== null) {
+          uniqueContextSnapshots.add(snapOwner.contextSnapshot);
         }
-      }
-      if (rec.activeBlock !== null) {
-        uniqueBlockBases.add(rec.activeBlock.conditioningBase);
-        uniqueConditionings.add(rec.activeBlock.conditioningBase.baseConditioning);
+        if (sl.contextExecution !== null) {
+          uniqueContextExecutions.add(sl.contextExecution);
+        }
+        const denOwner = sl.refinementOwnerRecord
+          ? recordSlots.get(sl.refinementOwnerRecord) ?? sl
+          : sl;
+        if (denOwner.conditioning !== null) {
+          uniqueConditionings.add(denOwner.conditioning);
+        }
+        if (denOwner.denoiserPass !== null) {
+          uniqueDenoiserPasses.add(denOwner.denoiserPass);
+          if (denOwner.conditioning !== null) {
+            denoiserPassConditionings.set(denOwner.denoiserPass, denOwner.conditioning);
+          }
+        }
+        if (rec.activeBlock !== null) {
+          const bInit = sl.blockInitRecord ? recordSlots.get(sl.blockInitRecord) ?? sl : sl;
+          if (bInit.conditioningBase !== null) {
+            uniqueBlockBases.add(bInit.conditioningBase);
+            uniqueConditionings.add(bInit.conditioningBase.baseConditioning);
+          }
+        }
+      } else {
+        uniqueContextSnapshots.add(rec.contextSnapshot);
+        if (rec.contextExecution !== null) {
+          uniqueContextExecutions.add(rec.contextExecution);
+        }
+        if (rec.conditioning !== null) {
+          uniqueConditionings.add(rec.conditioning);
+        }
+        if (rec.denoiserPass !== null) {
+          uniqueDenoiserPasses.add(rec.denoiserPass);
+          if (rec.conditioning !== null) {
+            denoiserPassConditionings.set(rec.denoiserPass, rec.conditioning);
+          }
+        }
+        if (rec.activeBlock !== null) {
+          uniqueBlockBases.add(rec.activeBlock.conditioningBase);
+          uniqueConditionings.add(rec.activeBlock.conditioningBase.baseConditioning);
+        }
       }
     }
   }
@@ -2525,12 +3860,27 @@ export function measureTwoTowerSessionRetainedBytes(
 /** Session objects are immutable, but the lazy trace stores they own can change in place. */
 export function sessionTraceRevision(session: TwoTowerSession): number {
   let revision = 0;
+  const pool = sessionPools.get(session);
+  if (pool) {
+    revision += pool.getRevisionCount();
+  }
   for (const branch of session.branches) {
     for (const record of branch.records) {
-      if (record.contextExecution) {
-        for (const segment of record.contextExecution.segments) revision += segment.retentionRevision();
+      const sl = recordSlots.get(record);
+      if (sl) {
+        if (sl.contextExecution) {
+          for (const segment of sl.contextExecution.segments) revision += segment.retentionRevision();
+        }
+        const denOwner = sl.refinementOwnerRecord
+          ? recordSlots.get(sl.refinementOwnerRecord) ?? sl
+          : sl;
+        revision += denOwner.denoiserPass?.retentionRevision() ?? 0;
+      } else {
+        if (record.contextExecution) {
+          for (const segment of record.contextExecution.segments) revision += segment.retentionRevision();
+        }
+        revision += record.denoiserPass?.retentionRevision() ?? 0;
       }
-      revision += record.denoiserPass?.retentionRevision() ?? 0;
     }
   }
   return revision;

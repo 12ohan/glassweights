@@ -72,6 +72,7 @@ import {
   SHEET_KIND_STANDARD,
   SHEET_REVEAL_FLOATS,
   SHEET_REVEAL_NONE,
+  SHEET_REVEAL_ROW_MAJOR,
   SHEET_REVEAL_UNCOMPUTED,
   SHEET_ROLE_ACTIVATION,
   SHEET_ROLE_KV_K,
@@ -140,8 +141,10 @@ import {
 import {
   buildTwoTowerGqaValueAtlas,
   packContextKv,
+  resolveTwoTowerGqaKeyWindow,
   TWOTOWER_GQA_ATLAS_HEIGHT,
   TWOTOWER_GQA_ATLAS_WIDTH,
+  type TwoTowerGqaKeyWindow,
   type TwoTowerGqaPrimaryAtlasSlices,
   type TwoTowerGqaSecondaryAtlasSlices,
   type TwoTowerGqaValueAtlas,
@@ -254,6 +257,9 @@ export interface PairedGqaDiagnostics {
   readonly atlasDimensions: readonly [number, number];
   readonly atlasPrimaryMaskedCells: number;
   readonly atlasSecondaryMaskedCells: number;
+  readonly primaryKeyWindow: TwoTowerGqaKeyWindow | null;
+  readonly secondaryKeyWindow: TwoTowerGqaKeyWindow | null;
+  readonly activeKeyWindow: TwoTowerGqaKeyWindow;
 }
 
 /**
@@ -345,6 +351,7 @@ class PairedGqaBuilder {
     revealCtx: GqaRevealContext | null,
     isDenoiserKvPrefix = false,
     isDenoiserKvBlock = false,
+    keyWindowStart = 0,
   ): { readonly frame: SheetFrame3D; readonly sheetIndex: number; readonly revealMode: number } {
     const sheetIndex = this.sheetFloats.length / SHEET_INSTANCE_FLOATS;
     const frame = makeSheetFrame3D(
@@ -386,13 +393,23 @@ class PairedGqaBuilder {
         // CRITICAL INVARIANT: inherited Context prefix KV is NEVER ghosted during reveal!
         tuple = [SHEET_REVEAL_NONE, 0, 0, 0];
       } else if (revealCtx) {
-        tuple = computeGqaSheetReveal(revealCtx, {
+        const rawTuple = computeGqaSheetReveal(revealCtx, {
           sheetKind: s.sheetKind,
           tensorKey: s.tensorKey,
           headIndex: s.headIndex,
           kvHeadIndex: s.kvHeadIndex,
           tokenIndex: s.tokenIndex,
         });
+        if (
+          keyWindowStart > 0 &&
+          rawTuple[0] === SHEET_REVEAL_ROW_MAJOR &&
+          (s.tensorKey === 'scores' || s.tensorKey === 'softmax')
+        ) {
+          const shiftedCol = Math.max(0, Math.min(s.gridCols - 1, rawTuple[1] - keyWindowStart));
+          tuple = [rawTuple[0], shiftedCol, rawTuple[2], rawTuple[3]];
+        } else {
+          tuple = rawTuple;
+        }
       } else {
         tuple = [SHEET_REVEAL_NONE, 0, 0, 0];
       }
@@ -538,11 +555,14 @@ function twoTowerGqaStepperCell(
   activeHead: number,
   step: number,
   stepProgress: number,
+  keyWindow?: TwoTowerGqaKeyWindow | null,
 ): GqaCellRef {
   const h = Math.max(0, Math.min(31, Math.round(activeHead)));
   const g: 0 | 1 = h < 16 ? 0 : 1;
   const T = sim.tokens;
   const K = sim.keyTokens;
+  const winStart = keyWindow ? keyWindow.windowStart : 0;
+  const winLen = keyWindow ? Math.max(1, keyWindow.windowLength) : K;
   const p = Math.max(0, Math.min(0.9999, Number.isFinite(stepProgress) ? stepProgress : 0.25));
   const lastTok = Math.max(0, T - 1);
 
@@ -558,11 +578,11 @@ function twoTowerGqaStepperCell(
       return { tensor: 'q', headIndex: h, kvHeadIndex: g, row, col };
     }
     case 2: {
-      const k = Math.min(K - 1, Math.floor(p * K));
+      const k = Math.min(K - 1, winStart + Math.floor(p * winLen));
       return { tensor: 'scores', headIndex: h, kvHeadIndex: g, row: lastTok, col: k };
     }
     case 3: {
-      const k = Math.min(K - 1, Math.floor(p * K));
+      const k = Math.min(K - 1, winStart + Math.floor(p * winLen));
       return { tensor: 'softmax', headIndex: h, kvHeadIndex: g, row: lastTok, col: k };
     }
     case 4: {
@@ -581,22 +601,24 @@ function augmentGqaFormulaWithProvenance(
   tower: 'context' | 'denoiser',
   bayId: number,
   historicalPrefixNote?: string | null,
+  keyWindow?: TwoTowerGqaKeyWindow | null,
 ): GqaCellFormula {
   const towerLabel = tower === 'denoiser' ? 'Denoiser Tower' : 'Context Tower';
   const P = sim.prefixTokens;
   let provenanceTag = '';
   const histQualifier = historicalPrefixNote ? ` [${historicalPrefixNote}]` : '';
+  const windowQualifier = keyWindow?.isWindowed ? ` · Atlas window ${keyWindow.label}` : '';
 
   if (base.cell.tensor === 'kv_k' || base.cell.tensor === 'kv_v') {
     const k = base.cell.tokenIndex ?? 0;
     provenanceTag =
-      tower === 'denoiser'
+      (tower === 'denoiser'
         ? k < P
           ? `Inherited Context Prefix KV (pos ${k}${histQualifier})`
           : `Denoiser Scratch Block KV (pos ${k}${histQualifier})`
         : k < P
           ? `Inherited Context Prefix KV (pos ${k})`
-          : `Context Segment KV (pos ${k})`;
+          : `Context Segment KV (pos ${k})`) + windowQualifier;
   } else if (base.cell.tensor === 'scores' || base.cell.tensor === 'softmax') {
     const k = base.cell.col;
     const keyOrigin =
@@ -611,7 +633,7 @@ function augmentGqaFormulaWithProvenance(
       sim.attentionMaskMode === 'bidirectional_block'
         ? 'Bidirectional block visibility (0 masked cells)'
         : 'Causal mask (k <= P + q)';
-    provenanceTag = `${keyOrigin} · ${maskDesc}`;
+    provenanceTag = `${keyOrigin} · ${maskDesc}${windowQualifier}`;
   } else if (base.cell.tensor === 'rmsnorm' && sim.X_mod) {
     provenanceTag = `Pre-RMSNorm AdaLN modulated (X → X_mod → RMSNorm)${histQualifier}`;
   } else if (base.cell.tensor === 'residual' && sim.residualGateApplied) {
@@ -636,11 +658,19 @@ function resolvePairedGqaSpan(
   prefix: 'ctx' | 'den',
   span: GqaSheetSpan,
   displayedHeads: readonly [number, number],
+  keyWindow?: TwoTowerGqaKeyWindow | null,
 ): WorldSpan3D | null {
   if (span.tensor === 'kv_k' || span.tensor === 'kv_v') {
     const g = span.kvHeadIndex ?? 0;
-    const t0 = span.tokenStart ?? 0;
-    const t1 = span.tokenEnd ?? t0;
+    let t0 = span.tokenStart ?? 0;
+    let t1 = span.tokenEnd ?? t0;
+    if (keyWindow?.isWindowed) {
+      if (t1 < keyWindow.windowStart || t0 > keyWindow.windowEnd) {
+        return null;
+      }
+      t0 = Math.max(t0, keyWindow.windowStart);
+      t1 = Math.min(t1, keyWindow.windowEnd);
+    }
     const first = registry.get(`${prefix}:${span.tensor}:${g}:${t0}`);
     const last = registry.get(`${prefix}:${span.tensor}:${g}:${t1}`) ?? first;
     if (!first || !last) return null;
@@ -669,6 +699,8 @@ function resolvePairedGqaSpan(
   }
 
   let key = `${prefix}:${span.tensor}`;
+  let colStart = span.colStart;
+  let colEnd = span.colEnd;
   if (span.tensor === 'q') {
     key = `${prefix}:q:${span.headIndex ?? 0}`;
   } else if (span.tensor === 'scores' || span.tensor === 'softmax') {
@@ -677,13 +709,20 @@ function resolvePairedGqaSpan(
       return null;
     }
     key = `${prefix}:${span.tensor}:${g}`;
+    if (keyWindow?.isWindowed) {
+      if (colEnd < keyWindow.windowStart || colStart > keyWindow.windowEnd) {
+        return null;
+      }
+      colStart = Math.max(0, colStart - keyWindow.windowStart);
+      colEnd = Math.min(keyWindow.windowLength - 1, colEnd - keyWindow.windowStart);
+    }
   } else if (span.tensor === 'v_out') {
     const g = span.kvHeadIndex ?? 0;
     key = `${prefix}:v_out:${g}`;
   }
   const sheet = registry.get(key);
   if (!sheet) return null;
-  return spanFromSheetGrid(sheet, span.rowStart, span.rowEnd, span.colStart, span.colEnd);
+  return spanFromSheetGrid(sheet, span.rowStart, span.rowEnd, colStart, colEnd);
 }
 
 /** Build visibility-consistent `CellPopoverSpec` using `isAttentionKeyVisible` & `maxVisibleKeyIndex`. */
@@ -698,12 +737,14 @@ function buildPairedGqaCellPopover(
   }[],
   focusedAccumulation?: FocusedAccumulationResult | null,
   historicalPrefixTag?: string | null,
+  keyWindow?: TwoTowerGqaKeyWindow | null,
 ): CellPopoverSpec {
   const cell = clampCellToSim(sim, formula.cell);
   const P = sim.prefixTokens;
   const K = sim.keyTokens;
   const { dHead } = sim;
   const histSuffix = historicalPrefixTag && tower === 'denoiser' ? ` · ${historicalPrefixTag}` : '';
+  const winSuffix = keyWindow?.isWindowed ? ` · win ${keyWindow.label}` : '';
 
   let coordLabel = formula.coordLabel;
   let equation = formula.equation;
@@ -723,7 +764,7 @@ function buildPairedGqaCellPopover(
           ? `Inherited Context Prefix KV (pos ${k}${histSuffix})`
           : `Denoiser Scratch Block KV (pos ${k}${histSuffix})`
         : `Context KV (pos ${k})`;
-    coordLabel = `[q=t${qAbs}, k=t${k} · ${keySourceTag}]`;
+    coordLabel = `[q=t${qAbs}, k=t${k} · ${keySourceTag}${winSuffix}]`;
     if (!visible) {
       equation =
         cell.tensor === 'scores'
@@ -756,7 +797,7 @@ function buildPairedGqaCellPopover(
         : tower === 'denoiser'
           ? `Denoiser Scratch Block KV (pos ${k}${histSuffix})`
           : `Context Segment KV (pos ${k})`;
-    coordLabel = `[${name} t${k}, d=${r}]`;
+    coordLabel = `[${name} t${k}, d=${r}${winSuffix}]`;
     equation = k < P ? `${srcLabel} (read-only · 0 compute)` : `${srcLabel} = W_${cell.tensor === 'kv_k' ? 'K' : 'V'}·U`;
   }
 
@@ -791,12 +832,15 @@ function buildPairedGqaActiveCellGrids(
   group1Head: number,
   revealCtx: GqaRevealContext | null,
   focusedAccumulation: FocusedAccumulationResult | null,
+  keyWindow: TwoTowerGqaKeyWindow,
 ): readonly ActiveSheetCellGrid[] {
   const T = sim.tokens;
   const K = sim.keyTokens;
   const P = sim.prefixTokens;
   const { d, dHead } = sim;
   const displayedHeads: readonly [number, number] = [group0Head, group1Head];
+  const winStart = keyWindow.windowStart;
+  const winLen = keyWindow.windowLength;
 
   const queryTokLabels = Array.from(
     { length: T },
@@ -849,10 +893,16 @@ function buildPairedGqaActiveCellGrids(
         >
       | undefined;
     if (revealCtx?.enabled) {
-      const [revealMode, revealColFrontier, revealRowFrontier] = computeGqaSheetReveal(
+      const [revealMode, rawColFrontier, revealRowFrontier] = computeGqaSheetReveal(
         revealCtx,
         sheetInfo,
       );
+      const revealColFrontier =
+        keyWindow.isWindowed &&
+        revealMode === SHEET_REVEAL_ROW_MAJOR &&
+        (sheetInfo.tensorKey === 'scores' || sheetInfo.tensorKey === 'softmax')
+          ? Math.max(0, Math.min(sheet.gridCols - 1, rawColFrontier - winStart))
+          : rawColFrontier;
       revealFields = {
         revealMode,
         revealColFrontier,
@@ -894,17 +944,22 @@ function buildPairedGqaActiveCellGrids(
     activeValueOverride?: number | null,
   ): void => {
     const h = displayedHeads[g];
-    const values = new Float32Array(T * K);
-    const masked = new Uint8Array(T * K);
+    const values = new Float32Array(T * winLen);
+    const masked = new Uint8Array(T * winLen);
     const src = kind === 'scores' ? sim.Scores : sim.Softmax;
     const headOff = h * T * K;
     for (let q = 0; q < T; q++) {
-      for (let k = 0; k < K; k++) {
-        const idx = q * K + k;
-        values[idx] = src[headOff + idx];
-        masked[idx] = isAttentionKeyVisible(sim.attentionMaskMode, P, q, k, K) ? 0 : 1;
+      for (let wk = 0; wk < winLen; wk++) {
+        const k = winStart + wk;
+        const outIdx = q * winLen + wk;
+        values[outIdx] = src[headOff + q * K + k];
+        masked[outIdx] = isAttentionKeyVisible(sim.attentionMaskMode, P, q, k, K) ? 0 : 1;
       }
     }
+    const localActiveCol =
+      activeCol !== undefined && activeCol >= winStart && activeCol < winStart + winLen
+        ? activeCol - winStart
+        : undefined;
     const sheetKind =
       sim.attentionMaskMode === 'bidirectional_block'
         ? SHEET_KIND_STANDARD
@@ -918,12 +973,16 @@ function buildPairedGqaActiveCellGrids(
       {
         masked,
         format: kind === 'softmax' ? 'prob' : 'signed',
-        activeCol,
+        activeCol: localActiveCol,
         activeRow,
         activeValueOverride,
-        colLabels: keyTokLabels,
+        colLabels: keyWindow.isWindowed ? keyTokLabels.slice(winStart, winStart + winLen) : keyTokLabels,
         rowLabels: queryTokLabels,
-        colDimLabel: P > 0 ? `K = ${K} (${P}+${T})` : `K = ${K}`,
+        colDimLabel: keyWindow.isWindowed
+          ? `K ${keyWindow.label}`
+          : P > 0
+            ? `K = ${K} (${P}+${T})`
+            : `K = ${K}`,
         rowDimLabel: `Q = ${T}`,
       },
     );
@@ -1271,6 +1330,9 @@ export function buildTwoTowerPairedGqaScene(
 
   const activeSim: GqaSimResult | null =
     activeTower === 'denoiser' ? denoiserSim : contextSim;
+  const activeKeyWindowPre = resolveTwoTowerGqaKeyWindow(
+    activeSim?.keyTokens ?? currentContextPrefixLen,
+  );
 
   let activeCell: GqaCellRef | null = null;
   if (requestedCell && requestedCell.tower === activeTower && activeSim !== null) {
@@ -1280,7 +1342,7 @@ export function buildTwoTowerPairedGqaScene(
     activeCell = requestedCell.cell;
   } else if (stepperStep !== null && activeSim !== null) {
     const head = options?.activeGroup === 1 ? group1Head : group0Head;
-    activeCell = twoTowerGqaStepperCell(activeSim, head, stepperStep, stepProgress);
+    activeCell = twoTowerGqaStepperCell(activeSim, head, stepperStep, stepProgress, activeKeyWindowPre);
     if (options?.localTokenIndex !== undefined && activeCell.tensor === 'scores') {
       activeCell = clampCellToSim(activeSim, { ...activeCell, row: options.localTokenIndex });
     }
@@ -1319,6 +1381,20 @@ export function buildTwoTowerPairedGqaScene(
     effG1: primaryRole === 'cache_only' ? -1 : effG1,
   });
 
+  const primaryKeyWindow = gqaAtlas?.primary.keyWindow ?? fallbackSlices?.keyWindow ?? null;
+  const secondaryKeyWindow = gqaAtlas?.secondary?.keyWindow ?? null;
+  const contextKeyWindow =
+    primaryRole === 'context'
+      ? primaryKeyWindow ?? resolveTwoTowerGqaKeyWindow(contextSim?.keyTokens ?? currentContextPrefixLen)
+      : secondaryKeyWindow ?? fallbackSlices?.keyWindow ?? resolveTwoTowerGqaKeyWindow(contextSim?.keyTokens ?? currentContextPrefixLen);
+  const denoiserKeyWindow =
+    denoiserSim !== null
+      ? (primaryRole === 'denoiser' ? primaryKeyWindow : null) ??
+        resolveTwoTowerGqaKeyWindow(denoiserSim.keyTokens)
+      : null;
+  const activeKeyWindow =
+    activeTower === 'denoiser' && denoiserKeyWindow ? denoiserKeyWindow : contextKeyWindow;
+
   const rawFormula =
     activeSim !== null && activeCell !== null ? describeCellFormula(activeSim, activeCell) : null;
   const activeFormula = activeCell && !activeSim && ctxKvCache ? cachedKvFormula(ctxKvCache, activeCell) :
@@ -1331,6 +1407,7 @@ export function buildTwoTowerPairedGqaScene(
           historicalBoundaryMismatch && activeTower === 'denoiser'
             ? `Historical P_cond=${contextPrefixKvLen} ≠ current Context P=${currentContextPrefixLen}, Rec #${dl.sourceRecordIndex}`
             : null,
+          activeKeyWindow,
         )
       : null;
 
@@ -1430,9 +1507,10 @@ export function buildTwoTowerPairedGqaScene(
         ? `Context Provenance · Cur P=${currentContextPrefixLen} (≠ Prior P_cond=${contextPrefixKvLen})`
         : 'Context Tower Provenance (Causal)',
       sublabel:
-        ctxLookup.status === 'available'
+        (ctxLookup.status === 'available'
           ? `origin=${ctxLookup.traceOrigin} · KV[0..${Math.max(0, currentContextPrefixLen - 1)}] (${currentContextPrefixLen}/${allocatedKvCapacity} slots) · Model: 32Q/2KV dHead=4 (2 score slices: ${fmtHead(effG0)}, ${fmtHead(effG1)})`
-          : `Trace pruned · Persistent KV cache [0..${Math.max(0, currentContextPrefixLen - 1)}] authoritative`,
+          : `Trace pruned · Persistent KV cache [0..${Math.max(0, currentContextPrefixLen - 1)}] authoritative`) +
+        (contextKeyWindow.isWindowed ? ` · Atlas window ${contextKeyWindow.label}` : ''),
       world: [ctxX(0.5), 2.85, -3.65],
       bayId,
       partId: 'ctx-kv-cache',
@@ -1535,15 +1613,16 @@ export function buildTwoTowerPairedGqaScene(
           contextRevealCtx,
         );
 
-        const scW = Math.min(1.18 * cScaleX, 0.62 * cScaleX + (cK / allocatedKvCapacity) * 0.56 * cScaleX);
-        const scD = Math.max(0.32, Math.min(1.15, (cT / Math.max(1, cK)) * scW));
+        const cWin = contextKeyWindow;
+        const scW = Math.min(1.18 * cScaleX, 0.62 * cScaleX + (cWin.windowLength / Math.max(1, Math.min(allocatedKvCapacity, 24))) * 0.56 * cScaleX);
+        const scD = Math.max(0.32, Math.min(1.15, (cT / Math.max(1, cWin.windowLength)) * scW));
 
         b.addSheet(
           {
             cx: xScores, cy: DECK_Y, cz: zGrp[g],
             ex: scW, ey: SHEET_THICK, ez: scD,
             axes: FRAME_XZ_AXES,
-            gridCols: cK, gridRows: cT,
+            gridCols: cWin.windowLength, gridRows: cT,
             sheetKind: SHEET_KIND_CAUSAL_SCORES, role: SHEET_ROLE_SCORES, fp8Flag: 0,
             highlight: resolveSheetHighlight(
               ctxFocus,
@@ -1558,6 +1637,9 @@ export function buildTwoTowerPairedGqaScene(
             cellFamily: CELL_WEIGHT_BLUE,
           },
           contextRevealCtx,
+          false,
+          false,
+          cWin.windowStart,
         );
 
         b.addSheet(
@@ -1565,7 +1647,7 @@ export function buildTwoTowerPairedGqaScene(
             cx: xSoft, cy: DECK_Y, cz: zGrp[g],
             ex: scW, ey: SHEET_THICK, ez: scD,
             axes: FRAME_XZ_AXES,
-            gridCols: cK, gridRows: cT,
+            gridCols: cWin.windowLength, gridRows: cT,
             sheetKind: SHEET_KIND_CAUSAL_SOFTMAX, role: SHEET_ROLE_SOFTMAX, fp8Flag: 0,
             highlight: resolveSheetHighlight(
               ctxFocus,
@@ -1580,9 +1662,12 @@ export function buildTwoTowerPairedGqaScene(
             cellFamily: CELL_ACTIVATION_GREEN,
           },
           contextRevealCtx,
+          false,
+          false,
+          cWin.windowStart,
         );
 
-        // Context Persistent KV Cache rack (K & V side by side + ghost capacity rail up to 24)
+        // Context Persistent KV Cache rack (K & V side by side + ghost capacity rail)
         const kvRailW = 0.42 * cScaleX;
         const xKvK = xKv - kvRailW * 0.56;
         const xKvV = xKv + kvRailW * 0.56;
@@ -1603,10 +1688,11 @@ export function buildTwoTowerPairedGqaScene(
           null,
         );
 
-        for (let k = 0; k < cK; k++) {
+        for (let wk = 0; wk < cWin.windowLength; wk++) {
+          const k = cWin.windowStart + wk;
           const kz = kvSliceZ(g, k);
-          const kSlice = ctxSlicesPrimary ? ctxSlicesPrimary.kvK[g][k] : ctxSlicesSec?.kvK[g][k];
-          const vSlice = ctxSlicesPrimary ? ctxSlicesPrimary.kvV[g][k] : ctxSlicesSec?.kvV[g][k];
+          const kSlice = ctxSlicesPrimary ? ctxSlicesPrimary.kvK[g][wk] : ctxSlicesSec?.kvK[g][wk];
+          const vSlice = ctxSlicesPrimary ? ctxSlicesPrimary.kvV[g][wk] : ctxSlicesSec?.kvV[g][wk];
           const sliceOrigin: TwoTowerTraceOrigin = k < cP ? 'persistent_cache' : ctxLookup.traceOrigin;
 
           b.addSheet(
@@ -1735,10 +1821,12 @@ export function buildTwoTowerPairedGqaScene(
           null,
         );
 
-        for (let k = 0; k < cP; k++) {
+        const cWin = ctxSlicesSec?.keyWindow ?? resolveTwoTowerGqaKeyWindow(cP);
+        for (let wk = 0; wk < cWin.windowLength; wk++) {
+          const k = cWin.windowStart + wk;
           const kz = kvSliceZ(g, k);
-          const kSlice = ctxSlicesSec?.kvK[g][k];
-          const vSlice = ctxSlicesSec?.kvV[g][k];
+          const kSlice = ctxSlicesSec?.kvK[g][wk];
+          const vSlice = ctxSlicesSec?.kvV[g][wk];
           b.addSheet(
             {
               cx: xKvK, cy: BASE_Y + 0.04, cz: kz,
@@ -1959,11 +2047,12 @@ export function buildTwoTowerPairedGqaScene(
         );
       }
 
-      // 2d. Concatenated KV Bank (0..P-1 Inherited Prefix + P..P+B-1 Newly Projected Block + P+B..23 Ghost Rail)
+      // 2d. Concatenated KV Bank (0..P-1 Inherited Prefix + P..P+B-1 Newly Projected Block + unused Ghost Rail)
       //     + Scores[g0/g1] & Softmax[g0/g1] + V_out[g0/g1]
+      const denWin = denSlices.keyWindow;
       const kvSliceW = 0.58 * dScaleX;
-      const scoreW = Math.min(1.42 * dScaleX, (0.76 + (K / allocatedKvCapacity) * 0.66) * dScaleX);
-      const scoreD = Math.max(0.36, Math.min(1.25, (T / Math.max(1, K)) * scoreW * 1.15));
+      const scoreW = Math.min(1.42 * dScaleX, (0.76 + (denWin.windowLength / Math.max(1, Math.min(allocatedKvCapacity, 24))) * 0.66) * dScaleX);
+      const scoreD = Math.max(0.36, Math.min(1.25, (T / Math.max(1, denWin.windowLength)) * scoreW * 1.15));
 
       for (let g = 0 as 0 | 1; g < 2; g = (g + 1) as 0 | 1) {
         const h = displayedHeads[g];
@@ -2015,7 +2104,8 @@ export function buildTwoTowerPairedGqaScene(
           );
         }
 
-        for (let k = 0; k < K; k++) {
+        for (let wk = 0; wk < denWin.windowLength; wk++) {
+          const k = denWin.windowStart + wk;
           const kz = kvSliceZ(g, k);
           const isPrefix = k < P;
           const sliceOrigin: TwoTowerTraceOrigin = isPrefix ? 'persistent_cache' : 'denoiser_scratch';
@@ -2040,7 +2130,7 @@ export function buildTwoTowerPairedGqaScene(
               towerRole: 'denoiser', executionId: denExecId, traceOrigin: sliceOrigin,
               semanticTag: semTagK, absoluteTokenOffset: 0,
               kvHeadIndex: g, tokenIndex: k, tensorKey: 'kv_k',
-              atlasSlice: denSlices.kvK[g][k], registryKey: `den:kv_k:${g}:${k}`,
+              atlasSlice: denSlices.kvK[g][wk], registryKey: `den:kv_k:${g}:${k}`,
               cellFamily: CELL_SSM_CYAN,
             },
             denoiserRevealCtx,
@@ -2064,7 +2154,7 @@ export function buildTwoTowerPairedGqaScene(
               towerRole: 'denoiser', executionId: denExecId, traceOrigin: sliceOrigin,
               semanticTag: semTagV, absoluteTokenOffset: 0,
               kvHeadIndex: g, tokenIndex: k, tensorKey: 'kv_v',
-              atlasSlice: denSlices.kvV[g][k], registryKey: `den:kv_v:${g}:${k}`,
+              atlasSlice: denSlices.kvV[g][wk], registryKey: `den:kv_v:${g}:${k}`,
               cellFamily: CELL_SSM_CYAN,
             },
             denoiserRevealCtx,
@@ -2077,13 +2167,13 @@ export function buildTwoTowerPairedGqaScene(
         denBridgeInK[g] = [xKTrack - kvSliceW * 0.55, BASE_Y + 0.14, kvSliceZ(g, midPrefix)];
         denBridgeInV[g] = [xVTrack - kvSliceW * 0.55, BASE_Y + 0.28, kvSliceZ(g, midPrefix)];
 
-        // Scores [B × (P+B)] & Softmax [B × (P+B)]
+        // Scores [B × winLen] & Softmax [B × winLen]
         b.addSheet(
           {
             cx: xScores, cy: DECK_Y, cz: zGrp[g],
             ex: scoreW, ey: SHEET_THICK, ez: scoreD,
             axes: FRAME_XZ_AXES,
-            gridCols: K, gridRows: T,
+            gridCols: denWin.windowLength, gridRows: T,
             sheetKind: isBidirectional ? SHEET_KIND_STANDARD : SHEET_KIND_CAUSAL_SCORES,
             role: SHEET_ROLE_SCORES, fp8Flag: 0,
             highlight: resolveSheetHighlight(
@@ -2100,6 +2190,9 @@ export function buildTwoTowerPairedGqaScene(
             cellFamily: CELL_WEIGHT_BLUE,
           },
           denoiserRevealCtx,
+          false,
+          false,
+          denWin.windowStart,
         );
 
         b.addSheet(
@@ -2107,7 +2200,7 @@ export function buildTwoTowerPairedGqaScene(
             cx: xSoft, cy: DECK_Y, cz: zGrp[g],
             ex: scoreW, ey: SHEET_THICK, ez: scoreD,
             axes: FRAME_XZ_AXES,
-            gridCols: K, gridRows: T,
+            gridCols: denWin.windowLength, gridRows: T,
             sheetKind: isBidirectional ? SHEET_KIND_STANDARD : SHEET_KIND_CAUSAL_SOFTMAX,
             role: SHEET_ROLE_SOFTMAX, fp8Flag: 0,
             highlight: resolveSheetHighlight(
@@ -2124,6 +2217,9 @@ export function buildTwoTowerPairedGqaScene(
             cellFamily: CELL_ACTIVATION_GREEN,
           },
           denoiserRevealCtx,
+          false,
+          false,
+          denWin.windowStart,
         );
 
         // Weighted V_out [16×4 = 64 cols × T rows]
@@ -2268,7 +2364,8 @@ export function buildTwoTowerPairedGqaScene(
             : `Denoiser Tower (${isBidirectional ? 'Bidirectional Block' : 'Mock-AR Causal'})`,
           sublabel:
             (historicalBoundaryMismatch ? `${historicalTag} · ` : '') +
-            `Q=${queryLen} · Prefix KV=${contextPrefixKvLen} · Block KV=${blockKvLen} · Capacity=${allocatedKvCapacity} · Model 32Q/2KV (2 score slices: ${fmtHead(effG0)}, ${fmtHead(effG1)})`,
+            `Q=${queryLen} · Prefix KV=${contextPrefixKvLen} · Block KV=${blockKvLen} · Capacity=${allocatedKvCapacity} · Model 32Q/2KV (2 score slices: ${fmtHead(effG0)}, ${fmtHead(effG1)})` +
+            (denWin.isWindowed ? ` · Atlas key window ${denWin.label}` : ''),
           world: [denX(0.5), 2.95, -3.75],
           bayId,
           partId: 'den-scores-g0',
@@ -2328,17 +2425,20 @@ export function buildTwoTowerPairedGqaScene(
       // Before the first pass, show the two real, read-only Context KV groups.
       // The block slots are outlines only. No Denoiser tensor or trace exists yet.
       const prefix = Math.min(contextPrefixKvLen, contextSim?.keyTokens ?? currentContextPrefixLen);
+      const prevWin = previewAtlas.keyWindow;
+      const prevWinLen = Math.min(prefix, prevWin.windowLength);
       const slots = view.activeBlock?.blockConfig.blockSize ?? view.historicalConfig.blockSize;
-      const pitch = groupSpanZ / Math.max(1, prefix);
+      const pitch = groupSpanZ / Math.max(1, prevWinLen);
       for (const g of [0, 1] as const) {
         denBridgeInK[g] = [denX(0.08), BASE_Y + 0.12, zGrp[g]];
         denBridgeInV[g] = [denX(0.29), BASE_Y + 0.15, zGrp[g] + 0.16];
         for (const kind of ['kvK', 'kvV'] as const) {
           const isKey = kind === 'kvK';
-          for (let k = 0; k < prefix; k++) {
+          for (let wk = 0; wk < prevWinLen; wk++) {
+            const k = prevWin.windowStart + wk;
             b.addSheet({
               cx: denX(isKey ? 0.16 : 0.37), cy: BASE_Y + 0.05,
-              cz: zGrp[g] - groupSpanZ / 2 + (k + 0.5) * pitch,
+              cz: zGrp[g] - groupSpanZ / 2 + (wk + 0.5) * pitch,
               ex: denSpan * 0.16, ey: SHEET_THICK, ez: pitch * 0.9,
               axes: FRAME_XZ_AXES, gridCols: 4, gridRows: 1,
               sheetKind: SHEET_KIND_STANDARD, role: isKey ? SHEET_ROLE_KV_K : SHEET_ROLE_KV_V,
@@ -2348,7 +2448,7 @@ export function buildTwoTowerPairedGqaScene(
               semanticTag: 'context_prefix_preview', kvHeadIndex: g, tokenIndex: k,
               tensorKey: isKey ? 'kv_k' : 'kv_v', absoluteTokenOffset: 0,
               registryKey: showContextWing ? undefined : `ctx:${isKey ? 'kv_k' : 'kv_v'}:${g}:${k}`,
-              atlasSlice: previewAtlas[kind][g][k], cellFamily: CELL_SSM_CYAN,
+              atlasSlice: previewAtlas[kind][g][wk], cellFamily: CELL_SSM_CYAN,
             }, null);
           }
         }
@@ -2365,7 +2465,10 @@ export function buildTwoTowerPairedGqaScene(
         }
       }
       b.landmarks.push({
-        id: 'den-wing-header', label: `Denoiser preview · Context K/V × ${prefix}`,
+        id: 'den-wing-header',
+        label: prevWin.isWindowed
+          ? `Denoiser preview · Context K/V ${prevWin.label}`
+          : `Denoiser preview · Context K/V × ${prefix}`,
         world: [denX(0.3), 1.6, -3.25], bayId, partId: 'ctx-kv-cache',
         tone: 'cyan', align: 'top', tier: 'primary',
       }, {
@@ -2503,13 +2606,20 @@ export function buildTwoTowerPairedGqaScene(
       activeWingPrefix,
       activeFormula.targetSpan,
       displayedHeads,
+      activeKeyWindow,
     );
     if (targetSpan3D) {
       drawCellHighlight3D(b.flow, targetSpan3D, CELL_TARGET_FILL, CELL_TARGET_FRAME, 0.024, true);
       const sourceWorlds: { readonly world: readonly [number, number, number]; readonly role: 'indigo' | 'teal' }[] = [];
 
       for (const up of activeFormula.upstreamSpans) {
-        const upSpan3D = resolvePairedGqaSpan(b.sheetRegistry, activeWingPrefix, up, displayedHeads);
+        const upSpan3D = resolvePairedGqaSpan(
+          b.sheetRegistry,
+          activeWingPrefix,
+          up,
+          displayedHeads,
+          activeKeyWindow,
+        );
         if (!upSpan3D) continue;
         const isOpA = up.role === 'operand_a';
         drawOperandDependency3D(b.flow, upSpan3D, targetSpan3D, isOpA);
@@ -2526,6 +2636,7 @@ export function buildTwoTowerPairedGqaScene(
         historicalBoundaryMismatch
           ? `Historical P_cond=${contextPrefixKvLen} ≠ P=${currentContextPrefixLen}, Rec #${dl.sourceRecordIndex}`
           : null,
+        activeKeyWindow,
       );
     }
   }
@@ -2541,6 +2652,7 @@ export function buildTwoTowerPairedGqaScene(
           effG1,
           activeTower === 'denoiser' ? denoiserRevealCtx : contextRevealCtx,
           focusedAccumulation,
+          activeKeyWindow,
         )
       : [];
 
@@ -2671,6 +2783,12 @@ export function buildTwoTowerPairedGqaScene(
       tone: historicalBoundaryMismatch ? 'warn' : 'gold',
     },
   ];
+  if (activeKeyWindow.isWindowed) {
+    provenanceBadges.push({
+      label: `Atlas Key Window ${activeKeyWindow.label}`,
+      tone: 'gold',
+    });
+  }
   if (isHistoricalDenoiser) {
     provenanceBadges.push({
       label: `Historical Denoiser Pass · Rec #${dl.sourceRecordIndex} (b${dl.sourceBlockId ?? '-'} r${dl.sourceRefinementIndex ?? '-'}, P_cond=${contextPrefixKvLen} vs P=${currentContextPrefixLen})`,
@@ -2760,6 +2878,9 @@ export function buildTwoTowerPairedGqaScene(
     atlasDimensions: [TWOTOWER_GQA_ATLAS_WIDTH, TWOTOWER_GQA_ATLAS_HEIGHT] as const,
     atlasPrimaryMaskedCells: gqaAtlas?.primary.maskedScoreCellCount ?? 0,
     atlasSecondaryMaskedCells: gqaAtlas?.secondary?.maskedScoreCellCount ?? 0,
+    primaryKeyWindow,
+    secondaryKeyWindow,
+    activeKeyWindow,
   });
 
   const packed = b.pack();
@@ -2838,8 +2959,10 @@ export function buildTwoTowerPairedGqaScene(
     stepperSteps: GQA_STEPPER_STEPS,
     provenanceBadges,
     epistemicNote:
-      'Synthetic miniature Float32 TwoTower simulation (d=8, 32 miniature GQA query heads / 2 KV heads, head width 4, kvCapacity=24; not 63.19B checkpoint weights). ' +
-      'The 128×128 atlas packs all 32 Q heads and both KV heads while displaying 2 selected Q-head slices (1 per KV group) on Scores/Softmax plates. ' +
+      `Synthetic miniature Float32 TwoTower simulation (d=8, 32 miniature GQA query heads / 2 KV heads, head width 4, kvCapacity=${allocatedKvCapacity}; not 63.19B checkpoint weights). ` +
+      (activeKeyWindow.isWindowed
+        ? `The 128×128 atlas packs the tail-aligned 24-key inspection window ${activeKeyWindow.label} across both KV heads and 2 selected Q-head Scores/Softmax slices. `
+        : 'The 128×128 atlas packs all 32 Q heads and both KV heads while displaying 2 selected Q-head slices (1 per KV group) on Scores/Softmax plates. ') +
       'Prefix KV conditioning is a logical read-only view of Context Tower memory (no physical copy required).',
     warningBanner,
     diagnostics: diagnostics as unknown as Readonly<Record<string, unknown>>,

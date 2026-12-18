@@ -78,10 +78,54 @@ export const TWOTOWER_GQA_ATLAS_HEIGHT = 128 as const;
 export const TWOTOWER_GQA_MAX_QUERY = 16 as const;
 export const TWOTOWER_GQA_MAX_KEY = 24 as const;
 
+export interface TwoTowerGqaKeyWindow {
+  readonly totalKeys: number;
+  readonly windowStart: number;
+  readonly windowEnd: number;
+  readonly windowLength: number;
+  readonly isWindowed: boolean;
+  readonly label: string;
+}
+
+/**
+ * Compute the tail-aligned `<= 24`-key sliding inspection window packed into the `128×128` atlas.
+ * For `K <= 24`, returns `[0..K-1]` with `isWindowed: false` (bit-identical to unwindowed layout).
+ * For `K > 24` (e.g., `K = 25..64`), returns `[K - 24 .. K - 1]` with `isWindowed: true`.
+ */
+export function resolveTwoTowerGqaKeyWindow(
+  totalKeys: number,
+  maxWindow: number = TWOTOWER_GQA_MAX_KEY,
+): TwoTowerGqaKeyWindow {
+  const safeTotal = Math.max(0, Math.floor(totalKeys));
+  if (safeTotal === 0) {
+    return Object.freeze({
+      totalKeys: 0,
+      windowStart: 0,
+      windowEnd: -1,
+      windowLength: 0,
+      isWindowed: false,
+      label: '[0..0] of 0',
+    });
+  }
+  const windowLength = Math.min(safeTotal, maxWindow);
+  const windowStart = safeTotal - windowLength;
+  const windowEnd = safeTotal - 1;
+  const isWindowed = safeTotal > maxWindow;
+  return Object.freeze({
+    totalKeys: safeTotal,
+    windowStart,
+    windowEnd,
+    windowLength,
+    isWindowed,
+    label: `[${windowStart}..${windowEnd}] of ${safeTotal}`,
+  });
+}
+
 export interface TwoTowerGqaPrimaryAtlasSlices {
   readonly tokens: number;
   readonly prefixTokens: number;
   readonly keyTokens: number;
+  readonly keyWindow: TwoTowerGqaKeyWindow;
   readonly attentionMaskMode: AttentionMaskMode;
   readonly maskedScoreCellCount: number;
   readonly maskedSoftmaxCellCount: number;
@@ -94,8 +138,8 @@ export interface TwoTowerGqaPrimaryAtlasSlices {
   readonly wV: AtlasSlice;
   readonly wO: AtlasSlice;
   readonly qHeads: readonly AtlasSlice[]; // 32 heads
-  readonly kvK: readonly [readonly AtlasSlice[], readonly AtlasSlice[]]; // [group][k = 0..K-1]
-  readonly kvV: readonly [readonly AtlasSlice[], readonly AtlasSlice[]]; // [group][k = 0..K-1]
+  readonly kvK: readonly [readonly AtlasSlice[], readonly AtlasSlice[]]; // [group][wk = 0..windowLength-1]
+  readonly kvV: readonly [readonly AtlasSlice[], readonly AtlasSlice[]]; // [group][wk = 0..windowLength-1]
   readonly scores: readonly [AtlasSlice, AtlasSlice]; // [group0Head, group1Head]
   readonly softmax: readonly [AtlasSlice, AtlasSlice]; // [group0Head, group1Head]
   readonly vOut: readonly [AtlasSlice, AtlasSlice]; // [group0 (64×T), group1 (64×T)]
@@ -107,6 +151,7 @@ export interface TwoTowerGqaSecondaryAtlasSlices {
   readonly tokens: number;
   readonly prefixTokens: number;
   readonly keyTokens: number;
+  readonly keyWindow: TwoTowerGqaKeyWindow;
   readonly attentionMaskMode: AttentionMaskMode | null;
   readonly maskedScoreCellCount: number;
   readonly maskedSoftmaxCellCount: number;
@@ -118,8 +163,8 @@ export interface TwoTowerGqaSecondaryAtlasSlices {
   readonly activeQ: readonly [AtlasSlice, AtlasSlice] | null;
   readonly activeVOut: readonly [AtlasSlice, AtlasSlice] | null;
   readonly qHeads: readonly AtlasSlice[] | null; // 32 heads when full_sim
-  readonly kvK: readonly [readonly AtlasSlice[], readonly AtlasSlice[]]; // [group][k = 0..K-1]
-  readonly kvV: readonly [readonly AtlasSlice[], readonly AtlasSlice[]]; // [group][k = 0..K-1]
+  readonly kvK: readonly [readonly AtlasSlice[], readonly AtlasSlice[]]; // [group][wk = 0..windowLength-1]
+  readonly kvV: readonly [readonly AtlasSlice[], readonly AtlasSlice[]]; // [group][wk = 0..windowLength-1]
   readonly scores: readonly [AtlasSlice, AtlasSlice] | null;
   readonly softmax: readonly [AtlasSlice, AtlasSlice] | null;
 }
@@ -163,9 +208,21 @@ function validateGqaSimBounds(sim: GqaSimResult, roleLabel: string): void {
       `TwoTower GQA atlas ${roleLabel} query tokens (${sim.tokens}) must be an integer in [1..${TWOTOWER_GQA_MAX_QUERY}]`,
     );
   }
-  if (!Number.isInteger(sim.keyTokens) || sim.keyTokens < 1 || sim.keyTokens > TWOTOWER_GQA_MAX_KEY) {
+  if (!Number.isInteger(sim.keyTokens) || sim.keyTokens < 1) {
     throw new RangeError(
-      `TwoTower GQA atlas ${roleLabel} keyTokens (${sim.keyTokens}) must be an integer in [1..${TWOTOWER_GQA_MAX_KEY}]`,
+      `TwoTower GQA atlas ${roleLabel} keyTokens (${sim.keyTokens}) must be a positive integer`,
+    );
+  }
+  const expectedKvLen = sim.nKv * sim.dHead * sim.keyTokens;
+  if (sim.K.length < expectedKvLen || sim.V.length < expectedKvLen) {
+    throw new RangeError(
+      `TwoTower GQA atlas ${roleLabel} K/V buffers (lengths ${sim.K.length}/${sim.V.length}) are smaller than nKv*dHead*keyTokens (${expectedKvLen})`,
+    );
+  }
+  const expectedScoreLen = sim.nQ * sim.tokens * sim.keyTokens;
+  if (sim.Scores.length < expectedScoreLen || sim.Softmax.length < expectedScoreLen) {
+    throw new RangeError(
+      `TwoTower GQA atlas ${roleLabel} Scores/Softmax buffers (lengths ${sim.Scores.length}/${sim.Softmax.length}) are smaller than nQ*tokens*keyTokens (${expectedScoreLen})`,
     );
   }
 }
@@ -173,6 +230,9 @@ function validateGqaSimBounds(sim: GqaSimResult, roleLabel: string): void {
 /**
  * Pack every live Float32 tensor for `primarySim` and optional `secondarySim` (or pruned-history
  * `secondaryKvCacheFallback`) into ONE non-overlapping 128×128 RG32F value atlas.
+ *
+ * When `keyTokens > 24`, packs the tail-aligned 24-key sliding inspection window `[K-24..K-1]`
+ * so the 128×128 (`128 KiB`) atlas cap holds cleanly up to `kvCapacity = 64+` without throwing.
  */
 export function buildTwoTowerGqaValueAtlas(
   params: BuildTwoTowerGqaValueAtlasParams,
@@ -183,9 +243,9 @@ export function buildTwoTowerGqaValueAtlas(
     validateGqaSimBounds(secondarySim, 'secondarySim');
   } else if (secondaryKvCacheFallback !== null) {
     const seqLen = secondaryKvCacheFallback.seqLen;
-    if (!Number.isInteger(seqLen) || seqLen < 0 || seqLen > TWOTOWER_GQA_MAX_KEY) {
+    if (!Number.isInteger(seqLen) || seqLen < 0 || seqLen > secondaryKvCacheFallback.maxTokens) {
       throw new RangeError(
-        `TwoTower GQA atlas secondaryKvCacheFallback.seqLen (${seqLen}) must be in [0..${TWOTOWER_GQA_MAX_KEY}]`,
+        `TwoTower GQA atlas secondaryKvCacheFallback.seqLen (${seqLen}) must be in [0..${secondaryKvCacheFallback.maxTokens}]`,
       );
     }
   }
@@ -233,7 +293,10 @@ export function buildTwoTowerGqaValueAtlas(
     }
   }
 
-  // 1e. Primary Scores & Softmax [K1<=24 cols × T1<=16 rows] at y=48..48+T1-1
+  // 1e. Primary Scores & Softmax [wLen1<=24 cols × T1<=16 rows] at y=48..48+T1-1
+  const primaryKeyWindow = resolveTwoTowerGqaKeyWindow(K1);
+  const pWinStart = primaryKeyWindow.windowStart;
+  const pWinLen = primaryKeyWindow.windowLength;
   const scoreOffsets: readonly [number, number] = [0, 48];
   const softOffsets: readonly [number, number] = [24, 72];
   let primaryMaxAbsScore = 1.2;
@@ -244,7 +307,8 @@ export function buildTwoTowerGqaValueAtlas(
     const h = scoreHeads[grp];
     const headOff = h * T1 * K1;
     for (let q = 0; q < T1; q++) {
-      for (let k = 0; k < K1; k++) {
+      for (let wk = 0; wk < pWinLen; wk++) {
+        const k = pWinStart + wk;
         const visible = isAttentionKeyVisible(primarySim.attentionMaskMode, P1, q, k, K1);
         const s = primarySim.Scores[headOff + q * K1 + k];
         if (visible && Number.isFinite(s) && Math.abs(s) > primaryMaxAbsScore) {
@@ -254,22 +318,23 @@ export function buildTwoTowerGqaValueAtlas(
           primaryMaskedScores++;
           primaryMaskedSoftmax++;
         }
-        setTexel(scoreOffsets[grp] + k, 48 + q, s, !visible);
+        setTexel(scoreOffsets[grp] + wk, 48 + q, s, !visible);
         const sm = primarySim.Softmax[headOff + q * K1 + k];
-        setTexel(softOffsets[grp] + k, 48 + q, sm, !visible);
+        setTexel(softOffsets[grp] + wk, 48 + q, sm, !visible);
       }
     }
   }
 
-  // 1f. Primary KV0 & KV1 (4 cols × K1<=24 rows) at x=96..111, y=48..48+K1-1
+  // 1f. Primary KV0 & KV1 (4 cols × wLen1<=24 rows) at x=96..111, y=48..48+wLen1-1
   for (let g = 0; g < 2; g++) {
     const kBaseX = g === 0 ? 96 : 104;
     const vBaseX = g === 0 ? 100 : 108;
-    for (let k = 0; k < K1; k++) {
+    for (let wk = 0; wk < pWinLen; wk++) {
+      const k = pWinStart + wk;
       for (let r = 0; r < dHead; r++) {
         const row = g * dHead + r;
-        setTexel(kBaseX + r, 48 + k, primarySim.K[row * K1 + k]);
-        setTexel(vBaseX + r, 48 + k, primarySim.V[row * K1 + k]);
+        setTexel(kBaseX + r, 48 + wk, primarySim.K[row * K1 + k]);
+        setTexel(vBaseX + r, 48 + wk, primarySim.V[row * K1 + k]);
       }
     }
   }
@@ -322,17 +387,18 @@ export function buildTwoTowerGqaValueAtlas(
   const primaryKvV0: AtlasSlice[] = [];
   const primaryKvK1: AtlasSlice[] = [];
   const primaryKvV1: AtlasSlice[] = [];
-  for (let k = 0; k < K1; k++) {
-    primaryKvK0.push({ rect: makeRect(96, 48 + k, dHead, 1), scale: pScaleK, mode: 0 });
-    primaryKvV0.push({ rect: makeRect(100, 48 + k, dHead, 1), scale: pScaleV, mode: 0 });
-    primaryKvK1.push({ rect: makeRect(104, 48 + k, dHead, 1), scale: pScaleK, mode: 0 });
-    primaryKvV1.push({ rect: makeRect(108, 48 + k, dHead, 1), scale: pScaleV, mode: 0 });
+  for (let wk = 0; wk < pWinLen; wk++) {
+    primaryKvK0.push({ rect: makeRect(96, 48 + wk, dHead, 1), scale: pScaleK, mode: 0 });
+    primaryKvV0.push({ rect: makeRect(100, 48 + wk, dHead, 1), scale: pScaleV, mode: 0 });
+    primaryKvK1.push({ rect: makeRect(104, 48 + wk, dHead, 1), scale: pScaleK, mode: 0 });
+    primaryKvV1.push({ rect: makeRect(108, 48 + wk, dHead, 1), scale: pScaleV, mode: 0 });
   }
 
   const primary: TwoTowerGqaPrimaryAtlasSlices = {
     tokens: T1,
     prefixTokens: P1,
     keyTokens: K1,
+    keyWindow: primaryKeyWindow,
     attentionMaskMode: primarySim.attentionMaskMode,
     maskedScoreCellCount: primaryMaskedScores,
     maskedSoftmaxCellCount: primaryMaskedSoftmax,
@@ -350,12 +416,12 @@ export function buildTwoTowerGqaValueAtlas(
     kvK: [primaryKvK0, primaryKvK1],
     kvV: [primaryKvV0, primaryKvV1],
     scores: [
-      { rect: makeRect(0, 48, K1, T1), scale: pScaleScores, mode: 0 },
-      { rect: makeRect(48, 48, K1, T1), scale: pScaleScores, mode: 0 },
+      { rect: makeRect(0, 48, pWinLen, T1), scale: pScaleScores, mode: 0 },
+      { rect: makeRect(48, 48, pWinLen, T1), scale: pScaleScores, mode: 0 },
     ],
     softmax: [
-      { rect: makeRect(24, 48, K1, T1), scale: 1.0, mode: 1 },
-      { rect: makeRect(72, 48, K1, T1), scale: 1.0, mode: 1 },
+      { rect: makeRect(24, 48, pWinLen, T1), scale: 1.0, mode: 1 },
+      { rect: makeRect(72, 48, pWinLen, T1), scale: 1.0, mode: 1 },
     ],
     vOut: [
       { rect: makeRect(0, 32, 64, T1), scale: pScaleVOut, mode: 0 },
@@ -397,7 +463,10 @@ export function buildTwoTowerGqaValueAtlas(
       }
     }
 
-    // 2c. Secondary Scores & Softmax [K2<=24 cols × T2<=16 rows] at y = 88..88+T2-1
+    // 2c. Secondary Scores & Softmax [wLen2<=24 cols × T2<=16 rows] at y = 88..88+T2-1
+    const secondaryKeyWindow = resolveTwoTowerGqaKeyWindow(K2);
+    const sWinStart = secondaryKeyWindow.windowStart;
+    const sWinLen = secondaryKeyWindow.windowLength;
     let secMaxAbsScore = 1.2;
     let secMaskedScores = 0;
     let secMaskedSoftmax = 0;
@@ -406,7 +475,8 @@ export function buildTwoTowerGqaValueAtlas(
       const h = scoreHeads[grp];
       const headOff = h * T2 * K2;
       for (let q = 0; q < T2; q++) {
-        for (let k = 0; k < K2; k++) {
+        for (let wk = 0; wk < sWinLen; wk++) {
+          const k = sWinStart + wk;
           const visible = isAttentionKeyVisible(secondarySim.attentionMaskMode, P2, q, k, K2);
           const s = secondarySim.Scores[headOff + q * K2 + k];
           if (visible && Number.isFinite(s) && Math.abs(s) > secMaxAbsScore) {
@@ -416,22 +486,23 @@ export function buildTwoTowerGqaValueAtlas(
             secMaskedScores++;
             secMaskedSoftmax++;
           }
-          setTexel(scoreOffsets[grp] + k, 88 + q, s, !visible);
+          setTexel(scoreOffsets[grp] + wk, 88 + q, s, !visible);
           const sm = secondarySim.Softmax[headOff + q * K2 + k];
-          setTexel(softOffsets[grp] + k, 88 + q, sm, !visible);
+          setTexel(softOffsets[grp] + wk, 88 + q, sm, !visible);
         }
       }
     }
 
-    // 2d. Secondary KV0 & KV1 (4 cols × K2<=24 rows) at x=96..111, y=88..88+K2-1
+    // 2d. Secondary KV0 & KV1 (4 cols × wLen2<=24 rows) at x=96..111, y=88..88+wLen2-1
     for (let g = 0; g < 2; g++) {
       const kBaseX = g === 0 ? 96 : 104;
       const vBaseX = g === 0 ? 100 : 108;
-      for (let k = 0; k < K2; k++) {
+      for (let wk = 0; wk < sWinLen; wk++) {
+        const k = sWinStart + wk;
         for (let r = 0; r < dHead; r++) {
           const row = g * dHead + r;
-          setTexel(kBaseX + r, 88 + k, secondarySim.K[row * K2 + k]);
-          setTexel(vBaseX + r, 88 + k, secondarySim.V[row * K2 + k]);
+          setTexel(kBaseX + r, 88 + wk, secondarySim.K[row * K2 + k]);
+          setTexel(vBaseX + r, 88 + wk, secondarySim.V[row * K2 + k]);
         }
       }
     }
@@ -462,11 +533,11 @@ export function buildTwoTowerGqaValueAtlas(
     const secKvV0: AtlasSlice[] = [];
     const secKvK1: AtlasSlice[] = [];
     const secKvV1: AtlasSlice[] = [];
-    for (let k = 0; k < K2; k++) {
-      secKvK0.push({ rect: makeRect(96, 88 + k, dHead, 1), scale: sScaleK, mode: 0 });
-      secKvV0.push({ rect: makeRect(100, 88 + k, dHead, 1), scale: sScaleV, mode: 0 });
-      secKvK1.push({ rect: makeRect(104, 88 + k, dHead, 1), scale: sScaleK, mode: 0 });
-      secKvV1.push({ rect: makeRect(108, 88 + k, dHead, 1), scale: sScaleV, mode: 0 });
+    for (let wk = 0; wk < sWinLen; wk++) {
+      secKvK0.push({ rect: makeRect(96, 88 + wk, dHead, 1), scale: sScaleK, mode: 0 });
+      secKvV0.push({ rect: makeRect(100, 88 + wk, dHead, 1), scale: sScaleV, mode: 0 });
+      secKvK1.push({ rect: makeRect(104, 88 + wk, dHead, 1), scale: sScaleK, mode: 0 });
+      secKvV1.push({ rect: makeRect(108, 88 + wk, dHead, 1), scale: sScaleV, mode: 0 });
     }
 
     secondary = {
@@ -474,6 +545,7 @@ export function buildTwoTowerGqaValueAtlas(
       tokens: T2,
       prefixTokens: P2,
       keyTokens: K2,
+      keyWindow: secondaryKeyWindow,
       attentionMaskMode: secondarySim.attentionMaskMode,
       maskedScoreCellCount: secMaskedScores,
       maskedSoftmaxCellCount: secMaskedSoftmax,
@@ -494,12 +566,12 @@ export function buildTwoTowerGqaValueAtlas(
       kvK: [secKvK0, secKvK1],
       kvV: [secKvV0, secKvV1],
       scores: [
-        { rect: makeRect(0, 88, K2, T2), scale: sScaleScores, mode: 0 },
-        { rect: makeRect(48, 88, K2, T2), scale: sScaleScores, mode: 0 },
+        { rect: makeRect(0, 88, sWinLen, T2), scale: sScaleScores, mode: 0 },
+        { rect: makeRect(48, 88, sWinLen, T2), scale: sScaleScores, mode: 0 },
       ],
       softmax: [
-        { rect: makeRect(24, 88, K2, T2), scale: 1.0, mode: 1 },
-        { rect: makeRect(72, 88, K2, T2), scale: 1.0, mode: 1 },
+        { rect: makeRect(24, 88, sWinLen, T2), scale: 1.0, mode: 1 },
+        { rect: makeRect(72, 88, sWinLen, T2), scale: 1.0, mode: 1 },
       ],
     };
   } else if (secondaryKvCacheFallback !== null && secondaryKvCacheFallback.seqLen > 0) {
@@ -668,7 +740,7 @@ export function verifyTwoTowerGqaAtlasLayout(
 }
 
 
-/** One packing path for cache-only and paired prefix sheets. */
+/** One packing path for cache-only and paired prefix sheets (tail-aligned 24-key window when seqLen > 24). */
 export function packContextKv(
   writer: ReturnType<typeof createRg32fAtlas>,
   secondaryKvCacheFallback: GqaLayerKvCache,
@@ -677,14 +749,18 @@ export function packContextKv(
     const dHead = secondaryKvCacheFallback.dHead;
     const K2 = secondaryKvCacheFallback.seqLen;
     const stride = secondaryKvCacheFallback.maxTokens;
+    const keyWindow = resolveTwoTowerGqaKeyWindow(K2);
+    const winStart = keyWindow.windowStart;
+    const winLen = keyWindow.windowLength;
     for (let g = 0; g < 2; g++) {
       const kBaseX = g === 0 ? 96 : 104;
       const vBaseX = g === 0 ? 100 : 108;
-      for (let k = 0; k < K2; k++) {
+      for (let wk = 0; wk < winLen; wk++) {
+        const k = winStart + wk;
         for (let r = 0; r < dHead; r++) {
           const row = g * dHead + r;
-          setTexel(kBaseX + r, 88 + k, secondaryKvCacheFallback.K[row * stride + k]);
-          setTexel(vBaseX + r, 88 + k, secondaryKvCacheFallback.V[row * stride + k]);
+          setTexel(kBaseX + r, 88 + wk, secondaryKvCacheFallback.K[row * stride + k]);
+          setTexel(vBaseX + r, 88 + wk, secondaryKvCacheFallback.V[row * stride + k]);
         }
       }
     }
@@ -694,17 +770,18 @@ export function packContextKv(
     const secKvV0: AtlasSlice[] = [];
     const secKvK1: AtlasSlice[] = [];
     const secKvV1: AtlasSlice[] = [];
-    for (let k = 0; k < K2; k++) {
-      secKvK0.push({ rect: makeRect(96, 88 + k, dHead, 1), scale: sScaleK, mode: 0 });
-      secKvV0.push({ rect: makeRect(100, 88 + k, dHead, 1), scale: sScaleV, mode: 0 });
-      secKvK1.push({ rect: makeRect(104, 88 + k, dHead, 1), scale: sScaleK, mode: 0 });
-      secKvV1.push({ rect: makeRect(108, 88 + k, dHead, 1), scale: sScaleV, mode: 0 });
+    for (let wk = 0; wk < winLen; wk++) {
+      secKvK0.push({ rect: makeRect(96, 88 + wk, dHead, 1), scale: sScaleK, mode: 0 });
+      secKvV0.push({ rect: makeRect(100, 88 + wk, dHead, 1), scale: sScaleV, mode: 0 });
+      secKvK1.push({ rect: makeRect(104, 88 + wk, dHead, 1), scale: sScaleK, mode: 0 });
+      secKvV1.push({ rect: makeRect(108, 88 + wk, dHead, 1), scale: sScaleV, mode: 0 });
     }
     return {
       kind: 'persistent_cache_only',
       tokens: 0,
       prefixTokens: K2,
       keyTokens: K2,
+      keyWindow,
       attentionMaskMode: null,
       maskedScoreCellCount: 0,
       maskedSoftmaxCellCount: 0,
