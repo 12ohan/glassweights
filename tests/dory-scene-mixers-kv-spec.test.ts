@@ -2635,3 +2635,114 @@ it('Issue #50: distinguishes draftless final_slot_deep_decode from shortened gam
   expect(fullScene.selfSpecMetadata!.positionBars).toHaveLength(5);
   expect(fullScene.selfSpecMetadata!.positionBars[4]!.isBonusSlot).toBe(true);
 });
+
+it('Axis A: gqaRopeScene atlas stays <= 512 KiB at K = 52 single-token decode (32 KiB) and S = 48 long prefill (windowed <= 32 rows)', () => {
+  // 1. S_max = 64 with 12-token prompt + 40 decode steps -> K = 52 on Full attention (p=22)
+  const decodeSession = createDorySession({
+    params: PARAMS,
+    maxPositionEmbeddings: 64,
+    initialBranch: {
+      promptTokens: [1, 10, 4, 18, 40, 25, 26, 57, 29, 30, 31, 37],
+      kLoops: 2,
+      kvCacheMode: 'per_loop',
+      executionMode: 'standard',
+      sampling: { temperature: 0, topK: 0, topP: 1.0 },
+    },
+  });
+  for (let i = 0; i < 40; i += 1) {
+    decodeSession.step();
+  }
+  expect(decodeSession.getActiveBranch()!.committedLen).toBe(52);
+
+  const fullK52 = buildDoryGqaRopeScene(decodeSession, {
+    physicalLayerIdx: 22,
+    loopIteration: 2,
+    selectedQHead: 3,
+  });
+  assertGate4SceneHealth(fullK52, 'gqa_rope.K52.full', DORY_GQA_ROPE_ATLAS_BUDGET_BYTES, 16);
+  expect(fullK52.gqaRopeMetadata!.seqLen).toBe(1);
+  expect(fullK52.gqaRopeMetadata!.kvLen).toBe(52);
+  expect(fullK52.atlasAudit!.byteLength).toBe(32 * 1024);
+  expect(fullK52.atlasAudit!.byteLength).toBeLessThanOrEqual(DORY_MAX_ATLAS_BYTES);
+
+  const swaK52 = buildDoryGqaRopeScene(decodeSession, {
+    physicalLayerIdx: 16,
+    loopIteration: 1,
+    selectedQHead: 0,
+  });
+  assertGate4SceneHealth(swaK52, 'gqa_rope.K52.swa', DORY_GQA_ROPE_ATLAS_BUDGET_BYTES, 16);
+  expect(swaK52.atlasAudit!.byteLength).toBeLessThanOrEqual(DORY_MAX_ATLAS_BYTES);
+
+  // 2. Long prefill S = 48, K = 48 -> cleanly windowed to <= 32 rows, atlas <= 512 KiB, valid DR20 masks
+  const prompt48 = Array.from({ length: 48 }, (_, i) => 6 + ((i * 7) % 50));
+  const prefill48Session = createDorySession({
+    params: PARAMS,
+    maxPositionEmbeddings: 64,
+    initialBranch: {
+      promptTokens: prompt48,
+      kLoops: 2,
+      kvCacheMode: 'per_loop',
+      executionMode: 'standard',
+    },
+  });
+  const raycastSheetCell = (scene: DorySpatialScene, partId: string, row: number, col: number) => {
+    const box = scene.pickBoxes.find((pb) => pb.partId === partId);
+    expect(box, `Missing PickBox '${partId}'`).toBeDefined();
+    const hit = pickMacroBay(makeDirectRayAtBox(box!, row, col, 4.0), [box!], []);
+    expect(hit).not.toBeNull();
+    const cell = pickHitToDoryCell(hit, scene.viewMode);
+    expect(cell).not.toBeNull();
+    return cell!;
+  };
+
+  const fullPrefill48Base = buildDoryGqaRopeScene(prefill48Session, {
+    physicalLayerIdx: 22,
+    loopIteration: 1,
+    selectedQueryRow: 47,
+  });
+  assertGate4SceneHealth(fullPrefill48Base, 'gqa_rope.S48.full', DORY_GQA_ROPE_ATLAS_BUDGET_BYTES, 16);
+  expect(fullPrefill48Base.atlasAudit!.byteLength).toBeLessThanOrEqual(DORY_MAX_ATLAS_BYTES);
+  expect(fullPrefill48Base.gqaRopeMetadata!.rowWindowStart).toBe(16);
+  const fullPrefill48 = buildDoryGqaRopeScene(prefill48Session, {
+    physicalLayerIdx: 22,
+    loopIteration: 1,
+    selectedQueryRow: 47,
+    hoveredCell: raycastSheetCell(fullPrefill48Base, 'gqa_q_pre', 0, 0),
+  });
+  expect(fullPrefill48.activeCellPopover!.coordLabel).toContain('p16:');
+  expect(fullPrefill48.activeCellPopover!.equation).toBe('q_pre[16, 0]');
+
+  const swaPrefill48 = buildDoryGqaRopeScene(prefill48Session, {
+    physicalLayerIdx: 16,
+    loopIteration: 1,
+    selectedQueryRow: 47,
+  });
+  assertGate4SceneHealth(swaPrefill48, 'gqa_rope.S48.swa', DORY_GQA_ROPE_ATLAS_BUDGET_BYTES, 16);
+  expect(swaPrefill48.atlasAudit!.byteLength).toBeLessThanOrEqual(DORY_MAX_ATLAS_BYTES);
+
+  // Also verify View 4 swigluScene stays within budget at S = 48 with accurate windowed popover indices
+  const swiglu48Base = buildDorySwigluScene(prefill48Session, {
+    physicalLayerIdx: 17,
+    loopIteration: 1,
+    selectedTokenRow: 47,
+  });
+  assertGate4SceneHealth(swiglu48Base, 'swiglu.S48', DORY_SWIGLU_ATLAS_BUDGET_BYTES, 0);
+  expect(swiglu48Base.swigluMetadata!.rowWindowStart).toBe(16);
+  const swiglu48TokenHover = buildDorySwigluScene(prefill48Session, {
+    physicalLayerIdx: 17,
+    loopIteration: 1,
+    selectedTokenRow: 47,
+    hoveredCell: raycastSheetCell(swiglu48Base, 'swiglu_gate_pre', 0, 0),
+  });
+  expect(swiglu48TokenHover.activeCellPopover!.coordLabel).toContain('p16:');
+  expect(swiglu48TokenHover.activeCellPopover!.equation).toBe('gate_proj[16, 0]');
+
+  const swiglu48WeightHover = buildDorySwigluScene(prefill48Session, {
+    physicalLayerIdx: 17,
+    loopIteration: 1,
+    selectedTokenRow: 47,
+    hoveredCell: raycastSheetCell(swiglu48Base, 'swiglu_down_proj_weight', 2, 5),
+  });
+  expect(swiglu48WeightHover.activeCellPopover!.coordLabel).toBe('out d2 · in f5');
+  expect(swiglu48WeightHover.activeCellPopover!.equation).toBe('down_proj[2, 5]');
+});

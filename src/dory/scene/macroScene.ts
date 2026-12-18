@@ -2129,7 +2129,7 @@ export function buildDoryMacroScene(
       label: `KV Rail: ${kvRail.totalBanks} Banks`,
       sublabel:
         kvCacheMode === 'per_loop'
-          ? `${kvRail.totalSwaBanks} SWA (W=8, cap=16) + ${kvRail.totalFullBanks} Full (S=32) · ${ratioPerLoopToLastLoop.toFixed(2)}× vs last_loop`
+          ? `${kvRail.totalSwaBanks} SWA (W=8, cap=16) + ${kvRail.totalFullBanks} Full (S=${ctx.params.config.maxPositionEmbeddings}) · ${ratioPerLoopToLastLoop.toFixed(2)}× vs last_loop`
           : `Flat 36 banks (${kvRail.totalSwaBanks} SWA + ${kvRail.totalFullBanks} Full) · overwrites t=k`,
       worldPos: [kvMidX, 0.5 * (CORE_TOP_Y + CORE_BOT_Y), 0.55],
       tone: kvCacheMode === 'per_loop' ? 'swa_cyan' : 'gold',
@@ -2267,7 +2267,7 @@ export function buildDoryMacroScene(
           `so k=1 drafting preserves standalone k=1 fidelity across cycles.`
         : kvCacheMode === 'per_loop'
           ? `Retains 16 + 20k = ${kvRail.totalBanks} logical banks (${kvRail.totalSwaBanks} SWA ring cap=16 + ` +
-            `${kvRail.totalFullBanks} Full cap=32; ${(kvMemorySummary.kvPayloadBytes / 1024).toFixed(0)} KiB mini payload). ` +
+            `${kvRail.totalFullBanks} Full cap=${ctx.params.config.maxPositionEmbeddings}; ${(kvMemorySummary.kvPayloadBytes / 1024).toFixed(0)} KiB mini payload). ` +
             `Invariant to prefill chunking (within D5 tolerance).`
           : `Freezes KV footprint at 36 banks (27 SWA + 9 Full, ${(kvMemorySummary.kvPayloadBytes / 1024).toFixed(0)} KiB mini payload) ` +
             `for any k: loops t < k read committed final-loop history (DoryPastReader) and commit only at t = k, ` +

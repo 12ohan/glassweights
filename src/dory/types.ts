@@ -299,12 +299,12 @@ export interface DoryMiniConfig {
   /** Attention key/value width `h_kv * d_h = 16` (`2.0× d`, prod `0.40× d`). */
   readonly kvProjOutDim: 16;
   readonly vocabSize: 64;
-  readonly maxPositionEmbeddings: 32;
+  readonly maxPositionEmbeddings: number;
   readonly slidingWindow: 8;
   /** Power-of-2 SWA ring capacity (`16 >= W + gamma + 1 = 13`), bitmask `pos & 15` (`DR19`). */
   readonly swaRingCapacity: 16;
-  /** Max transient SWA chunk workspace length `W - 1 + S_max = 39` (`DR24`). */
-  readonly maxTransientSwaWorkspaceLen: 39;
+  /** Max transient SWA chunk workspace length `W - 1 + S_max` (`39` at `S_max=32`, `71` at `S_max=64`, `DR24`). */
+  readonly maxTransientSwaWorkspaceLen: number;
   readonly ropeType: 'default';
   readonly partialRotaryFactor: 1.0;
   readonly ropeThetaSliding: 16;
@@ -337,6 +337,10 @@ export interface DoryMiniConfig {
   readonly maxSessionRetainedBytes: 12_582_912;
   readonly checkpointLruPoolBytes: 3_145_728;
 }
+
+export const DORY_MAX_POSITION_EMBEDDINGS_CEILING = 64 as const;
+export const DORY_SUPPORTED_HORIZONS = Object.freeze([32, 64] as const);
+export type DorySupportedHorizon = (typeof DORY_SUPPORTED_HORIZONS)[number];
 
 export const DORY_MINI_CONFIG: DoryMiniConfig = Object.freeze({
   modelType: 'dory',
@@ -2287,6 +2291,8 @@ export interface DorySessionStartBranchOptions {
 export interface DorySessionCreateOptions {
   readonly params?: DoryModelParameters;
   readonly ropeTables?: DoryDualRopeTables;
+  /** Optional configurable session decode horizon (`16..64`; defaults to `params.config.maxPositionEmbeddings`, i.e. `32`). */
+  readonly maxPositionEmbeddings?: number;
   readonly bounds?: Partial<DorySessionBounds>;
   readonly initialBranch?: DorySessionStartBranchOptions;
   /** Defaults to `true` (starts an initial branch immediately); set `false` for empty session. */

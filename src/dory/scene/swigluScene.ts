@@ -122,6 +122,7 @@ import {
 
 export const DORY_SWIGLU_ATLAS_WIDTH = 128 as const;
 export const DORY_SWIGLU_ATLAS_BUDGET_BYTES = 131_072 as const; // 128.00 KiB <= 512.00 KiB
+export const DORY_SWIGLU_MAX_DISPLAY_ROWS = 32 as const;
 export const DORY_SWIGLU_DEFAULT_LAYER = 17 as const;
 
 const VIEW_DESCRIPTOR = DORY_SPATIAL_VIEW_MODES[3]!; // 'swiglu'
@@ -237,6 +238,7 @@ function buildSwigluHoveredPopover(
     readonly fullSum: number;
     readonly contributions: Float32Array;
   },
+  rowWindowStart = 0,
 ): CellPopoverSpec | null {
   if (!hovered || !hovered.partId) return null;
 
@@ -269,11 +271,12 @@ function buildSwigluHoveredPopover(
   if (!rec) return null;
 
   const row = clampInt(hovered.row ?? 0, 0, rec.gridRows - 1);
+  const traceRow = rowWindowStart + row;
   const col = clampInt(hovered.col ?? 0, 0, rec.gridCols - 1);
   const world = computeSheetCellWorldPos(rec.grid, col, row, 0.5);
   const idx = row * rec.gridCols + col;
   const val = rec.values[idx] ?? 0;
-  const tokLabel = tokenLabels[row] ?? `t${row}`;
+  const tokLabel = tokenLabels[row] ?? `t${traceRow}`;
   const dFf = DORY_MINI_CONFIG.intermediateSize;
 
   if (rec.partId === 'swiglu_suv_gate_raw' || rec.partId === 'swiglu_suv_gate_eff') {
@@ -311,8 +314,9 @@ function buildSwigluHoveredPopover(
   }
 
   if (rec.partId === 'swiglu_product') {
-    const siluVal = mlpTrace.gateSilu[idx] ?? 0;
-    const upVal = mlpTrace.upScaled[idx] ?? 0;
+    const traceIdx = traceRow * rec.gridCols + col;
+    const siluVal = mlpTrace.gateSilu[traceIdx] ?? 0;
+    const upVal = mlpTrace.upScaled[traceIdx] ?? 0;
     const siluSheet = sheetsByPartId.get('swiglu_gate_silu');
     const upSheet = sheetsByPartId.get('swiglu_up_scaled');
     return Object.freeze({
@@ -334,13 +338,13 @@ function buildSwigluHoveredPopover(
   }
 
   if (rec.partId === 'swiglu_ffn_sub_norm') {
-    const rowNorm = vectorL2Norm(mlpTrace.ffnSubNorm, row * dFf, dFf);
+    const rowNorm = vectorL2Norm(mlpTrace.ffnSubNorm, traceRow * dFf, dFf);
     return Object.freeze({
       world,
       tensorLabel: 'ffn_sub_norm M = N_24(SiLU(U_g) * U_u)',
       coordLabel: `${tokLabel} · ch c=${col} · ||M||_2 = ${rowNorm.toFixed(4)}`,
       badge: 'PRE-down_proj L2NORM (24-DIM, eps=1e-6)',
-      equation: `prod[${row},${col}] / sqrt(||prod||_2^2 + 1e-6)`,
+      equation: `prod[${traceRow},${col}] / sqrt(||prod||_2^2 + 1e-6)`,
       valueText: `= ${fmtSigned(val, 4)}`,
     });
   }
@@ -364,7 +368,7 @@ function buildSwigluHoveredPopover(
   }
 
   if (rec.partId === 'swiglu_down_proj_out') {
-    const isFocusedOut = row === metadata.selectedTokenRow && col === metadata.selectedOutputDim;
+    const isFocusedOut = traceRow === metadata.selectedTokenRow && col === metadata.selectedOutputDim;
     const isAccum = isFocusedOut && metadata.revealedIntermediateCount < dFf;
     return Object.freeze({
       world,
@@ -375,8 +379,8 @@ function buildSwigluHoveredPopover(
         : 'BIAS-FREE DOWN PROJECTION',
       equation: isAccum
         ? metadata.revealedIntermediateCount === 0 ? 'empty sum = 0'
-          : `Σ_{c=0..${metadata.revealedIntermediateCount - 1}} M[${row},c] * W_down[${col},c]`
-        : `Σ_{c=0..23} M[${row},c] * W_down[${col},c]`,
+          : `Σ_{c=0..${metadata.revealedIntermediateCount - 1}} M[${traceRow},c] * W_down[${col},c]`
+        : `Σ_{c=0..23} M[${traceRow},c] * W_down[${col},c]`,
       valueText: isAccum
         ? `Σ = ${fmtSigned(accumInfo.partialSum, 4)} (full ${fmtSigned(accumInfo.fullSum, 4)})`
         : `= ${fmtSigned(val, 4)}`,
@@ -409,12 +413,17 @@ function buildSwigluHoveredPopover(
     });
   }
 
+  const isWeightSheet = rec.partId === 'swiglu_down_proj_weight';
   return Object.freeze({
     world,
     tensorLabel: rec.label,
-    coordLabel: `${tokLabel} · ch ${col}`,
-    badge: `Phys L${metadata.physicalLayerIdx} · Pair L${metadata.pairedLayerIdx} · MLP`,
-    equation: `${rec.tensorKey}[${row}, ${col}]`,
+    coordLabel: isWeightSheet ? `out d${row} · in f${col}` : `${tokLabel} · ch ${col}`,
+    badge: isWeightSheet
+      ? `Phys L${metadata.physicalLayerIdx} · Pair L${metadata.pairedLayerIdx} · W_down [8×24]`
+      : `Phys L${metadata.physicalLayerIdx} · Pair L${metadata.pairedLayerIdx} · MLP`,
+    equation: isWeightSheet
+      ? `${rec.tensorKey}[${row}, ${col}]`
+      : `${rec.tensorKey}[${traceRow}, ${col}]`,
     valueText: `= ${fmtSigned(val, 4)}`,
   });
 }
@@ -504,12 +513,20 @@ export function buildDorySwigluScene(
     `Mini d=${d} -> d_ff=${dFf} (${mlpExpansionRatioMini.toFixed(2)}x) vs. ` +
     `Prod d=${DORY_PRODUCTION_SPEC.hiddenSize} -> d_ff=${DORY_PRODUCTION_SPEC.intermediateSize} (${mlpExpansionRatioProd.toFixed(2)}x) · Bias-Free Normalized SwiGLU`;
 
+  const displaySeqLen = Math.min(seqLen, DORY_SWIGLU_MAX_DISPLAY_ROWS);
+  const rowWindowStart =
+    seqLen > displaySeqLen
+      ? clampInt(selectedTokenRow - (displaySeqLen - 1), 0, seqLen - displaySeqLen)
+      : 0;
+  const selectedDisplayRow = selectedTokenRow - rowWindowStart;
+
   const metadata: DorySwigluViewMetadata = Object.freeze({
     physicalLayerIdx,
     pairedLayerIdx: layerSpec.pairedLayerIdx,
     stage,
     loopIteration,
     seqLen,
+    rowWindowStart,
     startPos: trace.startPos,
     selectedTokenRow,
     selectedAbsTokenPos,
@@ -538,7 +555,23 @@ export function buildDorySwigluScene(
   // ==========================================================================
   // 1. PACK LIVE RG32F ATLAS (<= 128 KiB <= 512 KiB, 0 OVERLAPS)
   // ==========================================================================
-  const neededRows = seqLen + Math.max(seqLen, d) + 4;
+  const sliceRowsF32 = (arr: Float32Array, cols: number): Float32Array =>
+    rowWindowStart === 0 && displaySeqLen === seqLen
+      ? arr
+      : arr.subarray(rowWindowStart * cols, (rowWindowStart + displaySeqLen) * cols);
+
+  const gatePreView = sliceRowsF32(mlpTrace.gatePre, dFf);
+  const upPreView = sliceRowsF32(mlpTrace.upPre, dFf);
+  const gateScaledView = sliceRowsF32(mlpTrace.gateScaled, dFf);
+  const upScaledView = sliceRowsF32(mlpTrace.upScaled, dFf);
+  const gateSiluView = sliceRowsF32(mlpTrace.gateSilu, dFf);
+  const hInView = sliceRowsF32(mlpTrace.nlerp.aNorm, d);
+  const productView = sliceRowsF32(mlpTrace.swigluProduct, dFf);
+  const ffnSubNormView = sliceRowsF32(mlpTrace.ffnSubNorm, dFf);
+  const downProjOutView = sliceRowsF32(mlpTrace.downProjOut, d);
+  const nlerpOutView = sliceRowsF32(mlpTrace.nlerp.output, d);
+
+  const neededRows = displaySeqLen + Math.max(displaySeqLen, d) + 4;
   const atlasHeight = Math.min(128, Math.max(16, Math.ceil(neededRows / 16) * 16));
   const atlasPacker = new DoryAtlasPacker(
     DORY_SWIGLU_ATLAS_WIDTH,
@@ -547,38 +580,38 @@ export function buildDorySwigluScene(
   );
 
   // Shelf 1 (width = 24*5 + 8 = 128 exact)
-  const sliceGatePre = atlasPacker.packMatrix('swiglu_gate_pre', mlpTrace.gatePre, seqLen, dFf, {
+  const sliceGatePre = atlasPacker.packMatrix('swiglu_gate_pre', gatePreView, displaySeqLen, dFf, {
     mode: 0,
     physicalLayerIdx,
     loopIteration,
   });
-  const sliceUpPre = atlasPacker.packMatrix('swiglu_up_pre', mlpTrace.upPre, seqLen, dFf, {
+  const sliceUpPre = atlasPacker.packMatrix('swiglu_up_pre', upPreView, displaySeqLen, dFf, {
     mode: 0,
     physicalLayerIdx,
     loopIteration,
   });
   const sliceGateScaled = atlasPacker.packMatrix(
     'swiglu_gate_scaled',
-    mlpTrace.gateScaled,
-    seqLen,
+    gateScaledView,
+    displaySeqLen,
     dFf,
     { mode: 0, physicalLayerIdx, loopIteration },
   );
   const sliceUpScaled = atlasPacker.packMatrix(
     'swiglu_up_scaled',
-    mlpTrace.upScaled,
-    seqLen,
+    upScaledView,
+    displaySeqLen,
     dFf,
     { mode: 0, physicalLayerIdx, loopIteration },
   );
   const sliceGateSilu = atlasPacker.packMatrix(
     'swiglu_gate_silu',
-    mlpTrace.gateSilu,
-    seqLen,
+    gateSiluView,
+    displaySeqLen,
     dFf,
     { mode: 0, physicalLayerIdx, loopIteration },
   );
-  const sliceHIn = atlasPacker.packMatrix('swiglu_h_in', mlpTrace.nlerp.aNorm, seqLen, d, {
+  const sliceHIn = atlasPacker.packMatrix('swiglu_h_in', hInView, displaySeqLen, d, {
     mode: 0,
     physicalLayerIdx,
     loopIteration,
@@ -587,29 +620,29 @@ export function buildDorySwigluScene(
   // Shelf 2 (width = 24*2 + 8*2 + 24 + 24 = 112 <= 128)
   const sliceProduct = atlasPacker.packMatrix(
     'swiglu_product',
-    mlpTrace.swigluProduct,
-    seqLen,
+    productView,
+    displaySeqLen,
     dFf,
     { mode: 0, physicalLayerIdx, loopIteration },
   );
   const sliceFfnSubNorm = atlasPacker.packMatrix(
     'swiglu_ffn_sub_norm',
-    mlpTrace.ffnSubNorm,
-    seqLen,
+    ffnSubNormView,
+    displaySeqLen,
     dFf,
     { mode: 0, physicalLayerIdx, loopIteration },
   );
   const sliceDownProjOut = atlasPacker.packMatrix(
     'swiglu_down_proj_out',
-    mlpTrace.downProjOut,
-    seqLen,
+    downProjOutView,
+    displaySeqLen,
     d,
     { mode: 0, physicalLayerIdx, loopIteration },
   );
   const sliceNlerpOut = atlasPacker.packMatrix(
     'swiglu_nlerp_output',
-    mlpTrace.nlerp.output,
-    seqLen,
+    nlerpOutView,
+    displaySeqLen,
     d,
     { mode: 0, physicalLayerIdx, loopIteration },
   );
@@ -698,7 +731,9 @@ export function buildDorySwigluScene(
   const sheetsByPartId = new Map<string, PlacedSwigluSheet>();
 
   const tokenLabels = Object.freeze(
-    traceTokens.map((tokId, i) => `p${trace.startPos + i}:${decodeDoryToken(tokId)}`),
+    traceTokens
+      .slice(rowWindowStart, rowWindowStart + displaySeqLen)
+      .map((tokId, i) => `p${trace.startPos + rowWindowStart + i}:${decodeDoryToken(tokId)}`),
   );
   const dLabels = Object.freeze(Array.from({ length: d }, (_, c) => `d${c}`));
   const ffLabels = Object.freeze(Array.from({ length: dFf }, (_, c) => `f${c}`));
@@ -706,7 +741,7 @@ export function buildDorySwigluScene(
   const sheetH = 0.068;
   const ex8 = d * 0.26; // 2.08
   const ex24 = dFf * 0.145; // 3.48
-  const seqEz = Math.max(0.62, Math.min(3.1, seqLen * 0.18));
+  const seqEz = Math.max(0.62, Math.min(3.1, displaySeqLen * 0.18));
   const stripEz = 0.36;
   const weightEz = d * 0.17; // 1.36
 
@@ -866,17 +901,17 @@ export function buildDorySwigluScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: d,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     role: SHEET_ROLE_RESIDUAL,
     highlight: SHEET_HL_OPERAND_A,
     slice: sliceHIn,
-    values: mlpTrace.nlerp.aNorm,
+    values: hInView,
     format: 'signed',
     colLabels: dLabels,
     rowLabels: tokenLabels,
     colDimLabel: `d=${d}`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedTokenRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayRow,
   });
 
   // --- COL 1: Bias-Free Gate & Up Projections (`d=8 -> d_ff=24 [3.00x]`) ---
@@ -891,17 +926,17 @@ export function buildDorySwigluScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: dFf,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     role: SHEET_ROLE_ACTIVATION,
     highlight: SHEET_HL_OPERAND_A,
     slice: sliceGatePre,
-    values: mlpTrace.gatePre,
+    values: gatePreView,
     format: 'signed',
     colLabels: ffLabels,
     rowLabels: tokenLabels,
     colDimLabel: `d_ff=${dFf} (3.0x)`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedTokenRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayRow,
     activeCol: selectedChannel,
     includeActiveGrid: false,
   });
@@ -917,17 +952,17 @@ export function buildDorySwigluScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: dFf,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     role: SHEET_ROLE_ACTIVATION,
     highlight: SHEET_HL_OPERAND_B,
     slice: sliceUpPre,
-    values: mlpTrace.upPre,
+    values: upPreView,
     format: 'signed',
     colLabels: ffLabels,
     rowLabels: tokenLabels,
     colDimLabel: `d_ff=${dFf} (3.0x)`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedTokenRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayRow,
     activeCol: selectedChannel,
     includeActiveGrid: false,
   });
@@ -993,17 +1028,17 @@ export function buildDorySwigluScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: dFf,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     role: SHEET_ROLE_ACTIVATION,
     highlight: SHEET_HL_PATHWAY,
     slice: sliceGateScaled,
-    values: mlpTrace.gateScaled,
+    values: gateScaledView,
     format: 'signed',
     colLabels: ffLabels,
     rowLabels: tokenLabels,
     colDimLabel: `d_ff=${dFf}`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedTokenRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayRow,
     activeCol: selectedChannel,
     includeActiveGrid: false,
   });
@@ -1019,17 +1054,17 @@ export function buildDorySwigluScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: dFf,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     role: SHEET_ROLE_ACTIVATION,
     highlight: SHEET_HL_OPERAND_B,
     slice: sliceUpScaled,
-    values: mlpTrace.upScaled,
+    values: upScaledView,
     format: 'signed',
     colLabels: ffLabels,
     rowLabels: tokenLabels,
     colDimLabel: `d_ff=${dFf}`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedTokenRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayRow,
     activeCol: selectedChannel,
     includeActiveGrid: false,
   });
@@ -1155,17 +1190,17 @@ export function buildDorySwigluScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: dFf,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     role: SHEET_ROLE_ACTIVATION,
     highlight: SHEET_HL_OPERAND_A,
     slice: sliceGateSilu,
-    values: mlpTrace.gateSilu,
+    values: gateSiluView,
     format: 'signed',
     colLabels: ffLabels,
     rowLabels: tokenLabels,
     colDimLabel: `d_ff=${dFf}`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedTokenRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayRow,
     activeCol: selectedChannel,
     includeActiveGrid: false,
   });
@@ -1181,17 +1216,17 @@ export function buildDorySwigluScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: dFf,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     role: SHEET_ROLE_ACTIVATION,
     highlight: SHEET_HL_PATHWAY,
     slice: sliceProduct,
-    values: mlpTrace.swigluProduct,
+    values: productView,
     format: 'signed',
     colLabels: ffLabels,
     rowLabels: tokenLabels,
     colDimLabel: `d_ff=${dFf}`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedTokenRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayRow,
     activeCol: selectedChannel,
   });
 
@@ -1206,17 +1241,17 @@ export function buildDorySwigluScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: dFf,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     role: SHEET_ROLE_NORM,
     highlight: SHEET_HL_BF16_GOLD,
     slice: sliceFfnSubNorm,
-    values: mlpTrace.ffnSubNorm,
+    values: ffnSubNormView,
     format: 'signed',
     colLabels: ffLabels,
     rowLabels: tokenLabels,
     colDimLabel: `d_ff=${dFf}`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedTokenRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayRow,
     activeCol: selectedChannel,
   });
 
@@ -1288,17 +1323,17 @@ export function buildDorySwigluScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: d,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     role: SHEET_ROLE_ACTIVATION,
     highlight: SHEET_HL_OPERAND_B,
     slice: sliceDownProjOut,
-    values: mlpTrace.downProjOut,
+    values: downProjOutView,
     format: 'signed',
     colLabels: dLabels,
     rowLabels: tokenLabels,
     colDimLabel: `d=${d}`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedTokenRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayRow,
     activeCol: selectedOutputDim,
     activeValueOverride: isPartialAccum ? accumInfo.partialSum : null,
     activeValueTextOverride: isPartialAccum ? `Σ${fmtSigned(accumInfo.partialSum, 2)}` : null,
@@ -1363,30 +1398,30 @@ export function buildDorySwigluScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: d,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     role: SHEET_ROLE_RESIDUAL,
     highlight: SHEET_HL_ACTIVE,
     slice: sliceNlerpOut,
-    values: mlpTrace.nlerp.output,
+    values: nlerpOutView,
     format: 'signed',
     colLabels: dLabels,
     rowLabels: tokenLabels,
     colDimLabel: `d=${d}`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedTokenRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayRow,
     activeCol: selectedOutputDim,
   });
 
-  // Highlight selected `(selectedTokenRow, selectedChannel)` cell on product & ffn_sub_norm,
-  // and `(selectedTokenRow, selectedOutputDim)` cell on down_proj_out & nlerp_output
+  // Highlight selected `(selectedDisplayRow, selectedChannel)` cell on product & ffn_sub_norm,
+  // and `(selectedDisplayRow, selectedOutputDim)` cell on down_proj_out & nlerp_output
   const activeFill = { r: 0.863, g: 0.298, b: 0.204, a: 0.18, borderAlpha: 0.9 };
   flatFlow.addCellHighlightOnFrame(
     sheetFfnSubNorm.frame,
-    selectedTokenRow,
-    selectedTokenRow,
+    selectedDisplayRow,
+    selectedDisplayRow,
     selectedChannel,
     selectedChannel,
-    seqLen,
+    displaySeqLen,
     dFf,
     0.044,
     activeFill,
@@ -1396,11 +1431,11 @@ export function buildDorySwigluScene(
   );
   flatFlow.addCellHighlightOnFrame(
     sheetDownOut.frame,
-    selectedTokenRow,
-    selectedTokenRow,
+    selectedDisplayRow,
+    selectedDisplayRow,
     selectedOutputDim,
     selectedOutputDim,
-    seqLen,
+    displaySeqLen,
     d,
     0.044,
     activeFill,
@@ -1870,6 +1905,7 @@ export function buildDorySwigluScene(
       metadata,
       tokenLabels,
       accumInfo,
+      rowWindowStart,
     );
   const activeCellPopover = options.hoveredCell ? resolvePopover(options.hoveredCell) : null;
 

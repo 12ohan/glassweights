@@ -1044,16 +1044,18 @@ export function buildDoryKvCompareScene(
   const swaRingLoop = swaRingBank.loopSlot;
   const swaRingInfo = inspectSwaRingSlots(swaRingBank, promptLen, config.slidingWindow);
 
-  // 4. Pack Live RG32F Atlas (128 x 128 = 128.00 KiB <= 256 KiB <= 512 KiB, 0 overlaps)
-  const atlasPacker = new DoryAtlasPacker(
-    DORY_KV_COMPARE_ATLAS_WIDTH,
-    DORY_KV_COMPARE_ATLAS_HEIGHT,
-    DORY_KV_COMPARE_ATLAS_BUDGET_BYTES,
-  );
-
   const seqLen = perLoopAttn.seqLen;
   const kvLen = perLoopAttn.kvLen;
   const kvDim = config.kvProjOutDim; // 16
+
+  // 4. Pack Live RG32F Atlas (128 x 128 = 128 KiB for <= 32, 128 x 256 = 256 KiB <= 512 KiB for <= 64)
+  const kvCompareAtlasHeight =
+    seqLen <= 32 && kvLen <= 32 ? DORY_KV_COMPARE_ATLAS_HEIGHT : 256;
+  const atlasPacker = new DoryAtlasPacker(
+    DORY_KV_COMPARE_ATLAS_WIDTH,
+    kvCompareAtlasHeight,
+    DORY_KV_COMPARE_ATLAS_BUDGET_BYTES,
+  );
 
   const perLoopProbsH0 = sliceHeadMatrix(perLoopAttn.probs, 0, seqLen, kvLen);
   const perLoopScoresH0 = sliceHeadMatrix(perLoopAttn.scores, 0, seqLen, kvLen);

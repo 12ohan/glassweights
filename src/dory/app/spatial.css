@@ -1408,7 +1408,8 @@ input {
 .dory-dock-segmented,
 .dory-dock-k-tablist,
 .dory-dock-kv-group,
-.dory-dock-mode-group {
+.dory-dock-mode-group,
+.dory-dock-horizon-group {
   display: inline-flex;
   align-items: center;
   gap: 2px;
@@ -1580,6 +1581,33 @@ input {
 
 .dory-dock-btn--primary:hover:not(:disabled) {
   background: var(--dory-recurrent);
+}
+
+.dory-dock-loop-btn.is-active {
+  background: var(--dory-prelude-bg);
+  border-color: var(--dory-prelude-accent);
+  color: var(--dory-prelude);
+}
+
+.dory-dock-stream-btn {
+  font-family: var(--dory-font-mono);
+  font-size: 11px;
+}
+
+.dory-dock-stream-btn.is-active {
+  background: var(--dory-oxide-bg);
+  border-color: var(--dory-oxide-accent);
+  color: var(--dory-oxide);
+}
+
+.dory-dock-horizon-wrap {
+  gap: 4px;
+}
+
+.dory-dock-horizon-btn.is-active {
+  background: var(--dory-prelude-bg);
+  border-color: var(--dory-prelude-border);
+  color: var(--dory-prelude);
 }
 
 .dory-dock-scrubber {
@@ -1865,7 +1893,27 @@ input {
 .dory-range-input {
   margin-inline: 0;
   width: 100%;
+  min-width: 0;
   accent-color: var(--dory-prelude-accent);
+}
+
+.dory-reveal-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.dory-reveal-row .dory-range-input {
+  flex: 1 1 auto;
+  width: auto;
+}
+
+.dory-reveal-play-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  padding: 3px 7px;
+  font-size: 10.5px;
 }
 
 .dory-checkbox-label {
@@ -2167,8 +2215,8 @@ input {
   .dory-timeline-dock {
     display: grid;
     padding-block: 5px;
-    grid-template-columns: 1fr minmax(0, 34%);
-    gap: 4px 16px;
+    grid-template-columns: 1fr minmax(240px, 26%);
+    gap: 4px 10px;
   }
   .dory-dock-telemetry {
     grid-column: 2;
@@ -2176,19 +2224,28 @@ input {
     flex-direction: column;
     align-items: flex-start;
     justify-content: center;
+    gap: 3px;
+  }
+  .dory-dock-pill {
+    padding: 2px 7px;
+    font-size: 10px;
   }
   .dory-dock-k-btn,
-  .dory-dock-toggle-btn {
+  .dory-dock-toggle-btn,
+  .dory-dock-horizon-btn {
     padding-inline: 5px;
   }
   .dory-dock-temp-label {
     min-width: 0;
   }
   .dory-dock-temp-slider {
-    width: 60px;
+    width: 52px;
+  }
+  .dory-dock-prompt-select {
+    max-width: 102px;
   }
   .dory-dock-row {
-    column-gap: 5px;
+    column-gap: 4px;
   }
   .dory-dock-dr18-notice {
     grid-column: 1 / -1;
@@ -2389,4 +2446,36 @@ input {
   .dory-stage-hud-row { flex-wrap: nowrap; }
   .dory-stage-title-card:not([open]) .dory-stage-title { display: none; }
   .dory-stage-title-card:not([open]) .dory-compact-title { display: inline; }
+}
+
+@media (max-height: 450px) {
+  .dory-topbar {
+    padding: 4px 10px;
+    min-height: 34px;
+    gap: 6px;
+  }
+  .dory-dock-host {
+    max-height: 36dvh;
+  }
+  .dory-timeline-dock {
+    padding: 4px 10px;
+    gap: 3px;
+  }
+  .dory-dock-row--config {
+    min-height: 24px;
+  }
+  .dory-dock-row--transport {
+    padding-top: 3px;
+  }
+  .dory-dock-btn,
+  .dory-dock-seg-btn,
+  .dory-dock-k-btn,
+  .dory-dock-toggle-btn {
+    padding: 2px 6px;
+    font-size: 10.5px;
+  }
+  .dory-dock-pill {
+    padding: 1px 6px;
+    font-size: 10px;
+  }
 }

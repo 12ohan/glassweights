@@ -32,10 +32,12 @@ import {
   DORY_DEFAULT_GREEDY_SAMPLING,
   DORY_MINI_CONFIG,
   DORY_SPEC_CONTRACT_A_BADGE,
+  DORY_SUPPORTED_HORIZONS,
   type DoryExecutionMode,
   type DoryKvCacheMode,
   type DorySamplingConfig,
   type DorySession,
+  type DorySupportedHorizon,
   type DorySupportedLoopCount,
 } from '../types';
 import {
@@ -125,6 +127,10 @@ export interface BuildDoryTimelineDockStateOptions {
   readonly promptPresetId?: DoryPromptPresetId;
   readonly allowExtrapolationDepths?: boolean;
   readonly isPlaying?: boolean;
+  readonly loopPlayback?: boolean;
+  readonly isStreamDecoding?: boolean;
+  readonly streamDecodeMode?: 'none' | 'batch10' | 'horizon';
+  readonly streamDecodeRemaining?: number;
   readonly tourActive?: boolean;
   readonly activeRecordId?: string | null;
   readonly dr18ForkNotice?: string | null;
@@ -143,6 +149,10 @@ export function buildDoryTimelineDockState(
 ): DoryTimelineDockState {
 
   const isPlaying = opts.isPlaying === true;
+  const loopPlayback = opts.loopPlayback === true;
+  const isStreamDecoding = opts.isStreamDecoding === true;
+  const streamDecodeMode = isStreamDecoding ? (opts.streamDecodeMode ?? 'horizon') : 'none';
+  const streamDecodeRemaining = isStreamDecoding ? Math.max(0, Math.trunc(opts.streamDecodeRemaining ?? 0)) : 0;
   const tourActive = opts.tourActive === true;
 
   const activeRecord =
@@ -250,6 +260,10 @@ export function buildDoryTimelineDockState(
     haltReason,
     isHistoricalCursor,
     isPlaying,
+    loopPlayback,
+    isStreamDecoding,
+    streamDecodeMode,
+    streamDecodeRemaining,
     tourActive,
     executedDepthLabel,
     dr18ForkNotice: opts.dr18ForkNotice ?? null,
@@ -489,7 +503,34 @@ export function createDoryTimelineDock(
     }
   });
 
-  primaryRow.append(depthWrap, kvGroup, modeGroup, tempWrap, promptSelect);
+  // 1f. Configurable Decode Horizon Toggle (`S_max = 32 | 64`)
+  const horizonWrap = makeEl('div', 'dory-dock-group dory-dock-horizon-wrap');
+  horizonWrap.appendChild(makeEl('span', 'dory-dock-group-label', 'S_max'));
+  const horizonGroup = makeEl('div', 'dory-dock-segmented dory-dock-horizon-group');
+  horizonGroup.setAttribute('role', 'group');
+  horizonGroup.setAttribute('aria-label', 'Session decode horizon S_max (32 or 64 tokens)');
+
+  const horizonButtons: { readonly val: DorySupportedHorizon; readonly btn: HTMLButtonElement }[] =
+    [];
+  for (let i = 0; i < DORY_SUPPORTED_HORIZONS.length; i += 1) {
+    const hVal = DORY_SUPPORTED_HORIZONS[i]!;
+    const btn = makeBtn(
+      'dory-dock-seg-btn dory-dock-toggle-btn dory-dock-horizon-btn',
+      String(hVal),
+      `dory-dock-horizon-${hVal}`,
+      `Set session decode horizon S_max=${hVal} tokens`,
+      hVal === 64
+        ? 'Extended horizon S_max=64 (supports +40 decode steps within 3.00 MiB checkpoint LRU)'
+        : 'Canonical parity horizon S_max=32',
+    );
+    btn.setAttribute('aria-pressed', hVal === DORY_MINI_CONFIG.maxPositionEmbeddings ? 'true' : 'false');
+    btn.addEventListener('click', () => callbacks.onSelectHorizon?.(hVal));
+    horizonButtons.push({ val: hVal, btn });
+    horizonGroup.appendChild(btn);
+  }
+  horizonWrap.appendChild(horizonGroup);
+
+  primaryRow.append(depthWrap, kvGroup, modeGroup, tempWrap, promptSelect, horizonWrap);
 
   // --------------------------------------------------------------------------
   // ROW 2: TRAJECTORY TRANSPORT, SCRUBBER, BRANCH SELECT/FORK & LIVE TELEMETRY
@@ -512,10 +553,20 @@ export function createDoryTimelineDock(
     'dory-dock-btn',
     '▶ Play',
     'dory-dock-play-pause',
-    'Play or pause trajectory replay',
+    'Play, replay, or pause trajectory playback',
   );
   playBtn.setAttribute('aria-pressed', 'false');
   playBtn.addEventListener('click', () => callbacks.onTogglePlay());
+
+  const loopBtn = makeBtn(
+    'dory-dock-btn dory-dock-loop-btn',
+    '↻ Loop',
+    'dory-dock-loop-toggle',
+    'Toggle loop replay (1.5s dwell at end)',
+    'Opt-in loop replay (default OFF; 1,500 ms dwell at timeline end)',
+  );
+  loopBtn.setAttribute('aria-pressed', 'false');
+  loopBtn.addEventListener('click', () => callbacks.onToggleLoop?.());
 
   const stepFwdBtn = makeBtn(
     'dory-dock-btn',
@@ -550,7 +601,37 @@ export function createDoryTimelineDock(
   );
   executeBtn.addEventListener('click', () => callbacks.onExecuteNextStep());
 
-  transportGroup.append(stepBackBtn, playBtn, stepFwdBtn, scrubber, stepReadout, executeBtn);
+  const stream10Btn = makeBtn(
+    'dory-dock-btn dory-dock-stream-btn',
+    '+10',
+    'dory-dock-stream-10',
+    'Stream up to 10 decode steps (1 step per tick)',
+    'Non-blocking streaming decode: 1 step per playback tick (click again to stop)',
+  );
+  stream10Btn.setAttribute('aria-pressed', 'false');
+  stream10Btn.addEventListener('click', () => callbacks.onStreamDecodeBatch?.(10));
+
+  const streamHorizonBtn = makeBtn(
+    'dory-dock-btn dory-dock-stream-btn',
+    'Run',
+    'dory-dock-stream-horizon',
+    'Stream decode to S_max horizon (1 step per tick)',
+    'Non-blocking streaming decode to S_max horizon: 1 step per tick (click again to stop)',
+  );
+  streamHorizonBtn.setAttribute('aria-pressed', 'false');
+  streamHorizonBtn.addEventListener('click', () => callbacks.onStreamDecodeToHorizon?.());
+
+  transportGroup.append(
+    stepBackBtn,
+    playBtn,
+    loopBtn,
+    stepFwdBtn,
+    scrubber,
+    stepReadout,
+    executeBtn,
+    stream10Btn,
+    streamHorizonBtn,
+  );
 
   // 2b. Immutable Branch Switcher, Fork & Reset
   const branchGroup = makeEl('div', 'dory-dock-branches');
@@ -676,21 +757,38 @@ export function createDoryTimelineDock(
     tempLabel.textContent =
       tempVal === 0 ? 'T=0.00 (Greedy)' : `T=${tempVal.toFixed(2)} (Stoch)`;
 
-    // 5. Prompt preset selector
+    // 5. Prompt preset selector & decode horizon toggle (`32 / 64`)
     promptSelect.disabled = state.tourActive;
     if (promptSelect.value !== state.promptPresetId) {
       promptSelect.value = state.promptPresetId;
     }
+    for (let i = 0; i < horizonButtons.length; i += 1) {
+      const item = horizonButtons[i]!;
+      const active = state.maxSeqLen === item.val;
+      item.btn.classList.toggle('is-active', active);
+      item.btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      item.btn.disabled = state.tourActive;
+    }
 
     // 6. Transport buttons & trajectory scrubber (preserved strictly in-place)
-    stepBackBtn.disabled = state.tourActive || !state.canStepBack;
-    stepFwdBtn.disabled = state.tourActive || !state.canStepForward;
-    playBtn.disabled = state.tourActive || state.totalRecordsInBranch <= 1;
-    playBtn.textContent = state.isPlaying ? '⏸ Pause' : '▶ Play';
-    playBtn.setAttribute('aria-pressed', state.isPlaying ? 'true' : 'false');
-
     const maxIdx = Math.max(0, state.totalRecordsInBranch - 1);
     const clampedIdx = Math.max(0, Math.min(maxIdx, state.currentStepIndex));
+    const atEnd = state.totalRecordsInBranch > 1 && clampedIdx >= maxIdx;
+
+    stepBackBtn.disabled = state.tourActive || !state.canStepBack;
+    stepFwdBtn.disabled = state.tourActive || !state.canStepForward;
+    playBtn.disabled = state.tourActive || (state.totalRecordsInBranch <= 1 && !state.isStreamDecoding);
+    playBtn.textContent = state.isPlaying
+      ? '⏸ Pause'
+      : atEnd
+        ? '▶ Replay'
+        : '▶ Play';
+    playBtn.setAttribute('aria-pressed', state.isPlaying ? 'true' : 'false');
+
+    loopBtn.disabled = state.tourActive;
+    loopBtn.classList.toggle('is-active', state.loopPlayback);
+    loopBtn.setAttribute('aria-pressed', state.loopPlayback ? 'true' : 'false');
+
     if (scrubber.max !== String(maxIdx)) {
       scrubber.max = String(maxIdx);
     }
@@ -710,6 +808,22 @@ export function createDoryTimelineDock(
       : state.haltReason
         ? `Halted (${state.haltReason})`
         : '+ Step';
+
+    const streamingBatch = state.isStreamDecoding && state.streamDecodeMode === 'batch10';
+    const streamingHorizon = state.isStreamDecoding && state.streamDecodeMode === 'horizon';
+    stream10Btn.disabled =
+      state.tourActive || (!streamingBatch && !state.canExecuteStep);
+    stream10Btn.classList.toggle('is-active', streamingBatch);
+    stream10Btn.setAttribute('aria-pressed', streamingBatch ? 'true' : 'false');
+    stream10Btn.textContent = streamingBatch
+      ? `⏸ Stop (${state.streamDecodeRemaining})`
+      : '+10';
+
+    streamHorizonBtn.disabled =
+      state.tourActive || (!streamingHorizon && !state.canExecuteStep);
+    streamHorizonBtn.classList.toggle('is-active', streamingHorizon);
+    streamHorizonBtn.setAttribute('aria-pressed', streamingHorizon ? 'true' : 'false');
+    streamHorizonBtn.textContent = streamingHorizon ? '⏸ Stop' : 'Run';
 
     // 7. Branch switcher `<select>`: rebuild `<option>` elements ONLY when signature changes
     const nextBranchSig = computeDoryBranchOptionsSignature(state.branches);

@@ -1265,10 +1265,10 @@ export function buildDoryHypersphereScene(
     );
   }
 
-  // 5. Pack live RG32F Atlas (compact 64x64 = 32 KiB for k <= 27, 64x128 = 64 KiB for larger k)
+  // 5. Pack live RG32F Atlas (compact 64x64 = 32 KiB for k <= 27 & S <= 56, 64x128 = 64 KiB for larger)
   const trajRows = exploratoryPca.points.length; // 1 + 2*kLoops
   const atlasHeight =
-    trajRows <= 56
+    Math.max(trajRows, seqLen) <= 56
       ? DORY_HYPERSPHERE_ATLAS_DEFAULT_HEIGHT
       : DORY_HYPERSPHERE_ATLAS_EXTENDED_HEIGHT;
   const atlasPacker = new DoryAtlasPacker(

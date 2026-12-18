@@ -1003,6 +1003,13 @@ describe('spatialApp.ts pure Node state machines (idle-RAF, atlas dedup, switche
       selectedQueryRow: 4,
       selectedKeyCol: 1,
     });
+    // Windowed S > 32 prefill click offsets selectedQueryRow by rowWindowStart
+    expect(resolveDoryPickInteraction('gqa_rope', probPick, 4, 16)).toEqual({
+      gqaLayerIdx: 22,
+      selectedQHead: 7,
+      selectedQueryRow: 20,
+      selectedKeyCol: 1,
+    });
     // Odd layer ignored for gqaLayerIdx
     expect(
       resolveDoryPickInteraction(
@@ -1510,34 +1517,32 @@ describe('spatialApp.ts pure Node state machines (idle-RAF, atlas dedup, switche
       expect(app.getState().isPlaying).toBe(true);
       expect(stepReadout.textContent).toBe('Step 2 / 3 · Hist');
 
-      // Second interval advances r1 -> r2 (head)
+      // Second interval advances r1 -> r2 (head) and stops cleanly on the EXACT landing tick (BUG-4: zero dead 850ms Pause tick!)
       advancePlaybackInterval();
       expect(app.getState().activeRecordId).toBe(headRecId);
       expect(stepReadout.textContent).toBe('Step 3 / 3');
-
-      // Next interval detects head and stops playback cleanly (`rafActive === false`)
-      advancePlaybackInterval();
       expect(app.getState().isPlaying).toBe(false);
       expect(app.debug.rafActive).toBe(false);
-      expect(app.getState().activeRecordId).toBe(headRecId);
-      expect(playBtn.textContent).toBe('▶ Play');
+      expect(playBtn.textContent).toBe('▶ Replay');
 
-      // Starting Play from a non-head record (r1) MUST NOT rewind to r0
+      // Starting Play from a non-head record (r1) MUST NOT rewind to r0 and shows `▶ Play`
       stepBackBtn.click();
       expect(app.getState().activeRecordId).toBe(r1Id);
       expect(stepReadout.textContent).toBe('Step 2 / 3 · Hist');
+      expect(playBtn.textContent).toBe('▶ Play');
 
       playBtn.click();
       expect(app.getState().isPlaying).toBe(true);
       expect(app.getState().activeRecordId).toBe(r1Id);
       expect(stepReadout.textContent).toBe('Step 2 / 3 · Hist');
+      expect(playBtn.textContent).toBe('⏸ Pause');
 
-      // Advances from r1 -> head, then stops cleanly
+      // Advances from r1 -> head and stops cleanly on the exact arrival tick
       advancePlaybackInterval();
       expect(app.getState().activeRecordId).toBe(headRecId);
-      advancePlaybackInterval();
       expect(app.getState().isPlaying).toBe(false);
       expect(app.debug.rafActive).toBe(false);
+      expect(playBtn.textContent).toBe('▶ Replay');
 
       app.dispose();
     } finally {
@@ -2361,9 +2366,14 @@ describe('timelineDock.ts contracts (presets, depth/KV badges, DR18 state & DOM 
         'dory-dock-prompt-select',
         'dory-dock-step-back',
         'dory-dock-play-pause',
+        'dory-dock-loop-toggle',
         'dory-dock-step-forward',
         'dory-dock-scrubber',
         'dory-dock-execute-step',
+        'dory-dock-stream-10',
+        'dory-dock-stream-horizon',
+        'dory-dock-horizon-32',
+        'dory-dock-horizon-64',
         'dory-dock-branch-select',
         'dory-dock-fork-branch',
         'dory-dock-reset-session',
@@ -2449,6 +2459,7 @@ describe('Static architectural isolation & clean-room guardrails across all src/
       'src/shared/modelSwitcher',
       'src/shared/overlayLayout',
       'src/shared/pinchZoom',
+      'src/shared/playback',
     ]);
 
     // Raw specifier collision guard: ensure no import/export specifier under `src/dory/`
@@ -2941,5 +2952,434 @@ describe('Issues #43 (Bookends), #50 (catch-up labels), #51 (inspector collapse 
       s.step();
     }
     expect(buildDoryTimelineDockState(s).canExecuteStep).toBe(false);
+  });
+});
+
+describe('Dory Play-UX (BUG-4, Loop, SwiGLU 36-Step Reveal, Axis A Stream Decode, DPR, URL Deep-Link & P3-2)', () => {
+  it('BUG-4 + Opt-In Loop: dwells LOOP_END_DWELL_MS=1500ms before wrapping and auto-pauses on view switch, scrub, branch switch, tour entry, and webglcontextlost', () => {
+    const harness = createMockDomHarness();
+    harness.stubGlobalDocument();
+    const { flushRaf } = harness.stubGlobalWindow();
+
+    try {
+      const host = harness.makeNode('div');
+      const app = createDorySpatialApp({
+        host: host as unknown as HTMLElement,
+        initialViewMode: 'macro',
+        initialKLoops: 1,
+        attachDebugHandle: true,
+      });
+
+      app.debug.stepSession();
+      const headRecId = app.getState().activeRecordId!;
+      const playBtn = harness.findByTestId(host, 'dory-dock-play-pause')!;
+      const loopBtn = harness.findByTestId(host, 'dory-dock-loop-toggle')!;
+      const scrubber = harness.findByTestId(host, 'dory-dock-scrubber')!;
+      const canvas = harness.findByTestId(host, 'dory-webgl-canvas')!;
+
+      // Default Loop is OFF and Play at end displays ▶ Replay
+      expect(app.getState().loopPlayback).toBe(false);
+      expect(loopBtn.getAttribute('aria-pressed')).toBe('false');
+      expect(playBtn.textContent).toBe('▶ Replay');
+
+      // Enable opt-in Loop toggle
+      loopBtn.click();
+      expect(app.getState().loopPlayback).toBe(true);
+      expect(loopBtn.getAttribute('aria-pressed')).toBe('true');
+
+      let clockMs = 1000;
+      // Prime RAF clock (first tick after idle anchors `lastTimestampMs` with dtMs=0)
+      const primeAndTickMs = (ms: number): void => {
+        flushRaf(clockMs);
+        const steps = Math.ceil(ms / 100);
+        for (let i = 0; i < steps; i += 1) {
+          clockMs += 100;
+          flushRaf(clockMs);
+        }
+      };
+      const tickMs = (ms: number): void => {
+        const steps = Math.ceil(ms / 100);
+        for (let i = 0; i < steps; i += 1) {
+          clockMs += 100;
+          flushRaf(clockMs);
+        }
+      };
+
+      // Start Replay -> rewinds immediately to record 0
+      playBtn.click();
+      const r0Id = app.getState().activeRecordId!;
+      expect(r0Id).not.toBe(headRecId);
+      expect(app.getState().isPlaying).toBe(true);
+
+      // Two 850 ms steps advance r0 -> r1 -> r2 (head), staying playing while Loop=ON
+      primeAndTickMs(900);
+      tickMs(900);
+      expect(app.getState().activeRecordId).toBe(headRecId);
+      expect(app.getState().isPlaying).toBe(true);
+
+      // Still at head after 1000 ms (< LOOP_END_DWELL_MS=1500 ms)
+      tickMs(1000);
+      expect(app.getState().activeRecordId).toBe(headRecId);
+      expect(app.getState().isPlaying).toBe(true);
+
+      // Wraps cleanly back to r0 once 1500 ms dwell elapses
+      tickMs(600);
+      expect(app.getState().activeRecordId).toBe(r0Id);
+      expect(app.getState().isPlaying).toBe(true);
+
+      // Auto-pause on branch switch
+      const branchId0 = app.debug.activeBranchId!;
+      app.debug.forkBranch();
+      expect(app.getState().isPlaying).toBe(false);
+      app.debug.switchBranch(branchId0);
+      playBtn.click();
+      expect(app.getState().isPlaying).toBe(true);
+      const branchSelect = harness.findByTestId(host, 'dory-dock-branch-select')!;
+      branchSelect.value = branchSelect.children[1]!.value;
+      branchSelect.dispatchEvent('change');
+      expect(app.getState().isPlaying).toBe(false);
+      app.debug.switchBranch(branchId0);
+
+      // Auto-pause on view switch (and settles to idle after camera fly)
+      playBtn.click();
+      expect(app.getState().isPlaying).toBe(true);
+      harness.findByTestId(host, 'dory-view-tab-swiglu')!.click();
+      expect(app.getState().isPlaying).toBe(false);
+      tickMs(600);
+      expect(app.debug.rafActive).toBe(false);
+
+      // Auto-pause on manual scrub
+      playBtn.click();
+      expect(app.getState().isPlaying).toBe(true);
+      scrubber.value = '1';
+      scrubber.dispatchEvent('input');
+      expect(app.getState().isPlaying).toBe(false);
+      expect(playBtn.textContent).toBe('▶ Play');
+
+      // Auto-pause on tour entry
+      playBtn.click();
+      expect(app.getState().isPlaying).toBe(true);
+      app.debug.startTour(0);
+      expect(app.getState().isPlaying).toBe(false);
+      app.debug.exitTour();
+
+      // Auto-pause on webglcontextlost
+      playBtn.click();
+      expect(app.getState().isPlaying).toBe(true);
+      canvas.dispatchEvent('webglcontextlost', { preventDefault: () => {} });
+      expect(app.getState().isPlaying).toBe(false);
+      expect(app.debug.rafActive).toBe(false);
+
+      app.dispose();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('Axis B: View 4 SwiGLU 36-sub-step Accum Reveal Play rewinds 100% -> 0%, loops with 0 B RAM & 0 extra atlas uploads, and auto-pauses cleanly', () => {
+    const harness = createMockDomHarness();
+    harness.stubGlobalDocument();
+    const { flushRaf } = harness.stubGlobalWindow();
+
+    try {
+      const host = harness.makeNode('div');
+      const app = createDorySpatialApp({
+        host: host as unknown as HTMLElement,
+        initialViewMode: 'swiglu',
+        initialKLoops: 1,
+        attachDebugHandle: true,
+      });
+
+      const revPlayBtn = harness.findByTestId(host, 'dory-swiglu-reveal-play')!;
+      const revSlider = harness.findByTestId(host, 'dory-swiglu-reveal-slider')!;
+      const canvas = harness.findByTestId(host, 'dory-webgl-canvas')!;
+
+      expect(app.getState().focus.swigluAccumReveal).toBe(1);
+      expect(app.getState().swigluRevealPlaying).toBe(false);
+      expect(revPlayBtn.textContent).toBe('▶ Play');
+
+      const memBefore = app.debug.memoryAudit.totalSessionRetainedBytes;
+      const uploadsBefore = app.debug.atlasUploadCount;
+
+      // Clicking Play at 100% immediately rewinds to 0%
+      revPlayBtn.click();
+      expect(app.getState().swigluRevealPlaying).toBe(true);
+      expect(app.getState().focus.swigluAccumReveal).toBe(0);
+      expect(revPlayBtn.textContent).toBe('⏸ Pause');
+      expect(app.debug.rafActive).toBe(true);
+
+      // Step through all 36 micro-reveal sub-steps (prime clock + 36 × 100 ms) -> hits 100%
+      let clockMs = 1000;
+      flushRaf(clockMs);
+      for (let i = 0; i < 36; i += 1) {
+        clockMs += 100;
+        flushRaf(clockMs);
+      }
+      expect(app.getState().focus.swigluAccumReveal).toBeCloseTo(1, 6);
+      expect(app.getState().swigluRevealPlaying).toBe(true);
+      // 0 B session RAM growth and 0 extra atlas uploads across full sweep
+      expect(app.debug.memoryAudit.totalSessionRetainedBytes).toBe(memBefore);
+      expect(app.debug.atlasUploadCount).toBe(uploadsBefore);
+
+      // Wraps smoothly back to 0% after end dwell
+      for (let i = 0; i < 5; i += 1) {
+        clockMs += 100;
+        flushRaf(clockMs);
+      }
+      expect(app.getState().focus.swigluAccumReveal).toBeLessThan(0.2);
+
+      // Auto-pause on manual slider drag
+      revSlider.value = '0.5';
+      revSlider.dispatchEvent('input');
+      expect(app.getState().swigluRevealPlaying).toBe(false);
+      expect(revPlayBtn.textContent).toBe('▶ Play');
+
+      // Auto-pause on view switch
+      revPlayBtn.click();
+      expect(app.getState().swigluRevealPlaying).toBe(true);
+      harness.findByTestId(host, 'dory-view-tab-macro')!.click();
+      expect(app.getState().swigluRevealPlaying).toBe(false);
+
+      // Auto-pause on tour entry
+      harness.findByTestId(host, 'dory-view-tab-swiglu')!.click();
+      harness.findByTestId(host, 'dory-swiglu-reveal-play')!.click();
+      expect(app.getState().swigluRevealPlaying).toBe(true);
+      app.debug.startTour(0);
+      expect(app.getState().swigluRevealPlaying).toBe(false);
+      app.debug.exitTour();
+
+      // Auto-pause on webglcontextlost
+      harness.findByTestId(host, 'dory-swiglu-reveal-play')!.click();
+      expect(app.getState().swigluRevealPlaying).toBe(true);
+      canvas.dispatchEvent('webglcontextlost', { preventDefault: () => {} });
+      expect(app.getState().swigluRevealPlaying).toBe(false);
+      expect(app.debug.rafActive).toBe(false);
+
+      app.dispose();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('Axis A: horizon 64 + non-blocking 1-step/tick streaming decode (+10 & Run) cancels cleanly on Stop, View Switch, and Reset', () => {
+    const harness = createMockDomHarness();
+    harness.stubGlobalDocument();
+    const { flushRaf } = harness.stubGlobalWindow();
+
+    try {
+      const host = harness.makeNode('div');
+      const app = createDorySpatialApp({
+        host: host as unknown as HTMLElement,
+        initialViewMode: 'macro',
+        initialKLoops: 2,
+        attachDebugHandle: true,
+      });
+
+      expect(app.debug.maxPositionEmbeddings).toBe(32);
+
+      // Switch horizon to S_max = 64 via UI button
+      harness.findByTestId(host, 'dory-dock-horizon-64')!.click();
+      expect(app.debug.maxPositionEmbeddings).toBe(64);
+      const startCommitted = app.debug.committedLen;
+
+      const stream10Btn = harness.findByTestId(host, 'dory-dock-stream-10')!;
+      const streamRunBtn = harness.findByTestId(host, 'dory-dock-stream-horizon')!;
+
+      // Clicking +10 streams 1 decode step per tick (not a synchronous burst!)
+      stream10Btn.click();
+      expect(app.getState().isStreamDecoding).toBe(true);
+      expect(app.debug.committedLen).toBe(startCommitted);
+
+      let clockMs = 1000;
+      const tickStreamStep = (): void => {
+        flushRaf(clockMs);
+        for (let i = 0; i < 2; i += 1) {
+          clockMs += 100;
+          flushRaf(clockMs);
+        }
+      };
+
+      tickStreamStep();
+      expect(app.debug.committedLen).toBe(startCommitted + 1);
+      expect(app.getState().isStreamDecoding).toBe(true);
+
+      // Clicking again cancels cleanly
+      stream10Btn.click();
+      expect(app.getState().isStreamDecoding).toBe(false);
+      expect(app.debug.rafActive).toBe(false);
+
+      // Run to Horizon cancels cleanly on View Switch and Reset
+      streamRunBtn.click();
+      expect(app.getState().isStreamDecoding).toBe(true);
+      tickStreamStep();
+      expect(app.debug.committedLen).toBe(startCommitted + 2);
+      harness.findByTestId(host, 'dory-view-tab-gqa_rope')!.click();
+      expect(app.getState().isStreamDecoding).toBe(false);
+
+      streamRunBtn.click();
+      expect(app.getState().isStreamDecoding).toBe(true);
+      harness.findByTestId(host, 'dory-dock-reset-session')!.click();
+      expect(app.getState().isStreamDecoding).toBe(false);
+      for (let i = 0; i < 6; i += 1) {
+        clockMs += 100;
+        flushRaf(clockMs);
+      }
+      expect(app.debug.rafActive).toBe(false);
+
+      app.dispose();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('Live DPR watcher (watchDevicePixelRatio) refreshes viewport on DPR transition and detaches cleanly on dispose()', () => {
+    const harness = createMockDomHarness();
+    harness.stubGlobalDocument();
+    const dprListeners = new Set<() => void>();
+    let currentDpr = 1;
+    let rafScheduleCount = 0;
+
+    let nextHandle = 1;
+    const rafQueue = new Map<number, (nowMs: number) => void>();
+    vi.stubGlobal('requestAnimationFrame', (cb: (nowMs: number) => void) => {
+      rafScheduleCount += 1;
+      const h = nextHandle++;
+      rafQueue.set(h, cb);
+      return h;
+    });
+    vi.stubGlobal('cancelAnimationFrame', (h: number) => {
+      rafQueue.delete(h);
+    });
+    vi.stubGlobal('window', {
+      innerWidth: 1280,
+      innerHeight: 720,
+      get devicePixelRatio() {
+        return currentDpr;
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      matchMedia: (query: string) => ({
+        matches: false,
+        media: query,
+        addEventListener: (_ev: string, fn: () => void) => {
+          if (query.includes('dppx')) dprListeners.add(fn);
+        },
+        removeEventListener: (_ev: string, fn: () => void) => {
+          if (query.includes('dppx')) dprListeners.delete(fn);
+        },
+      }),
+    });
+
+    try {
+      const host = harness.makeNode('div');
+      const app = createDorySpatialApp({
+        host: host as unknown as HTMLElement,
+        initialViewMode: 'macro',
+        initialKLoops: 1,
+        attachDebugHandle: true,
+      });
+
+      expect(dprListeners.size).toBe(1);
+      const rafsBefore = rafScheduleCount;
+
+      // Simulate monitor move 1x -> 2x DPR
+      currentDpr = 2;
+      for (const fn of Array.from(dprListeners)) fn();
+      expect(rafScheduleCount).toBeGreaterThan(rafsBefore);
+      expect(dprListeners.size).toBe(1); // re-subscribed for new DPR
+
+      // Dispose MUST detach the DPR media listener cleanly
+      app.dispose();
+      expect(dprListeners.size).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('URL deep-linking reads ?view=&step= on boot and syncs history.replaceState on view/step switches', () => {
+    const harness = createMockDomHarness();
+    harness.stubGlobalDocument();
+    const replacedUrls: string[] = [];
+    const mockLocation = {
+      pathname: '/dory/',
+      search: '?view=gqa_rope&step=3&keep=1',
+      hash: '#anchor',
+    };
+    vi.stubGlobal('requestAnimationFrame', () => 1);
+    vi.stubGlobal('cancelAnimationFrame', () => {});
+    vi.stubGlobal('window', {
+      innerWidth: 1280,
+      innerHeight: 720,
+      devicePixelRatio: 1,
+      location: mockLocation,
+      history: {
+        state: null,
+        replaceState: (_state: unknown, _title: string, nextUrl: string) => {
+          replacedUrls.push(nextUrl);
+          const qIdx = nextUrl.indexOf('?');
+          const hIdx = nextUrl.indexOf('#');
+          mockLocation.search = qIdx >= 0 ? nextUrl.slice(qIdx, hIdx >= 0 ? hIdx : undefined) : '';
+        },
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      matchMedia: () => ({ matches: false }),
+    });
+
+    try {
+      const host = harness.makeNode('div');
+      const app = createDorySpatialApp({
+        host: host as unknown as HTMLElement,
+        initialKLoops: 1,
+        attachDebugHandle: true,
+      });
+
+      // Booted directly into View 3 (`gqa_rope`) at step index 3 (4th record: Step 4 / 4)
+      expect(app.getState().viewMode).toBe('gqa_rope');
+      expect(harness.findByTestId(host, 'dory-dock-step-readout')!.textContent).toBe('Step 4 / 4');
+
+      // Switching view and stepping updates URL query while preserving unrelated params & hash
+      harness.findByTestId(host, 'dory-view-tab-swiglu')!.click();
+      expect(mockLocation.search).toContain('view=swiglu');
+      expect(mockLocation.search).toContain('step=3');
+      expect(mockLocation.search).toContain('keep=1');
+
+      harness.findByTestId(host, 'dory-dock-step-back')!.click();
+      expect(mockLocation.search).toContain('view=swiglu');
+      expect(mockLocation.search).toContain('step=2');
+      expect(replacedUrls[replacedUrls.length - 1]).toContain('#anchor');
+
+      app.dispose();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('P3-2: stepBlockReason() avoids running a dry-run forward pass during refreshDock()', () => {
+    const baseParams = getDefaultDoryModelParameters();
+    let layerReads = 0;
+    const countingLayers = new Proxy([...baseParams.layers], {
+      get(target, prop, receiver) {
+        if (prop === '0') layerReads += 1;
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const countingParams = { ...baseParams, layers: countingLayers };
+    const session = createDorySession({
+      params: countingParams,
+      initialBranch: {
+        promptTokens: DORY_PROMPT_PRESETS[0]!.tokens,
+        kLoops: 2,
+        kvCacheMode: 'per_loop',
+        sampling: { temperature: 0 },
+      },
+    });
+
+    const readsBefore = layerReads;
+    expect(session.stepBlockReason()).toBeNull();
+    expect(session.stepBlockReason({ forkSampling: { temperature: 0.7, topK: 0, topP: 0.95 } })).toBeNull();
+    buildDoryTimelineDockState(session);
+    // ZERO forward passes touched during stepBlockReason() and buildDoryTimelineDockState()
+    expect(layerReads).toBe(readsBefore);
   });
 });

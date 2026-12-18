@@ -145,6 +145,7 @@ import {
 
 export const DORY_GQA_ROPE_ATLAS_WIDTH = 256 as const;
 export const DORY_GQA_ROPE_ATLAS_BUDGET_BYTES = DORY_MAX_ATLAS_BYTES; // 524,288 B = 512.00 KiB
+export const DORY_GQA_ROPE_MAX_DISPLAY_ROWS = 32 as const;
 export const DORY_GQA_ROPE_DEFAULT_SWA_LAYER = 16 as const;
 export const DORY_GQA_ROPE_DEFAULT_FULL_LAYER = 22 as const;
 
@@ -420,6 +421,7 @@ function buildGqaHoveredPopover(
   config: DoryMiniConfig,
   tokenLabels: readonly string[],
   kvColLabels: readonly string[],
+  rowWindowStart = 0,
 ): CellPopoverSpec | null {
   if (!hovered || !hovered.partId) return null;
 
@@ -455,11 +457,12 @@ function buildGqaHoveredPopover(
   if (!rec) return null;
 
   const row = clampInt(hovered.row ?? 0, 0, rec.gridRows - 1);
+  const traceRow = rowWindowStart + row;
   const col = clampInt(hovered.col ?? 0, 0, rec.gridCols - 1);
   const world = computeSheetCellWorldPos(rec.grid, col, row, 0.5);
   const idx = row * rec.gridCols + col;
   const val = rec.values[idx] ?? 0;
-  const tokLabel = tokenLabels[row] ?? `q${row}`;
+  const tokLabel = tokenLabels[row] ?? `q${traceRow}`;
   const dH = DORY_MINI_CONFIG.headDim;
 
   // Score & Softmax plates (`gqa_scores_h0..7`, `gqa_probs_h0..7`)
@@ -468,7 +471,7 @@ function buildGqaHoveredPopover(
     const kvh = rec.kvHeadIndex ?? Math.floor(qh / DORY_MINI_CONFIG.kvGroupSize);
     const isScore = rec.partId.startsWith('gqa_scores_h');
     const isMasked = rec.masked !== undefined && (rec.masked[idx] ?? 0) > 0.5;
-    const qAbs = attnTrace.startPos + row;
+    const qAbs = attnTrace.startPos + traceRow;
     const kAbs = attnTrace.kvAbsPositions[col] ?? col;
     const diff = qAbs - kAbs;
     const writerLoop = attnTrace.kvWriterLoops[col] ?? 0;
@@ -483,6 +486,13 @@ function buildGqaHoveredPopover(
       diff < 0
         ? `future key (q=${qAbs} < k=${kAbs})`
         : `outside SWA window W=${DORY_MINI_CONFIG.slidingWindow} (q-k=${diff} >= 8)`;
+
+    const chunkKeyRow = col - attnTrace.pastLen - rowWindowStart;
+    const hasVisibleChunkKey =
+      col >= attnTrace.pastLen &&
+      kCacheSheet !== undefined &&
+      chunkKeyRow >= 0 &&
+      chunkKeyRow < kCacheSheet.gridRows;
 
     return Object.freeze({
       world,
@@ -499,7 +509,7 @@ function buildGqaHoveredPopover(
           : `masked -> 0.0000 (G-channel = 1.0, diff=${diff})`
         : isScore
           ? `d_h^(-1/2) * <sqk^2 * N(RoPE(q)), N(RoPE(k))> (bank #${attnTrace.bankSlotId})`
-          : `softmax(score[${row}, :]) over visible ${metadata.attentionKind === 'sliding_attention' ? 'W<=8' : 'causal'} keys`,
+          : `softmax(score[${traceRow}, :]) over visible ${metadata.attentionKind === 'sliding_attention' ? 'W<=8' : 'causal'} keys`,
       valueText: isMasked
         ? isScore
           ? '= -inf'
@@ -509,12 +519,12 @@ function buildGqaHoveredPopover(
           : `= ${val.toFixed(4)}`,
       operandColors: isMasked
         ? undefined
-        : col < attnTrace.pastLen
-          ? Object.freeze(['indigo'] as const)
-          : Object.freeze(['indigo', 'teal'] as const),
+        : hasVisibleChunkKey
+          ? Object.freeze(['indigo', 'teal'] as const)
+          : Object.freeze(['indigo'] as const),
       sourceWorlds:
         !isMasked && qScaledSheet
-          ? col >= attnTrace.pastLen && kCacheSheet
+          ? hasVisibleChunkKey
             ? Object.freeze([
                 {
                   world: computeSheetCellWorldPos(qScaledSheet.grid, qh * dH, row, 0.5),
@@ -524,7 +534,7 @@ function buildGqaHoveredPopover(
                   world: computeSheetCellWorldPos(
                     kCacheSheet.grid,
                     kvh * dH,
-                    Math.max(0, Math.min(attnTrace.seqLen - 1, col - attnTrace.pastLen)),
+                    chunkKeyRow,
                     0.5,
                   ),
                   role: 'teal' as const,
@@ -571,7 +581,7 @@ function buildGqaHoveredPopover(
   }
 
   if (rec.partId === 'gqa_gate_values') {
-    const gRaw = attnTrace.gPre[idx] ?? 0;
+    const gRaw = attnTrace.gPre[traceRow * rec.gridCols + col] ?? 0;
     const sGateSq = attnTrace.effectiveSGateSq[col] ?? 0;
     return Object.freeze({
       world,
@@ -584,7 +594,11 @@ function buildGqaHoveredPopover(
   }
 
   if (rec.partId === 'gqa_attn_sub_norm') {
-    const rowNorm = vectorL2Norm(attnTrace.attnSubNorm, row * DORY_MINI_CONFIG.qProjOutDim, DORY_MINI_CONFIG.qProjOutDim);
+    const rowNorm = vectorL2Norm(
+      attnTrace.attnSubNorm,
+      traceRow * DORY_MINI_CONFIG.qProjOutDim,
+      DORY_MINI_CONFIG.qProjOutDim,
+    );
     return Object.freeze({
       world,
       tensorLabel: 'attn_sub_norm = N_64(C * sigma)',
@@ -633,7 +647,7 @@ function buildGqaHoveredPopover(
           : rec.partId === 'gqa_v_new' || rec.partId === 'gqa_g_pre'
             ? 'UNNORMALIZED PROJECTION (NO L2NORM)'
             : `Phys L${metadata.physicalLayerIdx} · Pair L${metadata.pairedLayerIdx}`,
-    equation: `${rec.tensorKey}[${row}, ${col}]`,
+    equation: `${rec.tensorKey}[${traceRow}, ${col}]`,
     valueText: `= ${fmtSigned(val, 4)}`,
   });
 }
@@ -772,6 +786,16 @@ export function buildDoryGqaRopeScene(
     `vs. Prod q_dim=${DORY_PRODUCTION_SPEC.qProjOutDim} (${qExpansionRatioProd.toFixed(2)}x d=${DORY_PRODUCTION_SPEC.hiddenSize}), ` +
     `kv_dim=${DORY_PRODUCTION_SPEC.kvProjOutDim} (${kvDimRatioProd.toFixed(2)}x d=${DORY_PRODUCTION_SPEC.hiddenSize}) · 4:1 GQA`;
 
+  // Guard atlas height for S_max <= 64: single-token decode (S=1, K<=64) needs only 32 KiB;
+  // if a multi-token prefill exceeds 32 query rows, window to <= 32 rows containing selectedQueryRow
+  // so atlas bytes stay strictly <= 480 KiB <= DORY_MAX_ATLAS_BYTES (512 KiB).
+  const displaySeqLen = Math.min(seqLen, DORY_GQA_ROPE_MAX_DISPLAY_ROWS);
+  const rowWindowStart =
+    seqLen > displaySeqLen
+      ? clampInt(selectedQueryRow - (displaySeqLen - 1), 0, seqLen - displaySeqLen)
+      : 0;
+  const selectedDisplayQueryRow = selectedQueryRow - rowWindowStart;
+
   const metadata: DoryGqaRopeViewMetadata = Object.freeze({
     physicalLayerIdx,
     pairedLayerIdx: layerSpec.pairedLayerIdx,
@@ -791,6 +815,7 @@ export function buildDoryGqaRopeScene(
     selectedKeyAbsPos,
     selectedRotaryPlane,
     seqLen,
+    rowWindowStart,
     startPos: attnTrace.startPos,
     pastLen: attnTrace.pastLen,
     kvLen,
@@ -819,9 +844,49 @@ export function buildDoryGqaRopeScene(
   // ==========================================================================
   // 1. PACK LIVE RG32F ATLAS (<= 512 KiB, 0 OVERLAPS, LIVE G-CHANNEL DR20)
   // ==========================================================================
+  const sliceRowsF32 = (arr: Float32Array, cols: number): Float32Array =>
+    rowWindowStart === 0 && displaySeqLen === seqLen
+      ? arr
+      : arr.subarray(rowWindowStart * cols, (rowWindowStart + displaySeqLen) * cols);
+  const displayTokenLabels =
+    rowWindowStart === 0 && displaySeqLen === seqLen
+      ? tokenLabels
+      : Object.freeze(tokenLabels.slice(rowWindowStart, rowWindowStart + displaySeqLen));
+  const displayMaskVisible =
+    rowWindowStart === 0 && displaySeqLen === seqLen
+      ? attnTrace.maskVisible
+      : attnTrace.maskVisible.subarray(
+          rowWindowStart * kvLen,
+          (rowWindowStart + displaySeqLen) * kvLen,
+        );
+  const displayMaskInverted =
+    rowWindowStart === 0 && displaySeqLen === seqLen
+      ? maskInverted
+      : maskInverted.subarray(
+          rowWindowStart * kvLen,
+          (rowWindowStart + displaySeqLen) * kvLen,
+        );
+
+  const qPreView = sliceRowsF32(attnTrace.qPre, qDim);
+  const qRotView = sliceRowsF32(attnTrace.qRot, qDim);
+  const qNormView = sliceRowsF32(attnTrace.qNorm, qDim);
+  const qScaledView = sliceRowsF32(attnTrace.qScaled, qDim);
+  const gPreView = sliceRowsF32(attnTrace.gPre, qDim);
+  const attnContextView = sliceRowsF32(attnTrace.attnContext, qDim);
+  const gateValuesView = sliceRowsF32(attnTrace.gateValues, qDim);
+  const gatedContextView = sliceRowsF32(attnTrace.gatedContext, qDim);
+  const attnSubNormView = sliceRowsF32(attnTrace.attnSubNorm, qDim);
+  const kPreView = sliceRowsF32(attnTrace.kPre, kvDim);
+  const kRotView = sliceRowsF32(attnTrace.kRot, kvDim);
+  const kCacheView = sliceRowsF32(attnTrace.kCache, kvDim);
+  const vNewView = sliceRowsF32(attnTrace.vNew, kvDim);
+  const hInView = sliceRowsF32(attnTrace.nlerp.aNorm, d);
+  const oProjView = sliceRowsF32(attnTrace.oProjOut, d);
+  const nlerpOutView = sliceRowsF32(attnTrace.nlerp.output, d);
+
   const platesPerShelf = Math.max(1, Math.floor(DORY_GQA_ROPE_ATLAS_WIDTH / Math.max(1, kvLen)));
   const causalShelfCount = Math.ceil((2 * hQ) / platesPerShelf);
-  const neededRows = 3 * seqLen + causalShelfCount * seqLen + 4;
+  const neededRows = 3 * displaySeqLen + causalShelfCount * displaySeqLen + 4;
   const atlasHeight = Math.min(256, Math.max(16, Math.ceil(neededRows / 16) * 16));
   const atlasPacker = new DoryAtlasPacker(
     DORY_GQA_ROPE_ATLAS_WIDTH,
@@ -829,93 +894,93 @@ export function buildDoryGqaRopeScene(
     DORY_GQA_ROPE_ATLAS_BUDGET_BYTES,
   );
 
-  // Pack all height-seqLen activation matrices first (packs tightly into exactly 3 shelves of width 256)
-  const sliceQPre = atlasPacker.packMatrix('gqa_q_pre', attnTrace.qPre, seqLen, qDim, {
+  // Pack all height-displaySeqLen activation matrices first (packs tightly into exactly 3 shelves of width 256)
+  const sliceQPre = atlasPacker.packMatrix('gqa_q_pre', qPreView, displaySeqLen, qDim, {
     mode: 0,
     physicalLayerIdx,
     loopIteration,
   });
-  const sliceQRot = atlasPacker.packMatrix('gqa_q_rot', attnTrace.qRot, seqLen, qDim, {
+  const sliceQRot = atlasPacker.packMatrix('gqa_q_rot', qRotView, displaySeqLen, qDim, {
     mode: 0,
     physicalLayerIdx,
     loopIteration,
   });
-  const sliceQNorm = atlasPacker.packMatrix('gqa_q_norm', attnTrace.qNorm, seqLen, qDim, {
+  const sliceQNorm = atlasPacker.packMatrix('gqa_q_norm', qNormView, displaySeqLen, qDim, {
     mode: 0,
     physicalLayerIdx,
     loopIteration,
   });
-  const sliceQScaled = atlasPacker.packMatrix('gqa_q_scaled', attnTrace.qScaled, seqLen, qDim, {
+  const sliceQScaled = atlasPacker.packMatrix('gqa_q_scaled', qScaledView, displaySeqLen, qDim, {
     mode: 0,
     physicalLayerIdx,
     loopIteration,
   });
 
-  const sliceGPre = atlasPacker.packMatrix('gqa_g_pre', attnTrace.gPre, seqLen, qDim, {
+  const sliceGPre = atlasPacker.packMatrix('gqa_g_pre', gPreView, displaySeqLen, qDim, {
     mode: 0,
     physicalLayerIdx,
     loopIteration,
   });
   const sliceContext = atlasPacker.packMatrix(
     'gqa_attn_context',
-    attnTrace.attnContext,
-    seqLen,
+    attnContextView,
+    displaySeqLen,
     qDim,
     { mode: 0, physicalLayerIdx, loopIteration },
   );
   const sliceGateValues = atlasPacker.packMatrix(
     'gqa_gate_values',
-    attnTrace.gateValues,
-    seqLen,
+    gateValuesView,
+    displaySeqLen,
     qDim,
     { mode: 1, fixedScale: 1.0, physicalLayerIdx, loopIteration },
   );
   const sliceGatedContext = atlasPacker.packMatrix(
     'gqa_gated_context',
-    attnTrace.gatedContext,
-    seqLen,
+    gatedContextView,
+    displaySeqLen,
     qDim,
     { mode: 0, physicalLayerIdx, loopIteration },
   );
 
   const sliceAttnSubNorm = atlasPacker.packMatrix(
     'gqa_attn_sub_norm',
-    attnTrace.attnSubNorm,
-    seqLen,
+    attnSubNormView,
+    displaySeqLen,
     qDim,
     { mode: 0, physicalLayerIdx, loopIteration },
   );
-  const sliceKPre = atlasPacker.packMatrix('gqa_k_pre', attnTrace.kPre, seqLen, kvDim, {
+  const sliceKPre = atlasPacker.packMatrix('gqa_k_pre', kPreView, displaySeqLen, kvDim, {
     mode: 0,
     physicalLayerIdx,
     loopIteration,
   });
-  const sliceKRot = atlasPacker.packMatrix('gqa_k_rot', attnTrace.kRot, seqLen, kvDim, {
+  const sliceKRot = atlasPacker.packMatrix('gqa_k_rot', kRotView, displaySeqLen, kvDim, {
     mode: 0,
     physicalLayerIdx,
     loopIteration,
   });
-  const sliceKCache = atlasPacker.packMatrix('gqa_k_cache', attnTrace.kCache, seqLen, kvDim, {
+  const sliceKCache = atlasPacker.packMatrix('gqa_k_cache', kCacheView, displaySeqLen, kvDim, {
     mode: 0,
     physicalLayerIdx,
     loopIteration,
   });
-  const sliceVNew = atlasPacker.packMatrix('gqa_v_new', attnTrace.vNew, seqLen, kvDim, {
+  const sliceVNew = atlasPacker.packMatrix('gqa_v_new', vNewView, displaySeqLen, kvDim, {
     mode: 0,
     physicalLayerIdx,
     loopIteration,
   });
-  const sliceHIn = atlasPacker.packMatrix('gqa_h_in', attnTrace.nlerp.aNorm, seqLen, d, {
+  const sliceHIn = atlasPacker.packMatrix('gqa_h_in', hInView, displaySeqLen, d, {
     mode: 0,
     physicalLayerIdx,
     loopIteration,
   });
-  const sliceOProj = atlasPacker.packMatrix('gqa_o_proj_out', attnTrace.oProjOut, seqLen, d, {
+  const sliceOProj = atlasPacker.packMatrix('gqa_o_proj_out', oProjView, displaySeqLen, d, {
     mode: 0,
     physicalLayerIdx,
     loopIteration,
   });
-  const sliceNlerpOut = atlasPacker.packMatrix('gqa_nlerp_output', attnTrace.nlerp.output, seqLen, d, {
+  const sliceNlerpOut = atlasPacker.packMatrix('gqa_nlerp_output', nlerpOutView, displaySeqLen, d, {
     mode: 0,
     physicalLayerIdx,
     loopIteration,
@@ -926,12 +991,13 @@ export function buildDoryGqaRopeScene(
   const headProbSlices: AtlasSlice[] = [];
   const headScoreArrays: Float32Array[] = [];
   const headProbArrays: Float32Array[] = [];
-  const headMatrixLen = seqLen * kvLen;
+  const fullHeadMatrixLen = seqLen * kvLen;
+  const displayHeadMatrixLen = displaySeqLen * kvLen;
 
   for (let qh = 0; qh < hQ; qh += 1) {
-    const start = qh * headMatrixLen;
-    const scoreArr = attnTrace.scores.subarray(start, start + headMatrixLen);
-    const probArr = attnTrace.probs.subarray(start, start + headMatrixLen);
+    const start = qh * fullHeadMatrixLen + rowWindowStart * kvLen;
+    const scoreArr = attnTrace.scores.subarray(start, start + displayHeadMatrixLen);
+    const probArr = attnTrace.probs.subarray(start, start + displayHeadMatrixLen);
     headScoreArrays.push(scoreArr);
     headProbArrays.push(probArr);
 
@@ -939,8 +1005,8 @@ export function buildDoryGqaRopeScene(
       atlasPacker.packCausalMatrix(
         `gqa_scores_h${qh}`,
         scoreArr,
-        attnTrace.maskVisible,
-        seqLen,
+        displayMaskVisible,
+        displaySeqLen,
         kvLen,
         0,
         { physicalLayerIdx, loopIteration },
@@ -950,8 +1016,8 @@ export function buildDoryGqaRopeScene(
       atlasPacker.packCausalMatrix(
         `gqa_probs_h${qh}`,
         probArr,
-        attnTrace.maskVisible,
-        seqLen,
+        displayMaskVisible,
+        displaySeqLen,
         kvLen,
         1,
         { fixedScale: 1.0, physicalLayerIdx, loopIteration },
@@ -1034,11 +1100,11 @@ export function buildDoryGqaRopeScene(
   const ex8 = d * 0.24; // 1.92
   const ex16 = kvDim * 0.16; // 2.56
   const ex64 = qDim * 0.068; // 4.352
-  const seqEz = Math.max(0.56, Math.min(2.6, seqLen * 0.16));
+  const seqEz = Math.max(0.56, Math.min(2.6, displaySeqLen * 0.16));
   const stripEz = 0.34;
 
   const plateEx = Math.max(0.78, Math.min(1.24, kvLen * 0.085));
-  const plateEz = Math.max(0.62, Math.min(1.06, seqLen * 0.075));
+  const plateEz = Math.max(0.62, Math.min(1.06, displaySeqLen * 0.075));
   const headPitchZ = plateEz + 0.36;
   const kvGroupPitchX = plateEx + 0.38;
 
@@ -1179,18 +1245,18 @@ export function buildDoryGqaRopeScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: d,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_RESIDUAL,
     highlight: SHEET_HL_OPERAND_A,
     slice: sliceHIn,
-    values: attnTrace.nlerp.aNorm,
+    values: hInView,
     format: 'signed',
     colLabels: dChannelLabels,
-    rowLabels: tokenLabels,
+    rowLabels: displayTokenLabels,
     colDimLabel: `d=${d}`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedQueryRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayQueryRow,
   });
 
   // --- COL 1: Bias-Free Projections (Q: 8->64 [8x], K/V: 8->16 [2x], Gate: 8->64 [8x]) ---
@@ -1210,18 +1276,18 @@ export function buildDoryGqaRopeScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: qDim,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_ACTIVATION,
     highlight: SHEET_HL_OPERAND_A,
     slice: sliceQPre,
-    values: attnTrace.qPre,
+    values: qPreView,
     format: 'signed',
     colLabels: qChannelLabels,
-    rowLabels: tokenLabels,
+    rowLabels: displayTokenLabels,
     colDimLabel: `q_dim=${qDim} (8.0x)`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedQueryRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayQueryRow,
     activeCol: selectedQHead * dH + selectedRotaryPlane,
     includeActiveGrid: false,
   });
@@ -1237,18 +1303,18 @@ export function buildDoryGqaRopeScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: kvDim,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_KV_K,
     highlight: SHEET_HL_OPERAND_B,
     slice: sliceKPre,
-    values: attnTrace.kPre,
+    values: kPreView,
     format: 'signed',
     colLabels: kvChannelLabels,
-    rowLabels: tokenLabels,
+    rowLabels: displayTokenLabels,
     colDimLabel: `kv_dim=${kvDim}`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedQueryRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayQueryRow,
     activeCol: selectedKvHead * dH + selectedRotaryPlane,
     includeActiveGrid: false,
   });
@@ -1264,18 +1330,18 @@ export function buildDoryGqaRopeScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: kvDim,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_KV_V,
     highlight: SHEET_HL_NORMAL,
     slice: sliceVNew,
-    values: attnTrace.vNew,
+    values: vNewView,
     format: 'signed',
     colLabels: kvChannelLabels,
-    rowLabels: tokenLabels,
+    rowLabels: displayTokenLabels,
     colDimLabel: `kv_dim=${kvDim}`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedQueryRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayQueryRow,
     includeActiveGrid: false,
   });
 
@@ -1290,18 +1356,18 @@ export function buildDoryGqaRopeScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: qDim,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_WEIGHT,
     highlight: SHEET_HL_NORMAL,
     slice: sliceGPre,
-    values: attnTrace.gPre,
+    values: gPreView,
     format: 'signed',
     colLabels: qChannelLabels,
-    rowLabels: tokenLabels,
+    rowLabels: displayTokenLabels,
     colDimLabel: `q_dim=${qDim}`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedQueryRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayQueryRow,
     includeActiveGrid: false,
   });
 
@@ -1317,18 +1383,18 @@ export function buildDoryGqaRopeScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: qDim,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_ACTIVATION,
     highlight: SHEET_HL_PATHWAY,
     slice: sliceQRot,
-    values: attnTrace.qRot,
+    values: qRotView,
     format: 'signed',
     colLabels: qChannelLabels,
-    rowLabels: tokenLabels,
+    rowLabels: displayTokenLabels,
     colDimLabel: `q_dim=${qDim}`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedQueryRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayQueryRow,
     activeCol: selectedQHead * dH + selectedRotaryPlane,
     includeActiveGrid: false,
   });
@@ -1344,18 +1410,18 @@ export function buildDoryGqaRopeScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: kvDim,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_KV_K,
     highlight: SHEET_HL_PATHWAY,
     slice: sliceKRot,
-    values: attnTrace.kRot,
+    values: kRotView,
     format: 'signed',
     colLabels: kvChannelLabels,
-    rowLabels: tokenLabels,
+    rowLabels: displayTokenLabels,
     colDimLabel: `kv_dim=${kvDim}`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedQueryRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayQueryRow,
     activeCol: selectedKvHead * dH + selectedRotaryPlane,
     includeActiveGrid: false,
   });
@@ -1534,18 +1600,18 @@ export function buildDoryGqaRopeScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: qDim,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_NORM,
     highlight: SHEET_HL_OPERAND_A,
     slice: sliceQNorm,
-    values: attnTrace.qNorm,
+    values: qNormView,
     format: 'signed',
     colLabels: qChannelLabels,
-    rowLabels: tokenLabels,
+    rowLabels: displayTokenLabels,
     colDimLabel: `q_dim=${qDim}`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedQueryRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayQueryRow,
     includeActiveGrid: false,
   });
 
@@ -1560,18 +1626,18 @@ export function buildDoryGqaRopeScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: kvDim,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_KV_K,
     highlight: SHEET_HL_OPERAND_B,
     slice: sliceKCache,
-    values: attnTrace.kCache,
+    values: kCacheView,
     format: 'signed',
     colLabels: kvChannelLabels,
-    rowLabels: tokenLabels,
+    rowLabels: displayTokenLabels,
     colDimLabel: `kv_dim=${kvDim}`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedQueryRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayQueryRow,
   });
 
   // --- COL 4: Q-Scaled + All 8 Head Causal Score Plates (LIVE RG32F G-Channel DR20) ---
@@ -1589,18 +1655,18 @@ export function buildDoryGqaRopeScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: qDim,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_ACTIVATION,
     highlight: SHEET_HL_ACTIVE,
     slice: sliceQScaled,
-    values: attnTrace.qScaled,
+    values: qScaledView,
     format: 'signed',
     colLabels: qChannelLabels,
-    rowLabels: tokenLabels,
+    rowLabels: displayTokenLabels,
     colDimLabel: `q_dim=${qDim}`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedQueryRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayQueryRow,
     activeCol: selectedQHead * dH,
   });
 
@@ -1626,7 +1692,7 @@ export function buildDoryGqaRopeScene(
       ey: sheetH,
       ez: plateEz,
       gridCols: kvLen,
-      gridRows: seqLen,
+      gridRows: displaySeqLen,
       sheetKind: SHEET_KIND_CAUSAL_SCORES,
       role: SHEET_ROLE_SCORES,
       highlight: isFocusedHead
@@ -1636,13 +1702,13 @@ export function buildDoryGqaRopeScene(
           : SHEET_HL_NORMAL,
       slice: headScoreSlices[qh]!,
       values: headScoreArrays[qh]!,
-      masked: maskInverted,
+      masked: displayMaskInverted,
       format: 'signed',
       colLabels: kvColLabels,
-      rowLabels: tokenLabels,
+      rowLabels: displayTokenLabels,
       colDimLabel: `KV=${kvLen}`,
-      rowDimLabel: `Q=${seqLen}`,
-      activeRow: isFocusedHead ? selectedQueryRow : undefined,
+      rowDimLabel: `Q=${displaySeqLen}`,
+      activeRow: isFocusedHead ? selectedDisplayQueryRow : undefined,
       activeCol: isFocusedHead ? selectedKeyCol : undefined,
       qHeadIndex: qh,
       kvHeadIndex: kvh,
@@ -1662,7 +1728,7 @@ export function buildDoryGqaRopeScene(
       ey: sheetH,
       ez: plateEz,
       gridCols: kvLen,
-      gridRows: seqLen,
+      gridRows: displaySeqLen,
       sheetKind: SHEET_KIND_CAUSAL_SOFTMAX,
       role: SHEET_ROLE_SOFTMAX,
       highlight: isFocusedHead
@@ -1672,13 +1738,13 @@ export function buildDoryGqaRopeScene(
           : SHEET_HL_NORMAL,
       slice: headProbSlices[qh]!,
       values: headProbArrays[qh]!,
-      masked: maskInverted,
+      masked: displayMaskInverted,
       format: 'prob',
       colLabels: kvColLabels,
-      rowLabels: tokenLabels,
+      rowLabels: displayTokenLabels,
       colDimLabel: `KV=${kvLen}`,
-      rowDimLabel: `Q=${seqLen}`,
-      activeRow: isFocusedHead ? selectedQueryRow : undefined,
+      rowDimLabel: `Q=${displaySeqLen}`,
+      activeRow: isFocusedHead ? selectedDisplayQueryRow : undefined,
       activeCol: isFocusedHead ? selectedKeyCol : undefined,
       qHeadIndex: qh,
       kvHeadIndex: kvh,
@@ -1688,18 +1754,18 @@ export function buildDoryGqaRopeScene(
     probSheets.push(probSheet);
   }
 
-  // Highlight active `(selectedQueryRow, selectedKeyCol)` cell on focused Score & Softmax plates
+  // Highlight active `(selectedDisplayQueryRow, selectedKeyCol)` cell on focused Score & Softmax plates
   const activeScoreSheet = scoreSheets[selectedQHead]!;
   const activeProbSheet = probSheets[selectedQHead]!;
   const cellFill = { r: 0.863, g: 0.298, b: 0.204, a: 0.2, borderAlpha: 0.92 };
   for (const activePlate of [activeScoreSheet, activeProbSheet]) {
     flatFlow.addCellHighlightOnFrame(
       activePlate.frame,
-      selectedQueryRow,
-      selectedQueryRow,
+      selectedDisplayQueryRow,
+      selectedDisplayQueryRow,
       selectedKeyCol,
       selectedKeyCol,
-      seqLen,
+      displaySeqLen,
       kvLen,
       0.044,
       cellFill,
@@ -1754,18 +1820,18 @@ export function buildDoryGqaRopeScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: qDim,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_ACTIVATION,
     highlight: SHEET_HL_PATHWAY,
     slice: sliceContext,
-    values: attnTrace.attnContext,
+    values: attnContextView,
     format: 'signed',
     colLabels: qChannelLabels,
-    rowLabels: tokenLabels,
+    rowLabels: displayTokenLabels,
     colDimLabel: `q_dim=${qDim}`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedQueryRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayQueryRow,
     includeActiveGrid: false,
   });
 
@@ -1780,18 +1846,18 @@ export function buildDoryGqaRopeScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: qDim,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_SOFTMAX,
     highlight: SHEET_HL_OPERAND_B,
     slice: sliceGateValues,
-    values: attnTrace.gateValues,
+    values: gateValuesView,
     format: 'prob',
     colLabels: qChannelLabels,
-    rowLabels: tokenLabels,
+    rowLabels: displayTokenLabels,
     colDimLabel: `q_dim=${qDim}`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedQueryRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayQueryRow,
     includeActiveGrid: false,
   });
 
@@ -1857,18 +1923,18 @@ export function buildDoryGqaRopeScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: qDim,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_ACTIVATION,
     highlight: SHEET_HL_PATHWAY,
     slice: sliceGatedContext,
-    values: attnTrace.gatedContext,
+    values: gatedContextView,
     format: 'signed',
     colLabels: qChannelLabels,
-    rowLabels: tokenLabels,
+    rowLabels: displayTokenLabels,
     colDimLabel: `q_dim=${qDim}`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedQueryRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayQueryRow,
     includeActiveGrid: false,
   });
 
@@ -1883,18 +1949,18 @@ export function buildDoryGqaRopeScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: qDim,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_NORM,
     highlight: SHEET_HL_BF16_GOLD,
     slice: sliceAttnSubNorm,
-    values: attnTrace.attnSubNorm,
+    values: attnSubNormView,
     format: 'signed',
     colLabels: qChannelLabels,
-    rowLabels: tokenLabels,
+    rowLabels: displayTokenLabels,
     colDimLabel: `q_dim=${qDim} (concat!)`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedQueryRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayQueryRow,
   });
 
   const sheetOProj = registerSheet({
@@ -1908,18 +1974,18 @@ export function buildDoryGqaRopeScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: d,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_ACTIVATION,
     highlight: SHEET_HL_OPERAND_B,
     slice: sliceOProj,
-    values: attnTrace.oProjOut,
+    values: oProjView,
     format: 'signed',
     colLabels: dChannelLabels,
-    rowLabels: tokenLabels,
+    rowLabels: displayTokenLabels,
     colDimLabel: `d=${d}`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedQueryRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayQueryRow,
   });
 
   const hasExtrapAlpha = attnTrace.nlerp.extrapolatedChannelCount > 0;
@@ -1959,18 +2025,18 @@ export function buildDoryGqaRopeScene(
     ey: sheetH,
     ez: seqEz,
     gridCols: d,
-    gridRows: seqLen,
+    gridRows: displaySeqLen,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_RESIDUAL,
     highlight: SHEET_HL_ACTIVE,
     slice: sliceNlerpOut,
-    values: attnTrace.nlerp.output,
+    values: nlerpOutView,
     format: 'signed',
     colLabels: dChannelLabels,
-    rowLabels: tokenLabels,
+    rowLabels: displayTokenLabels,
     colDimLabel: `d=${d}`,
-    rowDimLabel: `S=${seqLen}`,
-    activeRow: selectedQueryRow,
+    rowDimLabel: `S=${displaySeqLen}`,
+    activeRow: selectedDisplayQueryRow,
   });
 
   // ==========================================================================
@@ -2546,8 +2612,9 @@ export function buildDoryGqaRopeScene(
       layerWeights,
       metadata,
       config,
-      tokenLabels,
+      displayTokenLabels,
       kvColLabels,
+      rowWindowStart,
     );
   const activeCellPopover = options.hoveredCell ? resolvePopover(options.hoveredCell) : null;
 

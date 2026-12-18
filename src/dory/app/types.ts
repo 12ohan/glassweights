@@ -61,6 +61,7 @@ import type {
   DorySessionForkReason,
   DorySessionMemoryAudit,
   DorySessionRecordKind,
+  DorySupportedHorizon,
   DorySupportedLoopCount,
 } from '../types';
 
@@ -379,6 +380,10 @@ export interface DoryTimelineDockState {
   readonly haltReason: DoryHaltReason | null;
   readonly isHistoricalCursor: boolean;
   readonly isPlaying: boolean;
+  readonly loopPlayback: boolean;
+  readonly isStreamDecoding: boolean;
+  readonly streamDecodeMode: 'none' | 'batch10' | 'horizon';
+  readonly streamDecodeRemaining: number;
   readonly tourActive: boolean;
   /** Concise telemetry badge e.g. `"112L (56 paired) · 56 banks"` or `"192L · 104 Contract A banks"`. */
   readonly executedDepthLabel: string;
@@ -393,10 +398,14 @@ export interface DoryTimelineDockCallbacks {
   readonly onStepForward: () => void;
   readonly onScrubIndex: (indexInBranch: number) => void;
   readonly onTogglePlay: () => void;
+  readonly onToggleLoop?: () => void;
   readonly onExecuteNextStep: () => void;
+  readonly onStreamDecodeBatch?: (steps: number) => void;
+  readonly onStreamDecodeToHorizon?: () => void;
   /** Changing `kLoops` on a populated session triggers `D6`/`DR18` clean fork/re-prefill. */
   readonly onSelectKLoops: (kLoops: DorySupportedLoopCount) => void;
   readonly onToggleExtrapolationDepths: (enabled: boolean) => void;
+  readonly onSelectHorizon?: (horizon: DorySupportedHorizon) => void;
   /** Changing `per_loop <-> last_loop` triggers `D6`/`DR18` clean fork/re-prefill. */
   readonly onSelectKvCacheMode: (mode: DoryKvCacheMode) => void;
   /** Switching `standard <-> self_spec` (Contract A `k=4, per_loop`) triggers clean branch fork (`DR23`). */
@@ -434,6 +443,7 @@ export interface DoryIdleRafScheduler {
   isActive(): boolean;
   getContinuousReasons(): readonly string[];
   requestFrame(): void;
+  cancelPendingFrame?(): void;
   setContinuousReason(reason: string, active: boolean): void;
   dispose(): void;
 }
@@ -459,6 +469,8 @@ export interface DoryAppMountOptions {
   readonly initialKLoops?: DorySupportedLoopCount;
   readonly initialKvCacheMode?: DoryKvCacheMode;
   readonly initialExecutionMode?: DoryExecutionMode;
+  /** Optional configurable session decode horizon (`32` default for parity compatibility, up to `64`). */
+  readonly initialMaxPositionEmbeddings?: DorySupportedHorizon;
   /** Attach `window.__dorySpatialDebug` when `window` is defined (default `true`). */
   readonly attachDebugHandle?: boolean;
 }
@@ -482,6 +494,10 @@ export interface DoryAppControllerState {
   readonly tourActive: boolean;
   readonly tourBeatIndex: number;
   readonly isPlaying: boolean;
+  readonly loopPlayback: boolean;
+  readonly isStreamDecoding: boolean;
+  readonly swigluRevealPlaying: boolean;
+  readonly maxPositionEmbeddings: DorySupportedHorizon;
   readonly reducedMotion: boolean;
   readonly dr18ForkNotice: string | null;
 }
@@ -536,6 +552,10 @@ export interface DorySpatialDebugSnapshot {
   readonly branchCount: number;
   readonly recordCount: number;
   readonly committedLen: number;
+  readonly maxPositionEmbeddings: number;
+  readonly loopPlayback: boolean;
+  readonly isStreamDecoding: boolean;
+  readonly swigluRevealPlaying: boolean;
   readonly inspectorTab: DoryInspectorTabId;
   readonly inspectorCollapsed: boolean;
   readonly tourActive: boolean;
@@ -563,6 +583,7 @@ export interface DorySpatialDebugHandle extends DorySpatialDebugSnapshot {
   setKLoops(kLoops: DorySupportedLoopCount): DorySpatialDebugSnapshot;
   setKvCacheMode(mode: DoryKvCacheMode): DorySpatialDebugSnapshot;
   setExecutionMode(mode: DoryExecutionMode): DorySpatialDebugSnapshot;
+  setHorizon(horizon: DorySupportedHorizon): DorySpatialDebugSnapshot;
   setKvComparePartitionMode(mode: DoryKvComparePartitionMode): DorySpatialDebugSnapshot;
   setMacroDisplayMode(mode: DoryMacroDisplayMode): DorySpatialDebugSnapshot;
   stepSession(): DorySpatialDebugSnapshot;

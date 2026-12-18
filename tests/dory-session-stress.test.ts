@@ -859,3 +859,43 @@ it('B4: admits projected ownership within combined cap and rejects impossible an
     }
   }
 });
+
+it('Axis A: S_max = 64 supports +40 autoregressive decode steps cleanly while staying <= 4.5 MiB under the 3.00 MiB checkpoint LRU', () => {
+  // Default DORY_MINI_CONFIG.maxPositionEmbeddings remains 32 for parity compatibility
+  expect(DORY_MINI_CONFIG.maxPositionEmbeddings).toBe(32);
+
+  for (const kLoops of [2, 4] as const) {
+    const session = createDorySession({
+      params,
+      maxPositionEmbeddings: 64,
+      initialBranch: {
+        promptTokens: [1, 10, 4, 18, 40, 25, 26, 57, 29, 30, 31, 37],
+        kLoops,
+        kvCacheMode: 'per_loop',
+        executionMode: 'standard',
+        sampling: { temperature: 0, topK: 0, topP: 1.0 },
+      },
+    });
+
+    expect(session.params.config.maxPositionEmbeddings).toBe(64);
+    expect(session.params.modelWeightId).toBe(params.modelWeightId);
+
+    let executedSteps = 0;
+    for (let i = 0; i < 40; i += 1) {
+      const br = session.getActiveBranch()!;
+      if (br.haltReason !== null || br.committedLen >= 64) break;
+      session.step();
+      executedSteps += 1;
+    }
+
+    expect(executedSteps).toBe(40);
+    expect(session.getActiveBranch()!.committedLen).toBe(52);
+
+    const audit = session.measureMemory();
+    expect(audit.checkpointPoolBytes).toBeLessThanOrEqual(DORY_CHECKPOINT_LRU_POOL_BYTES);
+    expect(audit.withinCheckpointPoolBudget).toBe(true);
+    expect(audit.totalWithWeightsBytes).toBeLessThanOrEqual(4.5 * 1024 * 1024);
+    expect(audit.withinTotalBudgetWithWeights).toBe(true);
+    expect(audit.nonAliasedSlabsVerified).toBe(true);
+  }
+});

@@ -30,7 +30,11 @@ import {
   l2Distance,
   vectorL2Norm,
 } from './ngptMath';
-import { getDefaultDoryModelParameters, listDoryCanonicalTensors } from './parameters';
+import {
+  getDefaultDoryModelParameters,
+  listDoryCanonicalTensors,
+  withDoryMaxPositionEmbeddings,
+} from './parameters';
 import { createDoryPrng } from './prng';
 import { buildDoryDualRopeTables } from './rope';
 import { computeMiniKvCacheBytes, validateDoryRecurrentLoops } from './spec';
@@ -706,9 +710,18 @@ function formatDefaultBranchLabel(
  *   - `DR24` verbatim `chunkSizes[]` replay during `0-ULP` lazy step-trace reconstruction
  */
 export function createDorySession(options: DorySessionCreateOptions = {}): DorySession {
-  const params: DoryModelParameters = options.params ?? getDefaultDoryModelParameters();
+  const baseParams: DoryModelParameters = options.params ?? getDefaultDoryModelParameters();
+  const params: DoryModelParameters =
+    options.maxPositionEmbeddings !== undefined
+      ? withDoryMaxPositionEmbeddings(baseParams, options.maxPositionEmbeddings)
+      : baseParams;
   const config: DoryMiniConfig = params.config;
-  const ropeTables: DoryDualRopeTables = options.ropeTables ?? buildDoryDualRopeTables(config);
+  const ropeTables: DoryDualRopeTables =
+    options.ropeTables &&
+    options.ropeTables.sliding.maxPositions >= config.maxPositionEmbeddings &&
+    options.ropeTables.full.maxPositions >= config.maxPositionEmbeddings
+      ? options.ropeTables
+      : buildDoryDualRopeTables(config);
   const bounds: DorySessionBounds = resolveSessionBounds(options.bounds);
   const autoStartInitialBranch = options.autoStartInitialBranch ?? true;
   const initialBranchTemplate = options.initialBranch;
@@ -2640,8 +2653,243 @@ export function createDorySession(options: DorySessionCreateOptions = {}): DoryS
     appendChunk: (tokens, opts) => transact(
       () => snapshotRecord(appendChunk(tokens, opts)), opts?.branchId ?? activeBranchId),
     step: advance,
-    stepBlockReason(opts) {
+    stepBlockReason(opts: DorySessionStepOptions = {}) {
       try {
+        validateExplicitUniform(opts.sampleUniform, 'sampleUniform');
+        validateSpecExplicitVariates(opts.specExplicitVariates);
+
+        const willForkSampling = Boolean(opts.forkSampling && activeRecordId);
+        let forkSourceRecord: DorySessionRecord | null = null;
+        let forkSourceBranch: InternalBranch | null = null;
+        let forkTargetConfig: DorySessionBranchConfig | null = null;
+        let forkPostPrng: DoryPrng | null = null;
+
+        if (willForkSampling) {
+          const srcRec = recordsById.get(activeRecordId!);
+          if (srcRec === undefined) {
+            throw new RangeError(`Unknown DorySession fromRecordId='${activeRecordId!}'.`);
+          }
+          const srcBr = branchesById.get(srcRec.branchId);
+          if (srcBr === undefined) {
+            throw new RangeError(
+              `Source record '${activeRecordId!}' references evicted branch '${srcRec.branchId}'.`,
+            );
+          }
+          const srcMeta = replayMetaByRecordId.get(activeRecordId!);
+          if (srcMeta === undefined) {
+            throw new Error(`Missing replay metadata for source record '${activeRecordId!}'.`);
+          }
+          forkSourceRecord = srcRec;
+          forkSourceBranch = srcBr;
+          forkTargetConfig = resolveBranchConfig(
+            config,
+            { sampling: opts.forkSampling },
+            srcBr.config,
+          );
+          forkPostPrng = srcMeta.postStepPrng.clone();
+        }
+
+        let targetConfig: DorySessionBranchConfig;
+        let targetHaltReason: DoryHaltReason | null;
+        let targetCommittedLen: number;
+        let targetPendingToken: number | null;
+        let targetParentRecord: DorySessionRecord;
+        let targetPrng: DoryPrng;
+        let willCopyOnStep = false;
+        let targetExistingBranch: InternalBranch | null = null;
+
+        if (opts.branchId !== undefined) {
+          const found = branchesById.get(opts.branchId);
+          if (found === undefined) {
+            throw new RangeError(`Unknown DorySession branchId='${opts.branchId}'.`);
+          }
+          const headRec = recordsById.get(found.headRecordId);
+          if (headRec === undefined) {
+            throw new RangeError(
+              `Cannot step branch '${found.branchId}': pendingToken is null and parent record is missing.`,
+            );
+          }
+          targetExistingBranch = found;
+          targetConfig = found.config;
+          targetHaltReason = found.haltReason;
+          targetCommittedLen = found.kvCache.committedLen;
+          targetPendingToken = found.pendingToken;
+          targetParentRecord = headRec;
+          targetPrng = found.prng.clone();
+        } else if (willForkSampling) {
+          targetConfig = forkTargetConfig!;
+          targetHaltReason = forkSourceRecord!.haltReason;
+          targetCommittedLen = forkSourceRecord!.committedLen;
+          targetPendingToken = forkSourceRecord!.pendingToken;
+          targetParentRecord = forkSourceRecord!;
+          targetPrng = forkPostPrng!;
+        } else {
+          if (activeBranchId === null || activeRecordId === null) {
+            throw new RangeError('Cannot step: no active branch in DorySession.');
+          }
+          const activeBr = branchesById.get(activeBranchId);
+          if (activeBr === undefined) {
+            throw new RangeError(`Active branch '${activeBranchId}' no longer exists.`);
+          }
+          if (activeRecordId !== activeBr.headRecordId) {
+            const activeRec = recordsById.get(activeRecordId);
+            if (activeRec === undefined) {
+              throw new RangeError(`Unknown activeRecordId='${activeRecordId}'.`);
+            }
+            const activeMeta = replayMetaByRecordId.get(activeRec.recordId);
+            if (activeMeta === undefined) {
+              throw new RangeError(`Missing replay metadata for record '${activeRec.recordId}'.`);
+            }
+            willCopyOnStep = true;
+            targetExistingBranch = activeBr;
+            targetConfig = activeBr.config;
+            targetHaltReason = activeRec.haltReason;
+            targetCommittedLen = activeRec.committedLen;
+            targetPendingToken = activeRec.pendingToken;
+            targetParentRecord = activeRec;
+            targetPrng = activeMeta.postStepPrng.clone();
+          } else {
+            const headRec = recordsById.get(activeBr.headRecordId);
+            if (headRec === undefined) {
+              throw new RangeError(
+                `Cannot step branch '${activeBr.branchId}': pendingToken is null and parent record is missing.`,
+              );
+            }
+            targetExistingBranch = activeBr;
+            targetConfig = activeBr.config;
+            targetHaltReason = activeBr.haltReason;
+            targetCommittedLen = activeBr.kvCache.committedLen;
+            targetPendingToken = activeBr.pendingToken;
+            targetParentRecord = headRec;
+            targetPrng = activeBr.prng.clone();
+          }
+        }
+
+        if (targetHaltReason !== null) {
+          throw new RangeError(
+            `Cannot step halted branch (haltReason='${targetHaltReason}').`,
+          );
+        }
+        if (targetCommittedLen >= config.maxPositionEmbeddings) {
+          throw new RangeError(
+            `Cannot step branch: committedLen(${targetCommittedLen}) reached maxPositionEmbeddings(${config.maxPositionEmbeddings}).`,
+          );
+        }
+        if (targetConfig.executionMode === 'self_spec' && targetPendingToken === null) {
+          throw new RangeError('Cannot step self_spec branch: pendingToken is null.');
+        }
+        if (targetConfig.executionMode === 'standard' && targetPendingToken === null) {
+          const probs = logitsToSamplingProbsFloat64(
+            targetParentRecord.lastTokenScaledLogits,
+            0,
+            config.vocabSize,
+            targetConfig.sampling,
+          );
+          const previewTok = sampleFromFilteredProbs(
+            probs,
+            targetConfig.sampling,
+            targetPrng,
+            undefined,
+          );
+          if (isEosToken(previewTok)) {
+            throw new RangeError(
+              `Cannot step branch: sampled pending token is EOS (${previewTok}).`,
+            );
+          }
+        }
+
+        // Fast O(1) admission feasibility check (avoids dry-run forward pass & KV staging on normal refreshDock)
+        const pinnedExistingBranchIds = new Set<string>();
+        if (activeBranchId !== null) pinnedExistingBranchIds.add(activeBranchId);
+        if (forkSourceBranch !== null) pinnedExistingBranchIds.add(forkSourceBranch.branchId);
+        if (targetExistingBranch !== null) pinnedExistingBranchIds.add(targetExistingBranch.branchId);
+
+        const newBranchCount = (willForkSampling ? 1 : 0) + (willCopyOnStep ? 1 : 0);
+        const totalPinnedBranches = pinnedExistingBranchIds.size + newBranchCount;
+        if (totalPinnedBranches > bounds.maxBranches || totalPinnedBranches > bounds.maxRecords) {
+          return 'all remaining branches are protected';
+        }
+
+        const pinnedRecordIds = new Set<string>();
+        pinnedExistingBranchIds.forEach((bId) => {
+          const b = branchesById.get(bId);
+          if (b && b.headRecordId) pinnedRecordIds.add(b.headRecordId);
+        });
+        if (activeRecordId !== null) pinnedRecordIds.add(activeRecordId);
+        if (willForkSampling && forkSourceRecord !== null) {
+          pinnedRecordIds.add(forkSourceRecord.recordId);
+        } else if (willCopyOnStep) {
+          pinnedRecordIds.add(targetParentRecord.recordId);
+        } else if (targetExistingBranch?.forkRecordId) {
+          pinnedRecordIds.add(targetExistingBranch.forkRecordId);
+        }
+
+        let pinnedBytes = singletonWeightBytes;
+        pinnedExistingBranchIds.forEach((bId) => {
+          const b = branchesById.get(bId);
+          if (!b) return;
+          let kvBytes = sizes.get(b.kvCache);
+          if (kvBytes === undefined) {
+            kvBytes = measureDoryKvCacheBytes(b.kvCache).totalUniqueBufferBytes;
+            sizes.set(b.kvCache, kvBytes);
+          }
+          pinnedBytes += kvBytes;
+        });
+        if (newBranchCount > 0) {
+          const forkCfg = willForkSampling ? forkTargetConfig! : targetConfig;
+          pinnedBytes +=
+            newBranchCount *
+            computeMiniKvCacheBytes(
+              forkCfg.kLoops,
+              forkCfg.kvCacheMode,
+              forkCfg.includeShallowCoda,
+              config,
+            ).totalAllocatedBytes;
+        }
+        pinnedRecordIds.forEach((rId) => {
+          const r = recordsById.get(rId);
+          if (!r) return;
+          let rBytes = sizes.get(r);
+          if (rBytes === undefined) {
+            const buffers = new Set<ArrayBufferLike>();
+            collectRecordBuffers(r, buffers, buffers, singletonWeightBuffers);
+            rBytes = sumUniqueBufferBytes(buffers);
+            sizes.set(r, rBytes);
+          }
+          pinnedBytes += rBytes;
+        });
+
+        const baseNewRecBytes =
+          config.vocabSize * 12 +
+          config.hiddenSize * 4 +
+          targetConfig.kLoops * 2 * config.hiddenSize * 4;
+        const maxNewStepTokens =
+          targetConfig.executionMode === 'self_spec'
+            ? Math.min(
+                targetConfig.speculativeGamma + 1,
+                config.maxPositionEmbeddings - targetCommittedLen,
+              )
+            : 1;
+        const forkRecordUpperBytes =
+          willForkSampling && forkSourceRecord !== null
+            ? (sizes.get(forkSourceRecord) ??
+              baseNewRecBytes + forkSourceRecord.committedLen * 4 + 64)
+            : 0;
+        const upperNewRecBytes =
+          baseNewRecBytes +
+          (targetCommittedLen + maxNewStepTokens) * 4 +
+          maxNewStepTokens * 12 +
+          forkRecordUpperBytes;
+
+        const extraPinnedRecords = willForkSampling && opts.branchId !== undefined ? 2 : 1;
+        if (
+          pinnedRecordIds.size + extraPinnedRecords <= bounds.maxRecords &&
+          pinnedBytes + upperNewRecBytes <= bounds.maxSessionRetainedBytes
+        ) {
+          return null;
+        }
+
+        // Exact transactional preview fallback only near ultra-tight synthetic budget boundaries
         advance(opts, true);
         return null;
       } catch (error) {

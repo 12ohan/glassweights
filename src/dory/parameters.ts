@@ -25,6 +25,7 @@ import {
   DORY_EMBEDDINGS_TENSOR_NAME,
   DORY_LM_HEAD_LOGIT_SCALE_TENSOR_NAME,
   DORY_LM_HEAD_TENSOR_NAME,
+  DORY_MAX_POSITION_EMBEDDINGS_CEILING,
   DORY_MINI_CONFIG,
   DORY_MINI_VOCAB,
   DORY_PLANTED_EXTRAPOLATION_SPEC,
@@ -731,6 +732,38 @@ export function getDefaultDoryModelParameters(): DoryModelParameters {
     defaultParametersSingleton = createDoryModelParameters(DORY_BACKBONE_SEED, DORY_MINI_CONFIG);
   }
   return defaultParametersSingleton;
+}
+
+/**
+ * Returns a zero-copy view of `params` with a configurable session horizon
+ * `maxPositionEmbeddings` in `[swaRingCapacity, 64]`, sharing all 507 singleton weight
+ * buffers (`0 B` extra weight RAM, identical `modelWeightId`).
+ */
+export function withDoryMaxPositionEmbeddings(
+  params: DoryModelParameters,
+  maxPositionEmbeddings: number,
+): DoryModelParameters {
+  if (
+    !Number.isInteger(maxPositionEmbeddings) ||
+    maxPositionEmbeddings < params.config.swaRingCapacity ||
+    maxPositionEmbeddings > DORY_MAX_POSITION_EMBEDDINGS_CEILING
+  ) {
+    throw new RangeError(
+      `Invalid Dory maxPositionEmbeddings=${String(maxPositionEmbeddings)}: expected integer in ${params.config.swaRingCapacity}..${DORY_MAX_POSITION_EMBEDDINGS_CEILING}.`,
+    );
+  }
+  if (params.config.maxPositionEmbeddings === maxPositionEmbeddings) {
+    return params;
+  }
+  const nextConfig: DoryMiniConfig = Object.freeze({
+    ...params.config,
+    maxPositionEmbeddings,
+    maxTransientSwaWorkspaceLen: params.config.slidingWindow - 1 + maxPositionEmbeddings,
+  });
+  return Object.freeze({
+    ...params,
+    config: nextConfig,
+  });
 }
 
 export function serializeDoryParametersJson(

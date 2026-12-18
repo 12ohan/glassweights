@@ -583,6 +583,8 @@ export interface DoryGqaRopeViewMetadata {
   readonly selectedKeyAbsPos: number;
   readonly selectedRotaryPlane: number;
   readonly seqLen: number;
+  /** First query row shown in the `<= 32`-row display slice (`0` whenever `seqLen <= 32`). */
+  readonly rowWindowStart?: number;
   readonly startPos: number;
   readonly pastLen: number;
   readonly kvLen: number;
@@ -624,6 +626,8 @@ export interface DorySwigluViewMetadata {
   readonly stage: DoryLayerStage;
   readonly loopIteration: number;
   readonly seqLen: number;
+  /** First token row shown in the `<= 32`-row display slice (`0` whenever `seqLen <= 32`). */
+  readonly rowWindowStart?: number;
   readonly startPos: number;
   readonly selectedTokenRow: number;
   readonly selectedAbsTokenPos: number;
