@@ -434,10 +434,11 @@ describe('1. SIGMA3 Provenance, Causal-Mask Hard Guard, Flow Sorter & RG32F Atla
       }
     }
     expect(totalAtlasBytes).toBe(SIGMA_EXPECTED_4VIEW_ATLAS_BYTES);
-    expect(totalAtlasBytes).toBe(393_216);
+    expect(totalAtlasBytes).toBe(458_752);
     expect(totalAtlasBytes).toBeLessThanOrEqual(SIGMA_MAX_TOTAL_ATLAS_BYTES);
     expect(getSigmaViewDescriptor('macro').atlasBudgetBytes).toBe(VIEW_128K_BUDGET);
     expect(getSigmaViewDescriptor('representation').atlasBudgetBytes).toBe(VIEW_128K_BUDGET);
+    expect(getSigmaViewDescriptor('formation').atlasBudgetBytes).toBe(VIEW_128K_BUDGET);
   });
 
   it('throws SigmaCausalMaskError when pushing SHEET_KIND_CAUSAL_SCORES (1) or SHEET_KIND_CAUSAL_SOFTMAX (2) without live RG32F TexRect', () => {

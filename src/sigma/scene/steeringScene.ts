@@ -205,8 +205,10 @@ const SAMPLER_STAGE_SCALE = 1.05;
 /** World-space destination of the elevated emerald `e_fb <- e_c` siphon bay. */
 const SIPHON_BAY_CENTER: Vec3 = Object.freeze([-4.65, 3.15, -0.65]);
 
-/** Number of reverse transitions for `U1`/`U2` and distillation phases `M` for `U3` in CRN `A-41`. */
-const CRN_SAMPLER_STEPS = 6;
+/** Default number of reverse transitions for `U1`/`U2` and distillation phases `M` for `U3` in CRN `A-41`. */
+export const DEFAULT_CRN_SAMPLER_STEPS = 6 as const;
+export const SIGMA_STEERING_CRN_STEP_PRESETS = Object.freeze([6, 16, 32] as const);
+const CRN_SAMPLER_STEPS = DEFAULT_CRN_SAMPLER_STEPS;
 const CRN_DMD_PHASES = 4;
 
 /** Bounded LRU cache for read-only CRN `U1 / U2 / U3` comparator trajectories (`< 150 KiB`). */
@@ -668,14 +670,19 @@ function resolveSteeringState(
   const blockSize = cfg.blockSize;
   const slotIndex = clamp(Math.trunc(opts.slotIndex ?? 0), 0, Math.max(0, blockSize - 1));
   const timeGrid: SigmaTimeGridKind = 'G2_uniform_gamma';
+  const crnSteps = clamp(
+    Number.isFinite(opts.crnSamplerSteps) ? Math.trunc(opts.crnSamplerSteps!) : CRN_SAMPLER_STEPS,
+    2,
+    64,
+  );
   const grid = buildTimeGrid(
     timeGrid,
-    CRN_SAMPLER_STEPS,
+    crnSteps,
     weights.bernsteinIncrements,
     weights.gammaBounds,
   );
-  // Mid-step index 3 -> 4 has moderate alpha_t (~0.65-0.9) and clear dual U1/U2 sign-flip gap.
-  const midIdx = Math.min(3, CRN_SAMPLER_STEPS - 1);
+  // Mid-step index has moderate alpha_t (~0.65-0.9) and clear dual U1/U2 sign-flip gap.
+  const midIdx = Math.min(Math.floor(crnSteps / 2), crnSteps - 1);
   const gammaT = grid.gammas[midIdx]!;
   const gammaS = grid.gammas[midIdx + 1]!;
   const alphaT = alphaFromGammaFp64(gammaT);
@@ -799,6 +806,7 @@ function getOrRunCrnBundle(
   w: number,
   tau: number,
   dmdVariant: SigmaDmdVariant,
+  crnSamplerSteps: number,
 ): CachedCrnBundle {
   const { branch, weights, blockSize, timeGrid } = state;
   const prefixLen = branch.kvCache.materializedLen;
@@ -813,6 +821,7 @@ function getOrRunCrnBundle(
     blockSize,
     timeGrid,
     dmdVariant,
+    crnSamplerSteps,
     branch.policy.disableOutputPrior ? '1' : '0',
     branch.policy.usePackedM3 ? '1' : '0',
     branch.policy.dmdSelfCondFlag,
@@ -836,8 +845,8 @@ function getOrRunCrnBundle(
   const epsInit = new Float64Array(totalLatent);
   prng.fillGaussianF64(epsInit, 1.0);
 
-  const stepNoises: Float64Array[] = new Array<Float64Array>(CRN_SAMPLER_STEPS);
-  for (let i = 0; i < CRN_SAMPLER_STEPS; i += 1) {
+  const stepNoises: Float64Array[] = new Array<Float64Array>(crnSamplerSteps);
+  for (let i = 0; i < crnSamplerSteps; i += 1) {
     const buf = new Float64Array(totalLatent);
     prng.fillGaussianF64(buf, 1.0);
     stepNoises[i] = buf;
@@ -849,7 +858,7 @@ function getOrRunCrnBundle(
     policy: branch.policy,
     sampler: 'U1_ddpm',
     timeGrid,
-    numSteps: CRN_SAMPLER_STEPS,
+    numSteps: crnSamplerSteps,
     blockSize,
     commitStride: blockSize,
     guidanceScale: w,
@@ -868,7 +877,7 @@ function getOrRunCrnBundle(
     policy: branch.policy,
     sampler: 'U2_ddim',
     timeGrid,
-    numSteps: CRN_SAMPLER_STEPS,
+    numSteps: crnSamplerSteps,
     blockSize,
     commitStride: blockSize,
     guidanceScale: w,
@@ -939,8 +948,9 @@ function buildCrnTrajectoryVisualData(
   tau: number,
   dmdVariant: SigmaDmdVariant,
   basis: SigmaProjectionBasis3D,
+  crnSamplerSteps: number,
 ): CrnTrajectoryVisualData {
-  const bundle = getOrRunCrnBundle(state, w, tau, dmdVariant);
+  const bundle = getOrRunCrnBundle(state, w, tau, dmdVariant, crnSamplerSteps);
   const dE = state.weights.config.latentDim;
   const slotIndex = clamp(state.slotIndex, 0, Math.max(0, bundle.blockSize - 1));
 
@@ -1094,6 +1104,13 @@ export function buildSigmaSteeringScene(
 
   const samplerKind: SigmaSamplerKind =
     opts?.samplerKind ?? DEFAULT_SIGMA_STEERING_SCENE_OPTIONS.samplerKind;
+  const rawCrnSteps =
+    opts?.crnSamplerSteps ?? DEFAULT_SIGMA_STEERING_SCENE_OPTIONS.crnSamplerSteps ?? CRN_SAMPLER_STEPS;
+  const crnSamplerSteps = clamp(
+    Number.isFinite(rawCrnSteps) ? Math.trunc(rawCrnSteps) : CRN_SAMPLER_STEPS,
+    2,
+    64,
+  );
 
   const previewBranch =
     opts?.branchId !== undefined
@@ -1113,6 +1130,7 @@ export function buildSigmaSteeringScene(
     tauMin,
     rClip,
     samplerKind,
+    crnSamplerSteps,
     dmdVariant,
     slotIndex: opts?.slotIndex ?? DEFAULT_SIGMA_STEERING_SCENE_OPTIONS.slotIndex ?? 0,
     ...(opts?.cameraViewDir !== undefined ? { cameraViewDir: opts.cameraViewDir } : {}),
@@ -1151,7 +1169,7 @@ export function buildSigmaSteeringScene(
 
   // 4. Exact dual sign-flip threshold status & CRN `A-41` `U1 / U2 / U3` trajectories
   const activeSignFlip = checkSignFlip(samplerKind, state.gammaS, state.gammaT, tau);
-  const crnData = buildCrnTrajectoryVisualData(state, w, tau, dmdVariant, basis);
+  const crnData = buildCrnTrajectoryVisualData(state, w, tau, dmdVariant, basis, crnSamplerSteps);
   const trackU1 = crnData.tracks[0]!;
   const trackU2 = crnData.tracks[1]!;
   const trackU3 = crnData.tracks[2]!;
@@ -2916,6 +2934,7 @@ export function buildSigmaSteeringScene(
     tauMin,
     rClip,
     samplerKind,
+    crnSamplerSteps,
     dmdVariant,
     timeGrid: state.timeGrid,
     gammaT: state.gammaT,

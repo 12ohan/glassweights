@@ -446,6 +446,15 @@ function resolvePickWorldPoint(
   pick: SigmaPickIdentity,
   scene: SigmaSpatialScene,
 ): Vec3 | null {
+  if (
+    pick.row !== null &&
+    pick.row !== undefined &&
+    pick.col !== null &&
+    pick.col !== undefined &&
+    pick.popover?.world
+  ) {
+    return pick.popover.world;
+  }
   if (pick.worldPoint) return pick.worldPoint;
   if (pick.popover?.world) return pick.popover.world;
   if (pick.partId) {

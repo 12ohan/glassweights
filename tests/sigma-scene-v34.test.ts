@@ -1095,7 +1095,7 @@ describe('1. View 3 (Steering & Samplers) — 4 Subtabs, Rank 2|1|0, U1/U2/U3, S
       draggedSlotIndex: 5,
       dragDeltaZ: tinyDeltaZ,
     });
-    assertSigmaSceneHealthy(tinyDragScene, 'formation:dmd-override-tiny-drag', VIEW_64K_BUDGET);
+    assertSigmaSceneHealthy(tinyDragScene, 'formation:dmd-override-tiny-drag', VIEW_128K_BUDGET);
     const tinyDragVd = tinyDragScene.viewData as FormationViewTelemetry;
     expect(tinyDragVd.lookaheadDrag).not.toBeNull();
     expect(tinyDragVd.lookaheadDrag!.maxCommittedSlotProbDelta).toBeLessThan(1e-5);
@@ -1123,16 +1123,16 @@ describe('2. View 4 (Formation & Braids) — True Z/Y Swap, Piecewise-Linear, A-
       source: 'ExactMiniature',
     });
 
-    assertSigmaSceneHealthy(trajScene, 'formation:trajectory', VIEW_64K_BUDGET);
-    assertSigmaSceneHealthy(stabScene, 'formation:stability', VIEW_64K_BUDGET);
+    assertSigmaSceneHealthy(trajScene, 'formation:trajectory', VIEW_128K_BUDGET);
+    assertSigmaSceneHealthy(stabScene, 'formation:stability', VIEW_128K_BUDGET);
     assertZeroForbiddenStringsDeep(trajScene, 'formation:trajectory');
     assertZeroForbiddenStringsDeep(stabScene, 'formation:stability');
     assertKvBitIdentical(session.getActiveBranch().kvCache, kvSnap, 'formation:z-swap');
 
     expect(trajScene.atlas.width).toBe(128);
-    expect(trajScene.atlas.height).toBe(64);
-    expect(trajScene.atlas.data.byteLength).toBe(VIEW_64K_BUDGET);
-    expect(stabScene.atlas.data.byteLength).toBe(VIEW_64K_BUDGET);
+    expect(trajScene.atlas.height).toBe(128);
+    expect(trajScene.atlas.data.byteLength).toBe(VIEW_128K_BUDGET);
+    expect(stabScene.atlas.data.byteLength).toBe(VIEW_128K_BUDGET);
 
     // 1. Camera preset & bounding envelope MUST be 100% identical (ZERO camera rotation!)
     expect(stabScene.cameraPreset.azimuthDeg).toBe(trajScene.cameraPreset.azimuthDeg);
@@ -1192,7 +1192,7 @@ describe('2. View 4 (Formation & Braids) — True Z/Y Swap, Piecewise-Linear, A-
       commitStrideS: 4,
       source: 'ExactMiniature',
     });
-    assertSigmaSceneHealthy(scene, 'formation:piecewise-linear', VIEW_64K_BUDGET);
+    assertSigmaSceneHealthy(scene, 'formation:piecewise-linear', VIEW_128K_BUDGET);
     const vd = scene.viewData as FormationViewTelemetry;
     expect(vd.renderingGeometry).toBe('piecewise_linear');
     expect(vd.numSteps).toBe(numSteps);
@@ -1251,7 +1251,7 @@ describe('2. View 4 (Formation & Braids) — True Z/Y Swap, Piecewise-Linear, A-
       commitStrideS: 4,
       source: 'ExactMiniature',
     });
-    assertSigmaSceneHealthy(dmdScene, 'formation:u3-jump-stems', VIEW_64K_BUDGET);
+    assertSigmaSceneHealthy(dmdScene, 'formation:u3-jump-stems', VIEW_128K_BUDGET);
     assertZeroForbiddenStringsDeep(dmdScene, 'formation:u3-jump-stems');
     const dmdVd = dmdScene.viewData as FormationViewTelemetry;
     expect(dmdVd.samplerKind).toBe('U3_phased_dmd');
@@ -1293,7 +1293,7 @@ describe('2. View 4 (Formation & Braids) — True Z/Y Swap, Piecewise-Linear, A-
           source,
           topKBraids,
         });
-        assertSigmaSceneHealthy(scene, `formation:a43:${source}:K${topKBraids}`, VIEW_64K_BUDGET);
+        assertSigmaSceneHealthy(scene, `formation:a43:${source}:K${topKBraids}`, VIEW_128K_BUDGET);
         const vd = scene.viewData as FormationViewTelemetry;
 
         expect(vd.midWindowHardFrozenSlots).toBe(0);
@@ -1351,7 +1351,7 @@ describe('2. View 4 (Formation & Braids) — True Z/Y Swap, Piecewise-Linear, A-
     liveSession.stepModeA({ numSteps: 6, guidanceScale: 1.5, sampler: 'U2_ddim' });
     for (const source of ['ExactMiniature', 'AnalyticPosterior'] as const) {
       const scene = buildSigmaFormationScene(liveSession, { source, commitStrideS: 4 });
-      assertSigmaSceneHealthy(scene, `formation:guard1-live:${source}`, VIEW_64K_BUDGET);
+      assertSigmaSceneHealthy(scene, `formation:guard1-live:${source}`, VIEW_128K_BUDGET);
       const vd = scene.viewData as FormationViewTelemetry;
       expect(vd.stabilization).toHaveLength(vd.blockSize);
 
@@ -1467,7 +1467,7 @@ describe('2. View 4 (Formation & Braids) — True Z/Y Swap, Piecewise-Linear, A-
       commitStrideS: 4,
       source: 'ExactMiniature',
     });
-    assertSigmaSceneHealthy(stabScene, 'formation:guard1-crafted', VIEW_64K_BUDGET);
+    assertSigmaSceneHealthy(stabScene, 'formation:guard1-crafted', VIEW_128K_BUDGET);
     assertZeroForbiddenStringsDeep(stabScene, 'formation:guard1-crafted');
 
     const vd = stabScene.viewData as FormationViewTelemetry;
@@ -1539,9 +1539,9 @@ describe('2. View 4 (Formation & Braids) — True Z/Y Swap, Piecewise-Linear, A-
         dragDeltaZ,
       });
 
-      assertSigmaSceneHealthy(idleScene, `formation:a45-idle:${source}`, VIEW_64K_BUDGET);
-      assertSigmaSceneHealthy(tinyDragScene, `formation:a45-tiny:${source}`, VIEW_64K_BUDGET);
-      assertSigmaSceneHealthy(dragScene, `formation:a45-drag:${source}`, VIEW_64K_BUDGET);
+      assertSigmaSceneHealthy(idleScene, `formation:a45-idle:${source}`, VIEW_128K_BUDGET);
+      assertSigmaSceneHealthy(tinyDragScene, `formation:a45-tiny:${source}`, VIEW_128K_BUDGET);
+      assertSigmaSceneHealthy(dragScene, `formation:a45-drag:${source}`, VIEW_128K_BUDGET);
       assertZeroForbiddenStringsDeep(dragScene, `formation:a45-drag:${source}`);
       assertKvBitIdentical(session.getActiveBranch().kvCache, kvSnap, `formation:a45:${source}`);
 
@@ -1604,7 +1604,7 @@ describe('2. View 4 (Formation & Braids) — True Z/Y Swap, Piecewise-Linear, A-
       commitStrideS: 8,
       source: 'ExactMiniature',
     });
-    assertSigmaSceneHealthy(fullCommitScene, 'formation:full-commit', VIEW_64K_BUDGET);
+    assertSigmaSceneHealthy(fullCommitScene, 'formation:full-commit', VIEW_128K_BUDGET);
     const fullVd = fullCommitScene.viewData as FormationViewTelemetry;
     expect(fullVd.committedSlotCount).toBe(8);
     expect(fullVd.discardedLookaheadCount).toBe(0);
@@ -1625,8 +1625,8 @@ describe('2. View 4 (Formation & Braids) — True Z/Y Swap, Piecewise-Linear, A-
       source: 'AnalyticPosterior',
     });
 
-    assertSigmaSceneHealthy(exactScene, 'formation:exact-vs-a77', VIEW_64K_BUDGET);
-    assertSigmaSceneHealthy(a77Scene, 'formation:a77-quarantine', VIEW_64K_BUDGET);
+    assertSigmaSceneHealthy(exactScene, 'formation:exact-vs-a77', VIEW_128K_BUDGET);
+    assertSigmaSceneHealthy(a77Scene, 'formation:a77-quarantine', VIEW_128K_BUDGET);
     assertZeroForbiddenStringsDeep(a77Scene, 'formation:a77-quarantine');
 
     const exactVd = exactScene.viewData as SigmaFormationViewTelemetryEx;
@@ -1713,8 +1713,8 @@ describe('2. View 4 (Formation & Braids) — True Z/Y Swap, Piecewise-Linear, A-
       dragDeltaZ: new Float64Array(16).fill(0.8),
     });
 
-    assertSigmaSceneHealthy(collapsedScene, 'formation:a44-collapsed', VIEW_64K_BUDGET);
-    assertSigmaSceneHealthy(expandedScene, 'formation:a44-expanded', VIEW_64K_BUDGET);
+    assertSigmaSceneHealthy(collapsedScene, 'formation:a44-collapsed', VIEW_128K_BUDGET);
+    assertSigmaSceneHealthy(expandedScene, 'formation:a44-expanded', VIEW_128K_BUDGET);
     assertZeroForbiddenStringsDeep(expandedScene, 'formation:a44-expanded');
 
     const collapsedVd = collapsedScene.viewData as FormationViewTelemetry;
@@ -1776,7 +1776,7 @@ describe('2. View 4 (Formation & Braids) — True Z/Y Swap, Piecewise-Linear, A-
 // ============================================================================
 
 describe('3. Unified 4-View Dispatcher (buildSigmaSpatialScene) & Combined 4-View Atlas Budget Proof', () => {
-  it('routes all 4 True-3D views via buildSigmaSpatialScene and proves total combined atlas <= 393,216 B (384.00 KiB <= 512.00 KiB)', () => {
+  it('routes all 4 True-3D views via buildSigmaSpatialScene and proves total combined atlas <= 458,752 B (448.00 KiB <= 512.00 KiB)', () => {
     // Verify barrel re-exports from all 6 submodules exist cleanly on `src/sigma/scene/index.ts`
     expect(SIGMA_MACRO_PART_IDS.layerNLCap).toBe('macro_layer_nl_cap');
     expect(SIGMA_REPR_DEFAULT_UNFOLD_T).toBe(0.55);
@@ -1830,7 +1830,7 @@ describe('3. Unified 4-View Dispatcher (buildSigmaSpatialScene) & Combined 4-Vie
       expect(macro.atlas.data.byteLength).toBe(VIEW_128K_BUDGET);
       expect(representation.atlas.data.byteLength).toBe(VIEW_128K_BUDGET);
       expect(steering.atlas.data.byteLength).toBe(VIEW_64K_BUDGET);
-      expect(formation.atlas.data.byteLength).toBe(VIEW_64K_BUDGET);
+      expect(formation.atlas.data.byteLength).toBe(VIEW_128K_BUDGET);
 
       let combinedAtlasBytes = 0;
       for (const scene of all4) {
@@ -1840,9 +1840,9 @@ describe('3. Unified 4-View Dispatcher (buildSigmaSpatialScene) & Combined 4-Vie
         combinedAtlasBytes += scene.atlas.data.byteLength;
       }
 
-      // Combined 4-View Atlas Budget Proof: 128 + 128 + 64 + 64 = 384.00 KiB = 393,216 B <= 512.00 KiB (524,288 B)!
+      // Combined 4-View Atlas Budget Proof: 128 + 128 + 64 + 128 = 448.00 KiB = 458,752 B <= 512.00 KiB (524,288 B)!
       expect(combinedAtlasBytes).toBe(SIGMA_EXPECTED_4VIEW_ATLAS_BYTES);
-      expect(combinedAtlasBytes).toBeLessThanOrEqual(393_216);
+      expect(combinedAtlasBytes).toBeLessThanOrEqual(458_752);
       expect(combinedAtlasBytes).toBeLessThanOrEqual(SIGMA_MAX_TOTAL_ATLAS_BYTES);
 
       // Bit-exact zero KV cache mutation across building all 4 Hero 3D views
@@ -2244,4 +2244,75 @@ it('V38: Views 3 and 4 omit dead RG32F atlas regions while preserving tested tel
   expect(formIds.has('formation_traj_proj_q1')).toBe(true);
   expect(formIds.has('formation_stability_ec_norm')).toBe(true);
   expect(formIds.has('formation_braid_probs')).toBe(true);
+});
+
+describe('Axis A — 40-Step Formation 1:1 Atlas (128x128 <= 512 KiB) & Steering 6/16/32 CRN Scaling', () => {
+  it('renders N=40 Mode A steps at exact 1:1 fidelity (41 atlas rows, zero subsampling) inside 128x128 (128 KiB) on 3B & 8B and subsamples cleanly above 64', () => {
+    for (const scale of ['3b', '8b'] as const) {
+      const s = makeSession({ scale, mode: 'A', prefill: true });
+      s.stepModeA({ numSteps: 40, guidanceScale: 1.5, scoreTemp: 0.85, sampler: 'U2_ddim' });
+      const kvSnap = snapshotKvBits(s.getActiveBranch().kvCache);
+
+      const scene40 = buildSigmaFormationScene(s, {
+        zAxisMode: 'trajectory',
+        commitStrideS: 4,
+        source: 'ExactMiniature',
+        showParadigmCompare: true,
+        draggedSlotIndex: 5,
+        dragDeltaZ: new Float64Array(16).fill(0.2),
+      });
+      assertSigmaSceneHealthy(scene40, `formation40:${scale}`, VIEW_128K_BUDGET);
+      assertZeroForbiddenStringsDeep(scene40, `formation40:${scale}`);
+      assertKvBitIdentical(s.getActiveBranch().kvCache, kvSnap, `formation40:${scale}:kv`);
+      expect(scene40.atlas.width).toBe(128);
+      expect(scene40.atlas.height).toBe(128);
+      expect(scene40.atlas.data.byteLength).toBe(VIEW_128K_BUDGET);
+      expect(scene40.atlas.data.byteLength).toBeLessThanOrEqual(SIGMA_MAX_TOTAL_ATLAS_BYTES);
+      expect((scene40.viewData as FormationViewTelemetry).numSteps).toBe(40);
+      const elevRegion = scene40.atlasAudit.regions.find((r) => r.id === 'formation_elevation_active')!;
+      expect(elevRegion.rows).toBe(41); // Exact 1:1 rows for steps 0..40!
+      expect(scene40.activeCellGrids![0]!.rowLabels).toHaveLength(41);
+      expect(scene40.activeCellGrids![0]!.rowLabels![40]).toBe('k40');
+    }
+
+    // Subsampling fallback above ATLAS_MAX_STEPS = 64 (e.g. N=70 -> 71 eval steps -> 64 rows k0..k70)
+    const sHigh = makeSession({ scale: '3b', mode: 'A', prefill: true });
+    sHigh.stepModeA({ numSteps: 70, guidanceScale: 1.0, sampler: 'U2_ddim' });
+    const scene70 = buildSigmaFormationScene(sHigh, {
+      zAxisMode: 'stability',
+      commitStrideS: 4,
+      source: 'ExactMiniature',
+      showParadigmCompare: true,
+    });
+    assertSigmaSceneHealthy(scene70, 'formation70:subsample', VIEW_128K_BUDGET);
+    const elev70 = scene70.atlasAudit.regions.find((r) => r.id === 'formation_elevation_active')!;
+    expect(elev70.rows).toBe(64);
+    expect(scene70.activeCellGrids![0]!.rowLabels![0]).toBe('k0');
+    expect(scene70.activeCellGrids![0]!.rowLabels![63]).toBe('k70');
+  });
+
+  it('scales View 3 Steering CRN sampler trajectories across 6 / 16 / 32 steps smoothly within 64 KiB atlas and zero KV mutation', () => {
+    const s = makeSession({ scale: '3b', mode: 'A', prefill: true });
+    s.stepModeA({ numSteps: 4, guidanceScale: 2.0, scoreTemp: 0.75 });
+    const kvSnap = snapshotKvBits(s.getActiveBranch().kvCache);
+
+    for (const crnSteps of [6, 16, 32] as const) {
+      const steer = buildSigmaSteeringScene(s, {
+        subtab: 'sampler',
+        w: 2.0,
+        tau: 0.75,
+        samplerKind: 'U2_ddim',
+        crnSamplerSteps: crnSteps,
+      });
+      assertSigmaSceneHealthy(steer, `steering:crn-${crnSteps}`, VIEW_64K_BUDGET);
+      assertZeroForbiddenStringsDeep(steer, `steering:crn-${crnSteps}`);
+      const vd = steer.viewData as SteeringViewTelemetry;
+      expect(vd.crnSamplerSteps).toBe(crnSteps);
+      expect(vd.samplerTracks[0]!.stepCount).toBe(crnSteps);
+      expect(vd.samplerTracks[0]!.points3D).toHaveLength(crnSteps + 1);
+      expect(vd.samplerTracks[1]!.stepCount).toBe(crnSteps);
+      expect(vd.samplerTracks[1]!.points3D).toHaveLength(crnSteps + 1);
+    }
+    assertKvBitIdentical(s.getActiveBranch().kvCache, kvSnap, 'steering:crn-32:kv');
+  });
 });

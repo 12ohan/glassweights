@@ -235,7 +235,9 @@ const Y_DRAG_HANDLE = Y_TRACK_CEIL + 0.24;
 const Z_STAB_APRON = Z_HALF_SPAN + 0.58;
 const Z_DELTA_SHEET = Z_HALF_SPAN + 1.38;
 const Z_PARADIGM_RAIL = -Z_HALF_SPAN - 1.52;
-const ATLAS_MAX_STEPS = 32;
+/** Maximum 1:1 step rows packed into View 4's `128x128` (`128 KiB`) `RG32F` atlas before subsampling. */
+export const SIGMA_FORMATION_ATLAS_MAX_STEPS = 64 as const;
+const ATLAS_MAX_STEPS = SIGMA_FORMATION_ATLAS_MAX_STEPS;
 
 // ============================================================================
 // BOUNDED READ-ONLY TRACE & A-77 MODEL CACHES (ZERO SESSION MUTATION)
@@ -588,7 +590,7 @@ function resolveFormationTrajectory(
     const a77Steps =
       samplerKind === 'U3_phased_dmd'
         ? 4
-        : clampInt(branch.lastModeATrace?.numSteps ?? 10, 2, 16);
+        : clampInt(branch.lastModeATrace?.numSteps ?? 10, 2, 40);
 
     const a77Seed = deriveSigmaSeed(branch.crnSeed, 'SIGMA_VIEW4_A77_MODEL', weights.scale, blockSize);
     const modelCacheKey = `${weights.weightHash}:${blockSize}:${a77Seed >>> 0}`;
@@ -1233,7 +1235,7 @@ function evaluateFormationLookaheadDrag(
 }
 
 // ============================================================================
-// ATLAS STEP-ROW RESAMPLING HELPER (GUARANTEES `<= 128x64` FIT FOR ANY `N`)
+// ATLAS STEP-ROW RESAMPLING HELPER (GUARANTEES 1:1 UP TO `64` STEPS IN `128x128`)
 // ============================================================================
 
 function computeAtlasStepIndices(evalSteps: number): readonly number[] {
@@ -1353,7 +1355,7 @@ export function buildSigmaFormationScene(
       )
     : null;
 
-  // 6. Initialize frozen 5-pass WebGL2 builders + strictly `128x64` (`65,536 B`) `RG32F` atlas packer
+  // 6. Initialize frozen 5-pass WebGL2 builders + strictly `128x128` (`131,072 B`) `RG32F` atlas packer
   const atlasPacker = SigmaAtlasPacker.forView('formation');
   const solids = new SigmaSolidBufferBuilder();
   const lines = new SigmaLineBufferBuilder();

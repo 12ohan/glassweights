@@ -2500,6 +2500,7 @@ describe('3. Static CSS/DOM Class Coverage & Clean-Room Hygiene Guard', () => {
       'src/shared/modelSwitcher.css',
       'src/shared/overlayLayout',
       'src/shared/pinchZoom',
+      'src/shared/playback',
     ]);
 
     // 1. Strict headless purity on src/sigma/story/*: ONLY intra-src/sigma imports, ZERO DOM/WebGL/Node globals

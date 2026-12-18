@@ -5,11 +5,11 @@
  * Authoritative Specification: `SIGMA0_ARCHITECTURE_AUDIT.md` (§9.2, §10.4, §11.1, §12, §13.3).
  *
  * Frozen SIGMA3 Step-0 contract shared across all 7 `Hybrid C+` views:
- *   - True-3D WebGL2 stages (`4` views, `384.00 KiB` total `RG32F` atlas <= `512.00 KiB`):
+ *   - True-3D WebGL2 stages (`4` views, `448.00 KiB` total `RG32F` atlas <= `512.00 KiB`):
  *       View 1 `macro`          (`128x128` = `131,072 B`) — 26L/34L Focus-Stack Spine, L0 Weir & Layer-N_L Cap
  *       View 2 `representation` (`128x128` = `131,072 B`) — 3-Stage A-05 Readout -> Unfold -> 16D Sphere Morph
  *       View 3 `steering`       (`128x64`  =  `65,536 B`) — Reachable Affine Steering Cone, Siphon & CRN Samplers
- *       View 4 `formation`      (`128x64`  =  `65,536 B`) — Piecewise-Linear Spacetime, Z-Swap Stability & Braids
+ *       View 4 `formation`      (`128x128` = `131,072 B`) — Piecewise-Linear Spacetime, Z-Swap Stability & Braids
  *   - Native-2D instruments (`3` views, `0 B` atlas, WebGL2 idle at rest):
  *       View 5 `masks`          (`0 B`) — L-Shaped Dual-Stream Mask Atlas (`M1-M5`, `M3-alt`) & Commit Stride
  *       View 6 `spec_kv`        (`0 B`) — Mode C Draft-and-Verify Transaction, Pending Bonus Shuttle & KV Rail
@@ -100,8 +100,8 @@ export const SIGMA_RG32F_BYTES_PER_TEXEL = 8 as const;
 /** Hard total `RG32F` value-atlas ceiling across all Sigma views (`512.00 KiB`). */
 export const SIGMA_MAX_TOTAL_ATLAS_BYTES = 524_288 as const;
 
-/** Exact allocated 4-view `RG32F` atlas total (`128 + 128 + 64 + 64 = 384.00 KiB <= 512.00 KiB`). */
-export const SIGMA_EXPECTED_4VIEW_ATLAS_BYTES = 393_216 as const;
+/** Exact allocated 4-view `RG32F` atlas total (`128 + 128 + 64 + 128 = 448.00 KiB <= 512.00 KiB`). */
+export const SIGMA_EXPECTED_4VIEW_ATLAS_BYTES = 458_752 as const;
 
 /** Maximum primary top-level controls allowed per view (`Audit §11.1`, `§13.3`). */
 export const SIGMA_MAX_PRIMARY_CONTROLS_PER_VIEW = 3 as const;
@@ -126,7 +126,7 @@ export interface SigmaViewDescriptor {
 
 /**
  * Frozen 7-element `Hybrid C+` view roster (`4` True-3D + `3` Native-2D).
- * Total 4-view `RG32F` atlas allocation = `131,072 + 131,072 + 65,536 + 65,536 = 393,216 B` (`384.00 KiB`).
+ * Total 4-view `RG32F` atlas allocation = `131,072 + 131,072 + 65,536 + 131,072 = 458,752 B` (`448.00 KiB`).
  */
 export const SIGMA_VIEW_DESCRIPTORS: readonly SigmaViewDescriptor[] = Object.freeze([
   Object.freeze({
@@ -195,8 +195,8 @@ export const SIGMA_VIEW_DESCRIPTORS: readonly SigmaViewDescriptor[] = Object.fre
     description:
       'Orthonormal 3D spacetime fabric with piecewise-linear latent tracks (U1/U2) and jump stems (U3), true Z-data-buffer swap between q_1^T x Trajectory and ||e_c||_2 Stability, non-freezing Top-K posterior braids + mass-conserving Other ribbon, post-hoc p>=0.9 stabilization rank (lowest-rank ties + NEVER >= 0.9), Commit-Stride Guillotine with A-45 doomed trailing-slot lookahead drag, quarantined A-77 Analytic Posterior toggle, and isolated A-44 3-Paradigm Comparator.',
     atlasWidth: 128,
-    atlasHeight: 64,
-    atlasBudgetBytes: 65_536,
+    atlasHeight: 128,
+    atlasBudgetBytes: 131_072,
     defaultCameraAzimuthDeg: -28,
     defaultCameraElevationDeg: 25,
     primaryControls: Object.freeze([
@@ -680,6 +680,7 @@ export interface SteeringViewTelemetry {
   readonly tauMin: number;
   readonly rClip: number;
   readonly samplerKind: SigmaSamplerKind;
+  readonly crnSamplerSteps?: number;
   readonly dmdVariant: SigmaDmdVariant;
   readonly timeGrid: SigmaTimeGridKind;
   readonly gammaT: number;
@@ -877,6 +878,8 @@ export interface SigmaSteeringSceneOptions {
   /** Finite 3D cone clipping shell radius `R_clip` (default `2.5`). */
   readonly rClip?: number;
   readonly samplerKind: SigmaSamplerKind;
+  /** Number of reverse CRN transitions for `U1`/`U2` comparator tracks (`6 | 16 | 32`, default `6`). */
+  readonly crnSamplerSteps?: number;
   readonly dmdVariant?: SigmaDmdVariant;
   readonly slotIndex?: number;
   readonly cameraViewDir?: Vec3;
@@ -934,6 +937,7 @@ export const DEFAULT_SIGMA_STEERING_SCENE_OPTIONS: SigmaSteeringSceneOptions = O
   tauMin: 0.25,
   rClip: 2.5,
   samplerKind: 'U2_ddim',
+  crnSamplerSteps: 6,
   dmdVariant: 'paper_alg3_M',
   slotIndex: 0,
   hoveredPartId: null,

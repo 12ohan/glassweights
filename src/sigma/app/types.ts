@@ -253,6 +253,12 @@ export type SigmaDrawerPolishItemId =
 /** View 5 (`masks`) layer-focus / Layer-`N_L` pruning display selector. */
 export type SigmaMasksLayerMode = 'focus' | 'layer_nl_pruned' | 'layer_nl_eager';
 
+/** Mode A / A' interactive denoising step presets (`4` default for instant cold boot; `> 8` uses `4L` cooperative chunking). */
+export type SigmaModeANumStepsPreset = 4 | 8 | 16 | 32 | 40;
+
+/** View 3 (`steering`) CRN sampler trajectory step presets (`6` default; `16 / 32` for extended inspection). */
+export type SigmaSteeringCrnStepsPreset = 6 | 16 | 32;
+
 /** Supported Mode D single-block `M5` candidate token lengths (`C-3`: `8` default). */
 export type SigmaModeDCandidateLen = 8 | 16 | 32;
 
@@ -692,6 +698,11 @@ export interface SigmaSpatialDebugSnapshot {
   readonly drawerTab?: SigmaDrawerTabId;
   readonly activeBranchId?: string;
   readonly memoryAudit?: SigmaSessionMemoryAudit;
+  readonly isPlaying?: boolean;
+  readonly playbackLoop?: boolean;
+  readonly modeANumSteps?: SigmaModeANumStepsPreset;
+  readonly modeARunning?: boolean;
+  readonly steeringCrnSteps?: SigmaSteeringCrnStepsPreset;
 }
 
 /**

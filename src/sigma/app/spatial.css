@@ -456,6 +456,51 @@ select {
   flex-shrink: 0;
 }
 
+.sigma-ctrl-group--steps .sigma-seg-btn {
+  padding: 3.5px 5.5px;
+  font-family: var(--sigma-font-mono);
+  font-size: 10px;
+}
+
+.sigma-modea-progress-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--sigma-cobalt-soft);
+  border: 1px solid var(--sigma-cobalt-border);
+  font-family: var(--sigma-font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  color: var(--sigma-cobalt);
+  white-space: nowrap;
+}
+
+.sigma-modea-progress-text {
+  white-space: nowrap;
+}
+
+.sigma-modea-cancel-btn {
+  appearance: none;
+  border: 1px solid var(--sigma-oxide-border);
+  background: var(--sigma-oxide-soft);
+  color: var(--sigma-oxide);
+  font-family: var(--sigma-font-sans);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.sigma-modea-cancel-btn:hover {
+  background: var(--sigma-oxide);
+  border-color: var(--sigma-oxide);
+  color: #ffffff;
+}
+
 .sigma-view-meta-pill {
   padding: 3px 7px;
   border-radius: 5px;
@@ -654,6 +699,8 @@ select {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   padding: 4px 7px;
   border-radius: 8px;
   background: var(--sigma-surface);
@@ -699,7 +746,7 @@ select {
   position: absolute;
   inset: 0;
   overflow-y: auto;
-  overflow-x: hidden;
+  overflow-x: auto;
   background: var(--sigma-bg);
   padding: 0;
 }
@@ -1232,6 +1279,18 @@ select {
   background: var(--sigma-oxide-soft);
   border-color: var(--sigma-oxide-border);
   color: var(--sigma-oxide);
+}
+
+.sigma-dock-btn--loop {
+  padding: 4px 6px;
+  font-size: 10px;
+  color: var(--sigma-ink-muted);
+}
+
+.sigma-dock-btn--loop.is-active {
+  background: var(--sigma-teal-soft);
+  border-color: var(--sigma-teal-border);
+  color: var(--sigma-teal);
 }
 
 .sigma-dock-sep {
@@ -3035,6 +3094,11 @@ select {
     flex-wrap: wrap;
     gap: 4px 8px;
   }
+  .sigma-controls-meta {
+    flex-wrap: wrap;
+    max-width: 100%;
+    gap: 4px 6px;
+  }
   .sigma-controls-primary,
   .sigma-view-ctrl-group {
     display: contents;
@@ -3179,6 +3243,35 @@ select {
   }
   .sigma-2d-stage {
     padding: 8px 10px 14px;
+  }
+}
+
+/* Short-viewport compaction guard (e.g. 1280x330 strip / split-pane windows) */
+@media (max-height: 460px) {
+  .sigma-topbar-main {
+    min-height: 32px;
+    padding: 3px 10px;
+  }
+  .sigma-controls-bar {
+    min-height: 28px;
+    padding: 2px 10px;
+  }
+  .sigma-timeline-dock {
+    min-height: 32px;
+    padding: 3px 10px;
+  }
+  .sigma-telemetry-card {
+    max-height: calc(100% - 14px);
+    overflow-y: auto;
+  }
+  .sigma-drawer-header {
+    padding: 6px 10px;
+  }
+  .sigma-drawer-tablist {
+    padding: 4px 8px;
+  }
+  .sigma-drawer-body {
+    padding: 6px 10px 12px;
   }
 }
 

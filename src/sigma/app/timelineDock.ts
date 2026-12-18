@@ -42,13 +42,19 @@ import type {
 export interface SigmaTimelineDockStateEx extends SigmaTimelineDockState {
   readonly atCapacity?: boolean;
   readonly terminal?: boolean;
-  /** Optional continuous play-loop state indicator for the Play/Step action button. */
+  /** Optional continuous play-loop state indicator for the Play/Replay/Pause action button. */
   readonly isPlaying?: boolean;
+  /** Opt-in continuous loop toggle (`default OFF`, `LOOP_END_DWELL_MS` dwell at end before wrap). */
+  readonly loop?: boolean;
+  /** True while cooperative `4L`-chunk Mode A / A' stepping (`numSteps > 8`) is in flight. */
+  readonly steppingRunning?: boolean;
 }
 
 export interface SigmaTimelineDockCallbacksEx extends SigmaTimelineDockCallbacks {
-  /** Optional Play/Pause toggle; when omitted, the Play/Step button triggers `onStepForward()`. */
+  /** Optional Play/Replay/Pause toggle; when omitted, the Play/Step button triggers `onStepForward()`. */
   readonly onTogglePlay?: () => void;
+  /** Optional opt-in Loop playback toggle (`default OFF`). */
+  readonly onToggleLoop?: (nextLoop: boolean) => void;
   /** Non-destructive resolution handler for the Mid-Session Switch Resolution Banner. */
   readonly onResolveMidSessionSwitch?: (resolution: SigmaConfigSwitchResolution) => void;
   /** Optional dismiss handler when the user closes the Mid-Session Switch Banner without acting. */
@@ -72,6 +78,8 @@ export interface SigmaTimelineDockBuildFromSessionOptions {
   readonly tourActive?: boolean;
   readonly modeDRunning?: boolean;
   readonly isPlaying?: boolean;
+  readonly loop?: boolean;
+  readonly steppingRunning?: boolean;
   readonly midSessionGuardNotice?: string | null;
   readonly maxWindowIndex?: number;
   readonly maxStepIndex?: number;
@@ -206,6 +214,8 @@ export function buildTimelineDockStateFromSession(
     tourActive: opts?.tourActive === true,
     modeDRunning: opts?.modeDRunning === true,
     isPlaying: opts?.isPlaying === true,
+    loop: opts?.loop === true,
+    steppingRunning: opts?.steppingRunning === true,
     midSessionGuardNotice: opts?.midSessionGuardNotice ?? null,
   });
 }
@@ -321,7 +331,15 @@ export function createSigmaTimelineDock(
   btnStepFwd.setAttribute('aria-label', 'Step forward');
   btnStepFwd.title = 'Step forward';
 
-  transport.append(btnStepBack, btnPlayOrStep, btnStepFwd);
+  const btnLoop = makeEl('button', 'sigma-dock-btn sigma-dock-btn--loop', 'Loop');
+  btnLoop.type = 'button';
+  btnLoop.dataset.testid = 'sigma-dock-loop-toggle';
+  btnLoop.setAttribute('aria-label', 'Loop playback at end of trajectory');
+  btnLoop.setAttribute('aria-pressed', 'false');
+  btnLoop.title = 'Opt-in loop playback (1.5s dwell at end before wrap)';
+  btnLoop.hidden = !callbacks.onToggleLoop;
+
+  transport.append(btnStepBack, btnPlayOrStep, btnStepFwd, btnLoop);
 
   const stepLabel = makeEl('span', 'sigma-clock-label', 'Step');
   stepLabel.dataset.testid = 'sigma-clock-step-label';
@@ -546,6 +564,10 @@ export function createSigmaTimelineDock(
       callbacks.onStepForward();
     }
   };
+  const onLoopClick = (): void => {
+    if (destroyed || !callbacks.onToggleLoop) return;
+    callbacks.onToggleLoop(!Boolean(lastState?.loop));
+  };
   const onForkClick = (): void => {
     if (!destroyed) callbacks.onForkBranch();
   };
@@ -577,6 +599,7 @@ export function createSigmaTimelineDock(
   btnStepBack.addEventListener('click', onStepBackClick);
   btnPlayOrStep.addEventListener('click', onPlayOrStepClick);
   btnStepFwd.addEventListener('click', onStepFwdClick);
+  btnLoop.addEventListener('click', onLoopClick);
   btnFork.addEventListener('click', onForkClick);
   btnReset.addEventListener('click', onResetClick);
   btnResolveFork.addEventListener('click', onResolveForkClick);
@@ -632,7 +655,12 @@ export function createSigmaTimelineDock(
       winSlider.value = String(curW);
     }
     winSlider.disabled =
-      state.tourActive || state.modeDRunning || state.mode === 'D' || state.mode === 'B' || maxW === 0;
+      state.tourActive ||
+      state.modeDRunning ||
+      Boolean(state.steppingRunning) ||
+      state.mode === 'D' ||
+      state.mode === 'B' ||
+      maxW === 0;
     const text = sanitizeUiText(`${prefix}${curW}/${maxW}`);
     if (winVal.textContent !== text) {
       winVal.textContent = text;
@@ -657,7 +685,8 @@ export function createSigmaTimelineDock(
     if (!isDraggingStep && stepSlider.value !== String(curS)) {
       stepSlider.value = String(curS);
     }
-    stepSlider.disabled = state.tourActive || state.modeDRunning || maxS === 0;
+    const stepping = Boolean(state.steppingRunning);
+    stepSlider.disabled = state.tourActive || state.modeDRunning || stepping || maxS === 0;
 
     const gammaStr = formatSigmaFixed(state.gamma, 2, '0.00');
     const label = isModeD ? 'MC' + (curS + 1) + '/' + (maxS + 1)
@@ -672,23 +701,61 @@ export function createSigmaTimelineDock(
     );
 
     const locked = state.tourActive || state.modeDRunning;
+    const maxW = Math.max(0, clampInt(state.maxWindowIndex, 0, 10_000));
+    const curW = clampInt(state.windowIndex, 0, maxW);
     btnStepBack.disabled =
-      locked || (curS <= 0 && (isModeD || state.mode === 'B' || state.windowIndex <= 0));
-    const full = state.atCapacity && curS === maxS && state.windowIndex === state.maxWindowIndex;
-    btnStepFwd.disabled = btnPlayOrStep.disabled = locked || Boolean(full);
+      locked || stepping || (curS <= 0 && (isModeD || state.mode === 'B' || curW <= 0));
+    const full = state.atCapacity && curS === maxS && curW === maxW;
+    btnStepFwd.disabled = locked || stepping || Boolean(full);
     btnStepFwd.title = full ? 'Capacity reached. Inspect history or reset to continue.' : 'Step forward';
     btnStepFwd.setAttribute('aria-label', btnStepFwd.title);
 
+    const hasPlayableHistory =
+      maxS > 0 ||
+      (state.mode === 'C' && maxW > 0) ||
+      ((state.mode === 'A' || state.mode === 'A_prime') && maxW > 1);
+    const atTip =
+      isModeD || state.mode === 'B'
+        ? curS >= maxS
+        : state.mode === 'C'
+          ? curW >= maxW
+          : curW >= maxW && curS >= maxS;
+
+    btnPlayOrStep.disabled = callbacks.onTogglePlay
+      ? locked || (!stepping && !state.isPlaying && !hasPlayableHistory)
+      : locked || stepping || Boolean(full);
+
     const playLabel = callbacks.onTogglePlay
-      ? state.isPlaying
+      ? stepping || state.isPlaying
         ? 'Pause'
-        : 'Play'
+        : atTip && hasPlayableHistory
+          ? '▶ Replay'
+          : '▶ Play'
       : 'Step';
     if (btnPlayOrStep.textContent !== playLabel) {
       btnPlayOrStep.textContent = playLabel;
     }
-    btnPlayOrStep.classList.toggle('is-playing', Boolean(state.isPlaying));
-    btnPlayOrStep.setAttribute('aria-pressed', state.isPlaying ? 'true' : 'false');
+    const activePlay = Boolean(state.isPlaying || stepping);
+    btnPlayOrStep.classList.toggle('is-playing', activePlay);
+    btnPlayOrStep.setAttribute('aria-pressed', activePlay ? 'true' : 'false');
+    btnPlayOrStep.title = callbacks.onTogglePlay
+      ? stepping
+        ? 'Cancel cooperative denoising step'
+        : state.isPlaying
+          ? 'Pause trajectory replay'
+          : atTip && hasPlayableHistory
+            ? 'Replay recorded trajectory from start'
+            : 'Play recorded trajectory forward'
+      : 'Advance one step';
+    btnPlayOrStep.setAttribute('aria-label', btnPlayOrStep.title);
+
+    if (callbacks.onToggleLoop) {
+      const loopOn = Boolean(state.loop);
+      btnLoop.hidden = false;
+      btnLoop.disabled = locked;
+      btnLoop.classList.toggle('is-active', loopOn);
+      btnLoop.setAttribute('aria-pressed', loopOn ? 'true' : 'false');
+    }
   }
 
   function syncPrefixInPlace(state: SigmaTimelineDockStateEx): void {
@@ -768,7 +835,7 @@ export function createSigmaTimelineDock(
     }
 
     const atCap = branches.length >= maxBranches;
-    btnFork.disabled = locked || atCap;
+    btnFork.disabled = locked || Boolean(state.steppingRunning) || atCap;
     const forkText = atCap ? `CoW ${branches.length}/${maxBranches}` : `CoW Fork (${branches.length}/${maxBranches})`;
     if (btnFork.textContent !== forkText) {
       btnFork.textContent = forkText;
@@ -857,6 +924,7 @@ export function createSigmaTimelineDock(
     btnStepBack.removeEventListener('click', onStepBackClick);
     btnPlayOrStep.removeEventListener('click', onPlayOrStepClick);
     btnStepFwd.removeEventListener('click', onStepFwdClick);
+    btnLoop.removeEventListener('click', onLoopClick);
     btnFork.removeEventListener('click', onForkClick);
     btnReset.removeEventListener('click', onResetClick);
     btnResolveFork.removeEventListener('click', onResolveForkClick);

@@ -3745,3 +3745,1291 @@ function computeModeAPrimeWindow(
     dmdSelfCondFlag,
   };
 }
+
+// ============================================================================
+// 5F. COOPERATIVE `4L`-CHUNK MODE A / A' WINDOW RUNNERS (`<= 8 ms`/SLICE)
+// ============================================================================
+
+export interface SigmaModeACooperativeProgress {
+  readonly mode: 'A' | 'A_prime';
+  readonly completedSteps: number;
+  readonly totalSteps: number;
+  readonly completedChunks: number;
+  readonly totalChunks: number;
+  readonly fraction: number;
+  readonly requestGenId: number;
+  readonly maxSliceMs: number;
+}
+
+export interface SigmaModeACooperativeOptions extends SigmaModeAWindowOptions {
+  /** Maximum synchronous wall-clock budget per slice before yielding (default `8` ms). */
+  readonly sliceBudgetMs?: number;
+  readonly cancellation?: SigmaCancellationToken;
+  readonly yieldTurn?: () => Promise<void>;
+  readonly onProgress?: (progress: SigmaModeACooperativeProgress) => void;
+}
+
+export interface SigmaModeAPrimeCooperativeOptions extends SigmaModeAPrimeWindowOptions {
+  /** Maximum synchronous wall-clock budget per slice before yielding (default `8` ms). */
+  readonly sliceBudgetMs?: number;
+  readonly cancellation?: SigmaCancellationToken;
+  readonly yieldTurn?: () => Promise<void>;
+  readonly onProgress?: (progress: SigmaModeACooperativeProgress) => void;
+}
+
+export interface SigmaModeACooperativeOutcome {
+  readonly cancelled: boolean;
+  readonly trace: SigmaModeATraceResult | null;
+  readonly maxSliceMs: number;
+  readonly yieldCount: number;
+  readonly requestGenId: number;
+}
+
+interface ModeACoopContext {
+  readonly mode: 'A' | 'A_prime';
+  readonly sliceBudgetMs: number;
+  readonly cancellation?: SigmaCancellationToken;
+  readonly yieldTurn: () => Promise<void>;
+  readonly onProgress?: (progress: SigmaModeACooperativeProgress) => void;
+  readonly requestGenId: number;
+  readonly totalSteps: number;
+  readonly totalChunks: number;
+  completedSteps: number;
+  completedChunks: number;
+  sliceStartMs: number;
+  maxSliceMs: number;
+  yieldCount: number;
+}
+
+function nowCoopMs(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
+function defaultCoopYieldTurn(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    setTimeout(resolve, 0);
+  });
+}
+
+function isCoopCancelled(ctx: ModeACoopContext): boolean {
+  return ctx.cancellation?.isCancelled() === true;
+}
+
+function emitCoopProgress(ctx: ModeACoopContext, forceFraction?: number): void {
+  if (!ctx.onProgress) return;
+  const fraction =
+    forceFraction !== undefined
+      ? forceFraction
+      : ctx.totalChunks > 0
+        ? Math.min(0.99, ctx.completedChunks / ctx.totalChunks)
+        : 0;
+  ctx.onProgress(
+    Object.freeze({
+      mode: ctx.mode,
+      completedSteps: ctx.completedSteps,
+      totalSteps: ctx.totalSteps,
+      completedChunks: ctx.completedChunks,
+      totalChunks: ctx.totalChunks,
+      fraction,
+      requestGenId: ctx.requestGenId,
+      maxSliceMs: ctx.maxSliceMs,
+    }),
+  );
+}
+
+async function maybeYieldCoopSlice(ctx: ModeACoopContext): Promise<boolean> {
+  if (isCoopCancelled(ctx)) return true;
+  const elapsed = nowCoopMs() - ctx.sliceStartMs;
+  if (elapsed > ctx.maxSliceMs) ctx.maxSliceMs = elapsed;
+  if (elapsed >= ctx.sliceBudgetMs) {
+    emitCoopProgress(ctx);
+    ctx.yieldCount += 1;
+    await ctx.yieldTurn();
+    ctx.sliceStartMs = nowCoopMs();
+    if (isCoopCancelled(ctx)) return true;
+  }
+  return false;
+}
+
+async function runBackboneForwardCooperative(
+  params: SigmaBackboneForwardParams,
+  ctx: ModeACoopContext,
+): Promise<SigmaBackboneForwardResult | null> {
+  if (isCoopCancelled(ctx)) return null;
+  const chunkSize = params.chunkSize ?? params.weights.config.cooperativeChunkLayers;
+  let state = initLayerChunkState({
+    ...params,
+    cancellation: ctx.cancellation ?? params.cancellation,
+  });
+  while (!state.done) {
+    if (isCoopCancelled(ctx)) return null;
+    state = stepLayerChunk(state, chunkSize, ctx.cancellation ?? params.cancellation);
+    if (state.cancelled) return null;
+    ctx.completedChunks += 1;
+    if (await maybeYieldCoopSlice(ctx)) return null;
+  }
+  return finalizeLayerChunkState(state);
+}
+
+async function encodeCleanTokensToKvCacheCooperative(
+  tokenIds: ArrayLike<number>,
+  kvCache: SigmaKvCacheSlab,
+  weights: SigmaWeights,
+  ctx: ModeACoopContext,
+  options?: SigmaCleanEncodeOptions,
+): Promise<SigmaCleanEncodeResult | null> {
+  validateKvCacheCompat(kvCache, weights);
+  const k = tokenIds.length;
+  if (k === 0) {
+    return { backbone: null, kvCache, numTokens: 0, prunedRowCount: 0, allowedPairs: 0 };
+  }
+  const T = kvCache.materializedLen;
+  if (T + k > kvCache.capacity) {
+    throw new RangeError(
+      `Clean KV encode exceeds slab capacity: T=${T}, k=${k}, capacity=${kvCache.capacity}.`,
+    );
+  }
+  const inputHidden = embedCleanTokens(tokenIds, weights);
+  const mask = buildSigmaAttentionMask({ kind: 'M1', cachedPrefixLen: T, qRows: k });
+  const positionIds = new Int32Array(k);
+  for (let i = 0; i < k; i++) positionIds[i] = T + i;
+
+  let zeroOutMask: SigmaZeroOutPrunedRowMask | null = options?.zeroOutPrunedRowMask ?? null;
+  if (zeroOutMask === null && options?.pruneLayerNL === true) {
+    const pruneEnd = options.keepLastRowLive === true ? k - 1 : k;
+    if (pruneEnd > 0) {
+      const rowIndices: number[] = new Array<number>(pruneEnd);
+      for (let i = 0; i < pruneEnd; i++) rowIndices[i] = i;
+      zeroOutMask = { layerIndex: weights.config.numHiddenLayers, rowIndices };
+    }
+  }
+
+  const backbone = await runBackboneForwardCooperative(
+    {
+      weights,
+      inputHidden,
+      mask,
+      positionIds,
+      kvCache,
+      useDrafterLora: false,
+      zeroOutPrunedRowMask: zeroOutMask,
+      ropeTables: options?.ropeTables,
+      chunkSize: options?.chunkSize,
+      captureHeadIndex: options?.captureHeadIndex,
+      captureLayerIndex: options?.captureLayerIndex,
+      requestGenId: options?.requestGenId,
+    },
+    ctx,
+  );
+  if (backbone === null) return null;
+
+  appendKvCacheSlab(kvCache, backbone.keys, backbone.values, k, { tokenIds, positionIds });
+  return {
+    backbone,
+    kvCache,
+    numTokens: k,
+    prunedRowCount: zeroOutMask ? zeroOutMask.rowIndices.length : 0,
+    allowedPairs: mask.allowedPairs,
+  };
+}
+
+async function executeContinuousBlockPassCooperative(
+  params: {
+    readonly zT: Float64Array;
+    readonly eFb: Float32Array;
+    readonly gamma: number;
+    readonly useSelfCond: boolean;
+    readonly useCfg: boolean;
+    readonly weights: SigmaWeights;
+    readonly kvCache: SigmaKvCacheSlab;
+    readonly policy: SigmaExecutionPolicy;
+    readonly blockSize: number;
+    readonly pendingCleanTokenIds: ArrayLike<number> | null;
+    readonly uncondPositionOffset: number;
+    readonly ropeTables?: SigmaRopeTables;
+    readonly chunkSize?: number;
+    readonly requestGenId?: number;
+  },
+  ctx: ModeACoopContext,
+): Promise<ContinuousBlockPassOutcome | null> {
+  const {
+    zT,
+    eFb,
+    gamma,
+    useSelfCond,
+    useCfg,
+    weights,
+    kvCache,
+    policy,
+    blockSize: lPrime,
+    pendingCleanTokenIds,
+    uncondPositionOffset,
+    ropeTables,
+    chunkSize,
+    requestGenId,
+  } = params;
+
+  const cfg = weights.config;
+  const d = cfg.hiddenSize;
+  const nL = cfg.numHiddenLayers;
+
+  const l0 = assembleLayer0Continuous(zT, eFb, gamma, useSelfCond, weights, { seqLen: lPrime });
+  const kClean = pendingCleanTokenIds !== null ? pendingCleanTokenIds.length : 0;
+
+  if (kClean > 0 && policy.useFusedM4) {
+    const tPrev = kvCache.materializedLen;
+    if (tPrev + kClean > kvCache.capacity) {
+      throw new RangeError(
+        `Fused M4 clean append exceeds KV capacity: T_prev=${tPrev}, k=${kClean}, capacity=${kvCache.capacity}.`,
+      );
+    }
+    const includeUncond = useCfg && policy.usePackedM3;
+    const mask = buildSigmaAttentionMask({
+      kind: 'M4',
+      cachedPrefixLen: tPrev,
+      cleanRows: kClean,
+      blockSize: lPrime,
+      includeUncond,
+    });
+    const cleanHidden = embedCleanTokens(pendingCleanTokenIds as ArrayLike<number>, weights);
+    const totalRows = kClean + lPrime + (includeUncond ? lPrime : 0);
+    const packedHidden = new Float32Array(totalRows * d);
+    packedHidden.set(cleanHidden, 0);
+    packedHidden.set(l0.hCond, kClean * d);
+    if (includeUncond) packedHidden.set(l0.hUncond, (kClean + lPrime) * d);
+
+    const posIds = new Int32Array(totalRows);
+    for (let i = 0; i < kClean; i++) posIds[i] = tPrev + i;
+    for (let i = 0; i < lPrime; i++) posIds[kClean + i] = tPrev + kClean + i;
+    if (includeUncond) {
+      for (let i = 0; i < lPrime; i++) posIds[kClean + lPrime + i] = uncondPositionOffset + i;
+    }
+
+    let zeroOutMask: SigmaZeroOutPrunedRowMask | null = null;
+    if (policy.pruneLayerNL) {
+      const rowIndices: number[] = new Array<number>(kClean);
+      for (let i = 0; i < kClean; i++) rowIndices[i] = i;
+      zeroOutMask = { layerIndex: nL, rowIndices };
+    }
+
+    const bb = await runBackboneForwardCooperative(
+      {
+        weights,
+        inputHidden: packedHidden,
+        mask,
+        positionIds: posIds,
+        kvCache,
+        useDrafterLora: false,
+        zeroOutPrunedRowMask: zeroOutMask,
+        ropeTables,
+        chunkSize,
+        requestGenId,
+      },
+      ctx,
+    );
+    if (bb === null) return null;
+
+    appendKvCacheSlab(kvCache, bb.keys, bb.values, kClean, {
+      rowOffset: 0,
+      tokenIds: pendingCleanTokenIds as ArrayLike<number>,
+      positionIds: posIds.subarray(0, kClean),
+    });
+
+    const finalHiddenC = bb.finalHidden.subarray(kClean * d, (kClean + lPrime) * d);
+    let finalHiddenU: Float32Array | null = includeUncond
+      ? bb.finalHidden.subarray((kClean + lPrime) * d, (kClean + 2 * lPrime) * d)
+      : null;
+    let forwardPasses = 1;
+    let allowedPairs = mask.allowedPairs;
+
+    if (useCfg && !includeUncond) {
+      const maskU = buildSigmaAttentionMask({ kind: 'M2', cachedPrefixLen: 0, blockSize: lPrime });
+      const posU = new Int32Array(lPrime);
+      for (let i = 0; i < lPrime; i++) posU[i] = uncondPositionOffset + i;
+      const bbU = await runBackboneForwardCooperative(
+        {
+          weights,
+          inputHidden: l0.hUncond,
+          mask: maskU,
+          positionIds: posU,
+          kvCache: null,
+          useDrafterLora: false,
+          ropeTables,
+          chunkSize,
+          requestGenId,
+        },
+        ctx,
+      );
+      if (bbU === null) return null;
+      finalHiddenU = bbU.finalHidden;
+      forwardPasses += 1;
+      allowedPairs += maskU.allowedPairs;
+    }
+
+    return {
+      finalHiddenC,
+      finalHiddenU,
+      maskKind: 'M4',
+      allowedPairs,
+      forwardPasses,
+      prunedCleanRows: zeroOutMask ? kClean : 0,
+      layer0WeirDelta: l0.maxAbsWeirDelta,
+    };
+  }
+
+  const T = kvCache.materializedLen;
+  if (useCfg && policy.usePackedM3) {
+    const mask = buildSigmaAttentionMask({ kind: 'M3', cachedPrefixLen: T, blockSize: lPrime });
+    const packedHidden = new Float32Array(2 * lPrime * d);
+    packedHidden.set(l0.hCond, 0);
+    packedHidden.set(l0.hUncond, lPrime * d);
+
+    const posIds = new Int32Array(2 * lPrime);
+    for (let i = 0; i < lPrime; i++) {
+      posIds[i] = T + i;
+      posIds[lPrime + i] = uncondPositionOffset + i;
+    }
+
+    const bb = await runBackboneForwardCooperative(
+      {
+        weights,
+        inputHidden: packedHidden,
+        mask,
+        positionIds: posIds,
+        kvCache,
+        useDrafterLora: false,
+        ropeTables,
+        chunkSize,
+        requestGenId,
+      },
+      ctx,
+    );
+    if (bb === null) return null;
+
+    return {
+      finalHiddenC: bb.finalHidden.subarray(0, lPrime * d),
+      finalHiddenU: bb.finalHidden.subarray(lPrime * d, 2 * lPrime * d),
+      maskKind: 'M3',
+      allowedPairs: mask.allowedPairs,
+      forwardPasses: 1,
+      prunedCleanRows: 0,
+      layer0WeirDelta: l0.maxAbsWeirDelta,
+    };
+  }
+
+  const maskC = buildSigmaAttentionMask({ kind: 'M2', cachedPrefixLen: T, blockSize: lPrime });
+  const posC = new Int32Array(lPrime);
+  for (let i = 0; i < lPrime; i++) posC[i] = T + i;
+
+  const bbC = await runBackboneForwardCooperative(
+    {
+      weights,
+      inputHidden: l0.hCond,
+      mask: maskC,
+      positionIds: posC,
+      kvCache,
+      useDrafterLora: false,
+      ropeTables,
+      chunkSize,
+      requestGenId,
+    },
+    ctx,
+  );
+  if (bbC === null) return null;
+
+  if (!useCfg) {
+    return {
+      finalHiddenC: bbC.finalHidden,
+      finalHiddenU: null,
+      maskKind: 'M2',
+      allowedPairs: maskC.allowedPairs,
+      forwardPasses: 1,
+      prunedCleanRows: 0,
+      layer0WeirDelta: l0.maxAbsWeirDelta,
+    };
+  }
+
+  const maskU = buildSigmaAttentionMask({ kind: 'M2', cachedPrefixLen: 0, blockSize: lPrime });
+  const posU = new Int32Array(lPrime);
+  for (let i = 0; i < lPrime; i++) posU[i] = uncondPositionOffset + i;
+
+  const bbU = await runBackboneForwardCooperative(
+    {
+      weights,
+      inputHidden: l0.hUncond,
+      mask: maskU,
+      positionIds: posU,
+      kvCache: null,
+      useDrafterLora: false,
+      ropeTables,
+      chunkSize,
+      requestGenId,
+    },
+    ctx,
+  );
+  if (bbU === null) return null;
+
+  return {
+    finalHiddenC: bbC.finalHidden,
+    finalHiddenU: bbU.finalHidden,
+    maskKind: 'M2',
+    allowedPairs: maskC.allowedPairs + maskU.allowedPairs,
+    forwardPasses: 2,
+    prunedCleanRows: 0,
+    layer0WeirDelta: l0.maxAbsWeirDelta,
+  };
+}
+
+/**
+ * Cooperative `4L`-chunk Mode A window runner (`<= 8 ms`/slice) producing **bit-for-bit identical**
+ * output to synchronous `runModeAWindow` while never freezing the main thread even on 8B `N = 40`.
+ * Stages KV updates on a cloned slab so cancellation leaves the caller's `kvCache` 100% untouched.
+ */
+export async function runModeAWindowCooperative(
+  opts: SigmaModeACooperativeOptions,
+): Promise<SigmaModeACooperativeOutcome> {
+  const { weights } = opts;
+  validateKvCacheCompat(opts.kvCache, weights);
+
+  const cfg = weights.config;
+  const d = cfg.hiddenSize;
+  const dE = cfg.latentDim;
+  const V = cfg.vocabSize;
+  const nL = cfg.numHiddenLayers;
+  const chunkSize = opts.chunkSize ?? cfg.cooperativeChunkLayers;
+  const sliceBudgetMs =
+    opts.sliceBudgetMs !== undefined && Number.isFinite(opts.sliceBudgetMs) && opts.sliceBudgetMs > 0
+      ? opts.sliceBudgetMs
+      : cfg.cooperativeSliceBudgetMs;
+
+  const policy = opts.policy ?? SIGMA_DEFAULT_POLICY_PAPER_OPTIMAL;
+  const sampler: 'U1_ddpm' | 'U2_ddim' = opts.sampler ?? (policy.hfRevision === 'december' ? 'U1_ddpm' : 'U2_ddim');
+  const timeGridKind: SigmaTimeGridKind =
+    opts.timeGrid ?? (sampler === 'U1_ddpm' && policy.hfRevision !== 'december' ? 'G3_edm_sigma' : 'G2_uniform_gamma');
+  const edmRho = opts.edmRho ?? SIGMA_DEFAULT_EDM_RHO;
+  const gammaBounds = opts.gammaBounds ?? weights.gammaBounds;
+  const numSteps = assertPositiveInt(opts.numSteps, 'numSteps');
+  const lPrime = assertPositiveInt(opts.blockSize ?? cfg.blockSize, 'blockSize');
+  const commitStride = assertPositiveInt(opts.commitStride ?? lPrime, 'commitStride');
+  if (commitStride > lPrime) {
+    throw new RangeError(`commitStride (${commitStride}) cannot exceed blockSize (${lPrime}).`);
+  }
+  const remainingTokens = assertNonNegativeInt(opts.remainingTokens ?? commitStride, 'remainingTokens');
+  const guidanceScale = opts.guidanceScale ?? 1.0;
+  const scoreTemp = opts.scoreTemp ?? (policy.hfRevision === 'december' ? 0.75 : 1.0);
+  if (!Number.isFinite(guidanceScale)) {
+    throw new RangeError(`Invalid guidanceScale ${String(guidanceScale)}: expected finite number.`);
+  }
+  if (!Number.isFinite(scoreTemp) || scoreTemp <= 0.0) {
+    throw new RangeError(`Invalid scoreTemp ${String(scoreTemp)}: expected finite > 0.`);
+  }
+
+  const useSelfCond = opts.useSelfCond ?? true;
+  const windowIndex = assertNonNegativeInt(opts.windowIndex ?? 0, 'windowIndex');
+  const uncondPosOffset = assertNonNegativeInt(
+    opts.uncondPositionOffset ??
+      (!policy.usePackedM3 ? opts.kvCache.materializedLen + (opts.pendingCleanTokenIds?.length ?? 0) : 0),
+    'uncondPositionOffset',
+  );
+  const topKCount = assertPositiveInt(opts.topK ?? 8, 'topK');
+  const useCfg = guidanceScale !== 1.0;
+
+  const chunksPerPass = Math.max(1, Math.ceil(nL / Math.max(1, chunkSize)));
+  const passesPerStep = useCfg && !policy.usePackedM3 ? 2 : 1;
+  const runTerminalUncond = !policy.terminalMapBypass && useCfg;
+  const termPasses = runTerminalUncond && !policy.usePackedM3 ? 2 : 1;
+  const pendingClean =
+    opts.pendingCleanTokenIds !== undefined && opts.pendingCleanTokenIds.length > 0
+      ? opts.pendingCleanTokenIds
+      : null;
+  const extraCleanPasses =
+    (pendingClean !== null && !policy.useFusedM4 ? 1 : 0) +
+    (opts.commitAfterWindow === true && Math.min(commitStride, remainingTokens, lPrime) > 0 ? 1 : 0);
+  const totalChunks = (numSteps * passesPerStep + termPasses + extraCleanPasses) * chunksPerPass;
+  const requestGenId = opts.cancellation?.requestGenId ?? opts.requestGenId ?? 0;
+
+  const ctx: ModeACoopContext = {
+    mode: 'A',
+    sliceBudgetMs,
+    cancellation: opts.cancellation,
+    yieldTurn: opts.yieldTurn ?? defaultCoopYieldTurn,
+    onProgress: opts.onProgress,
+    requestGenId,
+    totalSteps: numSteps,
+    totalChunks,
+    completedSteps: 0,
+    completedChunks: 0,
+    sliceStartMs: nowCoopMs(),
+    maxSliceMs: 0,
+    yieldCount: 0,
+  };
+
+  const cancelledOutcome = (): SigmaModeACooperativeOutcome =>
+    Object.freeze({
+      cancelled: true,
+      trace: null,
+      maxSliceMs: ctx.maxSliceMs,
+      yieldCount: ctx.yieldCount,
+      requestGenId: ctx.requestGenId,
+    });
+
+  if (isCoopCancelled(ctx)) return cancelledOutcome();
+
+  const kvCache = cloneKvCacheSlab(opts.kvCache);
+  const prng: SigmaPrng =
+    opts.prng ??
+    createSigmaPrng(opts.seed ?? deriveSigmaSeed(weights.seed, 'modeA', sampler, windowIndex));
+  const grid = buildTimeGrid(timeGridKind, numSteps, weights.bernsteinIncrements, gammaBounds, edmRho);
+
+  const totalLatent = lPrime * dE;
+  let zT: Float64Array = new Float64Array(totalLatent);
+  if (opts.initialZ !== undefined) {
+    if (opts.initialZ.length !== totalLatent) {
+      throw new RangeError(
+        `initialZ length (${opts.initialZ.length}) must equal blockSize * latentDim (${totalLatent}).`,
+      );
+    }
+    for (let i = 0; i < totalLatent; i++) zT[i] = opts.initialZ[i];
+  } else {
+    prng.fillGaussianF64(zT, 1.0);
+  }
+  let eFb: Float32Array = new Float32Array(totalLatent);
+
+  let totalForwardPasses = 0;
+  let cleanCommitMode: 'none' | 'fused_M4' | 'separate_M1' = 'none';
+  let layerNLPrunedCleanRows = 0;
+
+  if (pendingClean !== null && !policy.useFusedM4) {
+    const cleanRes = await encodeCleanTokensToKvCacheCooperative(pendingClean, kvCache, weights, ctx, {
+      pruneLayerNL: policy.pruneLayerNL,
+      ropeTables: opts.ropeTables,
+      chunkSize,
+      requestGenId,
+    });
+    if (cleanRes === null) return cancelledOutcome();
+    totalForwardPasses += 1;
+    cleanCommitMode = 'separate_M1';
+    layerNLPrunedCleanRows += cleanRes.prunedRowCount;
+  }
+
+  const steps: SigmaModeAStepSnapshotEx[] = new Array<SigmaModeAStepSnapshotEx>(numSteps);
+  emitCoopProgress(ctx, 0);
+
+  for (let stepIndex = 0; stepIndex < numSteps; stepIndex++) {
+    if (isCoopCancelled(ctx)) return cancelledOutcome();
+    const gammaT = grid.gammas[stepIndex];
+    const gammaS = grid.gammas[stepIndex + 1];
+    const tVal = grid.times[stepIndex];
+    const sVal = grid.times[stepIndex + 1];
+    const alphaT = alphaFromGammaFp64(gammaT);
+    const sigmaT = sigmaFromGammaFp64(gammaT);
+
+    const zTIn = Float64Array.from(zT);
+    const eFbIn = Float32Array.from(eFb);
+    const stepPendingClean = stepIndex === 0 && pendingClean !== null && policy.useFusedM4 ? pendingClean : null;
+
+    const pass = await executeContinuousBlockPassCooperative(
+      {
+        zT,
+        eFb,
+        gamma: gammaT,
+        useSelfCond,
+        useCfg,
+        weights,
+        kvCache,
+        policy,
+        blockSize: lPrime,
+        pendingCleanTokenIds: stepPendingClean,
+        uncondPositionOffset: uncondPosOffset,
+        ropeTables: opts.ropeTables,
+        chunkSize,
+        requestGenId,
+      },
+      ctx,
+    );
+    if (pass === null) return cancelledOutcome();
+
+    totalForwardPasses += pass.forwardPasses;
+    if (stepPendingClean !== null) {
+      cleanCommitMode = 'fused_M4';
+      layerNLPrunedCleanRows += pass.prunedCleanRows;
+    }
+
+    const readoutC = denseReadoutFp64Acc({
+      hidden: pass.finalHiddenC,
+      diffusionHead: weights.diffusionHead,
+      eTilde: weights.eTilde,
+      zT,
+      alphaT,
+      sigmaT,
+      seqLen: lPrime,
+      hiddenSize: d,
+      vocabSize: V,
+      latentDim: dE,
+      disableOutputPrior: policy.disableOutputPrior,
+      terminalMapBypass: false,
+    });
+
+    const readoutU =
+      pass.finalHiddenU !== null
+        ? denseReadoutFp64Acc({
+            hidden: pass.finalHiddenU,
+            diffusionHead: weights.diffusionHead,
+            eTilde: weights.eTilde,
+            zT,
+            alphaT,
+            sigmaT,
+            seqLen: lPrime,
+            hiddenSize: d,
+            vocabSize: V,
+            latentDim: dE,
+            disableOutputPrior: policy.disableOutputPrior,
+            terminalMapBypass: false,
+          })
+        : null;
+
+    eFb = Float32Array.from(readoutC.expectedEmbed);
+    const eCond = Float32Array.from(readoutC.expectedEmbed);
+    const eUncond = readoutU !== null ? Float32Array.from(readoutU.expectedEmbed) : null;
+    const eHat = steerBlockFp64(eCond, eUncond, zT, alphaT, guidanceScale, scoreTemp, lPrime, dE);
+
+    const stepRes = stepSamplerFp64(sampler, zT, eHat, gammaT, gammaS, {
+      tau: scoreTemp,
+      tauAlreadyApplied: true,
+      latentDim: dE,
+      noise: opts.stepNoises?.[stepIndex],
+      prng,
+    });
+
+    const coord = createExecutionCoord({
+      modelScale: weights.scale,
+      weightHash: weights.weightHash,
+      mode: 'A',
+      windowIndex,
+      stepIndex,
+      gamma: gammaT,
+      streamBranch: 'C',
+      committedLen: kvCache.committedLen,
+      kvMaterializedLen: kvCache.materializedLen,
+      layerIndex: nL,
+      slotIndex: 0,
+      branchId: kvCache.branchId,
+      trajectorySource: 'ExactMiniature',
+    });
+
+    steps[stepIndex] = {
+      stepIndex,
+      t: tVal,
+      s: sVal,
+      gammaT,
+      gammaS,
+      gamma: gammaT,
+      alpha: alphaT,
+      sigma: sigmaT,
+      coord,
+      zT: zTIn,
+      eFbIn,
+      eCond,
+      eC: eCond,
+      eUncond,
+      eU: eUncond,
+      eHat,
+      zNext: stepRes.zNext,
+      probs: readoutC.probs,
+      argmaxTokenIds: readoutC.argmaxTokenIds,
+      maxProbs: readoutC.maxProbs,
+      expectedEmbedNorms: readoutC.expectedEmbedNorms,
+      signFlip: stepRes.signFlip,
+      maskKind: pass.maskKind,
+      allowedPairs: pass.allowedPairs,
+      contractionRows: useCfg ? 2 * lPrime : lPrime,
+      topK: extractTopKPerSlot(readoutC.probs, lPrime, V, topKCount),
+      headLogits: readoutC.headLogits,
+      layer0WeirDelta: pass.layer0WeirDelta,
+    };
+
+    zT = stepRes.zNext;
+    ctx.completedSteps = stepIndex + 1;
+    if (await maybeYieldCoopSlice(ctx)) return cancelledOutcome();
+  }
+
+  const gamma0 = grid.gammas[numSteps];
+  const alpha0 = alphaFromGammaFp64(gamma0);
+  const sigma0 = sigmaFromGammaFp64(gamma0);
+  const finalZT = Float64Array.from(zT);
+  const finalEFb = Float32Array.from(eFb);
+
+  const termPass = await executeContinuousBlockPassCooperative(
+    {
+      zT,
+      eFb,
+      gamma: gamma0,
+      useSelfCond,
+      useCfg: runTerminalUncond,
+      weights,
+      kvCache,
+      policy,
+      blockSize: lPrime,
+      pendingCleanTokenIds: null,
+      uncondPositionOffset: uncondPosOffset,
+      ropeTables: opts.ropeTables,
+      chunkSize,
+      requestGenId,
+    },
+    ctx,
+  );
+  if (termPass === null) return cancelledOutcome();
+  totalForwardPasses += termPass.forwardPasses;
+
+  const terminalReadout = denseReadoutFp64Acc({
+    hidden: termPass.finalHiddenC,
+    diffusionHead: weights.diffusionHead,
+    eTilde: weights.eTilde,
+    zT,
+    alphaT: alpha0,
+    sigmaT: sigma0,
+    seqLen: lPrime,
+    hiddenSize: d,
+    vocabSize: V,
+    latentDim: dE,
+    disableOutputPrior: policy.disableOutputPrior,
+    terminalMapBypass: policy.terminalMapBypass,
+  });
+
+  if (runTerminalUncond && termPass.finalHiddenU !== null) {
+    denseReadoutFp64Acc({
+      hidden: termPass.finalHiddenU,
+      diffusionHead: weights.diffusionHead,
+      eTilde: weights.eTilde,
+      zT,
+      alphaT: alpha0,
+      sigmaT: sigma0,
+      seqLen: lPrime,
+      hiddenSize: d,
+      vocabSize: V,
+      latentDim: dE,
+      disableOutputPrior: policy.disableOutputPrior,
+      terminalMapBypass: false,
+    });
+  }
+
+  const committedCount = Math.min(commitStride, remainingTokens, lPrime);
+  const committedTokenIds = terminalReadout.argmaxTokenIds.slice(0, committedCount);
+  const discardedLookaheadTokenIds = terminalReadout.argmaxTokenIds.slice(committedCount, lPrime);
+
+  if (opts.commitAfterWindow === true && committedCount > 0) {
+    const cleanAfter = await encodeCleanTokensToKvCacheCooperative(
+      committedTokenIds,
+      kvCache,
+      weights,
+      ctx,
+      {
+        pruneLayerNL: policy.pruneLayerNL,
+        ropeTables: opts.ropeTables,
+        chunkSize,
+        requestGenId,
+      },
+    );
+    if (cleanAfter === null) return cancelledOutcome();
+    totalForwardPasses += 1;
+    if (cleanCommitMode === 'none') cleanCommitMode = 'separate_M1';
+    layerNLPrunedCleanRows += cleanAfter.prunedRowCount;
+  }
+
+  if (isCoopCancelled(ctx)) return cancelledOutcome();
+
+  const allStepProbs: Float32Array[] = new Array<Float32Array>(numSteps + 1);
+  for (let i = 0; i < numSteps; i++) allStepProbs[i] = steps[i].probs;
+  allStepProbs[numSteps] = terminalReadout.terminalMapBypassed
+    ? computeSoftmaxProbsFromLogitsFp32(terminalReadout.posteriorLogits, lPrime, V)
+    : terminalReadout.probs;
+  const stabilization = computePostHocStabilization(allStepProbs, terminalReadout.argmaxTokenIds);
+
+  const trace: SigmaModeATraceResult = {
+    mode: 'A',
+    scale: weights.scale,
+    weightHash: weights.weightHash,
+    windowIndex,
+    sampler,
+    timeGrid: timeGridKind,
+    dmdVariant: null,
+    blockSize: lPrime,
+    commitStride,
+    committedCount,
+    guidanceScale,
+    scoreTemp,
+    numSteps,
+    policy,
+    steps: Object.freeze(steps),
+    terminalReadout,
+    committedTokenIds,
+    discardedLookaheadTokenIds,
+    stabilization,
+    totalForwardPasses,
+    nominalNfePerToken: committedCount > 0 ? numSteps / committedCount : 0.0,
+    trueNfePerToken: committedCount > 0 ? (numSteps + 1) / committedCount : 0.0,
+    trajectorySource: 'ExactMiniature',
+    cleanCommitMode,
+    layerNLPrunedCleanRows,
+    terminalUncondDiscarded: runTerminalUncond,
+    finalZT,
+    finalEFb,
+    terminalGamma: gamma0,
+    dmdInitNoiseScale: null,
+    dmdSelfCondFlag: null,
+  };
+
+  if (!opts.commitAfterWindow) {
+    const start = kvCache.materializedLen;
+    const end = start + trace.committedCount;
+    if (end > kvCache.capacity) throw new RangeError('Deferred window exceeds logical capacity');
+    kvCache.committedLen = end;
+    kvCache.tokenIds.set(trace.committedTokenIds, start);
+  }
+  publishSigmaKv(opts.kvCache, kvCache);
+
+  const finalElapsed = nowCoopMs() - ctx.sliceStartMs;
+  if (finalElapsed > ctx.maxSliceMs) ctx.maxSliceMs = finalElapsed;
+  emitCoopProgress(ctx, 1);
+
+  return Object.freeze({
+    cancelled: false,
+    trace,
+    maxSliceMs: ctx.maxSliceMs,
+    yieldCount: ctx.yieldCount,
+    requestGenId: ctx.requestGenId,
+  });
+}
+
+/**
+ * Cooperative `4L`-chunk Mode A' Phased DMD (`U3`) window runner (`<= 8 ms`/slice), bit-for-bit
+ * identical to `runModeAPrimeWindow` with staged KV publication and clean cancellation.
+ */
+export async function runModeAPrimeWindowCooperative(
+  opts: SigmaModeAPrimeCooperativeOptions,
+): Promise<SigmaModeACooperativeOutcome> {
+  const { weights } = opts;
+  validateKvCacheCompat(opts.kvCache, weights);
+
+  const cfg = weights.config;
+  const d = cfg.hiddenSize;
+  const dE = cfg.latentDim;
+  const V = cfg.vocabSize;
+  const nL = cfg.numHiddenLayers;
+  const chunkSize = opts.chunkSize ?? cfg.cooperativeChunkLayers;
+  const sliceBudgetMs =
+    opts.sliceBudgetMs !== undefined && Number.isFinite(opts.sliceBudgetMs) && opts.sliceBudgetMs > 0
+      ? opts.sliceBudgetMs
+      : cfg.cooperativeSliceBudgetMs;
+
+  const policy = opts.policy ?? SIGMA_DEFAULT_POLICY_PAPER_OPTIMAL;
+  const dmdVariant: SigmaDmdVariant = opts.dmdVariant ?? policy.dmdVariant;
+  const sampling = resolveSigmaDmdSampling(weights.scale, policy, weights.gammaBounds, opts.numPhases, opts.gammaBounds);
+  const numPhases = assertPositiveInt(sampling.phases, 'numPhases');
+  const dmdSelfCondFlag: 0 | 1 = opts.dmdSelfCondFlag ?? policy.dmdSelfCondFlag;
+  const useSelfCond = dmdSelfCondFlag === 1;
+  const gammaBounds = sampling.bounds;
+  const lPrime = assertPositiveInt(opts.blockSize ?? cfg.blockSize, 'blockSize');
+  const commitStride = assertPositiveInt(opts.commitStride ?? lPrime, 'commitStride');
+  if (commitStride > lPrime) {
+    throw new RangeError(`commitStride (${commitStride}) cannot exceed blockSize (${lPrime}).`);
+  }
+  const remainingTokens = assertNonNegativeInt(opts.remainingTokens ?? commitStride, 'remainingTokens');
+  const guidanceScale = opts.guidanceScale ?? 1.0;
+  const scoreTemp = opts.scoreTemp ?? 1.0;
+  if (!Number.isFinite(guidanceScale)) {
+    throw new RangeError(`Invalid guidanceScale ${String(guidanceScale)}: expected finite number.`);
+  }
+  if (!Number.isFinite(scoreTemp) || scoreTemp <= 0.0) {
+    throw new RangeError(`Invalid scoreTemp ${String(scoreTemp)}: expected finite > 0.`);
+  }
+
+  const windowIndex = assertNonNegativeInt(opts.windowIndex ?? 0, 'windowIndex');
+  const uncondPosOffset = assertNonNegativeInt(
+    opts.uncondPositionOffset ??
+      (!policy.usePackedM3 ? opts.kvCache.materializedLen + (opts.pendingCleanTokenIds?.length ?? 0) : 0),
+    'uncondPositionOffset',
+  );
+  const topKCount = assertPositiveInt(opts.topK ?? 8, 'topK');
+  const dmdGrid = buildPhasedDmdGrid(numPhases, gammaBounds, dmdVariant);
+  const numPasses = dmdGrid.numPasses;
+  const numTransitions = numPasses - 1;
+  const useCfg = guidanceScale !== 1.0;
+
+  const chunksPerPass = Math.max(1, Math.ceil(nL / Math.max(1, chunkSize)));
+  const passesPerStep = useCfg && !policy.usePackedM3 ? 2 : 1;
+  const runTerminalUncond = !policy.terminalMapBypass && useCfg;
+  const termPasses = runTerminalUncond && !policy.usePackedM3 ? 2 : 1;
+  const pendingClean =
+    opts.pendingCleanTokenIds !== undefined && opts.pendingCleanTokenIds.length > 0
+      ? opts.pendingCleanTokenIds
+      : null;
+  const extraCleanPasses =
+    (pendingClean !== null && !policy.useFusedM4 ? 1 : 0) +
+    (opts.commitAfterWindow === true && Math.min(commitStride, remainingTokens, lPrime) > 0 ? 1 : 0);
+  const totalChunks = (numTransitions * passesPerStep + termPasses + extraCleanPasses) * chunksPerPass;
+  const requestGenId = opts.cancellation?.requestGenId ?? opts.requestGenId ?? 0;
+
+  const ctx: ModeACoopContext = {
+    mode: 'A_prime',
+    sliceBudgetMs,
+    cancellation: opts.cancellation,
+    yieldTurn: opts.yieldTurn ?? defaultCoopYieldTurn,
+    onProgress: opts.onProgress,
+    requestGenId,
+    totalSteps: Math.max(1, numTransitions),
+    totalChunks,
+    completedSteps: 0,
+    completedChunks: 0,
+    sliceStartMs: nowCoopMs(),
+    maxSliceMs: 0,
+    yieldCount: 0,
+  };
+
+  const cancelledOutcome = (): SigmaModeACooperativeOutcome =>
+    Object.freeze({
+      cancelled: true,
+      trace: null,
+      maxSliceMs: ctx.maxSliceMs,
+      yieldCount: ctx.yieldCount,
+      requestGenId: ctx.requestGenId,
+    });
+
+  if (isCoopCancelled(ctx)) return cancelledOutcome();
+
+  const kvCache = cloneKvCacheSlab(opts.kvCache);
+  const prng: SigmaPrng =
+    opts.prng ??
+    createSigmaPrng(opts.seed ?? deriveSigmaSeed(weights.seed, 'modeAPrime', dmdVariant, numPhases, windowIndex));
+
+  const totalLatent = lPrime * dE;
+  let zT: Float64Array = new Float64Array(totalLatent);
+  if (opts.initialZ !== undefined) {
+    if (opts.initialZ.length !== totalLatent) {
+      throw new RangeError(
+        `initialZ length (${opts.initialZ.length}) must equal blockSize * latentDim (${totalLatent}).`,
+      );
+    }
+    for (let i = 0; i < totalLatent; i++) zT[i] = opts.initialZ[i];
+  } else {
+    prng.fillGaussianF64(zT, dmdGrid.initNoiseScale);
+  }
+  let eFb: Float32Array = new Float32Array(totalLatent);
+
+  let totalForwardPasses = 0;
+  let cleanCommitMode: 'none' | 'fused_M4' | 'separate_M1' = 'none';
+  let layerNLPrunedCleanRows = 0;
+
+  if (pendingClean !== null && !policy.useFusedM4) {
+    const cleanRes = await encodeCleanTokensToKvCacheCooperative(pendingClean, kvCache, weights, ctx, {
+      pruneLayerNL: policy.pruneLayerNL,
+      ropeTables: opts.ropeTables,
+      chunkSize,
+      requestGenId,
+    });
+    if (cleanRes === null) return cancelledOutcome();
+    totalForwardPasses += 1;
+    cleanCommitMode = 'separate_M1';
+    layerNLPrunedCleanRows += cleanRes.prunedRowCount;
+  }
+
+  const steps: SigmaModeAStepSnapshotEx[] = new Array<SigmaModeAStepSnapshotEx>(numTransitions);
+  emitCoopProgress(ctx, 0);
+
+  for (let j = 0; j < numTransitions; j++) {
+    if (isCoopCancelled(ctx)) return cancelledOutcome();
+    const gammaT = dmdGrid.passGammas[j];
+    const gammaS = dmdGrid.reNoiseTargets[j];
+    const tVal = 1.0 - j / numPhases;
+    const sVal = 1.0 - (j + 1) / numPhases;
+    const alphaT = alphaFromGammaFp64(gammaT);
+    const sigmaT = sigmaFromGammaFp64(gammaT);
+
+    const zTIn = Float64Array.from(zT);
+    const eFbIn = Float32Array.from(eFb);
+    const stepPendingClean = j === 0 && pendingClean !== null && policy.useFusedM4 ? pendingClean : null;
+
+    const pass = await executeContinuousBlockPassCooperative(
+      {
+        zT,
+        eFb,
+        gamma: gammaT,
+        useSelfCond,
+        useCfg,
+        weights,
+        kvCache,
+        policy,
+        blockSize: lPrime,
+        pendingCleanTokenIds: stepPendingClean,
+        uncondPositionOffset: uncondPosOffset,
+        ropeTables: opts.ropeTables,
+        chunkSize,
+        requestGenId,
+      },
+      ctx,
+    );
+    if (pass === null) return cancelledOutcome();
+
+    totalForwardPasses += pass.forwardPasses;
+    if (stepPendingClean !== null) {
+      cleanCommitMode = 'fused_M4';
+      layerNLPrunedCleanRows += pass.prunedCleanRows;
+    }
+
+    const readoutC = denseReadoutFp64Acc({
+      hidden: pass.finalHiddenC,
+      diffusionHead: weights.diffusionHead,
+      eTilde: weights.eTilde,
+      zT,
+      alphaT,
+      sigmaT,
+      seqLen: lPrime,
+      hiddenSize: d,
+      vocabSize: V,
+      latentDim: dE,
+      disableOutputPrior: policy.disableOutputPrior,
+      terminalMapBypass: false,
+    });
+
+    const readoutU =
+      pass.finalHiddenU !== null
+        ? denseReadoutFp64Acc({
+            hidden: pass.finalHiddenU,
+            diffusionHead: weights.diffusionHead,
+            eTilde: weights.eTilde,
+            zT,
+            alphaT,
+            sigmaT,
+            seqLen: lPrime,
+            hiddenSize: d,
+            vocabSize: V,
+            latentDim: dE,
+            disableOutputPrior: policy.disableOutputPrior,
+            terminalMapBypass: false,
+          })
+        : null;
+
+    if (useSelfCond) {
+      eFb = Float32Array.from(readoutC.expectedEmbed);
+    }
+    const eCond = Float32Array.from(readoutC.expectedEmbed);
+    const eUncond = readoutU !== null ? Float32Array.from(readoutU.expectedEmbed) : null;
+    const eHat =
+      useCfg || scoreTemp !== 1.0
+        ? steerBlockFp64(eCond, eUncond, zT, alphaT, guidanceScale, scoreTemp, lPrime, dE)
+        : Float64Array.from(eCond);
+
+    const stepRes = stepU3PhasedDmdFp64(eHat, gammaT, gammaS, {
+      tau: scoreTemp,
+      latentDim: dE,
+      noise: opts.stepNoises?.[j],
+      prng,
+    });
+
+    const coord = createExecutionCoord({
+      modelScale: weights.scale,
+      weightHash: weights.weightHash,
+      mode: 'A_prime',
+      windowIndex,
+      stepIndex: j,
+      gamma: gammaT,
+      streamBranch: 'C',
+      committedLen: kvCache.committedLen,
+      kvMaterializedLen: kvCache.materializedLen,
+      layerIndex: nL,
+      slotIndex: 0,
+      branchId: kvCache.branchId,
+      trajectorySource: 'ExactMiniature',
+    });
+
+    steps[j] = {
+      stepIndex: j,
+      t: tVal,
+      s: sVal,
+      gammaT,
+      gammaS,
+      gamma: gammaT,
+      alpha: alphaT,
+      sigma: sigmaT,
+      coord,
+      zT: zTIn,
+      eFbIn,
+      eCond,
+      eC: eCond,
+      eUncond,
+      eU: eUncond,
+      eHat,
+      zNext: stepRes.zNext,
+      probs: readoutC.probs,
+      argmaxTokenIds: readoutC.argmaxTokenIds,
+      maxProbs: readoutC.maxProbs,
+      expectedEmbedNorms: readoutC.expectedEmbedNorms,
+      signFlip: stepRes.signFlip,
+      maskKind: pass.maskKind,
+      allowedPairs: pass.allowedPairs,
+      contractionRows: useCfg ? 2 * lPrime : lPrime,
+      topK: extractTopKPerSlot(readoutC.probs, lPrime, V, topKCount),
+      headLogits: readoutC.headLogits,
+      layer0WeirDelta: pass.layer0WeirDelta,
+    };
+
+    zT = stepRes.zNext;
+    ctx.completedSteps = j + 1;
+    if (await maybeYieldCoopSlice(ctx)) return cancelledOutcome();
+  }
+
+  const gammaFinal = dmdGrid.haltsAtGamma;
+  const alphaFinal = alphaFromGammaFp64(gammaFinal);
+  const sigmaFinal = sigmaFromGammaFp64(gammaFinal);
+  const finalZT = Float64Array.from(zT);
+  const finalEFb = Float32Array.from(eFb);
+  const terminalPendingClean =
+    numTransitions === 0 && pendingClean !== null && policy.useFusedM4 ? pendingClean : null;
+
+  const termPass = await executeContinuousBlockPassCooperative(
+    {
+      zT,
+      eFb,
+      gamma: gammaFinal,
+      useSelfCond,
+      useCfg: runTerminalUncond,
+      weights,
+      kvCache,
+      policy,
+      blockSize: lPrime,
+      pendingCleanTokenIds: terminalPendingClean,
+      uncondPositionOffset: uncondPosOffset,
+      ropeTables: opts.ropeTables,
+      chunkSize,
+      requestGenId,
+    },
+    ctx,
+  );
+  if (termPass === null) return cancelledOutcome();
+  totalForwardPasses += termPass.forwardPasses;
+  if (terminalPendingClean !== null) {
+    cleanCommitMode = 'fused_M4';
+    layerNLPrunedCleanRows += termPass.prunedCleanRows;
+  }
+
+  const terminalReadout = denseReadoutFp64Acc({
+    hidden: termPass.finalHiddenC,
+    diffusionHead: weights.diffusionHead,
+    eTilde: weights.eTilde,
+    zT,
+    alphaT: alphaFinal,
+    sigmaT: sigmaFinal,
+    seqLen: lPrime,
+    hiddenSize: d,
+    vocabSize: V,
+    latentDim: dE,
+    disableOutputPrior: policy.disableOutputPrior,
+    terminalMapBypass: policy.terminalMapBypass,
+  });
+
+  if (runTerminalUncond && termPass.finalHiddenU !== null) {
+    denseReadoutFp64Acc({
+      hidden: termPass.finalHiddenU,
+      diffusionHead: weights.diffusionHead,
+      eTilde: weights.eTilde,
+      zT,
+      alphaT: alphaFinal,
+      sigmaT: sigmaFinal,
+      seqLen: lPrime,
+      hiddenSize: d,
+      vocabSize: V,
+      latentDim: dE,
+      disableOutputPrior: policy.disableOutputPrior,
+      terminalMapBypass: false,
+    });
+  }
+
+  const committedCount = Math.min(commitStride, remainingTokens, lPrime);
+  const committedTokenIds = terminalReadout.argmaxTokenIds.slice(0, committedCount);
+  const discardedLookaheadTokenIds = terminalReadout.argmaxTokenIds.slice(committedCount, lPrime);
+
+  if (opts.commitAfterWindow === true && committedCount > 0) {
+    const cleanAfter = await encodeCleanTokensToKvCacheCooperative(
+      committedTokenIds,
+      kvCache,
+      weights,
+      ctx,
+      {
+        pruneLayerNL: policy.pruneLayerNL,
+        ropeTables: opts.ropeTables,
+        chunkSize,
+        requestGenId,
+      },
+    );
+    if (cleanAfter === null) return cancelledOutcome();
+    totalForwardPasses += 1;
+    if (cleanCommitMode === 'none') cleanCommitMode = 'separate_M1';
+    layerNLPrunedCleanRows += cleanAfter.prunedRowCount;
+  }
+
+  if (isCoopCancelled(ctx)) return cancelledOutcome();
+
+  const allStepProbs: Float32Array[] = new Array<Float32Array>(numTransitions + 1);
+  for (let i = 0; i < numTransitions; i++) allStepProbs[i] = steps[i].probs;
+  allStepProbs[numTransitions] = terminalReadout.terminalMapBypassed
+    ? computeSoftmaxProbsFromLogitsFp32(terminalReadout.posteriorLogits, lPrime, V)
+    : terminalReadout.probs;
+  const stabilization = computePostHocStabilization(allStepProbs, terminalReadout.argmaxTokenIds);
+
+  const trace: SigmaModeATraceResult = {
+    mode: 'A_prime',
+    scale: weights.scale,
+    weightHash: weights.weightHash,
+    windowIndex,
+    sampler: 'U3_phased_dmd',
+    timeGrid: 'G2_uniform_gamma',
+    dmdVariant,
+    blockSize: lPrime,
+    commitStride,
+    committedCount,
+    guidanceScale,
+    scoreTemp,
+    numSteps: numTransitions,
+    policy,
+    steps: Object.freeze(steps),
+    terminalReadout,
+    committedTokenIds,
+    discardedLookaheadTokenIds,
+    stabilization,
+    totalForwardPasses,
+    nominalNfePerToken: committedCount > 0 ? numPhases / committedCount : 0.0,
+    trueNfePerToken: committedCount > 0 ? numPasses / committedCount : 0.0,
+    trajectorySource: 'ExactMiniature',
+    cleanCommitMode,
+    layerNLPrunedCleanRows,
+    terminalUncondDiscarded: runTerminalUncond,
+    finalZT,
+    finalEFb,
+    terminalGamma: gammaFinal,
+    dmdInitNoiseScale: dmdGrid.initNoiseScale,
+    dmdSelfCondFlag,
+  };
+
+  if (!opts.commitAfterWindow) {
+    const start = kvCache.materializedLen;
+    const end = start + trace.committedCount;
+    if (end > kvCache.capacity) throw new RangeError('Deferred window exceeds logical capacity');
+    kvCache.committedLen = end;
+    kvCache.tokenIds.set(trace.committedTokenIds, start);
+  }
+  publishSigmaKv(opts.kvCache, kvCache);
+
+  const finalElapsed = nowCoopMs() - ctx.sliceStartMs;
+  if (finalElapsed > ctx.maxSliceMs) ctx.maxSliceMs = finalElapsed;
+  emitCoopProgress(ctx, 1);
+
+  return Object.freeze({
+    cancelled: false,
+    trace,
+    maxSliceMs: ctx.maxSliceMs,
+    yieldCount: ctx.yieldCount,
+    requestGenId: ctx.requestGenId,
+  });
+}

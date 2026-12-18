@@ -75,6 +75,7 @@ import {
   createAtlasUploadTracker,
   createIdleRafScheduler,
   createSigmaSpatialApp,
+  redecodeSigmaSurvivingPick,
 } from '../src/sigma/app/spatialApp';
 import {
   createSigmaSpatialOverlay,
@@ -1593,6 +1594,7 @@ describe('6. Clean-room boundary isolation & static CSS class coverage guardrail
     'src/shared/modelSwitcher.css',
     'src/shared/overlayLayout',
     'src/shared/pinchZoom',
+    'src/shared/playback',
   ]);
 
   it('enforces clean-room import isolation across src/sigma/app/* and all src/sigma/**/*.ts (ZERO sibling, Nano, or Node built-in imports)', () => {
@@ -1759,6 +1761,7 @@ describe('6. Clean-room boundary isolation & static CSS class coverage guardrail
         'sigma-dock-btn',
         'sigma-dock-btn--icon',
         'sigma-dock-btn--accent',
+        'sigma-dock-btn--loop',
         'sigma-dock-sep',
         'sigma-prefix-track',
         'sigma-prefix-hist',
@@ -4163,6 +4166,534 @@ describe('UI-Charts audit fixes (SIGMA-REG02, SIGMA-V18, SIGMA-V35, SIGMA-V37, S
 
       dock.destroy();
     } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe('Phase 2 Sigma playback (BUG-2a/2b), 30-40 step cooperative scaling, P3 anchor stability, DPR watch & URL deep-links', () => {
+  it('BUG-2a: 3D Views auto-rewind at W1/1 MAP, display ▶ Replay, stop on exact final tick without dead tick, support opt-in Loop with 1500ms dwell, and auto-pause on transitions', () => {
+    const h = createMockDomHarness();
+    h.stubGlobalDocument();
+    const w = h.stubGlobalWindow();
+    try {
+      const host = h.makeNode('div');
+      const app = createSigmaSpatialApp(host as unknown as HTMLElement, {
+        initialView: 'macro',
+        initialMode: 'A',
+      });
+      const debug = app.getDebugHandle();
+      const playBtn = h.findByTestId(host, 'sigma-dock-play-step')!;
+      const loopBtn = h.findByTestId(host, 'sigma-dock-loop-toggle')!;
+      const stepVal = h.findByTestId(host, 'sigma-clock-step-value')!;
+      const canvas = h.findByTestId(host, 'sigma-webgl-canvas')!;
+      const stepSlider = h.findByTestId(host, 'sigma-clock-step-slider')!;
+
+      let now = 100;
+      const tickMs = (ms: number) => {
+        const steps = Math.ceil(ms / 100);
+        for (let i = 0; i < steps; i += 1) {
+          now += Math.min(100, ms - i * 100);
+          w.flushRaf(now);
+        }
+      };
+
+      w.flushRaf(now);
+      // Boot lands at W1/1 MAP (step 4 of 4); Play shows ▶ Replay; Loop starts OFF
+      expect(debug.getSnapshot().coord.windowIndex).toBe(1);
+      expect(debug.getSnapshot().coord.stepIndex).toBe(4);
+      expect(stepVal.textContent).toContain('MAP');
+      expect(playBtn.textContent).toBe('▶ Replay');
+      expect(loopBtn.getAttribute('aria-pressed')).toBe('false');
+      expect(debug.getSnapshot().isPlaying).toBe(false);
+      expect(debug.getSnapshot().playbackLoop).toBe(false);
+
+      // Click ▶ Replay -> immediately rewinds to W1 S0 and begins playing forward!
+      playBtn.click();
+      expect(debug.getSnapshot().isPlaying).toBe(true);
+      expect(debug.getSnapshot().coord.windowIndex).toBe(1);
+      expect(debug.getSnapshot().coord.stepIndex).toBe(0);
+      expect(playBtn.textContent).toBe('Pause');
+      expect(debug.rafActive).toBe(true);
+
+      // Advance first frame to establish lastTimestampMs, then 4 ticks of 650ms each (S0->S1->S2->S3->S4)
+      now += 16;
+      w.flushRaf(now);
+      tickMs(650);
+      expect(debug.getSnapshot().coord.stepIndex).toBe(1);
+      expect(debug.getSnapshot().isPlaying).toBe(true);
+      tickMs(650);
+      expect(debug.getSnapshot().coord.stepIndex).toBe(2);
+      expect(debug.getSnapshot().isPlaying).toBe(true);
+      tickMs(650);
+      expect(debug.getSnapshot().coord.stepIndex).toBe(3);
+      expect(debug.getSnapshot().isPlaying).toBe(true);
+
+      // Tick 4 lands on S4 (MAP) -> MUST stop immediately on this exact tick (ZERO dead tick!)
+      tickMs(650);
+      expect(debug.getSnapshot().coord.stepIndex).toBe(4);
+      expect(debug.getSnapshot().isPlaying).toBe(false);
+      expect(debug.rafActive).toBe(false);
+      expect(playBtn.textContent).toBe('▶ Replay');
+      expect(debug.getSession().getActiveBranch().windowIndex).toBe(1);
+
+      // Enable opt-in Loop toggle -> plays to S4, dwells 1500ms, then wraps cleanly to S0!
+      loopBtn.click();
+      expect(loopBtn.getAttribute('aria-pressed')).toBe('true');
+      expect(debug.getSnapshot().playbackLoop).toBe(true);
+      playBtn.click();
+      expect(debug.getSnapshot().coord.stepIndex).toBe(0);
+      expect(debug.getSnapshot().isPlaying).toBe(true);
+      now += 16;
+      w.flushRaf(now);
+      for (let s = 1; s <= 4; s += 1) {
+        tickMs(650);
+        expect(debug.getSnapshot().coord.stepIndex).toBe(s);
+      }
+      // Still playing on S4, dwelling for 1500ms (must NOT wrap after only 700ms!)
+      expect(debug.getSnapshot().isPlaying).toBe(true);
+      tickMs(700);
+      expect(debug.getSnapshot().coord.stepIndex).toBe(4);
+      expect(debug.getSnapshot().isPlaying).toBe(true);
+      // Completing remaining 800ms (total 1500ms = LOOP_END_DWELL_MS) wraps cleanly to S0!
+      tickMs(800);
+      expect(debug.getSnapshot().coord.stepIndex).toBe(0);
+      expect(debug.getSnapshot().isPlaying).toBe(true);
+
+      // Auto-pause on manual scrub (paints 1 frame for S2 then settles to idle)
+      stepSlider.value = '2';
+      stepSlider.dispatchEvent('input', { target: stepSlider });
+      expect(debug.getSnapshot().isPlaying).toBe(false);
+      w.flushRaf(now + 16);
+      expect(debug.rafActive).toBe(false);
+
+      // Auto-pause on view switch
+      playBtn.click();
+      expect(debug.getSnapshot().isPlaying).toBe(true);
+      debug.setView('formation');
+      expect(debug.getSnapshot().isPlaying).toBe(false);
+
+      // Auto-pause on webglcontextlost
+      playBtn.click();
+      expect(debug.getSnapshot().isPlaying).toBe(true);
+      canvas.dispatchEvent('webglcontextlost', { preventDefault: () => {} });
+      expect(debug.getSnapshot().isPlaying).toBe(false);
+      expect(debug.rafActive).toBe(false);
+
+      // Auto-pause on mode switch and tour entry
+      playBtn.click();
+      expect(debug.getSnapshot().isPlaying).toBe(true);
+      debug.setMode('B');
+      expect(debug.getSnapshot().isPlaying).toBe(false);
+      // Mode B auto-rewind at tip
+      app.getSession().stepModeB();
+      debug.setView('macro');
+      expect(debug.getSnapshot().coord.stepIndex).toBe(2);
+      playBtn.click();
+      expect(debug.getSnapshot().coord.stepIndex).toBe(0);
+      expect(debug.getSnapshot().isPlaying).toBe(true);
+      debug.startTour(0);
+      expect(debug.getSnapshot().isPlaying).toBe(false);
+      debug.exitTour();
+
+      app.destroy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('BUG-2b: Native-2D Views 5-7 Play replays recorded history without mutating windowIndex or waking WebGL2 RAF, while +Step computes new windows', () => {
+    vi.useFakeTimers();
+    const h = createMockDomHarness();
+    h.stubGlobalDocument();
+    h.stubGlobalWindow();
+    try {
+      const host = h.makeNode('div');
+      const app = createSigmaSpatialApp(host as unknown as HTMLElement, {
+        initialView: 'masks',
+        initialMode: 'A',
+      });
+      const debug = app.getDebugHandle();
+      const playBtn = h.findByTestId(host, 'sigma-dock-play-step')!;
+      const stepFwdBtn = h.findByTestId(host, 'sigma-dock-step-forward')!;
+      const stage2d = h.findByTestId(host, 'sigma-2d-stage')!;
+
+      for (const view2d of ['masks', 'spec_kv', 'mode_d'] as const) {
+        debug.setView(view2d);
+        const winBefore = app.getSession().getActiveBranch().windowIndex;
+        expect(debug.rafActive).toBe(false);
+        expect(playBtn.textContent).toBe('▶ Replay');
+
+        // Pressing Play on 2D view MUST rewind to S0 and replay without generating a new window!
+        playBtn.click();
+        expect(app.getSession().getActiveBranch().windowIndex).toBe(winBefore);
+        expect(debug.getSnapshot().isPlaying).toBe(true);
+        expect(debug.getSnapshot().coord.stepIndex).toBe(0);
+        expect(debug.rafActive).toBe(false);
+
+        // Advance 4 x 650ms ticks via timer -> S1, S2, S3, S4 (exact stop, zero mutation!)
+        vi.advanceTimersByTime(650);
+        expect(debug.getSnapshot().coord.stepIndex).toBe(1);
+        expect(debug.rafActive).toBe(false);
+        vi.advanceTimersByTime(650 * 3);
+        expect(debug.getSnapshot().coord.stepIndex).toBe(4);
+        expect(debug.getSnapshot().isPlaying).toBe(false);
+        expect(debug.rafActive).toBe(false);
+        expect(app.getSession().getActiveBranch().windowIndex).toBe(winBefore);
+        expect(playBtn.textContent).toBe('▶ Replay');
+      }
+
+      // Meanwhile `+ Step` (`sigma-dock-step-forward`) on View 5 computes a new window cleanly!
+      debug.setView('masks');
+      const winBeforeStep = app.getSession().getActiveBranch().windowIndex;
+      stepFwdBtn.click();
+      expect(app.getSession().getActiveBranch().windowIndex).toBe(winBeforeStep + 1);
+      expect(stage2d.innerHTML).toContain('Live KV T=');
+
+      app.destroy();
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('Axis A: Mode A numSteps=40 preset runs cooperatively via 4L chunks (<= 8ms/slice), supports clean cancellation on Pause/Cancel/ViewSwitch/Reset, and exposes View 3 Steering 6/16/32 CRN preset', async () => {
+    const h = createMockDomHarness();
+    h.stubGlobalDocument();
+    const w = h.stubGlobalWindow();
+    try {
+      const host = h.makeNode('div');
+      const app = createSigmaSpatialApp(host as unknown as HTMLElement, {
+        initialView: 'formation',
+        initialMode: 'A',
+      });
+      const debug = app.getDebugHandle();
+      w.flushRaf();
+
+      // Default boot stays instant at numSteps = 4
+      expect(debug.getSnapshot().modeANumSteps).toBe(4);
+      expect(app.getSession().getActiveBranch().lastModeATrace?.numSteps).toBe(4);
+
+      // Select numSteps = 40 via compact preset control
+      const btn40 = h.findByTestId(host, 'sigma-ctrl-num-steps-40')!;
+      btn40.click();
+      expect(debug.getSnapshot().modeANumSteps).toBe(40);
+      expect(btn40.getAttribute('aria-pressed')).toBe('true');
+
+      // Cooperative 4L step at N = 40 yields multiple slices and renders 1:1 in Formation 128x128 atlas
+      const yields: number[] = [];
+      const res = await debug.stepModeACooperativeAsync({
+        sliceBudgetMs: 1,
+        yieldTurn: async () => {
+          yields.push(1);
+        },
+      });
+      expect(res.cancelled).toBe(false);
+      expect(res.yieldCount).toBeGreaterThanOrEqual(1);
+      expect(yields.length).toBe(res.yieldCount);
+      expect(app.getSession().getActiveBranch().lastModeATrace?.numSteps).toBe(40);
+      expect(res.snapshot.memoryWithin12MiB).toBe(true);
+      const formScene = debug.getActiveScene()!;
+      expect(formScene.viewId).toBe('formation');
+      expect(formScene.atlas.data.byteLength).toBe(131_072);
+      expect(formScene.atlas.data.byteLength).toBeLessThanOrEqual(SIGMA_MAX_TOTAL_ATLAS_BYTES);
+      const elevRegion = formScene.atlasAudit.regions.find((r) => r.id === 'formation_elevation_active')!;
+      expect(elevRegion.rows).toBe(41); // Exact 1:1 fidelity for N=40 (steps 0..40)!
+
+      // Clean cancellation mid-flight via Cancel button leaves branch windowIndex untouched!
+      const winBeforeCancel = app.getSession().getActiveBranch().windowIndex;
+      const yieldResolvers: Array<() => void> = [];
+      const pendingStep = debug.stepModeACooperativeAsync({
+        sliceBudgetMs: 0.001,
+        yieldTurn: () =>
+          new Promise<void>((resolve) => {
+            yieldResolvers.push(resolve);
+          }),
+      });
+      expect(debug.getSnapshot().modeARunning).toBe(true);
+      const cancelBtn = h.findByTestId(host, 'sigma-modea-cancel-btn')!;
+      cancelBtn.click();
+      expect(debug.getSnapshot().modeARunning).toBe(false);
+      for (const resolve of yieldResolvers) resolve();
+      const cancelledOut = await pendingStep;
+      expect(cancelledOut.cancelled).toBe(true);
+      expect(app.getSession().getActiveBranch().windowIndex).toBe(winBeforeCancel);
+
+      // View 3 Steering CRN Steps preset (6 / 16 / 32)
+      debug.setView('steering');
+      expect(debug.getSnapshot().steeringCrnSteps).toBe(6);
+      const crn32Btn = h.findByTestId(host, 'sigma-ctrl-crn-steps-32')!;
+      crn32Btn.click();
+      expect(debug.getSnapshot().steeringCrnSteps).toBe(32);
+      const steerScene = debug.getActiveScene()!;
+      expect(steerScene.viewData.kind).toBe('steering');
+      if (steerScene.viewData.kind === 'steering') {
+        expect(steerScene.viewData.crnSamplerSteps).toBe(32);
+        expect(steerScene.viewData.samplerTracks[0]!.stepCount).toBe(32);
+        expect(steerScene.viewData.samplerTracks[1]!.stepCount).toBe(32);
+      }
+
+      app.destroy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('P3 anchor stability: redecodeSigmaSurvivingPick anchors non-frame pins to AABB center (not [0,0,0]) and sheet-cell pins to popover.world (not frame.center)', () => {
+    const session = createSigmaSession({ modelScale: '3b', mode: 'A', promptTokenIds: SAMPLE_PROMPT });
+    session.stepModeA({ numSteps: 4, guidanceScale: 1.5, scoreTemp: 0.85 });
+
+    // 1. Non-frame PickBox (`!box.frame`): primary AABB PickBox (not shadowed by a front framed sheet)
+    const macroScene = buildSigmaSpatialScene('macro', session);
+    const nonFrameBox = macroScene.pickBoxes.find(
+      (b) =>
+        !b.frame &&
+        b.partId &&
+        macroScene.pickBoxes.find((x) => x.partId === b.partId) === b &&
+        macroScene.pickMetaByPartId[b.partId] &&
+        Math.hypot(
+          (b.min[0] + b.max[0]) * 0.5,
+          (b.min[1] + b.max[1]) * 0.5,
+          (b.min[2] + b.max[2]) * 0.5,
+        ) > 0.25,
+    )!;
+    expect(nonFrameBox).toBeDefined();
+    const expectedAabbCenter = [
+      (nonFrameBox.min[0] + nonFrameBox.max[0]) * 0.5,
+      (nonFrameBox.min[1] + nonFrameBox.max[1]) * 0.5,
+      (nonFrameBox.min[2] + nonFrameBox.max[2]) * 0.5,
+    ];
+    const redecodedAabb = redecodeSigmaSurvivingPick(
+      {
+        viewId: 'macro',
+        role: macroScene.pickMetaByPartId[nonFrameBox.partId!]!.role,
+        layerIndex: null,
+        slotIndex: null,
+        streamBranch: null,
+        tokenIndex: null,
+        stepIndex: null,
+        semanticTag: nonFrameBox.semanticTag ?? '',
+        title: 'prev',
+        summary: 'prev',
+        metrics: [],
+        partId: nonFrameBox.partId,
+        row: null,
+        col: null,
+      },
+      macroScene,
+    )!;
+    expect(redecodedAabb).not.toBeNull();
+    expect(redecodedAabb.worldPoint).toEqual(expectedAabbCenter);
+    expect(redecodedAabb.worldPoint).not.toEqual([0, 0, 0]);
+
+    // 2. Sheet-cell PickBox (`box.frame` + cellGrid + non-center `(row, col)`): worldPoint MUST equal exact cell popover.world!
+    const formScene = buildSigmaSpatialScene('formation', session);
+    const cellBox = formScene.pickBoxes.find(
+      (b) =>
+        b.frame &&
+        b.partId &&
+        (b.gridRows ?? 0) >= 3 &&
+        (b.gridCols ?? 0) >= 3 &&
+        formScene.pickMetaByPartId[b.partId]?.cellGrid,
+    )!;
+    expect(cellBox).toBeDefined();
+    const redecodedCell = redecodeSigmaSurvivingPick(
+      {
+        viewId: 'formation',
+        role: formScene.pickMetaByPartId[cellBox.partId!]!.role,
+        layerIndex: null,
+        slotIndex: null,
+        streamBranch: null,
+        tokenIndex: null,
+        stepIndex: null,
+        semanticTag: cellBox.semanticTag ?? '',
+        title: 'prev',
+        summary: 'prev',
+        metrics: [],
+        partId: cellBox.partId,
+        row: 0,
+        col: 0,
+      },
+      formScene,
+    )!;
+    expect(redecodedCell).not.toBeNull();
+    expect(redecodedCell.popover?.world).toBeDefined();
+    expect(redecodedCell.worldPoint).toEqual(redecodedCell.popover!.world);
+    const frameDist = Math.hypot(
+      redecodedCell.worldPoint![0] - cellBox.frame!.center[0],
+      redecodedCell.worldPoint![1] - cellBox.frame!.center[1],
+      redecodedCell.worldPoint![2] - cellBox.frame!.center[2],
+    );
+    expect(frameDist).toBeGreaterThan(0.1);
+  });
+
+  it('wires watchDevicePixelRatio with clean teardown and syncs ?view=&step= URL deep-links on boot & navigation', () => {
+    const h = createMockDomHarness();
+    h.stubGlobalDocument();
+    const w = h.stubGlobalWindow();
+    const mqlListeners: Array<{ query: string; fn: () => void; removed: boolean }> = [];
+    const replacedUrls: string[] = [];
+    let currentSearch = '?foo=bar&view=formation&step=2';
+    w.winObj.location = {
+      pathname: '/sigma/',
+      get search() {
+        return currentSearch;
+      },
+      hash: '#anchor',
+    };
+    w.winObj.history = {
+      state: { k: 1 },
+      replaceState: (_s: unknown, _t: string, url: string) => {
+        replacedUrls.push(url);
+        const qIdx = url.indexOf('?');
+        const hIdx = url.indexOf('#');
+        currentSearch = qIdx >= 0 ? url.slice(qIdx, hIdx >= 0 ? hIdx : undefined) : '';
+      },
+    };
+    w.winObj.matchMedia = (query: string) => ({
+      matches: false,
+      addEventListener: (_type: string, fn: () => void) => {
+        mqlListeners.push({ query, fn, removed: false });
+      },
+      removeEventListener: (_type: string, fn: () => void) => {
+        const entry = mqlListeners.find((e) => e.fn === fn && !e.removed);
+        if (entry) entry.removed = true;
+      },
+    });
+
+    try {
+      const host = h.makeNode('div');
+      const app = createSigmaSpatialApp(host as unknown as HTMLElement);
+      const debug = app.getDebugHandle();
+      w.flushRaf();
+
+      // Boot deep-link honored `?view=formation&step=2`!
+      expect(debug.getSnapshot().viewId).toBe('formation');
+      expect(debug.getSnapshot().coord.stepIndex).toBe(2);
+      expect(mqlListeners.some((l) => l.query.includes('resolution: 1dppx') && !l.removed)).toBe(true);
+
+      // DPR change triggers a 3D frame request cleanly and re-subscribes at new DPR
+      expect(w.getQueuedRafCount()).toBe(0);
+      w.winObj.devicePixelRatio = 2;
+      const activeListener = mqlListeners.find((l) => !l.removed)!;
+      activeListener.fn();
+      expect(w.getQueuedRafCount()).toBe(1);
+      expect(mqlListeners.some((l) => l.query.includes('resolution: 2dppx') && !l.removed)).toBe(true);
+      w.flushRaf();
+
+      // Switching view and scrubbing step syncs `?view=&step=` while preserving unrelated params & hash
+      debug.setView('steering');
+      expect(currentSearch).toContain('foo=bar');
+      expect(currentSearch).toContain('view=steering');
+      expect(currentSearch).toContain('step=2');
+      expect(replacedUrls[replacedUrls.length - 1]).toContain('#anchor');
+
+      const stepSlider = h.findByTestId(host, 'sigma-clock-step-slider')!;
+      stepSlider.value = '1';
+      stepSlider.dispatchEvent('input', { target: stepSlider });
+      expect(currentSearch).toContain('view=steering');
+      expect(currentSearch).toContain('step=1');
+
+      // Switching to 2D view and firing DPR change does NOT wake WebGL2 RAF
+      debug.setView('masks');
+      expect(debug.rafActive).toBe(false);
+      const latestListener = mqlListeners.find((l) => !l.removed)!;
+      w.winObj.devicePixelRatio = 1.5;
+      latestListener.fn();
+      expect(debug.rafActive).toBe(false);
+      expect(w.getQueuedRafCount()).toBe(0);
+
+      // Teardown disposes DPR listener cleanly
+      app.destroy();
+      expect(mqlListeners.every((l) => l.removed)).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('Regressions: Mode A_prime explicit Steps -> December switch never throws, and View 6/7 in-view mutations cleanly stop 2D playback and sync URL', async () => {
+    vi.useFakeTimers();
+    const h = createMockDomHarness();
+    h.stubGlobalDocument();
+    const w = h.stubGlobalWindow();
+    let currentSearch = '';
+    w.winObj.location = {
+      pathname: '/sigma/',
+      get search() {
+        return currentSearch;
+      },
+      hash: '',
+    };
+    w.winObj.history = {
+      state: null,
+      replaceState: (_s: unknown, _t: string, url: string) => {
+        const qIdx = url.indexOf('?');
+        currentSearch = qIdx >= 0 ? url.slice(qIdx) : '';
+      },
+    };
+    try {
+      const host = h.makeNode('div');
+      const app = createSigmaSpatialApp(host as unknown as HTMLElement, {
+        initialView: 'macro',
+        initialMode: 'A',
+      });
+      const debug = app.getDebugHandle();
+      const playBtn = h.findByTestId(host, 'sigma-dock-play-step')!;
+      const stage2d = h.findByTestId(host, 'sigma-2d-stage')!;
+
+      // 1. Selecting Steps=4 -> Mode A' -> switching to December policy in drawer must succeed without RangeError
+      h.findByTestId(host, 'sigma-ctrl-num-steps-4')!.click();
+      debug.setMode('A_prime');
+      expect(app.getSession().getActiveBranch().mode).toBe('A_prime');
+      expect(app.getSession().getActiveBranch().lastModeATrace?.numSteps).toBe(3); // M = 4 phases -> 3 transitions + terminal pass
+      debug.openDrawer(true, 'ledger');
+      expect(() => h.findByTestId(host, 'sigma-drawer-policy-december')!.click()).not.toThrow();
+      expect(app.getSession().getActiveBranch().policy.hfRevision).toBe('december');
+      expect(app.getSession().getActiveBranch().lastModeATrace?.numSteps).toBe(2); // hf_generate_M_plus_1 with nativeNfe=2 -> M transitions + terminal pass
+      debug.openDrawer(false);
+
+      // 2. View 6 (`spec_kv`): starting 2D Replay then clicking Run New Round / Schedule switch stops playback immediately & syncs URL
+      debug.setView('spec_kv');
+      playBtn.click();
+      expect(debug.getSnapshot().isPlaying).toBe(true);
+      expect(debug.getSnapshot().coord.stepIndex).toBe(0);
+      const runRoundBtn = h.makeNode('button');
+      runRoundBtn.setAttribute('data-action', 'run-modec-round');
+      stage2d.dispatchEvent('click', { target: runRoundBtn });
+      expect(debug.getSnapshot().isPlaying).toBe(false);
+      expect(app.getSession().getActiveBranch().mode).toBe('C');
+      expect(currentSearch).toContain('view=spec_kv');
+      // Advancing timers after Run New Round must NOT resume or mutate stepIndex
+      const stepAfterRound = debug.getSnapshot().coord.stepIndex;
+      vi.advanceTimersByTime(2000);
+      expect(debug.getSnapshot().isPlaying).toBe(false);
+      expect(debug.getSnapshot().coord.stepIndex).toBe(stepAfterRound);
+
+      // Schedule toggle while playing on View 6 also stops 2D Replay cleanly
+      playBtn.click();
+      expect(debug.getSnapshot().isPlaying).toBe(true);
+      h.findByTestId(host, 'sigma-ctrl-spec-sched-III-B')!.click();
+      expect(debug.getSnapshot().isPlaying).toBe(false);
+      expect(currentSearch).toContain('view=spec_kv');
+
+      // 3. View 7 (`mode_d`): starting 2D Replay then running Mode D or switching kappa stops playback cleanly
+      debug.setView('mode_d');
+      await debug.runModeDAsync({ lCand: 8, kappaFb: 1, sliceBudgetMs: 16 });
+      playBtn.click();
+      expect(debug.getSnapshot().isPlaying).toBe(true);
+      h.findByTestId(host, 'sigma-ctrl-moded-kappa-2')!.click();
+      expect(debug.getSnapshot().isPlaying).toBe(false);
+      expect(currentSearch).toContain('view=mode_d');
+
+      playBtn.click();
+      expect(debug.getSnapshot().isPlaying).toBe(true);
+      await debug.runModeDAsync({ lCand: 8, kappaFb: 2, sliceBudgetMs: 16 });
+      expect(debug.getSnapshot().isPlaying).toBe(false);
+      expect(currentSearch).toContain('view=mode_d');
+
+      app.destroy();
+    } finally {
+      vi.useRealTimers();
       vi.unstubAllGlobals();
     }
   });

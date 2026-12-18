@@ -33,8 +33,11 @@ import {
   encodeCleanTokensToKvCache,
   runBackboneForward,
   runModeAPrimeWindow,
+  runModeAPrimeWindowCooperative,
   runModeAWindow,
+  runModeAWindowCooperative,
   runModeBStep,
+  type SigmaModeACooperativeProgress,
   type SigmaModeAPrimeWindowOptions,
   type SigmaModeATraceResult,
   type SigmaModeAWindowOptions,
@@ -334,6 +337,30 @@ export interface SigmaSessionModeAStepOutput {
   readonly branch: SigmaBranchState;
   readonly trace: SigmaModeATraceResult;
   readonly invariantReport: SigmaInvariantAuditReport;
+}
+
+export interface SigmaSessionModeACooperativeOptions extends SigmaSessionModeAOptions {
+  readonly sliceBudgetMs?: number;
+  readonly cancellation?: SigmaCancellationToken;
+  readonly yieldTurn?: () => Promise<void>;
+  readonly onProgress?: (progress: SigmaModeACooperativeProgress) => void;
+}
+
+export interface SigmaSessionModeAPrimeCooperativeOptions extends SigmaSessionModeAPrimeOptions {
+  readonly sliceBudgetMs?: number;
+  readonly cancellation?: SigmaCancellationToken;
+  readonly yieldTurn?: () => Promise<void>;
+  readonly onProgress?: (progress: SigmaModeACooperativeProgress) => void;
+}
+
+export interface SigmaSessionModeACooperativeOutput {
+  readonly branch: SigmaBranchState;
+  readonly trace: SigmaModeATraceResult | null;
+  readonly invariantReport: SigmaInvariantAuditReport | null;
+  readonly cancelled: boolean;
+  readonly maxSliceMs: number;
+  readonly yieldCount: number;
+  readonly requestGenId: number;
 }
 
 export interface SigmaSessionModeBStepOutput {
@@ -3519,6 +3546,10 @@ export class SigmaSession {
       return branch;
     }
 
+    if (resolution === 'cow_fork' && branch.isFaultBranch) {
+      throw new RangeError('Cannot fork a fault branch');
+    }
+
     if (!this.staging) {
       const target = resolution === 'cow_fork' ? undefined : branch;
       const staged = this.stage(target, resolution === 'clean_reset');
@@ -3685,9 +3716,14 @@ export class SigmaSession {
             break;
           }
           case 'modeAPrime': {
-            const { policy: _dropPolicy, ...rest } = action.opts;
+            const { policy: _dropPolicy, numPhases: origPhases, ...rest } = action.opts;
             this.stepModeAPrime({
               ...rest,
+              ...(nextPolicy.hfRevision === 'december'
+                ? {}
+                : origPhases !== undefined
+                  ? { numPhases: origPhases }
+                  : {}),
               branchId: branch.branchId,
             });
             break;
@@ -3958,6 +3994,271 @@ export class SigmaSession {
     );
 
     return Object.freeze({ branch, trace, invariantReport });
+  }
+
+  /**
+   * Executes one Mode A blockwise continuous diffusion window cooperatively in `4L` layer chunks
+   * (`<= 8 ms`/slice), staging all KV and branch mutations until non-cancelled completion.
+   */
+  async stepModeACooperative(
+    opts?: SigmaSessionModeACooperativeOptions,
+  ): Promise<SigmaSessionModeACooperativeOutput> {
+    const branch = this.resolveBranchOrThrow(opts?.branchId);
+    validateOwnedOptions(opts);
+    const startRevision = branch.revision;
+    const callerToken = opts?.cancellation;
+    const ownedToken = callerToken === undefined ? this.createCancellationToken() : null;
+    const requestGenId = callerToken?.requestGenId ?? ownedToken!.requestGenId;
+    const isCancelled = (): boolean =>
+      (ownedToken !== null && ownedToken.isCancelled()) ||
+      callerToken?.isCancelled() === true ||
+      this.branches.get(branch.branchId) !== branch ||
+      branch.revision !== startRevision;
+    const token: SigmaCancellationToken = {
+      requestGenId,
+      isCancelled,
+    };
+
+    const staged = this.stage(branch);
+    const stagedBranch = staged.resolveBranchOrThrow(branch.branchId);
+    const weights = staged.getWeightsForScale(stagedBranch.modelScale);
+    const effectivePolicy = mergePolicy(stagedBranch.policy, opts?.policy);
+    staged.flushPendingBonusToKv(stagedBranch, weights, effectivePolicy);
+    const blockSize = opts?.blockSize ?? weights.config.blockSize;
+    const commitStride = opts?.commitStride ?? blockSize;
+    const commitAfterWindow =
+      opts?.commitAfterWindow !== undefined
+        ? opts.commitAfterWindow
+        : opts?.deferCommitToNextM4 !== true;
+
+    const pendingClean = stagedBranch.pendingCleanTokenIds.length
+      ? stagedBranch.pendingCleanTokenIds
+      : undefined;
+    const pendingLen = pendingClean ? pendingClean.length : 0;
+    const availAfterPending =
+      stagedBranch.kvCache.capacity - (stagedBranch.kvCache.materializedLen + pendingLen);
+    if (availAfterPending <= 0) {
+      throw new RangeError(
+        `Mode A cannot commit tokens: KV cache at capacity (${stagedBranch.kvCache.materializedLen} / ${stagedBranch.kvCache.capacity}).`,
+      );
+    }
+
+    const requestedRemaining = opts?.remainingTokens ?? commitStride;
+    const remainingTokens =
+      commitAfterWindow && opts?.remainingTokens === undefined
+        ? Math.min(requestedRemaining, availAfterPending)
+        : requestedRemaining;
+
+    const sampler =
+      opts?.sampler ?? (effectivePolicy.hfRevision === 'december' ? 'U1_ddpm' : 'U2_ddim');
+    const seed =
+      opts?.seed ??
+      deriveSigmaSeed(stagedBranch.crnSeed, 'modeA', stagedBranch.windowIndex, weights.scale);
+
+    const numSteps = opts?.numSteps ?? 4;
+    if (
+      numSteps * blockSize * weights.config.vocabSize * 4 +
+        auditSigmaSessionMemory(this).weightsBytes +
+        524_288 >
+      SIGMA_SESSION_RAM_CEILING_BYTES
+    ) {
+      throw new RangeError('Trace exceeds retained buffer budget');
+    }
+
+    const noise = captureNoise(opts?.prng);
+    const outcome = await runModeAWindowCooperative({
+      ...opts,
+      prng: noise.prng,
+      weights,
+      kvCache: stagedBranch.kvCache,
+      policy: effectivePolicy,
+      sampler,
+      numSteps,
+      blockSize,
+      commitStride,
+      remainingTokens,
+      windowIndex: opts?.windowIndex ?? stagedBranch.windowIndex,
+      seed,
+      pendingCleanTokenIds: pendingClean,
+      commitAfterWindow,
+      cancellation: token,
+      requestGenId,
+    });
+
+    if (outcome.cancelled || outcome.trace === null || isCancelled()) {
+      return Object.freeze({
+        branch,
+        trace: null,
+        invariantReport: null,
+        cancelled: true,
+        maxSliceMs: outcome.maxSliceMs,
+        yieldCount: outcome.yieldCount,
+        requestGenId,
+      });
+    }
+
+    const {
+      branchId: _omitId,
+      cancellation: _omitCancel,
+      onProgress: _omitProg,
+      yieldTurn: _omitYield,
+      sliceBudgetMs: _omitSlice,
+      ...recordedOpts
+    } = opts ?? {};
+    stagedBranch.replayLog.push({
+      kind: 'modeA',
+      opts: replayWindow(recordedOpts, outcome.trace, noise.generated),
+    });
+
+    const invariantReport = staged.finalizeModeAOrAPrimeWindow(
+      stagedBranch,
+      weights,
+      outcome.trace,
+      commitAfterWindow,
+      pendingClean !== undefined && pendingClean.length > 0,
+    );
+    this.publish(staged, branch);
+
+    return Object.freeze({
+      branch,
+      trace: outcome.trace,
+      invariantReport,
+      cancelled: false,
+      maxSliceMs: outcome.maxSliceMs,
+      yieldCount: outcome.yieldCount,
+      requestGenId,
+    });
+  }
+
+  /**
+   * Executes one Mode A' Phased DMD (`U3`) window cooperatively in `4L` layer chunks
+   * (`<= 8 ms`/slice), staging all KV and branch mutations until non-cancelled completion.
+   */
+  async stepModeAPrimeCooperative(
+    opts?: SigmaSessionModeAPrimeCooperativeOptions,
+  ): Promise<SigmaSessionModeACooperativeOutput> {
+    const branch = this.resolveBranchOrThrow(opts?.branchId);
+    validateOwnedOptions(opts);
+    const startRevision = branch.revision;
+    const callerToken = opts?.cancellation;
+    const ownedToken = callerToken === undefined ? this.createCancellationToken() : null;
+    const requestGenId = callerToken?.requestGenId ?? ownedToken!.requestGenId;
+    const isCancelled = (): boolean =>
+      (ownedToken !== null && ownedToken.isCancelled()) ||
+      callerToken?.isCancelled() === true ||
+      this.branches.get(branch.branchId) !== branch ||
+      branch.revision !== startRevision;
+    const token: SigmaCancellationToken = {
+      requestGenId,
+      isCancelled,
+    };
+
+    const staged = this.stage(branch);
+    const stagedBranch = staged.resolveBranchOrThrow(branch.branchId);
+    const weights = staged.getWeightsForScale(stagedBranch.modelScale);
+    const effectivePolicy = mergePolicy(stagedBranch.policy, opts?.policy);
+    staged.flushPendingBonusToKv(stagedBranch, weights, effectivePolicy);
+    const blockSize = opts?.blockSize ?? weights.config.blockSize;
+    const commitStride = opts?.commitStride ?? blockSize;
+    const commitAfterWindow =
+      opts?.commitAfterWindow !== undefined
+        ? opts.commitAfterWindow
+        : opts?.deferCommitToNextM4 !== true;
+
+    const pendingClean = stagedBranch.pendingCleanTokenIds.length
+      ? stagedBranch.pendingCleanTokenIds
+      : undefined;
+    const pendingLen = pendingClean ? pendingClean.length : 0;
+    const availAfterPending =
+      stagedBranch.kvCache.capacity - (stagedBranch.kvCache.materializedLen + pendingLen);
+    if (availAfterPending <= 0) {
+      throw new RangeError(
+        `Mode A' cannot commit tokens: KV cache at capacity (${stagedBranch.kvCache.materializedLen} / ${stagedBranch.kvCache.capacity}).`,
+      );
+    }
+
+    const requestedRemaining = opts?.remainingTokens ?? commitStride;
+    const remainingTokens =
+      commitAfterWindow && opts?.remainingTokens === undefined
+        ? Math.min(requestedRemaining, availAfterPending)
+        : requestedRemaining;
+
+    const numPhases = opts?.numPhases ?? effectivePolicy.nativeNfe ?? 2;
+    if (
+      numPhases * blockSize * weights.config.vocabSize * 4 +
+        auditSigmaSessionMemory(this).weightsBytes +
+        524_288 >
+      SIGMA_SESSION_RAM_CEILING_BYTES
+    ) {
+      throw new RangeError('Trace exceeds retained buffer budget');
+    }
+
+    const seed =
+      opts?.seed ??
+      deriveSigmaSeed(stagedBranch.crnSeed, 'modeA', stagedBranch.windowIndex, weights.scale);
+
+    const noise = captureNoise(opts?.prng);
+    const outcome = await runModeAPrimeWindowCooperative({
+      ...opts,
+      prng: noise.prng,
+      weights,
+      kvCache: stagedBranch.kvCache,
+      policy: effectivePolicy,
+      numPhases,
+      blockSize,
+      commitStride,
+      remainingTokens,
+      windowIndex: opts?.windowIndex ?? stagedBranch.windowIndex,
+      seed,
+      pendingCleanTokenIds: pendingClean,
+      commitAfterWindow,
+      cancellation: token,
+      requestGenId,
+    });
+
+    if (outcome.cancelled || outcome.trace === null || isCancelled()) {
+      return Object.freeze({
+        branch,
+        trace: null,
+        invariantReport: null,
+        cancelled: true,
+        maxSliceMs: outcome.maxSliceMs,
+        yieldCount: outcome.yieldCount,
+        requestGenId,
+      });
+    }
+
+    const {
+      branchId: _omitId,
+      cancellation: _omitCancel,
+      onProgress: _omitProg,
+      yieldTurn: _omitYield,
+      sliceBudgetMs: _omitSlice,
+      ...recordedOpts
+    } = opts ?? {};
+    stagedBranch.replayLog.push({
+      kind: 'modeAPrime',
+      opts: replayWindow(recordedOpts, outcome.trace, noise.generated),
+    });
+
+    const invariantReport = staged.finalizeModeAOrAPrimeWindow(
+      stagedBranch,
+      weights,
+      outcome.trace,
+      commitAfterWindow,
+      pendingClean !== undefined && pendingClean.length > 0,
+    );
+    this.publish(staged, branch);
+
+    return Object.freeze({
+      branch,
+      trace: outcome.trace,
+      invariantReport,
+      cancelled: false,
+      maxSliceMs: outcome.maxSliceMs,
+      yieldCount: outcome.yieldCount,
+      requestGenId,
+    });
   }
 
   /**

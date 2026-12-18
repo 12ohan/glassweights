@@ -4896,7 +4896,7 @@ export function extractUnitPowerQuadrant2DContext(
       gammaBounds: weights.gammaBounds,
       samplerKind: vd.samplerKind,
       timeGridKind: vd.timeGrid,
-      steps,
+      steps: vd.crnSamplerSteps ?? steps,
       gammaT: vd.gammaT,
       gammaS: vd.gammaS,
       scoreTemp: vd.scoreTemp,

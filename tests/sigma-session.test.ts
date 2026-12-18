@@ -2136,4 +2136,122 @@ describe('State-Exec hardening regressions (REG01/V28, V18, V44, V04 round-trip)
       }
     }
   });
+
+  it('P3-01: rejects requestConfigSwitch(..., cow_fork) from a persisted fault branch consistently with forkBranch()', () => {
+    const s = createSigmaSession({ modelScale: '3b', mode: 'A', promptTokenIds: [1, 6, 64, 65] });
+    const comp = s.runFaultBreakerComparison('stream2_kv_writeback_leak', { persistFaultBranch: true });
+    const fid = comp.faultBranch.branchId;
+    const countBefore = s.branches.size;
+
+    expect(() => s.forkBranch(fid, 'bad')).toThrow(RangeError);
+    expect(() => s.requestConfigSwitch({ mode: 'B' }, 'cow_fork', { branchId: fid })).toThrow(
+      /Cannot fork a fault branch/,
+    );
+    expect(s.branches.size).toBe(countBefore);
+    expect(s.getBranch(fid)?.isFaultBranch).toBe(true);
+  });
+
+  it('Axis A cooperative 4L stepModeACooperative matches synchronous stepModeA bit-for-bit at N=40 on 3B & 8B and leaves KV untouched on cancellation', async () => {
+    for (const modelScale of ['3b', '8b'] as const) {
+      const sSync = createSigmaSession({ modelScale, mode: 'A', promptTokenIds: [1, 6, 64, 65] });
+      const sCoop = createSigmaSession({ modelScale, mode: 'A', promptTokenIds: [1, 6, 64, 65] });
+
+      const syncOut = sSync.stepModeA({ numSteps: 40, guidanceScale: 1.5, scoreTemp: 0.85, seed: 777 });
+      const progressEvents: number[] = [];
+      const coopOut = await sCoop.stepModeACooperative({
+        numSteps: 40,
+        guidanceScale: 1.5,
+        scoreTemp: 0.85,
+        seed: 777,
+        sliceBudgetMs: 1,
+        yieldTurn: async () => {},
+        onProgress: (p) => progressEvents.push(p.fraction),
+      });
+
+      expect(coopOut.cancelled).toBe(false);
+      expect(coopOut.trace).not.toBeNull();
+      expect(coopOut.invariantReport?.allPassed).toBe(true);
+      expect(coopOut.yieldCount).toBeGreaterThanOrEqual(1);
+      expect(progressEvents[progressEvents.length - 1]).toBe(1);
+      expect(Array.from(coopOut.trace!.committedTokenIds)).toEqual(
+        Array.from(syncOut.trace.committedTokenIds),
+      );
+      expect(Array.from(coopOut.trace!.finalZT)).toEqual(Array.from(syncOut.trace.finalZT));
+      expect(SigmaBarrel.auditSigmaSessionMemory(sCoop).within12MiBCeiling).toBe(true);
+      assertKvSlabBitIdentical(
+        sCoop.getActiveBranch().kvCache,
+        snapshotKvSlabBits(sSync.getActiveBranch().kvCache),
+        `coop40:${modelScale}`,
+      );
+    }
+
+    // Mid-flight cancellation leaves KV and branch state 100% untouched
+    const sCancel = createSigmaSession({ modelScale: '3b', mode: 'A', promptTokenIds: [1, 6, 64, 65] });
+    const snapBefore = snapshotKvSlabBits(sCancel.getActiveBranch().kvCache);
+    const winBefore = sCancel.getActiveBranch().windowIndex;
+    const tok = sCancel.createCancellationToken();
+    let seenYield = 0;
+    const cancelled = await sCancel.stepModeACooperative({
+      numSteps: 40,
+      sliceBudgetMs: 0.001,
+      cancellation: tok,
+      yieldTurn: async () => {
+        seenYield += 1;
+        if (seenYield === 1) sCancel.cancelActiveRequests();
+      },
+    });
+    expect(cancelled.cancelled).toBe(true);
+    expect(cancelled.trace).toBeNull();
+    expect(sCancel.getActiveBranch().windowIndex).toBe(winBefore);
+    assertKvSlabBitIdentical(sCancel.getActiveBranch().kvCache, snapBefore, 'coop40:cancelled');
+  }, 30000);
+
+  it('Mode A_prime deterministic_replay into December drops non-native numPhases cleanly and stepModeAPrimeCooperative honors policy nativeNfe', async () => {
+    // 1. Stepping Mode A' with explicit numPhases (both sync and cooperative) then switching to December via deterministic_replay must never throw
+    const s = createSigmaSession({ modelScale: '3b', mode: 'A_prime', promptTokenIds: [1, 6, 64, 65] });
+    s.stepModeAPrime({ numPhases: 4, seed: 314 });
+    const coopRes = await s.stepModeAPrimeCooperative({
+      numPhases: 16,
+      seed: 315,
+      sliceBudgetMs: 1,
+      yieldTurn: async () => {},
+    });
+    expect(coopRes.cancelled).toBe(false);
+    expect(coopRes.trace?.numSteps).toBe(15); // M = 16 phases -> 15 transitions + 1 terminal pass
+
+    const switched = s.requestConfigSwitch(
+      { policy: { hfRevision: 'december', nativeNfe: 2 } },
+      'deterministic_replay',
+    );
+    expect(switched.policy.hfRevision).toBe('december');
+    expect(switched.lastModeATrace?.numSteps).toBe(1); // M = 2 native phases -> 1 transition + 1 terminal pass
+    expect(switched.windowIndex).toBe(2);
+
+    // 2. Omitting numPhases in stepModeAPrimeCooperative honors effectivePolicy.nativeNfe (e.g., 4) bit-for-bit with sync stepModeAPrime
+    const sSync = createSigmaSession({
+      modelScale: '3b',
+      mode: 'A_prime',
+      promptTokenIds: [1, 6, 64, 65],
+      policy: { hfRevision: 'december', nativeNfe: 4 },
+    });
+    const sCoop = createSigmaSession({
+      modelScale: '3b',
+      mode: 'A_prime',
+      promptTokenIds: [1, 6, 64, 65],
+      policy: { hfRevision: 'december', nativeNfe: 4 },
+    });
+    const syncOut = sSync.stepModeAPrime({ seed: 909 });
+    const coopOut = await sCoop.stepModeAPrimeCooperative({
+      seed: 909,
+      sliceBudgetMs: 1,
+      yieldTurn: async () => {},
+    });
+    expect(coopOut.cancelled).toBe(false);
+    expect(syncOut.trace.numSteps).toBe(3); // M = 4 native phases -> 3 transitions + 1 terminal pass
+    expect(coopOut.trace?.numSteps).toBe(3);
+    expect(Array.from(coopOut.trace!.committedTokenIds)).toEqual(
+      Array.from(syncOut.trace.committedTokenIds),
+    );
+    expect(Array.from(coopOut.trace!.finalZT)).toEqual(Array.from(syncOut.trace.finalZT));
+  });
 });
