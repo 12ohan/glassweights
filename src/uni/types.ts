@@ -272,7 +272,7 @@ export interface UniMiniConfig {
   readonly defaultActivationSteps: 8;
   readonly supportedActivationSteps: readonly [4, 8, 16];
   readonly defaultRefinementSteps: 4;
-  readonly supportedRefinementSteps: readonly [1, 2, 4, 8];
+  readonly supportedRefinementSteps: readonly [1, 2, 4, 8, 16, 24];
   readonly defaultShift: 5.0;
   readonly kvCapacity: 64;
   readonly backboneSeed: number;
@@ -316,7 +316,7 @@ export const UNI_MINI_CONFIG: UniMiniConfig = Object.freeze({
   defaultActivationSteps: 8,
   supportedActivationSteps: Object.freeze([4, 8, 16] as const),
   defaultRefinementSteps: 4,
-  supportedRefinementSteps: Object.freeze([1, 2, 4, 8] as const),
+  supportedRefinementSteps: Object.freeze([1, 2, 4, 8, 16, 24] as const),
   defaultShift: 5.0,
   kvCapacity: 64,
   backboneSeed: UNI_BACKBONE_SEED,
@@ -1678,11 +1678,16 @@ export interface UniImageSamplingVariates {
   readonly roundRepRandBits?: readonly ArrayLike<number>[];
 }
 
+export const UNI_MAX_REFINEMENT_STEPS = 24 as const;
+
+/** Selectable progressive self-refinement step counts (`1..24`, `<= UNI_MAX_REFINEMENT_STEPS`). */
+export type UniRefinementStepCount = 1 | 2 | 4 | 8 | 16 | 24;
+
 export interface UniT2iSamplerOptions {
   readonly promptTokenIds: ArrayLike<number>;
   readonly uncondPromptTokenIds?: ArrayLike<number>;
   readonly activationSteps?: 4 | 8 | 16;
-  readonly refinementSteps?: 1 | 2 | 4 | 8;
+  readonly refinementSteps?: UniRefinementStepCount;
   readonly shift?: number;
   /** Text CFG weight (default `3.0`; `0` short-circuits to `B_cfg = 1` per `U30`). */
   readonly guidanceScale?: number;
@@ -1709,7 +1714,7 @@ export interface UniImageEditSamplerOptions {
   readonly lockSourcePaddingVq?: boolean; // default true (U18)
   readonly cropToSource?: boolean; // default true (U18)
   readonly activationSteps?: 4 | 8 | 16;
-  readonly refinementSteps?: 1 | 2 | 4 | 8;
+  readonly refinementSteps?: UniRefinementStepCount;
   readonly shift?: number;
   readonly temperature?: number;
   readonly topK?: number;
@@ -1812,8 +1817,9 @@ export interface UniSessionBranch {
   readonly guidanceMode?: UniEditGuidanceMode;
   readonly guidanceScaleText: number;
   readonly guidanceScaleImage: number;
-  readonly refinementSteps: 1 | 2 | 4 | 8;
+  readonly refinementSteps: UniRefinementStepCount;
   readonly activationSteps: 4 | 8 | 16;
+  readonly maxNewTokens?: number;
   readonly scenePresetId?: UniScenePresetId;
   readonly prefixCache: UniKvCacheState;
   readonly sourcePaddingMask?: UniSourcePaddingVqMask;

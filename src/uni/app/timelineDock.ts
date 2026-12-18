@@ -140,6 +140,8 @@ export function buildUniTimelineDockState(
   session: UniSession,
   opts?: {
     readonly isPlaying?: boolean;
+    readonly isLooping?: boolean;
+    readonly isStreaming?: boolean;
     readonly readOnly?: boolean;
     readonly tourActive?: boolean;
     readonly activeRecordId?: string | null;
@@ -148,8 +150,10 @@ export function buildUniTimelineDockState(
   },
 ): UniTimelineDockState {
   const readOnly = !!opts?.readOnly;
-  const isPlaying = !readOnly && opts?.isPlaying === true;
   const tourActive = opts?.tourActive === true;
+  const isPlaying = !readOnly && !tourActive && opts?.isPlaying === true;
+  const isLooping = opts?.isLooping === true;
+  const isStreaming = !readOnly && !tourActive && opts?.isStreaming === true;
   const activeRecordId =
     opts?.activeRecordId !== undefined ? opts.activeRecordId : session.getActiveRecordId();
 
@@ -195,6 +199,11 @@ export function buildUniTimelineDockState(
   );
 
   const layerSummary = buildLayerTelemetrySummary(executionViewId, prefillMode, activeBranch);
+  const playButtonLabel: '▶ Play' | '▶ Replay' | '⏸ Pause' = isPlaying
+    ? '⏸ Pause'
+    : totalRecordsInBranch > 1 && currentStepIndex >= totalRecordsInBranch - 1
+      ? '▶ Replay'
+      : '▶ Play';
 
   return Object.freeze({
     taskChoice,
@@ -212,6 +221,9 @@ export function buildUniTimelineDockState(
     canStepForward,
     canExecuteStep,
     isPlaying,
+    isLooping,
+    isStreaming,
+    playButtonLabel,
     tourActive, readOnly,
     canFork: !readOnly && !tourActive && !!activeRecordId && session.canFork(activeRecordId),
     branches: Object.freeze(branches),
@@ -293,6 +305,16 @@ export function createUniTimelineDock(
   const playBtn = makeButton('uni-dock-btn', '▶ Play', 'uni-dock-play-pause', 'Play or pause');
   playBtn.addEventListener('click', () => callbacks.onTogglePlay());
 
+  const loopBtn = makeButton(
+    'uni-dock-btn uni-dock-loop-btn',
+    'Loop',
+    'uni-dock-loop-toggle',
+    'Toggle opt-in playback loop',
+  );
+  loopBtn.setAttribute('aria-pressed', 'false');
+  loopBtn.title = 'Loop OFF (stops at last step)';
+  loopBtn.addEventListener('click', () => callbacks.onToggleLoop?.());
+
   const stepFwdBtn = makeButton('uni-dock-btn', '▶', 'uni-dock-step-forward', 'Step forward');
   stepFwdBtn.addEventListener('click', () => callbacks.onStepForward());
 
@@ -324,7 +346,26 @@ export function createUniTimelineDock(
   );
   executeBtn.addEventListener('click', () => callbacks.onExecuteNextStep());
 
-  transportGroup.append(stepBackBtn, playBtn, stepFwdBtn, scrubber, stepLabel, executeBtn);
+  const streamRunBtn = makeButton(
+    'uni-dock-btn uni-dock-stream-btn',
+    '▶ Run',
+    'uni-dock-stream-run',
+    'Stream remaining steps one per tick',
+  );
+  streamRunBtn.setAttribute('aria-pressed', 'false');
+  streamRunBtn.title = 'Stream remaining steps non-blockingly (1 step per tick)';
+  streamRunBtn.addEventListener('click', () => callbacks.onToggleStreamRun?.());
+
+  transportGroup.append(
+    stepBackBtn,
+    playBtn,
+    loopBtn,
+    stepFwdBtn,
+    scrubber,
+    stepLabel,
+    executeBtn,
+    streamRunBtn,
+  );
 
   // 3. Branch Select & Fork + D5 Prefill Mode Toggle
   const branchGroup = document.createElement('div');
@@ -412,9 +453,35 @@ export function createUniTimelineDock(
           : 'Fork branch at cursor';
     forkBtn.title = forkReason;
     forkBtn.setAttribute('aria-label', forkReason);
-    playBtn.disabled = (state.tourActive || state.readOnly) || state.totalRecordsInBranch <= 1;
-    playBtn.textContent = state.isPlaying ? '⏸ Pause' : '▶ Play';
+    playBtn.disabled =
+      (state.tourActive || state.readOnly) ||
+      (state.totalRecordsInBranch <= 1 && !state.canExecuteStep);
+    playBtn.textContent = state.playButtonLabel;
     playBtn.setAttribute('aria-pressed', state.isPlaying ? 'true' : 'false');
+    playBtn.setAttribute(
+      'aria-label',
+      state.isPlaying
+        ? 'Pause playback'
+        : state.playButtonLabel === '▶ Replay'
+          ? 'Replay trajectory from Step 1'
+          : 'Play trajectory',
+    );
+
+    loopBtn.disabled = (state.tourActive || state.readOnly) || state.totalRecordsInBranch <= 1;
+    loopBtn.classList.toggle('is-active', state.isLooping);
+    loopBtn.setAttribute('aria-pressed', state.isLooping ? 'true' : 'false');
+    loopBtn.title = state.isLooping
+      ? 'Loop ON (1.5s dwell at final step before wrapping to Step 1)'
+      : 'Loop OFF (stops at final step)';
+
+    streamRunBtn.disabled =
+      (state.tourActive || state.readOnly) || (!state.canExecuteStep && !state.isStreaming);
+    streamRunBtn.textContent = state.isStreaming ? '⏹ Stop' : '▶ Run';
+    streamRunBtn.classList.toggle('is-active', state.isStreaming);
+    streamRunBtn.setAttribute('aria-pressed', state.isStreaming ? 'true' : 'false');
+    streamRunBtn.title = state.isStreaming
+      ? 'Stop streaming remaining steps'
+      : 'Stream remaining steps non-blockingly (1 step per tick)';
 
     const maxIdx = Math.max(0, state.totalRecordsInBranch - 1);
     scrubber.min = '0';

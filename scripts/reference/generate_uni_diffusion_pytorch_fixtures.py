@@ -1690,7 +1690,6 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(description="Generate compact PyTorch 2.15.0 UNI3 diffusion parity fixtures")
     parser.add_argument("--params-dir", type=Path, default=DEFAULT_PARAMS_DIR)
-    parser.add_argument("--phase1", action="store_true", help="write changed fields for tests/uni-diffusion-reference.json")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT_PATH)
     args = parser.parse_args()
 
@@ -1956,12 +1955,6 @@ def main() -> None:
         "opdRef": opd_ref,
     }
 
-    if args.phase1:
-        # Keep unchanged variates and backbone controls in the immutable v1 fixture.
-        fixture = {k: fixture[k] for k in (
-            "torchVersion", "pythonVersion", "weightsSha256", "t2i", "imageEdit", "opdRef"
-        )}
-        fixture["stratifiedOrder4Seed42"] = stratified_4_42
     args.out.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(fixture, separators=(",", ":"), allow_nan=False)
     args.out.write_text(payload, encoding="utf-8")

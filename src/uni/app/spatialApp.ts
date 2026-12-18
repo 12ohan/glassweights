@@ -40,8 +40,9 @@ import {
   buildUniViewArchReadouts,
 } from '../archReadouts';
 import { createDefaultUniRuntimeBundle } from '../imageSampler';
+import { analyzePrimeDepthFloorMismatch } from '../tree';
 import { buildUniSpatialScene } from '../scene/index';
-import { pickHitToUniCell } from '../scene/provenance';
+import { parseUniKeyWindowTag, pickHitToUniCell } from '../scene/provenance';
 import {
   DEFAULT_UNI_SPATIAL_FOCUS_STATE,
   UNI_SPATIAL_VIEW_MODES,
@@ -76,6 +77,14 @@ import {
   syncRovingTabindex,
 } from './a11yHelpers';
 import { mountModelSwitcher } from '../../shared/modelSwitcher';
+import {
+  advanceTimelineCursor,
+  LOOP_END_DWELL_MS,
+  readViewQueryParams,
+  resolvePlayStartIndex,
+  syncViewQueryParams,
+  watchDevicePixelRatio,
+} from '../../shared/playback';
 import { createUniPixelCanvasPanel } from './pixelCanvas';
 import { UniSpatialOverlay } from './spatialOverlay';
 import {
@@ -253,6 +262,211 @@ export function createAtlasUploadTracker(): UniAtlasUploadTracker {
   };
 }
 
+export interface UniTimelinePlaybackControllerOptions {
+  readonly stepIntervalMs?: number;
+  readonly endDwellMs?: number;
+  readonly getCursor: () => { readonly index: number; readonly length: number } | null;
+  readonly onSetIndex: (index: number) => void;
+  readonly onStateChange: () => void;
+}
+
+export interface UniTimelinePlaybackController {
+  isPlaying(): boolean;
+  isLooping(): boolean;
+  getNextDelayMs(): number;
+  setLooping(loop: boolean): void;
+  toggleLoop(): boolean;
+  togglePlay(): boolean;
+  stop(): void;
+  tick(dtMs: number): boolean;
+}
+
+/**
+ * Pure Node-testable timeline playback state machine built on `src/shared/playback.ts`:
+ *   - Auto-rewinds from the final step (`curIdx >= length - 1`) back to index `0` (`Step 1/N`) on Play.
+ *   - Stops on the exact tick landing on `length - 1` when `loop` is OFF (zero dead trailing tick).
+ *   - Dwells `LOOP_END_DWELL_MS` (`1500 ms`) on the final step before wrapping to `0` when opt-in `Loop` is ON.
+ */
+export function createUniTimelinePlaybackController(
+  options: UniTimelinePlaybackControllerOptions,
+): UniTimelinePlaybackController {
+  const stepIntervalMs = options.stepIntervalMs ?? PLAYBACK_STEP_INTERVAL_MS;
+  const endDwellMs = options.endDwellMs ?? LOOP_END_DWELL_MS;
+
+  let playing = false;
+  let looping = false;
+  let accumMs = 0;
+  let nextDelayMs = stepIntervalMs;
+
+  function stop(): void {
+    if (!playing) return;
+    playing = false;
+    accumMs = 0;
+    nextDelayMs = stepIntervalMs;
+    options.onStateChange();
+  }
+
+  return {
+    isPlaying(): boolean {
+      return playing;
+    },
+    isLooping(): boolean {
+      return looping;
+    },
+    getNextDelayMs(): number {
+      return nextDelayMs;
+    },
+    setLooping(loop: boolean): void {
+      if (looping === loop) return;
+      looping = loop;
+      if (!looping && playing) {
+        const cur = options.getCursor();
+        if (cur && cur.length > 0 && cur.index >= cur.length - 1) {
+          stop();
+          return;
+        }
+      }
+      options.onStateChange();
+    },
+    toggleLoop(): boolean {
+      const next = !looping;
+      looping = next;
+      if (!looping && playing) {
+        const cur = options.getCursor();
+        if (cur && cur.length > 0 && cur.index >= cur.length - 1) {
+          stop();
+          return looping;
+        }
+      }
+      options.onStateChange();
+      return looping;
+    },
+    togglePlay(): boolean {
+      if (playing) {
+        stop();
+        return false;
+      }
+      const cur = options.getCursor();
+      if (!cur || cur.length <= 1) {
+        return false;
+      }
+      const maxIndex = cur.length - 1;
+      const startIndex = resolvePlayStartIndex(cur.index, maxIndex);
+      playing = true;
+      accumMs = 0;
+      nextDelayMs = stepIntervalMs;
+      if (startIndex !== cur.index) {
+        options.onSetIndex(startIndex);
+      }
+      options.onStateChange();
+      return true;
+    },
+    stop,
+    tick(dtMs: number): boolean {
+      if (!playing) return false;
+      accumMs += Math.max(0, dtMs);
+      if (accumMs < nextDelayMs) return false;
+      accumMs = 0;
+
+      const cur = options.getCursor();
+      if (!cur || cur.length <= 1) {
+        stop();
+        return false;
+      }
+      const maxIndex = cur.length - 1;
+      const step = advanceTimelineCursor(cur.index, maxIndex, looping);
+
+      if (step.wrapped) {
+        nextDelayMs = stepIntervalMs;
+        options.onSetIndex(step.nextIndex);
+        options.onStateChange();
+        return true;
+      }
+
+      if (step.shouldStop) {
+        playing = false;
+        accumMs = 0;
+        nextDelayMs = stepIntervalMs;
+        if (step.nextIndex !== cur.index) {
+          options.onSetIndex(step.nextIndex);
+        }
+        options.onStateChange();
+        return true;
+      }
+
+      nextDelayMs = step.reachedEnd && looping ? endDwellMs : stepIntervalMs;
+      options.onSetIndex(step.nextIndex);
+      options.onStateChange();
+      return true;
+    },
+  };
+}
+
+export interface UniBallTreeStagePlayerOptions {
+  readonly stepIntervalMs?: number;
+  readonly getState: () => { readonly stageIndex: number; readonly maxStage: number };
+  readonly onSetStage: (stageIndex: number) => void;
+  readonly onStateChange: () => void;
+}
+
+export interface UniBallTreeStagePlayer {
+  isPlaying(): boolean;
+  toggle(): boolean;
+  stop(): void;
+  tick(dtMs: number): boolean;
+}
+
+/**
+ * Pure Node-testable stage-play state machine for View 4 (`ball_tree`):
+ * loops `stageIndex ∈ [-1 .. refinementSteps]` with `0 B` extra session RAM,
+ * auto-rewinding from the final stage back to `-1` when Play is pressed.
+ */
+export function createUniBallTreeStagePlayer(
+  options: UniBallTreeStagePlayerOptions,
+): UniBallTreeStagePlayer {
+  const stepIntervalMs = options.stepIntervalMs ?? BALL_TREE_STAGE_INTERVAL_MS;
+  let playing = false;
+  let accumMs = 0;
+
+  function stop(): void {
+    if (!playing) return;
+    playing = false;
+    accumMs = 0;
+    options.onStateChange();
+  }
+
+  return {
+    isPlaying(): boolean {
+      return playing;
+    },
+    toggle(): boolean {
+      if (playing) {
+        stop();
+        return false;
+      }
+      const { stageIndex, maxStage } = options.getState();
+      playing = true;
+      accumMs = 0;
+      if (stageIndex >= maxStage) {
+        options.onSetStage(-1);
+      }
+      options.onStateChange();
+      return true;
+    },
+    stop,
+    tick(dtMs: number): boolean {
+      if (!playing) return false;
+      accumMs += Math.max(0, dtMs);
+      if (accumMs < stepIntervalMs) return false;
+      accumMs = 0;
+      const { stageIndex, maxStage } = options.getState();
+      const nextStage = stageIndex >= maxStage ? -1 : stageIndex + 1;
+      options.onSetStage(nextStage);
+      return true;
+    },
+  };
+}
+
 const REFINEMENT_4X6_PLATES: ReadonlySet<string> = new Set([
   'vq_code_stage',
   'vq_paper_age',
@@ -330,8 +544,12 @@ export function resolveRefinementGridCellFromPick(picked: UniPickIdentity): numb
 // ============================================================================
 
 const PLAYBACK_STEP_INTERVAL_MS = 850;
+const STREAM_STEP_INTERVAL_MS = 160;
+const BALL_TREE_STAGE_INTERVAL_MS = 550;
 const LAYER_PRESETS: readonly number[] = [0, 17, 18, 33];
-const REFINEMENT_STEP_PRESETS: readonly UniRefinementStepPreset[] = [1, 2, 4, 8];
+const ACTIVATION_STEP_PRESETS: readonly (4 | 8 | 16)[] = [4, 8, 16];
+const REFINEMENT_STEP_PRESETS: readonly UniRefinementStepPreset[] = [1, 2, 4, 8, 16, 24];
+const TEXT_HORIZON_PRESETS: readonly number[] = [8, 24, 30, 40];
 const EXECUTION_VIEW_CHOICES: readonly {
   readonly id: UniExecutionViewId;
   readonly label: string;
@@ -445,13 +663,33 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
 
   let disposed = false;
   let viewMode: UniSpatialViewMode = 'macro';
+  const initialQuery = readViewQueryParams();
+  if (
+    initialQuery.view &&
+    UNI_SPATIAL_VIEW_MODES.some((v) => v.id === initialQuery.view)
+  ) {
+    viewMode = initialQuery.view as UniSpatialViewMode;
+  }
+  const bootedBranch = freeSession.getBranch(initialBranch.branchId);
+  if (
+    initialQuery.step !== null &&
+    bootedBranch &&
+    bootedBranch.recordIds.length > 0
+  ) {
+    const clampedStep = Math.max(
+      0,
+      Math.min(bootedBranch.recordIds.length - 1, initialQuery.step),
+    );
+    freeSession.setActiveRecord(bootedBranch.recordIds[clampedStep]!);
+  }
+
   let inspectorTab: UniInspectorTabId = 'inspect';
   const narrowScreen = window.matchMedia('(width < 900px)');
   let inspectorCollapsed = narrowScreen.matches;
   let ledgerFilter: LedgerFilterCategory = 'all';
   let ledgerQuery = '';
-  let isPlaying = false;
-  let playbackAccumMs = 0;
+  let isStreamingRun = false;
+  let streamAccumMs = 0;
   let glErrorCount = 0;
   const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
 
@@ -713,6 +951,8 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     onStepForward: () => stepCursorBy(1),
     onScrubIndex: (idx) => scrubToRecordIndex(idx),
     onTogglePlay: () => togglePlayback(),
+    onToggleLoop: () => toggleLoop(),
+    onToggleStreamRun: () => toggleStreamRun(),
     onExecuteNextStep: () => executeNextStep(),
     onSelectTaskChoice: (choice) => selectDockTaskChoice(choice),
     onSelectPrefillMode: (mode) => setPrefillModeInternal(mode),
@@ -838,7 +1078,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     ev.preventDefault();
     glBundle?.device.markLost(true);
     releaseGpu();
-    stopPlayback();
+    stopAllPlayback();
     camera.snap(camera.pose);
     lastCameraFrameMs = null;
     glFallback.hidden = false;
@@ -1004,15 +1244,82 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
         lastCameraFrameMs = null;
       }
 
-      if (isPlaying) {
-        playbackAccumMs += dtMs;
-        if (playbackAccumMs >= PLAYBACK_STEP_INTERVAL_MS) {
-          playbackAccumMs = 0;
-          advancePlaybackStep();
+      if (timelinePlayer.isPlaying()) {
+        if (locked()) {
+          timelinePlayer.stop();
+        } else {
+          timelinePlayer.tick(dtMs);
+        }
+      }
+
+      if (isStreamingRun) {
+        if (locked()) {
+          stopStreamingRun();
+        } else {
+          streamAccumMs += dtMs;
+          if (streamAccumMs >= STREAM_STEP_INTERVAL_MS) {
+            streamAccumMs = 0;
+            advanceStreamStep();
+          }
+        }
+      }
+
+      if (ballTreeStagePlayer.isPlaying()) {
+        if (tour.isActive() || viewMode !== 'ball_tree') {
+          ballTreeStagePlayer.stop();
+        } else {
+          ballTreeStagePlayer.tick(dtMs);
         }
       }
 
       renderFrameNow();
+    },
+  });
+
+  const timelinePlayer = createUniTimelinePlaybackController({
+    stepIntervalMs: PLAYBACK_STEP_INTERVAL_MS,
+    endDwellMs: LOOP_END_DWELL_MS,
+    getCursor: () => {
+      const sess = getActiveSession();
+      const branchId = sess.getActiveBranchId();
+      const branch = branchId ? sess.getBranch(branchId) : undefined;
+      if (!branch || branch.recordIds.length === 0) return null;
+      const curId = sess.getActiveRecordId();
+      const curIdx = curId ? branch.recordIds.indexOf(curId) : branch.recordIds.length - 1;
+      return {
+        index: curIdx >= 0 ? curIdx : branch.recordIds.length - 1,
+        length: branch.recordIds.length,
+      };
+    },
+    onSetIndex: (nextIdx) => {
+      const sess = getActiveSession();
+      const branchId = sess.getActiveBranchId();
+      const branch = branchId ? sess.getBranch(branchId) : undefined;
+      const targetId = branch?.recordIds[nextIdx];
+      if (!targetId) return;
+      sess.setActiveRecord(targetId);
+      syncUrlQueryParams();
+      rebuildSceneAndRefresh();
+    },
+    onStateChange: () => {
+      scheduler.setContinuousReason('playback', timelinePlayer.isPlaying());
+      refreshDock();
+    },
+  });
+
+  const ballTreeStagePlayer = createUniBallTreeStagePlayer({
+    stepIntervalMs: BALL_TREE_STAGE_INTERVAL_MS,
+    getState: () => ({
+      stageIndex: focus.stageIndex,
+      maxStage: focus.refinementSteps,
+    }),
+    onSetStage: (nextStage) => {
+      focus = { ...focus, stageIndex: nextStage };
+      rebuildSceneAndRefresh({ preserveViewControlsDom: true });
+    },
+    onStateChange: () => {
+      scheduler.setContinuousReason('ball_tree_stage', ballTreeStagePlayer.isPlaying());
+      syncViewControlsInPlace?.();
     },
   });
 
@@ -1095,7 +1402,9 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     const sess = getActiveSession();
     const activeBranchId = sess.getActiveBranchId();
     const dockState = buildUniTimelineDockState(sess, {
-      isPlaying,
+      isPlaying: timelinePlayer.isPlaying(),
+      isLooping: timelinePlayer.isLooping(),
+      isStreaming: isStreamingRun,
       readOnly: viewMode === 'opd_readonly',
       tourActive: tour.isActive(),
       ...(activeBranchId && exhaustedBranchIds.has(activeBranchId)
@@ -1103,6 +1412,15 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
         : {}),
     });
     timelineDock.update(dockState);
+  }
+
+  function syncUrlQueryParams(): void {
+    if (tour.isActive()) return;
+    const branchId = freeSession.getActiveBranchId();
+    const branch = branchId ? freeSession.getBranch(branchId) : undefined;
+    const curId = freeSession.getActiveRecordId();
+    const curIdx = branch && curId ? branch.recordIds.indexOf(curId) : -1;
+    syncViewQueryParams(viewMode, curIdx >= 0 ? curIdx : undefined);
   }
 
   // The initial scene is already mounted before the first rebuild. Seed its
@@ -1181,11 +1499,12 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   function locked(): boolean { return tour.isActive() || viewMode === 'opd_readonly'; }
 
   function setViewInternal(nextView: UniSpatialViewMode, animateCamera: boolean): void {
-    if (nextView === 'opd_readonly') stopPlayback();
+    stopAllPlayback();
     viewMode = nextView;
     hoveredCell = null;
     selectedCell = null;
     selectedPartId = null;
+    syncUrlQueryParams();
     rebuildSceneAndRefresh({
       refitCamera: true,
       animateCamera,
@@ -1230,7 +1549,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
 
   function setTaskModeInternal(taskMode: UniSessionTaskMode, syncRender = false): void {
     if (!tour.isActive() && locked()) return;
-    stopPlayback();
+    stopAllPlayback();
     if (tour.isActive()) {
       exitTourInternal(false);
     }
@@ -1254,6 +1573,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     hoveredCell = null;
     selectedCell = null;
     selectedPartId = null;
+    syncUrlQueryParams();
     rebuildSceneAndRefresh({ refitCamera: false, syncRender });
   }
 
@@ -1271,10 +1591,11 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     if (next.taskMode === 'text_to_image' || next.taskMode === 'image_edit') {
       preferredGenPrefillMode = next.prefillMode;
     }
-    stopPlayback();
+    stopAllPlayback();
     focus = { ...focus, prefillMode: next.prefillMode,
       editGuidanceMode: next.guidanceMode ?? focus.editGuidanceMode };
     selectedCell = hoveredCell = null;
+    syncUrlQueryParams();
     rebuildSceneAndRefresh({refitCamera: false, syncRender});
   }
 
@@ -1284,6 +1605,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
 
   function stepCursorBy(delta: number): void {
     if (locked()) return;
+    stopAllPlayback();
     const sess = getActiveSession();
     const branchId = sess.getActiveBranchId();
     const branch = branchId ? sess.getBranch(branchId) : undefined;
@@ -1294,12 +1616,14 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     const targetId = branch.recordIds[nextIdx];
     if (targetId && targetId !== curId) {
       sess.setActiveRecord(targetId);
+      syncUrlQueryParams();
       rebuildSceneAndRefresh();
     }
   }
 
   function scrubToRecordIndex(indexInBranch: number): void {
     if (locked()) return;
+    stopAllPlayback();
     const sess = getActiveSession();
     const branchId = sess.getActiveBranchId();
     const branch = branchId ? sess.getBranch(branchId) : undefined;
@@ -1308,16 +1632,19 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     const targetId = branch.recordIds[clamped];
     if (targetId) {
       sess.setActiveRecord(targetId);
+      syncUrlQueryParams();
       rebuildSceneAndRefresh();
     }
   }
 
   function executeNextStep(): void {
     if (locked()) return;
+    stopAllPlayback();
     const activeBranchId = freeSession.getActiveBranchId();
     const rec = freeSession.stepBranch();
     if (rec) {
       if (activeBranchId) exhaustedBranchIds.delete(activeBranchId);
+      syncUrlQueryParams();
       rebuildSceneAndRefresh();
     } else {
       if (activeBranchId) exhaustedBranchIds.add(activeBranchId);
@@ -1327,17 +1654,20 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
 
   function forkCurrentBranch(): void {
     if (locked()) return;
+    stopAllPlayback();
     const activeRecId = freeSession.getActiveRecordId();
     if (!activeRecId || !freeSession.canFork(activeRecId)) return;
     const forked = freeSession.forkBranch(activeRecId, {
       prefillMode: focus.prefillMode,
     });
     freeSession.stepBranch(forked.branchId);
+    syncUrlQueryParams();
     rebuildSceneAndRefresh();
   }
 
   function switchToBranch(branchId: string): void {
     if (locked()) return;
+    stopAllPlayback();
     const branch = freeSession.getBranch(branchId);
     if (!branch) return;
     if (branch.recordIds.length === 0 && (!branch.forkRecordId || !freeSession.getRecord(branch.forkRecordId))) return;
@@ -1353,54 +1683,180 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
       executionViewId: branch.taskMode,
       editGuidanceMode: branch.guidanceMode ?? focus.editGuidanceMode,
       prefillMode: branch.prefillMode,
+      refinementSteps: branch.refinementSteps,
+      stageIndex: Math.min(branch.refinementSteps, focus.stageIndex),
       batchRow: Math.max(0, branch.cfgBatchSize - 1),
       cfgBranchRow: Math.max(0, branch.cfgBatchSize - 1),
       scenePresetId: nextScenePresetId,
     };
+    syncUrlQueryParams();
     rebuildSceneAndRefresh();
   }
 
-  function stopPlayback(): void {
-    if (!isPlaying) return;
-    isPlaying = false;
-    playbackAccumMs = 0;
-    scheduler.setContinuousReason('playback', false);
+  function stopStreamingRun(): void {
+    if (!isStreamingRun) return;
+    isStreamingRun = false;
+    streamAccumMs = 0;
+    scheduler.setContinuousReason('stream_run', false);
     refreshDock();
+  }
+
+  function startStreamingRun(): void {
+    if (locked()) return;
+    timelinePlayer.stop();
+    ballTreeStagePlayer.stop();
+    const branchId = freeSession.getActiveBranchId();
+    if (!branchId || freeSession.isBranchFinished(branchId)) {
+      stopStreamingRun();
+      return;
+    }
+    isStreamingRun = true;
+    // Run the first streamed step on the very next animation frame without freezing click handling.
+    streamAccumMs = STREAM_STEP_INTERVAL_MS;
+    scheduler.setContinuousReason('stream_run', true);
+    refreshDock();
+  }
+
+  function toggleStreamRun(): void {
+    if (locked()) return;
+    if (isStreamingRun) {
+      stopStreamingRun();
+      return;
+    }
+    startStreamingRun();
+  }
+
+  function advanceStreamStep(): void {
+    if (!isStreamingRun || locked()) {
+      stopStreamingRun();
+      return;
+    }
+    const activeBranchId = freeSession.getActiveBranchId();
+    if (!activeBranchId || freeSession.isBranchFinished(activeBranchId)) {
+      if (activeBranchId) exhaustedBranchIds.add(activeBranchId);
+      stopStreamingRun();
+      return;
+    }
+    // Strictly 1 step/round per tick — zero synchronous multi-step main-thread freeze.
+    const rec = freeSession.stepBranch(activeBranchId);
+    if (!rec) {
+      exhaustedBranchIds.add(activeBranchId);
+      stopStreamingRun();
+      return;
+    }
+    exhaustedBranchIds.delete(activeBranchId);
+    if (freeSession.isBranchFinished(activeBranchId)) {
+      exhaustedBranchIds.add(activeBranchId);
+      isStreamingRun = false;
+      streamAccumMs = 0;
+      scheduler.setContinuousReason('stream_run', false);
+    }
+    syncUrlQueryParams();
+    rebuildSceneAndRefresh({ preserveViewControlsDom: true });
+  }
+
+  function stopAllPlayback(): void {
+    timelinePlayer.stop();
+    stopStreamingRun();
+    ballTreeStagePlayer.stop();
   }
 
   function togglePlayback(): void {
     if (locked()) return;
-    if (isPlaying) {
-      stopPlayback();
+    if (timelinePlayer.isPlaying()) {
+      timelinePlayer.stop();
       return;
     }
+    stopStreamingRun();
+    ballTreeStagePlayer.stop();
     const sess = getActiveSession();
     const branchId = sess.getActiveBranchId();
     const branch = branchId ? sess.getBranch(branchId) : undefined;
-    if (!branch || branch.recordIds.length <= 1) return;
-    isPlaying = true;
-    playbackAccumMs = 0;
-    scheduler.setContinuousReason('playback', true);
-    refreshDock();
+    if (!branch) return;
+    if (branch.recordIds.length <= 1) {
+      if (!freeSession.isBranchFinished(branch.branchId)) {
+        startStreamingRun();
+      }
+      return;
+    }
+    timelinePlayer.togglePlay();
   }
 
-  function advancePlaybackStep(): void {
-    if (!isPlaying || locked()) return;
-    const sess = getActiveSession();
-    const branchId = sess.getActiveBranchId();
-    const branch = branchId ? sess.getBranch(branchId) : undefined;
-    if (!branch || branch.recordIds.length <= 1) {
-      stopPlayback();
-      return;
-    }
-    const curId = sess.getActiveRecordId();
-    const curIdx = curId ? branch.recordIds.indexOf(curId) : 0;
-    if (curIdx >= branch.recordIds.length - 1) {
-      stopPlayback();
-      return;
-    }
-    sess.setActiveRecord(branch.recordIds[curIdx + 1]!);
-    rebuildSceneAndRefresh();
+  function toggleLoop(): void {
+    if (locked()) return;
+    timelinePlayer.toggleLoop();
+  }
+
+  function startTextHorizonBranch(
+    taskMode: 'text_understanding' | 'visual_understanding',
+    maxNewTokens: number,
+  ): void {
+    if (locked()) return;
+    stopAllPlayback();
+    const branch = freeSession.startBranch({
+      taskMode,
+      label: `${taskMode === 'visual_understanding' ? 'VLM' : 'Text'} · ${maxNewTokens} tok`,
+      prefillMode: 'hf_faithful',
+      gainPresetId: focus.gainPresetId ?? 'mini_default',
+      ...(taskMode === 'visual_understanding'
+        ? { scenePresetId: focus.scenePresetId ?? 'sunlit_cat_16x16' }
+        : {}),
+      blockLength: 4,
+      stepsPerBlock: 4,
+      maxNewTokens,
+    });
+    exhaustedBranchIds.delete(branch.branchId);
+    focus = {
+      ...focus,
+      executionViewId: taskMode,
+      prefillMode: 'hf_faithful',
+      batchRow: 0,
+      cfgBranchRow: 0,
+    };
+    syncUrlQueryParams();
+    rebuildSceneAndRefresh({ preserveViewControlsDom: true });
+    startStreamingRun();
+  }
+
+  function startImageScheduleBranch(
+    taskMode: 'text_to_image' | 'image_edit',
+    activationSteps: 4 | 8 | 16,
+    refinementSteps: UniRefinementStepPreset,
+  ): void {
+    if (locked()) return;
+    stopAllPlayback();
+    const isEdit = taskMode === 'image_edit';
+    const totalRounds = activationSteps + refinementSteps - 1;
+    const branch = freeSession.startBranch({
+      taskMode,
+      label: `${isEdit ? 'Edit' : 'T2I'} · A${activationSteps}/N${refinementSteps} (${totalRounds}r)`,
+      prefillMode: preferredGenPrefillMode,
+      gainPresetId: focus.gainPresetId ?? 'mini_default',
+      ...(isEdit
+        ? {
+            scenePresetId: focus.scenePresetId ?? 'harbor_panorama_16x8',
+            guidanceMode: focus.editGuidanceMode ?? 'legacy',
+            lockSourcePaddingVq: true,
+            cropToSource: true,
+          }
+        : {}),
+      activationSteps,
+      refinementSteps,
+    });
+    exhaustedBranchIds.delete(branch.branchId);
+    const highestRow = Math.max(0, branch.cfgBatchSize - 1);
+    focus = {
+      ...focus,
+      executionViewId: taskMode,
+      prefillMode: branch.prefillMode,
+      refinementSteps,
+      stageIndex: Math.min(refinementSteps, focus.stageIndex),
+      batchRow: highestRow,
+      cfgBranchRow: highestRow,
+    };
+    syncUrlQueryParams();
+    rebuildSceneAndRefresh({ preserveViewControlsDom: true });
+    startStreamingRun();
   }
 
   // --------------------------------------------------------------------------
@@ -1457,7 +1913,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
       goToTourBeatInternal(beatIndex, syncRender);
       return;
     }
-    stopPlayback();
+    stopAllPlayback();
     if (narrowScreen.matches && !inspectorCollapsed) {
       applyInspectorCollapsedDom(true);
     }
@@ -1883,6 +2339,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
       codeSlider.addEventListener('input', () => {
         if (tour.isActive()) return;
         const val = Number.parseInt(codeSlider.value, 10);
+        ballTreeStagePlayer.stop();
         if (Number.isFinite(val)) {
           focus = { ...focus, selectedCodeId: val };
           syncCodeControl();
@@ -1900,9 +2357,11 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
       for (const n of REFINEMENT_STEP_PRESETS) {
         const b = el('button', 'uni-chip-btn uni-chip-btn--teal', `N = ${n}`);
         b.type = 'button';
+        b.dataset.testid = `uni-ball-tree-n-${n}`;
         b.disabled = tourLocked;
         b.addEventListener('click', () => {
           if (tour.isActive()) return;
+          ballTreeStagePlayer.stop();
           const clampedStage = Math.min(n, focus.stageIndex);
           focus = { ...focus, refinementSteps: n, stageIndex: clampedStage };
           rebuildSceneAndRefresh({ preserveViewControlsDom: true });
@@ -1917,6 +2376,18 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
       const stageLbl = el('div', 'uni-control-label');
       const stageValEl = el('span', 'uni-control-value');
       stageLbl.append(el('span', undefined, 'Active Stage (-1..N)'), stageValEl);
+      const stageControlsWrap = el('div', 'uni-stage-slider-row');
+      const stagePlayBtn = el('button', 'uni-chip-btn uni-chip-btn--teal uni-stage-play-btn', '▶ Play');
+      stagePlayBtn.type = 'button';
+      stagePlayBtn.dataset.testid = 'uni-ball-tree-stage-play';
+      stagePlayBtn.setAttribute('aria-label', 'Play or pause Ball-Tree stage progression');
+      stagePlayBtn.disabled = tourLocked;
+      stagePlayBtn.addEventListener('click', () => {
+        if (tour.isActive()) return;
+        timelinePlayer.stop();
+        stopStreamingRun();
+        ballTreeStagePlayer.toggle();
+      });
       const stageSlider = el('input', 'uni-range-input');
       stageSlider.type = 'range';
       stageSlider.min = '-1';
@@ -1931,10 +2402,15 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
         stageSlider.max = String(focus.refinementSteps);
         stageValEl.textContent = `stage = ${focus.stageIndex}`;
         syncSliderValue(stageSlider, String(focus.stageIndex));
+        const playingStage = ballTreeStagePlayer.isPlaying();
+        stagePlayBtn.textContent = playingStage ? '⏸ Pause' : '▶ Play';
+        stagePlayBtn.classList.toggle('is-active', playingStage);
+        stagePlayBtn.setAttribute('aria-pressed', playingStage ? 'true' : 'false');
       };
       stageSlider.addEventListener('input', () => {
         if (tour.isActive()) return;
         const val = Number.parseInt(stageSlider.value, 10);
+        ballTreeStagePlayer.stop();
         if (Number.isFinite(val)) {
           focus = { ...focus, stageIndex: val };
           syncStageControl();
@@ -1942,7 +2418,8 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
         }
       });
       syncFns.push(syncStageControl);
-      stageRow.append(stageLbl, stageSlider);
+      stageControlsWrap.append(stagePlayBtn, stageSlider);
+      stageRow.append(stageLbl, stageControlsWrap);
       sec.appendChild(stageRow);
 
       const u26Label = el(
@@ -2142,6 +2619,148 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
       syncFns.push(syncRControl);
       rRow.append(rLbl, rSlider);
       sec.appendChild(rRow);
+
+      const stepsRow = el('div', 'uni-control-row');
+      const stepsLbl = el('div', 'uni-control-label');
+      const stepsValEl = el('span', 'uni-control-value');
+      stepsLbl.append(el('span', undefined, 'ODE Schedule Steps (8..40)'), stepsValEl);
+      const stepsSlider = el('input', 'uni-range-input');
+      stepsSlider.type = 'range';
+      stepsSlider.min = '8';
+      stepsSlider.max = '40';
+      stepsSlider.step = '4';
+      stepsSlider.disabled = tourLocked;
+      stepsSlider.dataset.testid = 'uni-opd-steps-slider';
+      stepsSlider.setAttribute('aria-label', 'Continuous-flow OPD ODE schedule steps');
+      const syncStepsControl = (): void => {
+        stepsValEl.textContent = `${focus.opdSteps} steps`;
+        syncSliderValue(stepsSlider, String(focus.opdSteps));
+      };
+      stepsSlider.addEventListener('input', () => {
+        if (tour.isActive()) return;
+        const val = Number.parseInt(stepsSlider.value, 10);
+        if (Number.isFinite(val)) {
+          focus = { ...focus, opdSteps: val };
+          syncStepsControl();
+          rebuildSceneAndRefresh({ preserveViewControlsDom: true });
+        }
+      });
+      syncFns.push(syncStepsControl);
+      stepsRow.append(stepsLbl, stepsSlider);
+      sec.appendChild(stepsRow);
+    }
+
+    // Axis A: Text/VLM 30–40 token horizon presets (streaming 1 step/tick, kvCapacity = 64)
+    if (
+      (task === 'text_understanding' || task === 'visual_understanding') &&
+      viewMode !== 'ball_tree' &&
+      viewMode !== 'opd_readonly'
+    ) {
+      const hRow = el('div', 'uni-control-row');
+      const hLbl = el('div', 'uni-control-label');
+      const hValEl = el('span', 'uni-control-value');
+      hLbl.append(el('span', undefined, 'Text DLM Horizon (stream 1/tick)'), hValEl);
+      const hChips = el('div', 'uni-chip-group');
+      const hBtns: { readonly tokens: number; readonly btn: HTMLButtonElement }[] = [];
+      for (const tokens of TEXT_HORIZON_PRESETS) {
+        const b = el('button', 'uni-chip-btn', `${tokens} tok`);
+        b.type = 'button';
+        b.dataset.testid = `uni-text-horizon-${tokens}`;
+        b.disabled = tourLocked;
+        b.addEventListener('click', () => {
+          if (tour.isActive()) return;
+          startTextHorizonBranch(task, tokens);
+        });
+        hBtns.push({ tokens, btn: b });
+        hChips.appendChild(b);
+      }
+      syncFns.push(() => {
+        const activeSess = getActiveSession();
+        const curBranch = activeSess.getActiveBranchId()
+          ? activeSess.getBranch(activeSess.getActiveBranchId()!)
+          : undefined;
+        const activeHorizon = curBranch?.maxNewTokens ?? 8;
+        const kvUsed = curBranch?.prefixCache.seqLen ?? 0;
+        hValEl.textContent = `${activeHorizon} tok · KV ${kvUsed}/64`;
+        for (const item of hBtns) {
+          item.btn.classList.toggle('is-active', activeHorizon === item.tokens);
+        }
+      });
+      hRow.append(hLbl, hChips);
+      sec.appendChild(hRow);
+    }
+
+    // Axis A: T2I / Image Edit progressive diffusion schedule presets (up to 16 + 24 - 1 = 39 rounds, 1 round/tick)
+    if (
+      (task === 'text_to_image' || task === 'image_edit') &&
+      (viewMode === 'macro' ||
+        viewMode === 'joint_attn' ||
+        viewMode === 'refinement' ||
+        viewMode === 'output_edit')
+    ) {
+      const schedRow = el('div', 'uni-control-row');
+      const schedLbl = el('div', 'uni-control-label');
+      const schedValEl = el('span', 'uni-control-value');
+      schedLbl.append(el('span', undefined, 'Diffusion Schedule (stream 1/tick)'), schedValEl);
+
+      const actChips = el('div', 'uni-chip-group');
+      const actBtns: { readonly a: 4 | 8 | 16; readonly btn: HTMLButtonElement }[] = [];
+      for (const a of ACTIVATION_STEP_PRESETS) {
+        const b = el('button', 'uni-chip-btn', `A=${a}`);
+        b.type = 'button';
+        b.dataset.testid = `uni-sched-act-${a}`;
+        b.disabled = tourLocked;
+        b.addEventListener('click', () => {
+          if (tour.isActive()) return;
+          const activeSess = getActiveSession();
+          const curBranch = activeSess.getActiveBranchId()
+            ? activeSess.getBranch(activeSess.getActiveBranchId()!)
+            : undefined;
+          const curN = curBranch?.refinementSteps ?? 4;
+          startImageScheduleBranch(task, a, curN);
+        });
+        actBtns.push({ a, btn: b });
+        actChips.appendChild(b);
+      }
+
+      const refChips = el('div', 'uni-chip-group');
+      const refBtns: { readonly n: UniRefinementStepPreset; readonly btn: HTMLButtonElement }[] = [];
+      for (const n of REFINEMENT_STEP_PRESETS) {
+        const b = el('button', 'uni-chip-btn uni-chip-btn--teal', `N=${n}`);
+        b.type = 'button';
+        b.dataset.testid = `uni-sched-ref-${n}`;
+        b.disabled = tourLocked;
+        b.addEventListener('click', () => {
+          if (tour.isActive()) return;
+          const activeSess = getActiveSession();
+          const curBranch = activeSess.getActiveBranchId()
+            ? activeSess.getBranch(activeSess.getActiveBranchId()!)
+            : undefined;
+          const curA = curBranch?.activationSteps ?? 4;
+          startImageScheduleBranch(task, curA, n);
+        });
+        refBtns.push({ n, btn: b });
+        refChips.appendChild(b);
+      }
+
+      syncFns.push(() => {
+        const activeSess = getActiveSession();
+        const curBranch = activeSess.getActiveBranchId()
+          ? activeSess.getBranch(activeSess.getActiveBranchId()!)
+          : undefined;
+        const curA = curBranch?.activationSteps ?? 4;
+        const curN = curBranch?.refinementSteps ?? 4;
+        schedValEl.textContent = `A${curA}+N${curN}−1 = ${curA + curN - 1}r`;
+        for (const item of actBtns) {
+          item.btn.classList.toggle('is-active', curA === item.a);
+        }
+        for (const item of refBtns) {
+          item.btn.classList.toggle('is-active', curN === item.n);
+        }
+      });
+
+      schedRow.append(schedLbl, actChips, refChips);
+      sec.appendChild(schedRow);
     }
 
     container.appendChild(sec);
@@ -2203,7 +2822,14 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     } else if (cell.tokenIndex !== null) {
       addKvRow(grid, 'Token / Code', `#${cell.tokenIndex}`);
     }
-    if (cell.keyIndex != null) addKvRow(grid, 'Key', String(cell.keyIndex));
+    if (cell.keyIndex != null) {
+      const keyWin = parseUniKeyWindowTag(cell.semanticTag);
+      addKvRow(
+        grid,
+        'Key',
+        keyWin?.isWindowed ? `${cell.keyIndex} (${keyWin.label})` : String(cell.keyIndex),
+      );
+    }
     if (cell.absPosition !== null) addKvRow(grid, 'Abs Pos', String(cell.absPosition));
     if (cell.semanticTag) addKvRow(grid, 'Semantic Tag', cell.semanticTag);
 
@@ -2220,11 +2846,15 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
         `uni-inspector-section${report.hasMismatch ? ' uni-inspector-section--amber' : ''}`,
       );
       sec.dataset.testid = 'uni-u26-mismatch-panel';
+      const miniReport = analyzePrimeDepthFloorMismatch(
+        getActiveSession().bundle.tree.depth,
+        report.refinementSteps,
+      );
       sec.appendChild(
         el(
           'h3',
           'uni-section-heading',
-          `U26 Prime-Depth D=${report.treeDepth} Floor-Rounding Mismatch (Mini D=8: 0 drift)`,
+          `U26 Prime-Depth D=${report.treeDepth} Floor-Rounding Mismatch (Mini D=8: ${miniReport.mismatchedStageCount} drift)`,
         ),
       );
       sec.appendChild(
@@ -2616,6 +3246,9 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
 
   function selectAt(point: Point): void {
     const picked = pickAtClientPoint(point.clientX, point.clientY);
+    if (picked) {
+      stopAllPlayback();
+    }
     hoveredCell = null;
     selectedCell = picked;
     selectedPartId = picked?.partId ?? null;
@@ -2749,6 +3382,12 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     scheduler.requestFrame();
   };
   narrowScreen.addEventListener?.('change', onBreakpointChange);
+
+  const stopDprWatch = watchDevicePixelRatio(() => {
+    if (!disposed) {
+      scheduler.requestFrame();
+    }
+  });
 
   let resizeObserver: ResizeObserver | null = null;
   if (typeof ResizeObserver === 'function') {
@@ -2917,6 +3556,8 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   function dispose(): void {
     if (disposed) return;
     disposed = true;
+    stopAllPlayback();
+    stopDprWatch();
     narrowScreen.removeEventListener?.('change', onBreakpointChange);
     scheduler.dispose();
     if (resizeObserver) {

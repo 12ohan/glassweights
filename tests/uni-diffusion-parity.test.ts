@@ -551,7 +551,7 @@ describe('UNI3 Gate G3 — Category 2: T2I Trajectories, N=1 MDM, U30 Short-Circ
     assertBitExactFiniteArray(pruned.outputImage.data, hf.outputImage.data, 't2i.d5.outputImage');
   });
 
-  it('matches NumPy T2I N=1 binary MDM limit (0 flush rounds, 8 denoise passes)', () => {
+  it('matches PyTorch 2.15.0 T2I N=1 binary MDM limit (0 flush rounds, 8 denoise passes)', () => {
     const ref = FIXTURE.t2i.binaryMdmN1;
     const res = runT2iTrajectory(BUNDLE, {
       promptTokenIds: FIXTURE.t2i.promptTokenIds,
@@ -595,7 +595,7 @@ describe('UNI3 Gate G3 — Category 2: T2I Trajectories, N=1 MDM, U30 Short-Circ
     assertFiniteArrayParity(res.outputImage.data, ref.outputImage, 2e-5, 'mdmN1.outputImage');
   });
 
-  it('enforces U30 guidanceScale=0 B_cfg=1 short-circuit and matches NumPy', () => {
+  it('enforces U30 guidanceScale=0 B_cfg=1 short-circuit and matches PyTorch 2.15.0', () => {
     const ref = FIXTURE.t2i.guidanceZeroU30;
     const res = runT2iTrajectory(BUNDLE, {
       promptTokenIds: FIXTURE.t2i.promptTokenIds,
@@ -737,7 +737,7 @@ describe('UNI3 Gate G3 — Category 3: 3-Branch Dual-CFG Editing, U18 Lock & D5 
 // ============================================================================
 
 describe('UNI3 Gate G3 — Category 4: Read-Only OPD Reference Parity (tail_kl & matched_sigmas)', () => {
-  it('matches PyTorch 2.15.0 129-bucket tail_kl, NumPy matched_sigmas(0.9) and flow editing CE (<= 2e-5)', () => {
+  it('matches PyTorch 2.15.0 129-bucket tail_kl, matched_sigmas(0.9) and flow editing CE (<= 2e-5)', () => {
     const opdRef = FIXTURE.opdRef;
     const demo = createDefaultOpdDemoInputs(opdRef.seed);
 

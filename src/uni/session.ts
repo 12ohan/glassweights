@@ -86,6 +86,7 @@ import {
   type UniLayerKvSlice,
   type UniLayerTrace,
   type UniLetterboxInfo,
+  type UniRefinementStepCount,
   type UniRgbImage,
   type UniScenePresetId,
   type UniSemanticTreeSchedule,
@@ -122,7 +123,7 @@ export interface UniSessionStartBranchOptions {
   readonly guidanceMode?: UniEditGuidanceMode;
   readonly guidanceScaleText?: number;
   readonly guidanceScaleImage?: number;
-  readonly refinementSteps?: 1 | 2 | 4 | 8;
+  readonly refinementSteps?: UniRefinementStepCount;
   readonly activationSteps?: 4 | 8 | 16;
   readonly shift?: number;
   readonly temperature?: number;
@@ -341,9 +342,18 @@ function resolveGroundingTagTokenId(tag: string): number {
   return UNI_MINI_UNK_TOKEN_ID;
 }
 
-function validateRefinementSteps(steps: number): 1 | 2 | 4 | 8 {
-  if (steps !== 1 && steps !== 2 && steps !== 4 && steps !== 8) {
-    throw new RangeError(`refinementSteps must be 1, 2, 4, or 8, got ${String(steps)}`);
+function validateRefinementSteps(steps: number): UniRefinementStepCount {
+  if (
+    steps !== 1 &&
+    steps !== 2 &&
+    steps !== 4 &&
+    steps !== 8 &&
+    steps !== 16 &&
+    steps !== 24
+  ) {
+    throw new RangeError(
+      `refinementSteps must be 1, 2, 4, 8, 16, or 24, got ${String(steps)}`,
+    );
   }
   return steps;
 }
@@ -1195,6 +1205,9 @@ export class UniSession {
       guidanceScaleImage,
       refinementSteps: parentBranch.refinementSteps,
       activationSteps: parentBranch.activationSteps,
+      ...(parentBranch.maxNewTokens !== undefined
+        ? { maxNewTokens: parentBranch.maxNewTokens }
+        : {}),
       ...(parentBranch.scenePresetId !== undefined
         ? { scenePresetId: parentBranch.scenePresetId }
         : {}),
@@ -1640,7 +1653,7 @@ export class UniSession {
     guidanceMode?: UniEditGuidanceMode;
     guidanceScaleText?: number;
     guidanceScaleImage?: number;
-    refinementSteps: 1 | 2 | 4 | 8;
+    refinementSteps: UniRefinementStepCount;
     activationSteps: 4 | 8 | 16;
     shift: number;
     temperature: number;
@@ -1845,7 +1858,7 @@ export class UniSession {
     sourceImage?: UniRgbImage;
     prefillMode: UniElasticPrefillMode;
     gainPresetId: UniGainPresetId;
-    refinementSteps: 1 | 2 | 4 | 8;
+    refinementSteps: UniRefinementStepCount;
     activationSteps: 4 | 8 | 16;
     shift: number;
     temperature: number;
@@ -1939,6 +1952,7 @@ export class UniSession {
       guidanceScaleImage: 0,
       refinementSteps: params.refinementSteps,
       activationSteps: params.activationSteps,
+      maxNewTokens: params.maxNewTokens,
       ...(scenePresetId !== undefined ? { scenePresetId } : {}),
       prefixCache,
       recordIds: Object.freeze([]),
@@ -2019,7 +2033,7 @@ export class UniSession {
     sourceImage?: UniRgbImage;
     prefillMode: UniElasticPrefillMode;
     gainPresetId: UniGainPresetId;
-    refinementSteps: 1 | 2 | 4 | 8;
+    refinementSteps: UniRefinementStepCount;
     activationSteps: 4 | 8 | 16;
     shift: number;
     seed: number;

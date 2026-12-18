@@ -30,6 +30,7 @@ import type {
   UniGroundingBox,
   UniLayerTrace,
   UniPrimeDepthFloorMismatchReport,
+  UniRefinementStepCount,
   UniRgbImage,
   UniScenePresetId,
   UniSessionBranch,
@@ -380,12 +381,12 @@ export interface UniVisualInputSceneOptions {
 // VIEW-SPECIFIC BUILD OPTIONS (UNI5 VIEWS 4–7)
 // ============================================================================
 
-export type UniRefinementStepPreset = 1 | 2 | 4 | 8;
+export type UniRefinementStepPreset = UniRefinementStepCount;
 
 export interface UniBallTreeSceneOptions {
   /** Target VQ codebook entry (`0..255`) whose nested candidate balls are highlighted. */
   readonly selectedCodeId?: number;
-  /** Progressive self-refinement step count `N ∈ {1, 2, 4, 8}` (`N = 1` reduces to binary MDM). */
+  /** Progressive self-refinement step count `N ∈ {1, 2, 4, 8, 16, 24}` (`N = 1` reduces to binary MDM). */
   readonly refinementSteps?: UniRefinementStepPreset;
   /** Active code stage (`-1` masked, `0..N` progressively refined; `N` = finalized leaf). */
   readonly stageIndex?: number;

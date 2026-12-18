@@ -1074,18 +1074,49 @@ input {
 .uni-dock-transport {
   display: flex;
   align-items: center;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
 }
 
 .uni-dock-btn {
-  padding: 4px 9px;
+  padding: 4px 8px;
   border-radius: var(--uni-radius-sm);
   border: 1px solid var(--uni-border-strong);
   background: var(--uni-bg-card);
   color: var(--uni-ink);
   font-size: 11.5px;
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
+}
+
+.uni-dock-loop-btn.is-active {
+  background: var(--uni-u-indigo-bg);
+  border-color: var(--uni-u-indigo);
+  color: var(--uni-u-indigo);
+}
+
+.uni-dock-stream-btn.is-active {
+  background: var(--uni-amber-bg);
+  border-color: var(--uni-amber-border);
+  color: var(--uni-amber);
+}
+
+.uni-stage-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.uni-stage-slider-row .uni-range-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.uni-stage-play-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .uni-dock-btn:hover:not(:disabled) {
@@ -1558,6 +1589,13 @@ input {
     padding: 4px 6.5px;
     font-size: 10.5px;
   }
+  .uni-timeline-dock {
+    gap: 6px 8px;
+    padding: 6px 10px;
+  }
+  .uni-dock-scrubber {
+    width: 88px;
+  }
 }
 
 @media (max-width: 1360px) {
@@ -1782,6 +1820,11 @@ input {
 }
 @media (max-height: 480px) {
   .uni-dock-host { max-height: 24dvh; overflow-y: auto; }
+  .uni-timeline-dock { padding: 4px 10px; gap: 4px 8px; }
+  .uni-dock-btn,
+  .uni-dock-toggle-btn,
+  .uni-dock-task-btn { padding: 3px 6px; font-size: 10.5px; }
+  .uni-dock-scrubber { width: 76px; }
   .uni-stage-title-card { max-height: 35dvh; overflow-y: auto; }
   .uni-stage-title-card:not([open]) .uni-stage-title { display: none; }
   .uni-stage-title-card:not([open]) .uni-compact-title { display: inline; }

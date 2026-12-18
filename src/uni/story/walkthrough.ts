@@ -183,11 +183,11 @@ export const UNI_TOUR_BEATS: readonly UniTourBeatSpec[] = Object.freeze([
     beatInAct: 3,
     title: 'D5 HF-Faithful Prefill: 16L Wasted U Prefix KV',
     takeaway:
-      'Eager HF prefill runs all 34 U layers and caches L18..33 U KVs (47.1% T2I / 31.4% Edit) that Stage-2 drops unread (U6).',
+      'Eager HF prefill runs all 34 U layers and caches L18..33 U KVs (47.1% T2I; >=31.4% pure-U-row Edit, ~43.1% per-token Edit) that Stage-2 drops unread (U6).',
     narrative:
-      'In HF-Faithful mode (sampling.py:686), Stage-1 prompt prefill executes all 34 Understanding layers, highlighting U L18..33 in amber with protruding wasted-KV slabs. During Stage-2 image denoising, attention.py:81 sets drop_cached_understanding = True in split layers L18..33—meaning 16/34 = 47.1% of T2I prefix KV cache (and 32/102 = 31.4% across 3-branch Editing) plus 3.49B executed U parameters (16.85B eager vs 13.36B active) are computed and discarded.',
+      'In HF-Faithful mode (sampling.py:686), Stage-1 prompt prefill executes all 34 Understanding layers, highlighting U L18..33 in amber with protruding wasted-KV slabs. During Stage-2 image denoising, attention.py:81 sets drop_cached_understanding = True in split layers L18..33—meaning 16/34 = 47.1% of T2I prefix KV cache (and across 3-branch Editing, 32/102 = 31.4% on the 2 pure-U rows alone, rising to ((3·P − G_src)/(3·P))·(16/34) ≈ 43.1% at P=16, G_src=4 when counting per-token U pruning on the mixed row) plus 3.49B executed U parameters (16.85B eager vs 13.36B active) are computed and discarded.',
     equation:
-      'KV_waste(T2I) = 16 / 34 = 47.1%  |  KV_waste(Edit, B_cfg = 3) = 32 / 102 = 31.4%',
+      'KV_waste(T2I) = 16 / 34 = 47.1%  |  KV_waste(Edit, B_cfg = 3) = ((3·P − G_src)/(3·P))·(16/34) (~43.1% at P=16, G_src=4; >=31.4% pure-U rows)',
     ledgerRefs: Object.freeze(['U6', 'D5'] as const),
     viewMode: 'macro',
     taskMode: 'text_to_image',

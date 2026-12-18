@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   packPickBoxFromFrame,
+  parseUniKeyWindowTag,
   pickHitToUniCell,
   resolveUniSessionContext,
   UniSheetBufferBuilder,
@@ -514,5 +515,178 @@ describe('UNI4 View 3 (joint_attn): 256x256 RG32F Atlas & Cutaway Scene', () => 
     expect(picked17!.qHeadIndex).toBe(2);
     expect(picked17!.kvHeadIndex).toBe(0);
     expect(picked17!.cfgBatchRow).toBe(1);
+    expect(picked17!.keyIndex).toBeGreaterThanOrEqual(0);
+  });
+
+  it('packs a tail-aligned 32-key sliding window [15..46] at K=47 without growing the 256x256 (512 KiB) atlas and preserves exact keyIndex/popover metadata', () => {
+    const session = createUniSession(bundle);
+    // 7-token prompt + 40 generated tokens -> K = 47 keys inside kvCapacity = 64 (or custom prompt if EOS hits earlier)
+    // Use a 43-token prompt + 4-token block step so K = 47 is guaranteed deterministically!
+    const longPrompt = Int32Array.from({ length: 43 }, (_, i) => 6 + (i % 16));
+    const branch = session.startBranch({
+      taskMode: 'text_understanding',
+      promptTokenIds: longPrompt,
+      blockLength: 4,
+      stepsPerBlock: 4,
+      maxNewTokens: 8,
+      causalContext: true,
+      temperature: 0,
+      seed: 777,
+    });
+    const rec = session.stepBranch(branch.branchId)!;
+    expect(rec).not.toBeNull();
+
+    const trace = session.reconstructLayerTrace(rec.recordId, 17, 0);
+    expect(trace.attention.kvLen).toBe(47);
+    expect(trace.attention.seqLen).toBe(4);
+
+    const pack = packUniJointAttnAtlas({
+      trace,
+      layerWeights: bundle.core.layers[17]!,
+      selectedQHead: 3,
+      hiddenIn: rec.perBranchResiduals[0]![17],
+    });
+
+    // Hard 256x256 (512 KiB) atlas cap untouched
+    expect(pack.atlas.width).toBe(256);
+    expect(pack.atlas.height).toBe(256);
+    expect(pack.atlas.data.byteLength).toBe(524_288);
+    expect(pack.audit.hasOverlap).toBe(false);
+    expect(pack.audit.outOfBoundsIds).toEqual([]);
+    expect(pack.audit.withinBudget).toBe(true);
+
+    // Exact tail-aligned 32-key window [15..46] of 47
+    expect(pack.fullKeyTokens).toBe(47);
+    expect(pack.keyTokens).toBe(32);
+    expect(pack.kOffset).toBe(15);
+    expect(pack.keyWindowStart).toBe(15);
+    expect(pack.keyWindowEnd).toBe(46);
+    expect(pack.isKeyWindowed).toBe(true);
+
+    // Verify packed scores & softmax texels match trace.attention at colOffset = 15 (keys 15..46)
+    const scoresRect = pack.regionMap['scores_selected']!;
+    const softmaxRect = pack.regionMap['softmax_selected']!;
+    const headBase = 3 * trace.attention.seqLen * trace.attention.kvLen;
+    for (let r = 0; r < pack.queryTokens; r++) {
+      for (let c = 0; c < pack.keyTokens; c++) {
+        const srcIdx = headBase + r * trace.attention.kvLen + (15 + c);
+        const expectedScore = trace.attention.scores[srcIdx]!;
+        const expectedProb = trace.attention.probs[srcIdx]!;
+        const scoreTex = readAtlasTexel(pack.atlas, scoresRect.x0 + c, scoresRect.y0 + r);
+        const probTex = readAtlasTexel(pack.atlas, softmaxRect.x0 + c, softmaxRect.y0 + r);
+        if (Number.isFinite(expectedScore)) {
+          expect(scoreTex.r).toBe(expectedScore);
+          expect(scoreTex.g).toBe(0.0);
+        } else {
+          expect(scoreTex.g).toBe(1.0);
+        }
+        expect(probTex.r).toBe(expectedProb);
+      }
+    }
+
+    // Verify scene metadata, badges, and pickHitToUniCell exact keyIndex offsets
+    const scene = buildUniJointAttnScene(session, {
+      recordId: rec.recordId,
+      layerIndex: 17,
+      batchRow: 0,
+      selectedQHead: 3,
+    });
+    expect(validateSceneGeometryFinite(scene).valid).toBe(true);
+    expect(scene.subtitle).toContain('Keys 15..46 of 47');
+    expect(scene.provenanceBadges.some((b) => b.label.includes('Keys 15..46 of 47'))).toBe(true);
+
+    const scoresBox = scene.pickBoxes.find((pb) => pb.partId === 'scores_selected')!;
+    const softmaxBox = scene.pickBoxes.find((pb) => pb.partId === 'softmax_selected')!;
+    const overviewBox = scene.pickBoxes.find((pb) => pb.partId === 'softmax_overview')!;
+    expect(scoresBox).toBeDefined();
+    expect(softmaxBox).toBeDefined();
+    expect(overviewBox).toBeDefined();
+
+    // Parse key window tag cleanly
+    const winMeta = parseUniKeyWindowTag(scoresBox.semanticTag);
+    expect(winMeta).toEqual({
+      k0: 15,
+      keys: 32,
+      fullK: 47,
+      start: 15,
+      end: 46,
+      isWindowed: true,
+      label: 'Keys 15..46 of 47',
+    });
+
+    // Pick first col (c=0 -> key 15) and last col (c=31 -> key 46) on scores_selected
+    const scoresPickedFirst = pickHitToUniCell(
+      {
+        t: 1,
+        point: [0, 0, 0],
+        isFascia: false,
+        bayId: scoresBox.bayId,
+        partId: scoresBox.partId,
+        tensorKey: scoresBox.tensorKey,
+        headIndex: scoresBox.headIndex,
+        kvHeadIndex: scoresBox.kvHeadIndex,
+        semanticTag: scoresBox.semanticTag,
+        hitRow: 1,
+        hitCol: 0,
+      },
+      'joint_attn',
+    )!;
+    expect(scoresPickedFirst.keyIndex).toBe(15);
+
+    const scoresPickedLast = pickHitToUniCell(
+      {
+        t: 1,
+        point: [0, 0, 0],
+        isFascia: false,
+        bayId: scoresBox.bayId,
+        partId: scoresBox.partId,
+        tensorKey: scoresBox.tensorKey,
+        headIndex: scoresBox.headIndex,
+        kvHeadIndex: scoresBox.kvHeadIndex,
+        semanticTag: scoresBox.semanticTag,
+        hitRow: 2,
+        hitCol: 31,
+      },
+      'joint_attn',
+    )!;
+    expect(scoresPickedLast.keyIndex).toBe(46);
+
+    // Pick softmax_selected col 5 -> key 20
+    const softmaxPicked = pickHitToUniCell(
+      {
+        t: 1,
+        point: [0, 0, 0],
+        isFascia: false,
+        bayId: softmaxBox.bayId,
+        partId: softmaxBox.partId,
+        tensorKey: softmaxBox.tensorKey,
+        headIndex: softmaxBox.headIndex,
+        kvHeadIndex: softmaxBox.kvHeadIndex,
+        semanticTag: softmaxBox.semanticTag,
+        hitRow: 0,
+        hitCol: 5,
+      },
+      'joint_attn',
+    )!;
+    expect(softmaxPicked.keyIndex).toBe(20);
+
+    // Pick softmax_overview head 3, local col 7 -> qHead=3, kvHead=0, key=15+7=22
+    const overviewPicked = pickHitToUniCell(
+      {
+        t: 1,
+        point: [0, 0, 0],
+        isFascia: false,
+        bayId: overviewBox.bayId,
+        partId: overviewBox.partId,
+        tensorKey: overviewBox.tensorKey,
+        semanticTag: overviewBox.semanticTag,
+        hitRow: 0,
+        hitCol: 3 * 32 + 7,
+      },
+      'joint_attn',
+    )!;
+    expect(overviewPicked.qHeadIndex).toBe(3);
+    expect(overviewPicked.kvHeadIndex).toBe(0);
+    expect(overviewPicked.keyIndex).toBe(22);
   });
 });

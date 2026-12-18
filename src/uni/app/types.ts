@@ -107,6 +107,9 @@ export interface UniTimelineDockState {
   readonly canStepForward: boolean;
   readonly canExecuteStep: boolean;
   readonly isPlaying: boolean;
+  readonly isLooping: boolean;
+  readonly isStreaming: boolean;
+  readonly playButtonLabel: '▶ Play' | '▶ Replay' | '⏸ Pause';
   readonly tourActive: boolean;
   readonly branches: readonly UniTimelineBranchSummary[];
   readonly memoryAudit: UniSessionMemoryAudit;
@@ -118,6 +121,8 @@ export interface UniTimelineDockCallbacks {
   readonly onStepForward: () => void;
   readonly onScrubIndex: (indexInBranch: number) => void;
   readonly onTogglePlay: () => void;
+  readonly onToggleLoop?: () => void;
+  readonly onToggleStreamRun?: () => void;
   readonly onExecuteNextStep: () => void;
   readonly onSelectTaskChoice: (choice: UniDockTaskChoice) => void;
   readonly onSelectPrefillMode: (mode: UniElasticPrefillMode) => void;

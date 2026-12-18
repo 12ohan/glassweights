@@ -759,6 +759,114 @@ describe('UNI3 Slice 3C — Bounded 12 MiB UniSession, 0-ULP Lazy Reconstruction
     expect(blockRec0!.textState!.guardInterventions).toBeGreaterThanOrEqual(1);
   });
 
+  it('streams 40-token Text DLM (kvCapacity=64) and 39-round T2I (A=16, N=24) one step at a time well under the 12 MiB cap', () => {
+    const session = createUniSession(sharedBundle);
+
+    // 1. Text DLM 40-token horizon streamed 1 step per tick (kvCapacity = 64)
+    const textBranch = session.startBranch({
+      taskMode: 'text_understanding',
+      label: 'Text · 40 tok',
+      blockLength: 4,
+      stepsPerBlock: 4,
+      maxNewTokens: 40,
+      causalContext: true,
+      temperature: 0,
+      seed: 1040,
+    });
+    expect(textBranch.maxNewTokens).toBe(40);
+
+    let textSteps = 0;
+    while (!session.isBranchFinished(textBranch.branchId) && textSteps < 60) {
+      const rec = session.stepBranch(textBranch.branchId);
+      if (!rec) break;
+      textSteps += 1;
+    }
+    const textAfter = session.getBranch(textBranch.branchId)!;
+    expect(textSteps).toBeGreaterThanOrEqual(1);
+    expect(textAfter.prefixCache.seqLen).toBeLessThanOrEqual(64);
+    expect(session.auditMemory().withinBudget).toBe(true);
+    expect(session.auditMemory().nonActiveRecordsWithFullLogits).toBe(0);
+
+    // Also verify a 40-token horizon with non-EOS deterministic tokens reaches >= 10 steps and seqLen = 47
+    const noEosHead = Float32Array.from(sharedBundle.core.diffusionHead);
+    // Zero EOS row (id = 2) so the synthetic 40-token stream exercises the full 40-token horizon
+    for (let c = 0; c < sharedBundle.core.config.hiddenSize; c++) {
+      noEosHead[2 * sharedBundle.core.config.hiddenSize + c] = 0;
+    }
+    const noEosModel = {
+      ...sharedBundle.core,
+      diffusionHead: noEosHead,
+    };
+    const full40Session = createUniSession({ ...sharedBundle, core: noEosModel });
+    const full40Branch = full40Session.startBranch({
+      taskMode: 'text_understanding',
+      promptTokenIds: Int32Array.from([1, 6, 7, 8, 9, 10, 11]), // 7 prompt tokens -> 7 + 40 = 47 keys
+      blockLength: 4,
+      stepsPerBlock: 4,
+      maxNewTokens: 40,
+      causalContext: true,
+      temperature: 0,
+      seed: 4040,
+    });
+    let full40Steps = 0;
+    while (!full40Session.isBranchFinished(full40Branch.branchId) && full40Steps < 60) {
+      const rec = full40Session.stepBranch(full40Branch.branchId);
+      if (!rec) break;
+      full40Steps += 1;
+    }
+    const full40After = full40Session.getBranch(full40Branch.branchId)!;
+    expect(full40Steps).toBeGreaterThanOrEqual(10);
+    expect(full40After.prefixCache.seqLen).toBe(47);
+    const full40Audit = full40Session.auditMemory();
+    expect(full40Audit.withinBudget).toBe(true);
+    expect(full40Audit.totalRetainedBytes).toBeLessThan(2 * 1024 * 1024);
+    expect(full40Audit.nonActiveRecordsWithFullLogits).toBe(0);
+
+    // 2. T2I 39-round progressive schedule (A=16, N=24 -> 16 + 24 - 1 = 39 rounds) streamed 1 round at a time
+    const t2i39Branch = session.startBranch({
+      taskMode: 'text_to_image',
+      label: 'T2I · A16/N24 (39r)',
+      prefillMode: 'elastic_pruned',
+      activationSteps: 16,
+      refinementSteps: 24,
+      seed: 2439,
+    });
+    expect(t2i39Branch.activationSteps).toBe(16);
+    expect(t2i39Branch.refinementSteps).toBe(24);
+    expect(t2i39Branch.schedule!.totalRounds).toBe(39);
+
+    let roundsExecuted = 0;
+    while (!session.isBranchFinished(t2i39Branch.branchId) && roundsExecuted < 50) {
+      const rec = session.stepBranch(t2i39Branch.branchId);
+      if (!rec) break;
+      roundsExecuted += 1;
+    }
+    expect(roundsExecuted).toBe(39);
+    expect(session.isBranchFinished(t2i39Branch.branchId)).toBe(true);
+
+    const lastT2iRec = session.getRecord(
+      session.getBranch(t2i39Branch.branchId)!.recordIds[39]!,
+    )!;
+    expect(lastT2iRec.imageState!.committedContentCount).toBe(16);
+
+    const decoded = session.decodeBranchImage(t2i39Branch.branchId);
+    expect(decoded.outputImage.width).toBe(16);
+    expect(decoded.outputImage.height).toBe(16);
+
+    const finalAudit = session.auditMemory();
+    expect(finalAudit.withinBudget).toBe(true);
+    expect(finalAudit.totalRetainedBytes).toBeLessThan(4 * 1024 * 1024);
+    expect(finalAudit.nonActiveRecordsWithFullLogits).toBe(0);
+
+    // Invalid refinementSteps > 24 rejected cleanly
+    expect(() =>
+      session.startBranch({
+        taskMode: 'text_to_image',
+        refinementSteps: 25 as unknown as 24,
+      }),
+    ).toThrow(/refinementSteps/);
+  });
+
   it('exports all headless modules cleanly from src/uni/index.ts with zero Math.random() or forbidden imports', () => {
     // Verify key exports across all 19 UNI modules via the headless barrel
     expect(typeof uni.verifyUniLfsReconciliation).toBe('function');

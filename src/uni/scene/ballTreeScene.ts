@@ -234,7 +234,14 @@ function clampInt(value: number, min: number, max: number): number {
 }
 
 function normalizeRefinementSteps(steps: number | undefined): UniRefinementStepPreset {
-  if (steps === 1 || steps === 2 || steps === 4 || steps === 8) {
+  if (
+    steps === 1 ||
+    steps === 2 ||
+    steps === 4 ||
+    steps === 8 ||
+    steps === 16 ||
+    steps === 24
+  ) {
     return steps;
   }
   return UNI_MINI_CONFIG.defaultRefinementSteps;
@@ -1350,8 +1357,21 @@ export function buildUniBallTreeScene(
   const U26_BASE_Z = 3.15;
   const u26Summary = formatU26MismatchSummary(u26Mismatch);
 
-  const stageSpacing = refinementSteps === 8 ? 0.72 : refinementSteps === 4 ? 1.2 : 1.75;
+  const stageSpacing =
+    refinementSteps <= 2
+      ? 1.75
+      : refinementSteps === 4
+        ? 1.2
+        : refinementSteps === 8
+          ? 0.72
+          : Math.max(0.24, 6.2 / (refinementSteps + 1));
   const u26StageWidth = stageSpacing * (refinementSteps + 1);
+  const barScale = Math.min(1, stageSpacing / 0.72);
+  const miniBarEx = 0.24 * barScale;
+  const prodBarEx = 0.2 * barScale;
+  const prodPairOffset = 0.12 * barScale;
+  const capBarEx = 0.22 * barScale;
+  const pickStageEx = Math.min(0.54, stageSpacing * 0.85);
   lines.addBoxFrameXZ(
     U26_BASE_X - 0.35,
     U26_BASE_Z - 0.75,
@@ -1395,7 +1415,7 @@ export function buildUniBallTreeScene(
       cx: sx,
       cy: miniHeight * 0.5,
       cz: U26_BASE_Z - 0.35,
-      ex: 0.24,
+      ex: miniBarEx,
       ey: miniHeight,
       ez: 0.24,
       cellFamily: CELL_ACTIVATION_GREEN,
@@ -1407,10 +1427,10 @@ export function buildUniBallTreeScene(
 
     // Production D=17 Train bar (front-left)
     glass.slab({
-      cx: sx - 0.12,
+      cx: sx - prodPairOffset,
       cy: prodTrainHeight * 0.5,
       cz: U26_BASE_Z + 0.3,
-      ex: 0.2,
+      ex: prodBarEx,
       ey: prodTrainHeight,
       ez: 0.24,
       cellFamily: CELL_WEIGHT_BLUE,
@@ -1422,10 +1442,10 @@ export function buildUniBallTreeScene(
 
     // Production D=17 Infer bar (front-right, amber when 2x wider mismatch!)
     glass.slab({
-      cx: sx + 0.12,
+      cx: sx + prodPairOffset,
       cy: prodInferHeight * 0.5,
       cz: U26_BASE_Z + 0.3,
-      ex: 0.2,
+      ex: prodBarEx,
       ey: prodInferHeight,
       ez: 0.24,
       cellFamily: isMismatched ? CELL_MOE_AMBER : CELL_SSM_CYAN,
@@ -1437,10 +1457,10 @@ export function buildUniBallTreeScene(
 
     if (isMismatched && showProductionD17Comparison) {
       ribbons.push({
-        cx: sx + 0.12,
+        cx: sx + prodPairOffset,
         cy: prodInferHeight + 0.09,
         cz: U26_BASE_Z + 0.3,
-        ex: 0.22,
+        ex: capBarEx,
         ey: 0.08,
         ez: 0.26,
         kind: 0,
@@ -1452,7 +1472,7 @@ export function buildUniBallTreeScene(
     expandAabbPoint(boundsAcc, sx, Math.max(miniHeight, prodInferHeight), U26_BASE_Z, 0.55);
 
     pickBoxes.push(
-      packPickBoxFromAabb(sx, 0.55, U26_BASE_Z, 0.54, 1.15, 1.2, {
+      packPickBoxFromAabb(sx, 0.55, U26_BASE_Z, pickStageEx, 1.15, 1.2, {
         bayId: 0,
         partId: `u26_stage_${s}`,
         tensorKey: 'u26_d17_comparison',
@@ -1493,7 +1513,7 @@ export function buildUniBallTreeScene(
         U26_BASE_Z + 0.2,
       ] as Vec3,
       tone: u26Mismatch.hasMismatch ? 'warn' : 'gold',
-      badge: `U26 · D=17 (${u26Mismatch.mismatchedStageCount}/${u26Mismatch.totalInternalStages}) vs D=8 (0/${miniMismatch.totalInternalStages})`,
+      badge: `U26 · D=17 (${u26Mismatch.mismatchedStageCount}/${u26Mismatch.totalInternalStages}) vs D=8 (${miniMismatch.mismatchedStageCount}/${miniMismatch.totalInternalStages})`,
     }),
   );
 
@@ -1528,7 +1548,7 @@ export function buildUniBallTreeScene(
       id: 'lm_u26_mismatch',
       label: 'U26 · Train vs inference at D=17',
       sublabel: u26Mismatch.hasMismatch
-        ? `${u26Mismatch.mismatchedStageCount}/${u26Mismatch.totalInternalStages} internal stages 2× wider vs Mini D=8 (0)`
+        ? `${u26Mismatch.mismatchedStageCount}/${u26Mismatch.totalInternalStages} internal stages 2× wider vs Mini D=8 (${miniMismatch.mismatchedStageCount})`
         : 'N=1 Binary MDM (0 internal stages) · K=4 D=17 has 3/3 2× wider',
       world: [U26_BASE_X + u26StageWidth * 0.5, 0, U26_BASE_Z + 0.95] as Vec3,
       tone: 'gold',
@@ -1585,8 +1605,11 @@ export function buildUniBallTreeScene(
       tone: 'joint' as const,
     }),
     Object.freeze({
-      label: `Mini D=8 Verification: 0/${miniMismatch.totalInternalStages} Floor Mismatches (Exact Power-of-Two)`,
-      tone: 'g_teal' as const,
+      label:
+        miniMismatch.mismatchedStageCount === 0
+          ? `Mini D=8 Verification: 0/${miniMismatch.totalInternalStages} Floor Mismatches (Exact Power-of-Two)`
+          : `Mini D=8 Verification: ${miniMismatch.mismatchedStageCount}/${miniMismatch.totalInternalStages} Floor Mismatches (D=8 not divisible by N=${refinementSteps})`,
+      tone: miniMismatch.mismatchedStageCount === 0 ? ('g_teal' as const) : ('warn' as const),
     }),
     Object.freeze({
       label: u26Summary.badgeLabel,

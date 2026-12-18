@@ -854,13 +854,17 @@ export function buildUniJointAttnScene(
     0.42,
   );
 
+  const keyWindowLabel = `Keys ${atlasPack.keyWindowStart}..${atlasPack.keyWindowEnd} of ${atlasPack.fullKeyTokens}`;
+  const scoresSublabelBase = isSplitLayer
+    ? `L${layerIndex} SPLIT (U⊥G · G=1 masked)`
+    : `L${layerIndex} JOINT (U↔G cross-modal)`;
   const scoresFrame = addSheet({
     partId: 'scores_selected',
     tensorKey: 'scores',
     label: `Scores Q${selectedQHead}→KV${selectedKvHead} [${S}×${K}]`,
-    sublabel: isSplitLayer
-      ? `L${layerIndex} SPLIT (U⊥G · G=1 masked)`
-      : `L${layerIndex} JOINT (U↔G cross-modal)`,
+    sublabel: atlasPack.isKeyWindowed
+      ? `${scoresSublabelBase} · ${keyWindowLabel}`
+      : scoresSublabelBase,
     cx: 3.1,
     cz: -2.0,
     ex: 2.5,
@@ -875,7 +879,7 @@ export function buildUniJointAttnScene(
     groupIndex: selectedKvHead,
     kvHeadIndex: selectedKvHead,
     towerRole: 'shared',
-    semanticTag: `branch=joint;cfg=${batchRow};kv=${selectedKvHead}`,
+    semanticTag: `branch=joint;cfg=${batchRow};kv=${selectedKvHead};keys=${K};k0=${atlasPack.kOffset};fullK=${atlasPack.fullKeyTokens}`,
     landmarkTone: isSplitLayer ? 'cyan' : 'default',
   });
 
@@ -883,7 +887,9 @@ export function buildUniJointAttnScene(
     partId: 'softmax_selected',
     tensorKey: 'softmax',
     label: `Softmax Q${selectedQHead} [${S}×${K}]`,
-    sublabel: `${atlasPack.maskedSoftmaxCellCount} masked (G=1.0)`,
+    sublabel: atlasPack.isKeyWindowed
+      ? `${atlasPack.maskedSoftmaxCellCount} masked (G=1.0) · ${keyWindowLabel}`
+      : `${atlasPack.maskedSoftmaxCellCount} masked (G=1.0)`,
     cx: 6.4,
     cz: -2.0,
     ex: 2.5,
@@ -898,14 +904,16 @@ export function buildUniJointAttnScene(
     groupIndex: selectedKvHead,
     kvHeadIndex: selectedKvHead,
     towerRole: 'shared',
-    semanticTag: `branch=joint;cfg=${batchRow};kv=${selectedKvHead}`,
+    semanticTag: `branch=joint;cfg=${batchRow};kv=${selectedKvHead};keys=${K};k0=${atlasPack.kOffset};fullK=${atlasPack.fullKeyTokens}`,
   });
 
   addSheet({
     partId: 'softmax_overview',
     tensorKey: 'softmax_overview',
     label: `8-Head Softmax Overview [${S}×${8 * K}]`,
-    sublabel: 'h0..h7 (4:1 GQA)',
+    sublabel: atlasPack.isKeyWindowed
+      ? `h0..h7 (4:1 GQA) · ${keyWindowLabel}`
+      : 'h0..h7 (4:1 GQA)',
     cx: 4.75,
     cz: 1.2,
     ex: 5.6,
@@ -917,7 +925,7 @@ export function buildUniJointAttnScene(
     highlight: SHEET_HL_NORMAL,
     slice: atlasPack.slices.softmaxOverview,
     towerRole: 'shared',
-    semanticTag: `branch=joint;cfg=${batchRow};keys=${K};k0=${atlasPack.kOffset}`,
+    semanticTag: `branch=joint;cfg=${batchRow};keys=${K};k0=${atlasPack.kOffset};fullK=${atlasPack.fullKeyTokens}`,
     landmarkTier: 'detail',
   });
 
@@ -1594,6 +1602,12 @@ export function buildUniJointAttnScene(
       tone: prefillMode === 'elastic_pruned' ? 'g_teal' : 'warn',
     },
   ];
+  if (atlasPack.isKeyWindowed) {
+    provenanceBadges.push({
+      label: `Tail Key Window: ${keyWindowLabel} (32-key slice)`,
+      tone: 'joint',
+    });
+  }
   if (ctx.executionViewId === 'interleaved_mixed') {
     provenanceBadges.push({
       label: UNI_SCENE_INTERLEAVED_BADGE,
@@ -1615,14 +1629,14 @@ export function buildUniJointAttnScene(
   const atlasKey = computeAtlasContentKey(
     'joint_attn',
     atlasPack.atlas,
-    `${ctx.record.recordId}|L${layerIndex}|B${batchRow}|Q${selectedQHead}|${prefillMode}`,
+    `${ctx.record.recordId}|L${layerIndex}|B${batchRow}|Q${selectedQHead}|k0=${atlasPack.kOffset}|fullK=${atlasPack.fullKeyTokens}|${prefillMode}`,
   );
 
   const tokenBranchLabel = focusTokenRoute === UNI_ROUTE_G ? 'G' : 'U';
   const scene: UniSpatialScene = {
     viewMode: 'joint_attn',
     title: `View 3 · L${layerIndex} ${isSplitLayer ? 'Split-Tower (U⊥G)' : 'Joint Attention (U↔G)'} & Dual-SwiGLU`,
-    subtitle: `${ctx.viewReadout.label} · CFG row ${batchRow}/${ctx.cfgBatchSize - 1} · Q${selectedQHead}→KV${selectedKvHead} · tok[${focusRow}]=${tokenBranchLabel} (pos ${focusPosId}) · D5 ${prefillMode} (unmeasured)`,
+    subtitle: `${ctx.viewReadout.label} · CFG row ${batchRow}/${ctx.cfgBatchSize - 1} · Q${selectedQHead}→KV${selectedKvHead} · tok[${focusRow}]=${tokenBranchLabel} (pos ${focusPosId})${atlasPack.isKeyWindowed ? ` · ${keyWindowLabel}` : ''} · D5 ${prefillMode} (unmeasured)`,
     layerIndex,
     executionViewId: ctx.executionViewId,
     prefillMode,

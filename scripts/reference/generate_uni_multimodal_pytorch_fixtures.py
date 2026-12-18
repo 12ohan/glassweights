@@ -1266,7 +1266,6 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(description="Generate PyTorch 2.15.0 UNI multimodal fixtures")
     parser.add_argument("--params-dir", type=Path, default=DEFAULT_PARAMS_DIR)
-    parser.add_argument("--phase1", action="store_true", help="write changed fields for tests/uni-ground-reference.json")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT_PATH)
     args = parser.parse_args()
 
@@ -1482,10 +1481,6 @@ def main() -> None:
         },
     }
 
-    if args.phase1:
-        fixture = {k: fixture[k] for k in (
-            "torchVersion", "pythonVersion", "weightsSha256", "objectGrounding"
-        )}
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(fixture, separators=(",", ":"), allow_nan=False) + "\n", encoding="utf-8")
     print(

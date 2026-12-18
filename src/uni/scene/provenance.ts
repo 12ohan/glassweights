@@ -278,6 +278,43 @@ function parseTagInt(tag: string | undefined, key: string): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+export interface UniKeyWindowMeta {
+  readonly k0: number;
+  readonly keys: number;
+  readonly fullK: number;
+  readonly start: number;
+  readonly end: number;
+  readonly isWindowed: boolean;
+  readonly label: string;
+}
+
+/**
+ * Decode tail-aligned key window metadata (`k0`, `keys`, `fullK`) from a
+ * `joint_attn` pick semanticTag (`Keys start..end of K`).
+ */
+export function parseUniKeyWindowTag(
+  tag: string | null | undefined,
+): UniKeyWindowMeta | null {
+  if (!tag) return null;
+  const k0 = parseTagInt(tag, 'k0');
+  const keys = parseTagInt(tag, 'keys');
+  const fullK = parseTagInt(tag, 'fullK');
+  if (k0 === null || keys === null || keys <= 0 || fullK === null || fullK <= 0) {
+    return null;
+  }
+  const start = k0;
+  const end = k0 + keys - 1;
+  return Object.freeze({
+    k0,
+    keys,
+    fullK,
+    start,
+    end,
+    isWindowed: fullK > keys,
+    label: `Keys ${start}..${end} of ${fullK}`,
+  });
+}
+
 function parseBranchFromHit(hit: PickHit): 'u' | 'g' | 'joint' | null {
   const tag = hit.semanticTag ?? '';
   if (/(?:^|[;,\s])branch=u(?:$|[;,\s])/.test(tag) || hit.partId?.startsWith('u_') || hit.partId?.includes('_u_')) {
@@ -448,6 +485,8 @@ export function pickHitToUniCell(
         keyIndex = (parseTagInt(tag, 'k0') ?? 0) + col % width;
         kvHeadIndex = Math.floor(qHeadIndex / UNI_MINI_CONFIG.kvGroupSize);
       }
+    } else if (tKey === 'scores' || tKey === 'softmax') {
+      keyIndex = (parseTagInt(tag, 'k0') ?? 0) + col;
     } else if (tKey === 'rope_llama4_table') {
       rotaryPlane = col < 8 ? col % 4 : col === 9 && row < 4 ? row : null;
       const kind = col < 4 ? 'cos' : col < 8 ? 'sin' : col === 8 ? 'scale' : row < 4 ? 'invFreq' : 'padding';

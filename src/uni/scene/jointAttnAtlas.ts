@@ -219,8 +219,13 @@ export interface UniJointAttnAtlasPack {
   readonly regionMap: Readonly<Record<string, UniAtlasRegionBox>>;
   readonly queryTokens: number;
   readonly keyTokens: number;
+  readonly fullQueryTokens: number;
+  readonly fullKeyTokens: number;
   readonly qOffset: number;
   readonly kOffset: number;
+  readonly keyWindowStart: number;
+  readonly keyWindowEnd: number;
+  readonly isKeyWindowed: boolean;
   readonly selectedQHead: number;
   readonly selectedKvHead: number;
   readonly maskedScoreCellCount: number;
@@ -773,6 +778,10 @@ export function packUniJointAttnAtlas(
       `Q${selectedQHead}`,
       `S${S}`,
       `K${K}`,
+      `q0=${qOffset}`,
+      `k0=${kOffset}`,
+      `fullS=${fullS}`,
+      `fullK=${fullK}`,
       input.cacheTag ?? '',
     ].join('|'),
   );
@@ -824,8 +833,13 @@ export function packUniJointAttnAtlas(
     regionMap: Object.freeze(regionMap),
     queryTokens: S,
     keyTokens: K,
+    fullQueryTokens: fullS,
+    fullKeyTokens: fullK,
     qOffset,
     kOffset,
+    keyWindowStart: kOffset,
+    keyWindowEnd: kOffset + K - 1,
+    isKeyWindowed: fullK > K,
     selectedQHead,
     selectedKvHead,
     maskedScoreCellCount: scoreRes.maskedCount,

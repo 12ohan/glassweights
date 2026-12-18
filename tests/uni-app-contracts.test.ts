@@ -36,8 +36,12 @@ import { createUniPixelCanvasPanel, renderRgbDescriptorToRgba } from '../src/uni
 import {
   createAtlasUploadTracker,
   createIdleRafScheduler,
+  createUniBallTreeStagePlayer,
+  createUniSpatialApp,
+  createUniTimelinePlaybackController,
   resolveRefinementGridCellFromPick,
 } from '../src/uni/app/spatialApp';
+import { LOOP_END_DWELL_MS } from '../src/shared/playback';
 import {
   computeOverlayCellNumBudget,
   UNI_MAX_OVERLAY_CELL_NUM_NODES,
@@ -793,6 +797,65 @@ describe('timelineDock.ts contracts (4 tasks, D5 telemetry & round-trip mapping)
       const panel = createUniPixelCanvasPanel(stripHost as unknown as HTMLElement);
       const stripEl = findByTestId(stripHost, 'uni-pixel-strip')!;
       expect(stripEl.tabIndex).toBe(0);
+
+      // Verify ▶ Replay vs ▶ Play vs ⏸ Pause cue and opt-in Loop toggle (default OFF)
+      const playEl = findByTestId(container, 'uni-dock-play-pause')!;
+      const loopEl = findByTestId(container, 'uni-dock-loop-toggle')!;
+      const streamEl = findByTestId(container, 'uni-dock-stream-run')!;
+
+      // Paused at final step (Step 3/3 on live b1) -> ▶ Replay, Loop OFF
+      const b1Live = session.getBranch(b1.branchId)!;
+      const endPausedState = buildUniTimelineDockState(session, {
+        isPlaying: false,
+        isLooping: false,
+        tourActive: false,
+        activeRecordId: b1Live.recordIds[b1Live.recordIds.length - 1]!,
+      });
+      expect(endPausedState.playButtonLabel).toBe('▶ Replay');
+      expect(endPausedState.isLooping).toBe(false);
+      dock.update(endPausedState);
+      expect(playEl.textContent).toBe('▶ Replay');
+      expect(loopEl.getAttribute('aria-pressed')).toBe('false');
+      expect(loopEl.classList.contains('is-active')).toBe(false);
+
+      // Paused mid-timeline (Step 1/3) -> ▶ Play
+      const midPausedState = buildUniTimelineDockState(session, {
+        isPlaying: false,
+        isLooping: true,
+        tourActive: false,
+        activeRecordId: b1Live.recordIds[0]!,
+      });
+      expect(midPausedState.playButtonLabel).toBe('▶ Play');
+      dock.update(midPausedState);
+      expect(playEl.textContent).toBe('▶ Play');
+      expect(loopEl.getAttribute('aria-pressed')).toBe('true');
+      expect(loopEl.classList.contains('is-active')).toBe(true);
+
+      // Playing -> ⏸ Pause
+      const playingState = buildUniTimelineDockState(session, {
+        isPlaying: true,
+        isLooping: false,
+        tourActive: false,
+        activeRecordId: b1.recordIds[0]!,
+      });
+      expect(playingState.playButtonLabel).toBe('⏸ Pause');
+      dock.update(playingState);
+      expect(playEl.textContent).toBe('⏸ Pause');
+
+      // Streaming state -> ⏹ Stop
+      const streamingState = buildUniTimelineDockState(session, {
+        isStreaming: true,
+        tourActive: false,
+        activeRecordId: b1.recordIds[b1.recordIds.length - 1]!,
+      });
+      dock.update(streamingState);
+      expect(streamEl.textContent).toBe('⏹ Stop');
+      expect(streamEl.getAttribute('aria-pressed')).toBe('true');
+
+      // Tour locks Loop & Stream buttons too
+      dock.update(buildUniTimelineDockState(session, { tourActive: true }));
+      expect(loopEl.disabled).toBe(true);
+      expect(streamEl.disabled).toBe(true);
       expect(stripEl.getAttribute('role')).toBe('region');
       expect(stripEl.getAttribute('aria-label')).toMatch(/RGB/i);
       panel.dispose();
@@ -964,6 +1027,544 @@ describe('spatialApp.ts pure state machines (idle-RAF & RG32F atlas upload dedup
     expect(resolveRefinementGridCellFromPick(makePick('cfg_guided_logits', 19, 12, 19))).toBe(19);
     expect(resolveRefinementGridCellFromPick(makePick('vq_tree_embeddings', 23, 7, 23))).toBe(23);
     expect(resolveRefinementGridCellFromPick(makePick('cfg_branch_2_logits', 24, 0, 24))).toBeNull();
+  });
+
+  it('BUG-1: createUniTimelinePlaybackController auto-rewinds Step 5/5 -> Step 1/5, stops on exact final tick without dead tick, and supports opt-in Loop 1500ms dwell wrap', () => {
+    let cursor = 4; // Booted at Step 5/5 (0-based index 4 of 5)
+    const length = 5;
+    const visited: number[] = [];
+    let stateChanges = 0;
+
+    const player = createUniTimelinePlaybackController({
+      stepIntervalMs: 850,
+      endDwellMs: LOOP_END_DWELL_MS,
+      getCursor: () => ({ index: cursor, length }),
+      onSetIndex: (next) => {
+        cursor = next;
+        visited.push(next);
+      },
+      onStateChange: () => {
+        stateChanges += 1;
+      },
+    });
+
+    // Loop defaults OFF
+    expect(player.isPlaying()).toBe(false);
+    expect(player.isLooping()).toBe(false);
+
+    // Pressing Play at Step 5/5 immediately auto-rewinds to index 0 (Step 1/5) and starts playing
+    expect(player.togglePlay()).toBe(true);
+    expect(player.isPlaying()).toBe(true);
+    expect(cursor).toBe(0);
+    expect(visited).toEqual([0]);
+
+    // Advance 0 -> 1 -> 2 -> 3
+    expect(player.tick(850)).toBe(true);
+    expect(cursor).toBe(1);
+    expect(player.isPlaying()).toBe(true);
+
+    expect(player.tick(850)).toBe(true);
+    expect(cursor).toBe(2);
+    expect(player.isPlaying()).toBe(true);
+
+    expect(player.tick(850)).toBe(true);
+    expect(cursor).toBe(3);
+    expect(player.isPlaying()).toBe(true);
+
+    // Exact tick landing on final step (index 4) stops immediately — ZERO dead trailing tick!
+    expect(player.tick(850)).toBe(true);
+    expect(cursor).toBe(4);
+    expect(player.isPlaying()).toBe(false);
+    expect(visited).toEqual([0, 1, 2, 3, 4]);
+    expect(player.tick(850)).toBe(false); // No further advancement once stopped
+
+    // Enable opt-in Loop and press Play from Step 5/5 -> auto-rewinds to 0, dwells 1500 ms at index 4, then wraps to 0
+    expect(player.toggleLoop()).toBe(true);
+    expect(player.isLooping()).toBe(true);
+    expect(player.togglePlay()).toBe(true);
+    expect(cursor).toBe(0);
+
+    for (const expected of [1, 2, 3, 4]) {
+      expect(player.tick(850)).toBe(true);
+      expect(cursor).toBe(expected);
+      expect(player.isPlaying()).toBe(true);
+    }
+    expect(player.getNextDelayMs()).toBe(LOOP_END_DWELL_MS);
+    expect(LOOP_END_DWELL_MS).toBe(1500);
+
+    // 850 ms is NOT enough during the 1500 ms end dwell
+    expect(player.tick(850)).toBe(false);
+    expect(cursor).toBe(4);
+    expect(player.isPlaying()).toBe(true);
+
+    // Remaining 650 ms completes dwell and wraps smoothly to index 0
+    expect(player.tick(650)).toBe(true);
+    expect(cursor).toBe(0);
+    expect(player.isPlaying()).toBe(true);
+    expect(player.getNextDelayMs()).toBe(850);
+
+    // Turning Loop OFF while dwelling at final step immediately stops playback
+    for (let i = 0; i < 4; i++) player.tick(850);
+    expect(cursor).toBe(4);
+    expect(player.isPlaying()).toBe(true);
+    player.setLooping(false);
+    expect(player.isPlaying()).toBe(false);
+    expect(stateChanges).toBeGreaterThan(0);
+  });
+
+  it('Axis B: createUniBallTreeStagePlayer auto-rewinds from final stage -> -1, loops stages with 0 B session RAM, and stops cleanly', () => {
+    const session = new UniSession(SHARED_BUNDLE);
+    session.startBranch({ taskMode: 'text_to_image', activationSteps: 4, refinementSteps: 4 });
+    const bytesBefore = session.auditMemory().totalRetainedBytes;
+
+    let stageIndex = 4; // At final stage N=4
+    const maxStage = 4;
+    const stagesSeen: number[] = [];
+
+    const stagePlayer = createUniBallTreeStagePlayer({
+      stepIntervalMs: 550,
+      getState: () => ({ stageIndex, maxStage }),
+      onSetStage: (next) => {
+        stageIndex = next;
+        stagesSeen.push(next);
+      },
+      onStateChange: () => {},
+    });
+
+    // Play at final stage auto-rewinds to -1 immediately
+    expect(stagePlayer.toggle()).toBe(true);
+    expect(stagePlayer.isPlaying()).toBe(true);
+    expect(stageIndex).toBe(-1);
+
+    // Cycle through 0, 1, 2, 3, 4 and wrap back to -1
+    for (const expected of [0, 1, 2, 3, 4, -1, 0]) {
+      expect(stagePlayer.tick(550)).toBe(true);
+      expect(stageIndex).toBe(expected);
+    }
+    expect(stagesSeen).toEqual([-1, 0, 1, 2, 3, 4, -1, 0]);
+    expect(session.auditMemory().totalRetainedBytes).toBe(bytesBefore);
+
+    stagePlayer.stop();
+    expect(stagePlayer.isPlaying()).toBe(false);
+    expect(stagePlayer.tick(550)).toBe(false);
+  });
+
+  it('createUniSpatialApp wires ?view=&step= deep-linking, BUG-1 auto-rewind, auto-pause triggers, and watchDevicePixelRatio cleanup', () => {
+    type Listener = (ev: Record<string, unknown>) => void;
+    type RichMockNode = {
+      tagName: string;
+      id: string;
+      type: string;
+      className: string;
+      textContent: string;
+      value: string;
+      min: string;
+      max: string;
+      step: string;
+      checked: boolean;
+      disabled: boolean;
+      hidden: boolean;
+      open: boolean;
+      inert: boolean;
+      tabIndex: number;
+      title: string;
+      width: number;
+      height: number;
+      clientWidth: number;
+      clientHeight: number;
+      scrollTop: number;
+      dataset: Record<string, string>;
+      style: Record<string, string>;
+      attributes: Record<string, string>;
+      classes: Set<string>;
+      listeners: Map<string, Set<Listener>>;
+      children: RichMockNode[];
+      readonly childNodes: RichMockNode[];
+      parentNode: RichMockNode | null;
+      classList: {
+        add(...cls: string[]): void;
+        remove(...cls: string[]): void;
+        toggle(cls: string, force?: boolean): boolean;
+        contains(cls: string): boolean;
+      };
+      setAttribute(k: string, v: string): void;
+      removeAttribute(k: string): void;
+      getAttribute(k: string): string | null;
+      addEventListener(type: string, fn: Listener): void;
+      removeEventListener(type: string, fn: Listener): void;
+      dispatchEvent(type: string, ev?: Record<string, unknown>): void;
+      appendChild(child: RichMockNode): RichMockNode;
+      append(...nodes: (RichMockNode | string)[]): void;
+      removeChild(child: RichMockNode): RichMockNode;
+      contains(target: unknown): boolean;
+      closest(sel: string): RichMockNode | null;
+      querySelector(sel: string): RichMockNode | null;
+      getBoundingClientRect(): { left: number; top: number; width: number; height: number; right: number; bottom: number };
+      getContext(kind: string): unknown;
+      setPointerCapture(id: number): void;
+      releasePointerCapture(id: number): void;
+      focus(): void;
+      innerHTML: string;
+    };
+
+    const makeRichNode = (tag: string): RichMockNode => {
+      const classes = new Set<string>();
+      const listeners = new Map<string, Set<Listener>>();
+      const node: RichMockNode = {
+        tagName: tag.toUpperCase(),
+        id: '',
+        type: '',
+        className: '',
+        textContent: '',
+        value: '',
+        min: '0',
+        max: '0',
+        step: '1',
+        checked: false,
+        disabled: false,
+        hidden: false,
+        open: false,
+        inert: false,
+        tabIndex: 0,
+        title: '',
+        width: 800,
+        height: 600,
+        clientWidth: 800,
+        clientHeight: 600,
+        scrollTop: 0,
+        dataset: {},
+        style: {},
+        attributes: {},
+        classes,
+        listeners,
+        children: [],
+        get childNodes(): RichMockNode[] {
+          return node.children;
+        },
+        parentNode: null,
+        classList: {
+          add(...cls: string[]): void {
+            for (const c of cls) classes.add(c);
+          },
+          remove(...cls: string[]): void {
+            for (const c of cls) classes.delete(c);
+          },
+          toggle(cls: string, force?: boolean): boolean {
+            const next = force !== undefined ? force : !classes.has(cls);
+            if (next) classes.add(cls);
+            else classes.delete(cls);
+            return next;
+          },
+          contains(cls: string): boolean {
+            return classes.has(cls);
+          },
+        },
+        setAttribute(k: string, v: string): void {
+          node.attributes[k] = v;
+        },
+        removeAttribute(k: string): void {
+          delete node.attributes[k];
+        },
+        getAttribute(k: string): string | null {
+          return node.attributes[k] ?? null;
+        },
+        addEventListener(type: string, fn: Listener): void {
+          let set = listeners.get(type);
+          if (!set) {
+            set = new Set();
+            listeners.set(type, set);
+          }
+          set.add(fn);
+        },
+        removeEventListener(type: string, fn: Listener): void {
+          listeners.get(type)?.delete(fn);
+        },
+        dispatchEvent(type: string, ev: Record<string, unknown> = {}): void {
+          const event = {
+            type,
+            preventDefault: () => {},
+            stopPropagation: () => {},
+            target: node,
+            ...ev,
+          };
+          for (const fn of [...(listeners.get(type) ?? [])]) {
+            fn(event);
+          }
+        },
+        appendChild(child: RichMockNode): RichMockNode {
+          child.parentNode = node;
+          node.children.push(child);
+          return child;
+        },
+        append(...nodes: (RichMockNode | string)[]): void {
+          for (const c of nodes) {
+            if (typeof c === 'string') {
+              node.textContent += c;
+            } else {
+              node.appendChild(c);
+            }
+          }
+        },
+        removeChild(child: RichMockNode): RichMockNode {
+          const idx = node.children.indexOf(child);
+          if (idx >= 0) node.children.splice(idx, 1);
+          child.parentNode = null;
+          return child;
+        },
+        contains(target: unknown): boolean {
+          if (target === node) return true;
+          return node.children.some((c) => c.contains(target));
+        },
+        closest(): RichMockNode | null {
+          return null;
+        },
+        querySelector(): RichMockNode | null {
+          return null;
+        },
+        getBoundingClientRect() {
+          return { left: 0, top: 0, width: 800, height: 600, right: 800, bottom: 600 };
+        },
+        getContext(kind: string): unknown {
+          if (kind === '2d') {
+            return {
+              createImageData: (w: number, h: number) => ({
+                width: w,
+                height: h,
+                data: new Uint8ClampedArray(w * h * 4),
+              }),
+              putImageData: () => {},
+            };
+          }
+          return null;
+        },
+        setPointerCapture(): void {},
+        releasePointerCapture(): void {},
+        focus(): void {},
+        get innerHTML(): string {
+          return '';
+        },
+        set innerHTML(v: string) {
+          if (v === '') {
+            for (const c of node.children) c.parentNode = null;
+            node.children.length = 0;
+          }
+        },
+      };
+      return node;
+    };
+
+    const findByTestId = (rootNode: RichMockNode, id: string): RichMockNode | null => {
+      if (rootNode.dataset.testid === id) return rootNode;
+      for (const c of rootNode.children) {
+        const hit = findByTestId(c, id);
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    const replaceStateCalls: string[] = [];
+    const dprMqls: {
+      readonly query: string;
+      readonly listeners: Set<() => void>;
+      removedCount: number;
+    }[] = [];
+    let rafHandleSeq = 1;
+    let rafRequestCount = 0;
+    const rafQueue = new Map<number, (nowMs: number) => void>();
+
+    const mockLocation = {
+      pathname: '/uni/',
+      search: '?view=ball_tree&step=2',
+      hash: '',
+    };
+
+    const mockWindow = {
+      devicePixelRatio: 1,
+      location: mockLocation,
+      history: {
+        replaceState(_state: unknown, _unused: string, url: string): void {
+          replaceStateCalls.push(url);
+          const qIdx = url.indexOf('?');
+          mockLocation.search = qIdx >= 0 ? url.slice(qIdx) : '';
+        },
+      },
+      matchMedia(query: string) {
+        const listeners = new Set<() => void>();
+        const entry = { query, listeners, removedCount: 0 };
+        if (query.includes('resolution:')) {
+          dprMqls.push(entry);
+        }
+        return {
+          matches: false,
+          media: query,
+          addEventListener(_ev: string, fn: () => void) {
+            listeners.add(fn);
+          },
+          removeEventListener(_ev: string, fn: () => void) {
+            if (listeners.delete(fn)) {
+              entry.removedCount += 1;
+            }
+          },
+        };
+      },
+      requestAnimationFrame(cb: (nowMs: number) => void): number {
+        rafRequestCount += 1;
+        const id = rafHandleSeq++;
+        rafQueue.set(id, cb);
+        return id;
+      },
+      cancelAnimationFrame(id: number): void {
+        rafQueue.delete(id);
+      },
+      addEventListener(): void {},
+      removeEventListener(): void {},
+    };
+
+    const mockDocument = {
+      activeElement: null,
+      createElement: (tag: string) => makeRichNode(tag),
+      createElementNS: (_ns: string, tag: string) => makeRichNode(tag),
+      createTextNode: (text: string) => {
+        const n = makeRichNode('#text');
+        n.textContent = text;
+        return n;
+      },
+      querySelector: () => null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+
+    vi.stubGlobal('window', mockWindow);
+    vi.stubGlobal('document', mockDocument);
+    vi.stubGlobal('requestAnimationFrame', mockWindow.requestAnimationFrame);
+    vi.stubGlobal('cancelAnimationFrame', mockWindow.cancelAnimationFrame);
+
+    try {
+      const root = makeRichNode('div');
+      const app = createUniSpatialApp(root as unknown as HTMLElement);
+      const handle = app.getDebugHandle();
+
+      // 1. Boot deep-link (?view=ball_tree&step=2) honored cleanly!
+      expect(handle.viewMode).toBe('ball_tree');
+      const stepReadout = findByTestId(root, 'uni-dock-step-readout')!;
+      expect(stepReadout.textContent).toBe('Step 3 / 5');
+      expect(handle.rafActive).toBe(false);
+
+      // 2. Switching view syncs ?view=joint_attn&step=2 via syncViewQueryParams
+      handle.setView('joint_attn');
+      expect(handle.viewMode).toBe('joint_attn');
+      expect(replaceStateCalls[replaceStateCalls.length - 1]).toContain('view=joint_attn');
+      expect(replaceStateCalls[replaceStateCalls.length - 1]).toContain('step=2');
+
+      // 3. Scrub to final step (index 4 -> Step 5/5) -> Play button shows ▶ Replay -> click rewinds to Step 1/5!
+      const scrubber = findByTestId(root, 'uni-dock-scrubber')!;
+      const playBtn = findByTestId(root, 'uni-dock-play-pause')!;
+      scrubber.value = '4';
+      scrubber.dispatchEvent('input');
+      expect(stepReadout.textContent).toBe('Step 5 / 5');
+      expect(playBtn.textContent).toBe('▶ Replay');
+
+      playBtn.dispatchEvent('click');
+      expect(stepReadout.textContent).toBe('Step 1 / 5');
+      expect(playBtn.textContent).toBe('⏸ Pause');
+      expect(handle.rafActive).toBe(true);
+
+      const flushOneRafFrame = (nowMs: number): void => {
+        const entries = [...rafQueue.entries()];
+        rafQueue.clear();
+        for (const [, cb] of entries) cb(nowMs);
+      };
+
+      // 4. Auto-pause on manual scrub (and settles to rafActive === false after single render frame)
+      scrubber.value = '2';
+      scrubber.dispatchEvent('input');
+      expect(playBtn.textContent).toBe('▶ Play');
+      flushOneRafFrame(100);
+      expect(handle.rafActive).toBe(false);
+
+      // 5. Auto-pause on branch switch (activates branch at final Step 5/5 -> ▶ Replay)
+      const branchSelect = findByTestId(root, 'uni-dock-branch-select')!;
+      playBtn.dispatchEvent('click');
+      expect(playBtn.textContent).toBe('⏸ Pause');
+      branchSelect.dispatchEvent('change');
+      expect(playBtn.textContent).toBe('▶ Replay');
+      expect(playBtn.getAttribute('aria-pressed')).toBe('false');
+      flushOneRafFrame(120);
+      expect(handle.rafActive).toBe(false);
+
+      // 6. Auto-pause on view switch (after rewinding to Step 1/5 -> ▶ Play)
+      playBtn.dispatchEvent('click');
+      expect(playBtn.textContent).toBe('⏸ Pause');
+      expect(stepReadout.textContent).toBe('Step 1 / 5');
+      handle.setView('refinement');
+      expect(playBtn.textContent).toBe('▶ Play');
+      expect(playBtn.getAttribute('aria-pressed')).toBe('false');
+
+      // 7. Auto-pause on tour entry
+      playBtn.dispatchEvent('click');
+      expect(playBtn.textContent).toBe('⏸ Pause');
+      handle.startTour(0);
+      expect(handle.tourActive).toBe(true);
+      handle.exitTour();
+      expect(playBtn.textContent).toBe('▶ Play');
+
+      // 8. Auto-pause on webglcontextlost
+      playBtn.dispatchEvent('click');
+      expect(playBtn.textContent).toBe('⏸ Pause');
+      const canvas = findByTestId(root, 'uni-webgl-canvas')!;
+      canvas.dispatchEvent('webglcontextlost');
+      expect(playBtn.textContent).toBe('▶ Play');
+
+      // 9. Ball-Tree stage play button toggles smoothly, preserves slider scrub values while playing, and stops on view switch
+      handle.setView('ball_tree');
+      const stagePlayBtn = findByTestId(root, 'uni-ball-tree-stage-play')!;
+      const stageSlider = findByTestId(root, 'uni-stage-slider')!;
+      const codeSlider = findByTestId(root, 'uni-code-slider')!;
+      expect(stagePlayBtn).not.toBeNull();
+      expect(stagePlayBtn.textContent).toBe('▶ Play');
+      stagePlayBtn.dispatchEvent('click');
+      expect(stagePlayBtn.textContent).toBe('⏸ Pause');
+      expect(handle.rafActive).toBe(true);
+
+      // Scrubbing stageSlider while playing (even without activeElement focus) stops play AND keeps scrubbed value
+      stageSlider.value = '3';
+      stageSlider.dispatchEvent('input');
+      expect(stagePlayBtn.textContent).toBe('▶ Play');
+      expect(stageSlider.value).toBe('3');
+
+      // Scrubbing codeSlider while playing stops play AND keeps scrubbed code ID
+      stagePlayBtn.dispatchEvent('click');
+      expect(stagePlayBtn.textContent).toBe('⏸ Pause');
+      codeSlider.value = '123';
+      codeSlider.dispatchEvent('input');
+      expect(stagePlayBtn.textContent).toBe('▶ Play');
+      expect(codeSlider.value).toBe('123');
+
+      // Starting stage play again then switching view stops play cleanly
+      stagePlayBtn.dispatchEvent('click');
+      expect(stagePlayBtn.textContent).toBe('⏸ Pause');
+      handle.setView('macro');
+      flushOneRafFrame(200);
+      expect(handle.rafActive).toBe(false);
+
+      // 10. watchDevicePixelRatio fires frame invalidation on DPR change and unsubscribes cleanly on dispose()
+      expect(dprMqls.length).toBeGreaterThanOrEqual(1);
+      const activeDprEntry = dprMqls[dprMqls.length - 1]!;
+      expect(activeDprEntry.listeners.size).toBe(1);
+      const rafBeforeDpr = rafRequestCount;
+      mockWindow.devicePixelRatio = 2;
+      for (const fn of [...activeDprEntry.listeners]) fn();
+      expect(rafRequestCount).toBeGreaterThan(rafBeforeDpr);
+      expect(dprMqls.length).toBeGreaterThanOrEqual(2);
+
+      // Dispose unsubscribes active DPR watcher cleanly
+      const latestDprEntry = dprMqls[dprMqls.length - 1]!;
+      app.dispose();
+      expect(latestDprEntry.listeners.size).toBe(0);
+      expect(latestDprEntry.removedCount).toBeGreaterThanOrEqual(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

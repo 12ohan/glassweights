@@ -199,13 +199,18 @@ describe('UNI5 Slice 5A · View 4 (ball_tree) — Codebook Geometry & Ball-Tree 
     expect(scene.subtitle).toContain('|N_4|=16');
   });
 
-  it('supports every refinementSteps preset {1, 2, 4, 8} and stageIndex {-1..N}, verifying N=4 funnel and N=1 binary MDM reduction', () => {
-    const presets: readonly UniRefinementStepPreset[] = [1, 2, 4, 8];
+  it('supports every refinementSteps preset {1, 2, 4, 8, 16, 24} and stageIndex {-1..N}, verifying N=4 funnel, N=1 binary MDM, and N=16/24 extended schedules', () => {
+    const presets: readonly UniRefinementStepPreset[] = [1, 2, 4, 8, 16, 24];
     const expectedBallSequences: Record<UniRefinementStepPreset, readonly number[]> = {
       1: [256, 1],
       2: [256, 16, 1],
       4: [256, 64, 16, 4, 1],
       8: [256, 128, 64, 32, 16, 8, 4, 2, 1],
+      16: [256, 256, 128, 128, 64, 64, 32, 32, 16, 16, 8, 8, 4, 4, 2, 2, 1],
+      24: [
+        256, 256, 256, 128, 128, 128, 64, 64, 64, 32, 32, 32, 16, 16, 16, 8, 8, 8, 4, 4, 4,
+        2, 2, 2, 1,
+      ],
     };
 
     for (const N of presets) {

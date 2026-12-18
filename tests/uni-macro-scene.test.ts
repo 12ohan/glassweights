@@ -254,7 +254,7 @@ describe('UNI4 View 1 (macro) — Elastic Macro Architecture 34L Scene', () => {
     }
   });
 
-  it('toggles D5 (hf_faithful vs elastic_pruned) on T2I (47.1%) and Image Edit (31.4%) with distinct geometry, amber highlights, and telemetry', () => {
+  it('toggles D5 (hf_faithful vs elastic_pruned) on T2I (47.1%) and Image Edit (43.1%) with distinct geometry, amber highlights, and telemetry', () => {
     const cases: readonly {
       readonly viewId: 'text_to_image' | 'image_edit';
       readonly expectedPct: string;

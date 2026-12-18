@@ -16,6 +16,7 @@
 import { aabbCorners, add3, scale3, projectWorldToHostCss, type CameraSnapshot } from '../../render/camera';
 import type { LandmarkAnchor } from '../../render/primitives';
 import { buildElbowLeaderPath, pickPopoverPlacement } from '../../shared/overlayLayout';
+import { parseUniKeyWindowTag } from '../scene/provenance';
 import type { UniOverlayAnchor, UniPickIdentity, UniSpatialScene } from '../scene/types';
 import type {
   UniOverlayRect,
@@ -139,6 +140,13 @@ function formatCalloutLines(
       parts.push(`[${hoveredCell.row},${hoveredCell.col}]`);
     } else if (hoveredCell.tokenIndex !== null) {
       parts.push(`t${hoveredCell.tokenIndex}`);
+    }
+    if (hoveredCell.keyIndex != null) {
+      parts.push(`k${hoveredCell.keyIndex}`);
+    }
+    const keyWin = parseUniKeyWindowTag(hoveredCell.semanticTag);
+    if (keyWin?.isWindowed) {
+      parts.push(keyWin.label);
     }
     const title = hoveredCell.tensorKey ?? hoveredCell.partId ?? hoveredCell.viewMode;
     const detail = parts.length > 0 ? parts.join(' · ') : (hoveredCell.semanticTag ?? '');

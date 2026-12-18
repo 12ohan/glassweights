@@ -160,9 +160,10 @@ export function buildUniViewArchReadouts(): readonly UniViewArchReadout[] {
  *   - `text_to_image` (`B_cfg = 2`): `hf_faithful` caches `34L` on both `U` rows;
  *     `elastic_pruned` executes `18L` (`L0..17`), saving `16 / 34` prefix KV bytes.
  *   - `image_edit` (`B_cfg = 3`): `hf_faithful` caches `34L` on all 3 rows (2 pure-`U`
- *     rows + 1 mixed `U+G` row); `elastic_pruned` prunes split `L18..33` `U` computation,
- *     dropping `16L` on the 2 pure-`U` rows (`(2 / 3) * (16 / 34)` KV saved) while
- *     retaining `L18..33` `G` on the full source-VQ row.
+ *     rows + 1 mixed `U+G` row); `elastic_pruned` prunes split `L18..33` `U` computation
+ *     per token across all 3 rows (`((3 * P - G_src) / (3 * P)) * (16 / 34)` KV saved —
+ *     strictly `>= (2 / 3) * (16 / 34) = 31.4%` pure-`U`-row lower bound, e.g. `43.1%` at
+ *     `P = 16, G_src = 4`) while retaining `L18..33` `G` on the packed source-VQ tokens.
  *   - Understanding / Grounding / Interleaved: `34L` unchanged (`0` wasted fraction).
  *   - ULPs require two matched outputs.
  */
