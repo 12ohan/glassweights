@@ -26,8 +26,9 @@
  *   6. Positive Presence Gate: confirm every entry's transitive JS sourcemaps include its own
  *      exclusive sources.
  *   7. N-Way Payload Budget Gate: compute exact raw & gzip (level 9) byte totals for every entry
- *      and shared chunks; FAIL if Nano transitive JS+CSS gzip exceeds `215 * 1024` bytes
- *      (`215.00 KiB` / `220,160 B`).
+ *      and shared chunks; FAIL if any entry's transitive JS+CSS gzip exceeds its configured budget
+ *      in `ENTRY_GZIP_BUDGET_BYTES` (including Nano's strict `215 * 1024` B / `215.00 KiB` /
+ *      `220,160 B` limit).
  *
  * Uses Node.js built-ins (`node:fs`, `node:path`, `node:zlib`) plus the devDependency TypeScript
  * parser (`typescript`) for exact ECMAScript AST import/export edge discovery across minified chunks.
@@ -35,10 +36,21 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, extname, posix, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import ts from 'typescript';
 
 const NANO_GZIP_BUDGET_BYTES = 215 * 1024; // 215.00 KiB = 220,160 B
+
+const ENTRY_GZIP_BUDGET_BYTES = Object.freeze({
+  nano: NANO_GZIP_BUDGET_BYTES, // 215.00 KiB = 220,160 B (strict, unchanged)
+  twotower: 380 * 1024, // 380.00 KiB = 389,120 B
+  diffusion: 195 * 1024, // 195.00 KiB = 199,680 B
+  uni: 220 * 1024, // 220.00 KiB = 225,280 B
+  dory: 265 * 1024, // 265.00 KiB = 271,360 B
+  sigma: 350 * 1024, // 350.00 KiB = 358,400 B
+  tt209m: 305 * 1024, // 305.00 KiB = 312,320 B
+});
 
 const FORBIDDEN_NANO_MARKERS = Object.freeze([
   '3D WebGL2 Canvas Unavailable',
@@ -593,6 +605,71 @@ function fmtKiB(bytes) {
   return `${(bytes / 1024).toFixed(2)} KiB`;
 }
 
+function evaluateGzipBudgets(entryTotals, budgets = ENTRY_GZIP_BUDGET_BYTES, entries = ENTRIES) {
+  const entryGzipBudgets = {};
+  const violations = [];
+
+  for (const entry of entries) {
+    const hasBudget =
+      budgets !== null &&
+      typeof budgets === 'object' &&
+      Object.prototype.hasOwnProperty.call(budgets, entry.key);
+    const budgetBytes = hasBudget ? budgets[entry.key] : undefined;
+    if (typeof budgetBytes !== 'number' || !Number.isFinite(budgetBytes) || budgetBytes <= 0) {
+      violations.push(
+        `Gate 7 [${entry.label} Payload Budget]: Missing or invalid gzip budget for entry "${entry.key}" (${String(budgetBytes)})`,
+      );
+      continue;
+    }
+
+    const total =
+      entryTotals !== null &&
+      typeof entryTotals === 'object' &&
+      Object.prototype.hasOwnProperty.call(entryTotals, entry.key)
+        ? entryTotals[entry.key]
+        : undefined;
+    if (
+      !total ||
+      typeof total.gzipBytes !== 'number' ||
+      !Number.isFinite(total.gzipBytes) ||
+      total.gzipBytes < 0
+    ) {
+      violations.push(
+        `Gate 7 [${entry.label} Payload Budget]: Missing or invalid measured gzip byte total for entry "${entry.key}"`,
+      );
+      continue;
+    }
+
+    const gzipBytes = total.gzipBytes;
+    const gzipHeadroomBytes = budgetBytes - gzipBytes;
+    const gzipWithinBudget = gzipBytes <= budgetBytes;
+
+    entryGzipBudgets[entry.key] = {
+      gzipBudgetBytes: budgetBytes,
+      gzipBytes,
+      gzipHeadroomBytes,
+      gzipWithinBudget,
+    };
+
+    if (!gzipWithinBudget) {
+      const overBytes = gzipBytes - budgetBytes;
+      violations.push(
+        `Gate 7 [${entry.label} Payload Budget]: ${entry.label} transitive assets gzip (${gzipBytes} B / ${fmtKiB(gzipBytes)}) exceeds limit (${budgetBytes} B / ${fmtKiB(budgetBytes)}) by ${overBytes} B (${fmtKiB(overBytes)})`,
+      );
+    }
+  }
+
+  const allWithinBudget =
+    violations.length === 0 &&
+    entries.every((entry) => entryGzipBudgets[entry.key]?.gzipWithinBudget === true);
+
+  return {
+    entryGzipBudgets,
+    allWithinBudget,
+    violations,
+  };
+}
+
 function classifyAssetScope(memberships) {
   if (memberships.length === ENTRIES.length) return `shared(all${ENTRIES.length})`;
   if (memberships.length >= 2) {
@@ -829,14 +906,15 @@ function main() {
   }));
   const sharedTotals = sumSizes(sharedAssetsSized);
 
-  const nanoTotals = entryTotals.nano;
-  const nanoGzipHeadroomBytes = NANO_GZIP_BUDGET_BYTES - nanoTotals.gzipBytes;
+  const budgetResult = evaluateGzipBudgets(entryTotals, ENTRY_GZIP_BUDGET_BYTES, ENTRIES);
+  violations.push(...budgetResult.violations);
 
-  if (nanoTotals.gzipBytes > NANO_GZIP_BUDGET_BYTES) {
-    violations.push(
-      `Gate 7 [Nano Payload Budget]: Nano transitive assets gzip (${nanoTotals.gzipBytes} B / ${fmtKiB(nanoTotals.gzipBytes)}) exceeds limit (${NANO_GZIP_BUDGET_BYTES} B / ${fmtKiB(NANO_GZIP_BUDGET_BYTES)})`,
-    );
-  }
+  const nanoBudget = budgetResult.entryGzipBudgets.nano ?? {
+    gzipBudgetBytes: NANO_GZIP_BUDGET_BYTES,
+    gzipBytes: entryTotals.nano?.gzipBytes ?? 0,
+    gzipHeadroomBytes: NANO_GZIP_BUDGET_BYTES - (entryTotals.nano?.gzipBytes ?? 0),
+    gzipWithinBudget: false,
+  };
 
   const perEntryGateCounts = Object.create(null);
   const perEntrySourcemapTotals = Object.create(null);
@@ -884,10 +962,12 @@ function main() {
       markerHitsByPair,
       ...markerHitsFlat,
       ...perEntryPositiveCounts,
-      nanoGzipBudgetBytes: NANO_GZIP_BUDGET_BYTES,
-      nanoGzipBytes: nanoTotals.gzipBytes,
-      nanoGzipHeadroomBytes,
-      nanoGzipWithinBudget: nanoTotals.gzipBytes <= NANO_GZIP_BUDGET_BYTES,
+      allGzipBudgetsWithinBudget: budgetResult.allWithinBudget,
+      entryGzipBudgets: budgetResult.entryGzipBudgets,
+      nanoGzipBudgetBytes: nanoBudget.gzipBudgetBytes,
+      nanoGzipBytes: nanoBudget.gzipBytes,
+      nanoGzipHeadroomBytes: nanoBudget.gzipHeadroomBytes,
+      nanoGzipWithinBudget: nanoBudget.gzipWithinBudget,
     },
     totals: {
       ...perEntryTotals,
@@ -926,8 +1006,6 @@ function formatMapBreakdown(mapObj) {
 
 function printHumanSummary(report) {
   const { gates, totals, chunks } = report;
-  const headroomSign = gates.nanoGzipHeadroomBytes >= 0 ? '+' : '-';
-  const absHeadroom = Math.abs(gates.nanoGzipHeadroomBytes);
   console.log(
     `=== ${ENTRIES.length}-Way ${ENTRIES.map((e) => e.label).join(' / ')} Bundle Isolation Audit ===`,
   );
@@ -938,14 +1016,25 @@ function printHumanSummary(report) {
     const cssCount = gates[`${entry.camelKey}TransitiveCssCount`];
     const assetTotals = totals[`${entry.camelKey}TransitiveAssets`];
     const labelCol = `${entry.label} graph`.padEnd(18);
-    const budgetSuffix =
-      entry.key === 'nano'
-        ? ` / budget ${fmtKiB(gates.nanoGzipBudgetBytes)} (headroom ${headroomSign}${absHeadroom.toLocaleString('en-US')} B / ${headroomSign}${fmtKiB(absHeadroom)})`
-        : '';
+    const budget = gates.entryGzipBudgets[entry.key];
+    let budgetSuffix = '';
+    if (budget) {
+      const sign = budget.gzipHeadroomBytes >= 0 ? '+' : '-';
+      const absHeadroom = Math.abs(budget.gzipHeadroomBytes);
+      budgetSuffix = ` / budget ${fmtKiB(budget.gzipBudgetBytes)} (headroom ${sign}${absHeadroom.toLocaleString('en-US')} B / ${sign}${fmtKiB(absHeadroom)})`;
+    }
     console.log(
       `${labelCol}: ${jsCount} JS, ${cssCount} CSS | raw ${assetTotals.rawBytes.toLocaleString('en-US')} B (${fmtKiB(assetTotals.rawBytes)}) | gzip ${assetTotals.gzipBytes.toLocaleString('en-US')} B (${fmtKiB(assetTotals.gzipBytes)})${budgetSuffix}`,
     );
   }
+  const budgetSummary = ENTRIES.map((entry) => {
+    const budget = gates.entryGzipBudgets[entry.key];
+    if (!budget) return `${entry.shortCode}=MISSING(FAIL)`;
+    return `${entry.shortCode}=${fmtKiB(budget.gzipBytes)}/${fmtKiB(budget.gzipBudgetBytes)}(${budget.gzipWithinBudget ? 'OK' : 'OVER'})`;
+  }).join(', ');
+  console.log(
+    `Gzip budgets      : ${gates.allGzipBudgetsWithinBudget ? 'ALL PASS' : 'FAIL'} | ${budgetSummary}`,
+  );
   console.log(
     `Shared chunks     : ${chunks.shared.length} file(s) | raw ${totals.sharedAssets.rawBytes.toLocaleString('en-US')} B (${fmtKiB(totals.sharedAssets.rawBytes)}) | gzip ${totals.sharedAssets.gzipBytes.toLocaleString('en-US')} B (${fmtKiB(totals.sharedAssets.gzipBytes)})`,
   );
@@ -982,11 +1071,24 @@ function reportAndExit(violations, _report) {
   process.exit(1);
 }
 
-try {
-  main();
-} catch (err) {
-  console.error(
-    `Bundle isolation verification ERROR: ${err instanceof Error ? err.message : String(err)}`,
-  );
-  process.exit(1);
+export {
+  ENTRIES,
+  ENTRY_GZIP_BUDGET_BYTES,
+  NANO_GZIP_BUDGET_BYTES,
+  evaluateGzipBudgets,
+};
+
+const isCliEntrypoint =
+  typeof process.argv[1] === 'string' &&
+  resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+
+if (isCliEntrypoint) {
+  try {
+    main();
+  } catch (err) {
+    console.error(
+      `Bundle isolation verification ERROR: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    process.exit(1);
+  }
 }
