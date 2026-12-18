@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { buildCameraSnapshot, cross3, dot3, fitPerspectiveToBounds, makeViewportMetrics, sub3 } from '../src/render/camera';
 import {
   arcPoints, GLASS, GLASS_STRIDE, GlassManifoldPass, icosphereMesh, manifoldInstances, ringMesh, sectorMesh,
-  slabInstance, slabMesh, type GlassManifold, type GlassMesh,
+  slabInstance, slabMesh, StudioFloorPass, type GlassManifold, type GlassMesh,
 } from '../src/render/glassPasses';
 import type { Vec3 } from '../src/render/primitives';
 
@@ -214,6 +214,184 @@ describe('instanced glass', () => {
     expect(texImage2DCalls).toHaveLength(2);
     expect(texSubImage2DCalls).toHaveLength(3);
     expect(texSubImage2DCalls[2]).toEqual({ xoffset: 0, yoffset: 0, width: GLASS_STRIDE / 4, height: 4 });
+
+    pass.dispose();
+  });
+
+  it('enforces clean texture state hygiene across init, uploadValueAtlas, sort, and draw', () => {
+    const texParams: Array<{ tex: unknown; pname: number; param: number }> = [];
+    const pixelStoreCalls: Array<{ pname: number; param: number }> = [];
+    const boundByUnit = new Map<number, unknown>();
+    let activeUnit = 0x84c1; // Start on TEXTURE1 to prove explicit TEXTURE0 activation
+    const createdTextures: Array<{ id: number }> = [];
+    const drawBindings: Array<{ unit0: unknown; unit1: unknown }> = [];
+
+    const gl = {
+      VERTEX_SHADER: 0x8b31, FRAGMENT_SHADER: 0x8b30, COMPILE_STATUS: 0x8b81, LINK_STATUS: 0x8b82,
+      ARRAY_BUFFER: 0x8892, ELEMENT_ARRAY_BUFFER: 0x8893, STATIC_DRAW: 0x88e4,
+      TEXTURE_2D: 0x0de1, TEXTURE_MIN_FILTER: 0x2801, TEXTURE_MAG_FILTER: 0x2800,
+      TEXTURE_WRAP_S: 0x2802, TEXTURE_WRAP_T: 0x2803, NEAREST: 0x2600, CLAMP_TO_EDGE: 0x812f,
+      UNPACK_ALIGNMENT: 0x0cf5,
+      TEXTURE0: 0x84c0, TEXTURE1: 0x84c1, RG: 0x8227, RG32F: 0x8230, RGBA: 0x1908, RGBA32F: 0x8814,
+      FLOAT: 0x1406, UNSIGNED_SHORT: 0x1403, TRIANGLES: 0x0004,
+      DEPTH_TEST: 0x0b71, BLEND: 0x0be2, SRC_ALPHA: 0x0302, ONE_MINUS_SRC_ALPHA: 0x0303,
+      CULL_FACE: 0x0b44, FRONT: 0x0404, BACK: 0x0405,
+      isContextLost: () => false,
+      createShader: () => ({}),
+      shaderSource() {},
+      compileShader() {},
+      getShaderParameter: () => true,
+      getShaderInfoLog: () => '',
+      deleteShader() {},
+      createProgram: () => ({}),
+      attachShader() {},
+      linkProgram() {},
+      getProgramParameter: () => true,
+      getProgramInfoLog: () => '',
+      deleteProgram() {},
+      getUniformLocation: () => ({}),
+      useProgram() {},
+      createVertexArray: () => ({}),
+      bindVertexArray() {},
+      deleteVertexArray() {},
+      createBuffer: () => ({}),
+      bindBuffer() {},
+      bufferData() {},
+      deleteBuffer() {},
+      enableVertexAttribArray() {},
+      vertexAttribPointer() {},
+      createTexture: () => {
+        const t = { id: createdTextures.length };
+        createdTextures.push(t);
+        return t;
+      },
+      activeTexture(unit: number) { activeUnit = unit; },
+      bindTexture(_target: number, tex: unknown) { boundByUnit.set(activeUnit, tex); },
+      texParameteri(_target: number, pname: number, param: number) {
+        texParams.push({ tex: boundByUnit.get(activeUnit), pname, param });
+      },
+      pixelStorei(pname: number, param: number) { pixelStoreCalls.push({ pname, param }); },
+      deleteTexture() {},
+      texImage2D() {},
+      texSubImage2D() {},
+      uniform1i() {},
+      uniform1f() {},
+      uniform3f() {},
+      uniformMatrix4fv() {},
+      enable() {},
+      disable() {},
+      depthMask() {},
+      blendFunc() {},
+      cullFace() {},
+      drawElementsInstanced() {
+        drawBindings.push({ unit0: boundByUnit.get(0x84c0), unit1: boundByUnit.get(0x84c1) });
+      },
+    } as unknown as WebGL2RenderingContext;
+
+    const pass = new GlassManifoldPass(gl);
+    const [tableTex, atlasTex] = createdTextures;
+    expect(createdTextures).toHaveLength(2);
+    // Both textures configure CLAMP_TO_EDGE wrap and NEAREST filters, and init unbinds TEXTURE_2D
+    for (const tex of [tableTex, atlasTex]) {
+      const forTex = texParams.filter(p => p.tex === tex);
+      expect(forTex).toContainEqual({ tex, pname: gl.TEXTURE_WRAP_S, param: gl.CLAMP_TO_EDGE });
+      expect(forTex).toContainEqual({ tex, pname: gl.TEXTURE_WRAP_T, param: gl.CLAMP_TO_EDGE });
+      expect(forTex).toContainEqual({ tex, pname: gl.TEXTURE_MIN_FILTER, param: gl.NEAREST });
+      expect(forTex).toContainEqual({ tex, pname: gl.TEXTURE_MAG_FILTER, param: gl.NEAREST });
+    }
+    expect(activeUnit).toBe(gl.TEXTURE0);
+    expect(boundByUnit.get(gl.TEXTURE0)).toBeNull();
+    expect(pixelStoreCalls).toEqual([{ pname: gl.UNPACK_ALIGNMENT, param: 1 }]);
+
+    // uploadValueAtlas forces TEXTURE0, UNPACK_ALIGNMENT=1, and unbinds afterward
+    activeUnit = gl.TEXTURE1;
+    pixelStoreCalls.length = 0;
+    pass.uploadValueAtlas({ width: 2, height: 2, data: new Float32Array(8) });
+    expect(activeUnit).toBe(gl.TEXTURE0);
+    expect(boundByUnit.get(gl.TEXTURE0)).toBeNull();
+    expect(pixelStoreCalls).toEqual([{ pname: gl.UNPACK_ALIGNMENT, param: 1 }]);
+
+    // draw sorts with UNPACK_ALIGNMENT=1, binds atlas@TEXTURE0 + table@TEXTURE1 during draw, and unbinds after
+    const bounds = { min: [-2, -2, -2] as Vec3, max: [2, 2, 2] as Vec3 };
+    const metrics = makeViewportMetrics(0, 0, 800, 600, 1, 0, 0);
+    const cam = buildCameraSnapshot(fitPerspectiveToBounds(bounds, -25, 20, 800, 600), bounds, metrics);
+    pass.upload([{ kind: 'sphere', center: [0, 0, 0], radius: 0.5, tint: GLASS.ice, signal: 0.7 }]);
+    pixelStoreCalls.length = 0;
+    pass.draw(cam);
+    expect(pixelStoreCalls).toEqual([{ pname: gl.UNPACK_ALIGNMENT, param: 1 }]);
+    expect(drawBindings.length).toBeGreaterThan(0);
+    for (const b of drawBindings) {
+      expect(b.unit0).toBe(atlasTex);
+      expect(b.unit1).toBe(tableTex);
+    }
+    expect(activeUnit).toBe(gl.TEXTURE0);
+    expect(boundByUnit.get(gl.TEXTURE0)).toBeNull();
+    expect(boundByUnit.get(gl.TEXTURE1)).toBeNull();
+
+    pass.dispose();
+  });
+
+  it('reuses a pre-allocated Float32Array(48) in StudioFloorPass.draw without per-frame contact allocations', () => {
+    const uploadedContacts: Array<{ buf: Float32Array; snapshot: number[] }> = [];
+    const uniformCounts: number[] = [];
+    const countLoc = { name: 'count' };
+    const contactsLoc = { name: 'patches[0]' };
+    const gl = {
+      VERTEX_SHADER: 0x8b31, FRAGMENT_SHADER: 0x8b30, COMPILE_STATUS: 0x8b81, LINK_STATUS: 0x8b82,
+      CULL_FACE: 0x0b44, DEPTH_TEST: 0x0b71, BLEND: 0x0be2, SRC_ALPHA: 0x0302, ONE_MINUS_SRC_ALPHA: 0x0303,
+      TRIANGLE_STRIP: 0x0005,
+      isContextLost: () => false,
+      createShader: () => ({}),
+      shaderSource() {},
+      compileShader() {},
+      getShaderParameter: () => true,
+      getShaderInfoLog: () => '',
+      deleteShader() {},
+      createProgram: () => ({}),
+      attachShader() {},
+      linkProgram() {},
+      getProgramParameter: () => true,
+      getProgramInfoLog: () => '',
+      deleteProgram() {},
+      getUniformLocation: (_p: unknown, name: string) =>
+        name === 'count' ? countLoc : name === 'patches[0]' ? contactsLoc : {},
+      useProgram() {},
+      uniformMatrix4fv() {},
+      uniform1f() {},
+      uniform1i(loc: unknown, val: number) { if (loc === countLoc) uniformCounts.push(val); },
+      uniform4fv(loc: unknown, data: Float32Array) {
+        if (loc === contactsLoc) uploadedContacts.push({ buf: data, snapshot: Array.from(data) });
+      },
+      bindVertexArray() {},
+      disable() {},
+      enable() {},
+      depthMask() {},
+      blendFunc() {},
+      drawArrays() {},
+    } as unknown as WebGL2RenderingContext;
+
+    const pass = new StudioFloorPass(gl);
+    const bounds = { min: [-2, -2, -2] as Vec3, max: [2, 2, 2] as Vec3 };
+    const metrics = makeViewportMetrics(0, 0, 800, 600, 1, 0, 0);
+    const cam = buildCameraSnapshot(fitPerspectiveToBounds(bounds, -25, 20, 800, 600), bounds, metrics);
+
+    pass.draw(cam, { y: -1, contacts: [[1, 2, 3, 4], [5, 6, 7, 8]] });
+    pass.draw(cam, { y: -1, contacts: [[9, 10, 11, 12]] });
+    const fifteen = Array.from({ length: 15 }, (_, i) => [i, i + 0.25, i + 0.5, i + 0.75] as const);
+    pass.draw(cam, { y: -1, contacts: fifteen });
+    pass.draw(cam, { y: -1, contacts: [] });
+
+    expect(uniformCounts).toEqual([2, 1, 12, 0]);
+    expect(uploadedContacts).toHaveLength(3);
+    // Exact same Float32Array(48) instance reused across every draw
+    expect(uploadedContacts[0].buf).toBeInstanceOf(Float32Array);
+    expect(uploadedContacts[0].buf).toHaveLength(48);
+    expect(uploadedContacts[1].buf).toBe(uploadedContacts[0].buf);
+    expect(uploadedContacts[2].buf).toBe(uploadedContacts[0].buf);
+    // First draw packs 2 contacts, second overwrites + clears slot 1, third clamps at 12 contacts
+    expect(uploadedContacts[0].snapshot.slice(0, 8)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(uploadedContacts[1].snapshot.slice(0, 8)).toEqual([9, 10, 11, 12, 0, 0, 0, 0]);
+    expect(uploadedContacts[2].snapshot.slice(44, 48)).toEqual([11, 11.25, 11.5, 11.75]);
 
     pass.dispose();
   });

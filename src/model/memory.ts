@@ -110,14 +110,14 @@ export function memoryCrossovers(spec: NemotronSpec, mode: PrecisionMode): Memor
 
 /** Map normalized [0..1] log slider position to integer tokens in [1..1,048,576]. */
 export function tokensFromLogPosition(norm: number): number {
-  const clamped = Math.max(0, Math.min(1, norm));
+  const clamped = Number.isNaN(norm) ? 0 : Math.max(0, Math.min(1, norm));
   const raw = Math.round(Math.pow(MAX_SCALING_TOKENS, clamped));
   return Math.max(1, Math.min(MAX_SCALING_TOKENS, raw));
 }
 
 /** Map integer tokens in [1..1,048,576] to normalized [0..1] log slider position. */
 export function logPositionFromTokens(tokens: number): number {
-  const clamped = Math.max(1, Math.min(MAX_SCALING_TOKENS, tokens));
+  const clamped = Number.isNaN(tokens) ? 1 : Math.max(1, Math.min(MAX_SCALING_TOKENS, tokens));
   return Math.log(clamped) / Math.log(MAX_SCALING_TOKENS);
 }
 
@@ -133,8 +133,8 @@ export interface FormattedMemoryReadout {
  */
 export function formatMemoryReadout(readout: MemoryReadout): FormattedMemoryReadout {
   return {
-    mambaText: `Mamba state ${formatMiB(readout.fixedMambaBytes, 1)} fixed`,
-    kvText: `KV ${formatKiB(readout.kvBytes)} (+${formatKiB(readout.kvBytesPerToken)}/token)`,
-    referenceText: `52-layer GQA reference ${formatKiB(readout.referenceBytes)} (+${formatKiB(readout.referenceBytesPerToken)}/token)`,
+    mambaText: `Mamba state ${formatBytesAdaptive(readout.fixedMambaBytes)} fixed`,
+    kvText: `KV ${formatBytesAdaptive(readout.kvBytes)} (+${formatBytesAdaptive(readout.kvBytesPerToken)}/token)`,
+    referenceText: `52-layer GQA reference ${formatBytesAdaptive(readout.referenceBytes)} (+${formatBytesAdaptive(readout.referenceBytesPerToken)}/token)`,
   };
 }

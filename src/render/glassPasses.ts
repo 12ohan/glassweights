@@ -491,9 +491,13 @@ function createMesh(resources: PassResources, mesh: GlassMesh) {
 function texture(resources: PassResources): WebGLTexture {
   const { gl } = resources;
   const tex = resources.texture();
+  gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.bindTexture(gl.TEXTURE_2D, null);
   return tex;
 }
 
@@ -530,7 +534,11 @@ export class GlassManifoldPass {
       ].map(m => createMesh(resources, m));
       this.table = texture(resources);
       this.atlas = texture(resources);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.atlas);
+      if (typeof gl.pixelStorei === 'function') gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG32F, 1, 1, 0, gl.RG, gl.FLOAT, null);
+      gl.bindTexture(gl.TEXTURE_2D, null);
     } catch (error) {
       resources.dispose();
       throw error;
@@ -551,8 +559,11 @@ export class GlassManifoldPass {
   uploadValueAtlas({ width, height, data }: Rg32fValueAtlas): void {
     if (!this.resources.ready) return;
     const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.atlas);
+    if (typeof gl.pixelStorei === 'function') gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG32F, width, height, 0, gl.RG, gl.FLOAT, data);
+    gl.bindTexture(gl.TEXTURE_2D, null);
   }
 
   private sort(direction: Vec3): void {
@@ -578,18 +589,23 @@ export class GlassManifoldPass {
       else this.batches.push({ shape, first: i, size: 1, surface });
     });
     const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.table);
+    if (typeof gl.pixelStorei === 'function') gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     if (sorted.length > 0 && sorted.length === this.tableRows && typeof gl.texSubImage2D === 'function') {
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, GLASS_STRIDE / 4, sorted.length, gl.RGBA, gl.FLOAT, this.packed);
     } else {
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, GLASS_STRIDE / 4, sorted.length, 0, gl.RGBA, gl.FLOAT, this.packed);
       this.tableRows = sorted.length;
     }
+    gl.bindTexture(gl.TEXTURE_2D, null);
   }
 
   draw(camera: CameraSnapshot, pulse = -1): void {
     this.drawCallsLastFrame = 0;
     if (!this.items.length || !this.resources.ready) return;
     const gl = this.gl, u = this.u;
+    this.sort(camera.basis.eyeDir);
     gl.useProgram(this.shader);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.atlas);
@@ -597,7 +613,6 @@ export class GlassManifoldPass {
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this.table);
     gl.uniform1i(u.table, 1);
-    this.sort(camera.basis.eyeDir);
     gl.uniformMatrix4fv(u.vp, false, camera.viewProj);
     gl.uniform3f(u.eye, ...camera.eye);
     gl.uniform1f(u.distance, camera.pose.distance);
@@ -624,7 +639,10 @@ export class GlassManifoldPass {
       }
     }
     gl.bindVertexArray(null);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, null);
     gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, null);
     gl.disable(gl.CULL_FACE);
     gl.disable(gl.BLEND);
     gl.depthMask(true);
@@ -686,6 +704,7 @@ export class StudioFloorPass {
   private readonly resources: PassResources;
   private readonly shader;
   private readonly u;
+  private readonly contactBuf = new Float32Array(48);
   constructor(private readonly gl: WebGL2RenderingContext) {
     const resources = this.resources = new PassResources(gl);
     try {
@@ -707,9 +726,21 @@ export class StudioFloorPass {
     gl.uniform1f(u.radius, floor.radius ?? 19);
     gl.uniform1f(u.spacing, floor.spacing ?? 0.65);
     gl.uniform1f(u.y, floor.y);
-    const contacts = floor.contacts.slice(0, 12);
-    gl.uniform1i(u.count, contacts.length);
-    if (contacts.length) gl.uniform4fv(u.contacts, contacts.flat());
+    const count = Math.min(floor.contacts.length, 12);
+    gl.uniform1i(u.count, count);
+    if (count) {
+      const buf = this.contactBuf;
+      for (let i = 0; i < count; i++) {
+        const c = floor.contacts[i];
+        const o = i * 4;
+        buf[o] = c[0];
+        buf[o + 1] = c[1];
+        buf[o + 2] = c[2];
+        buf[o + 3] = c[3];
+      }
+      if (count < 12) buf.fill(0, count * 4);
+      gl.uniform4fv(u.contacts, buf);
+    }
     gl.bindVertexArray(null);
     gl.disable(gl.CULL_FACE);
     gl.disable(gl.DEPTH_TEST);

@@ -25,6 +25,7 @@ describe('Packed hybrid scenes', () => {
   it('reserves a pick slot per ghost sheet but never returns that hit, even on a KV rail', () => {
     const scenes = [
       buildGqaCutaway({ ...options, bayId: 6 }),
+      buildGqaCutaway({ ...options, bayId: 6, viewAngle: 'near_plan' }),
       buildMambaCutaway({ ...options, bayId: 1 }),
       buildMoECutaway(options),
     ];
@@ -36,14 +37,20 @@ describe('Packed hybrid scenes', () => {
         expect(Boolean(box.nonInteractive)).toBe(ghost);
         if (!ghost) return;
         rails++;
-        const [x, y, z] = box.frame!.center;
+        const [x, y, z] = box.frame
+          ? box.frame.center
+          : [
+              (box.min[0] + box.max[0]) * 0.5,
+              (box.min[1] + box.max[1]) * 0.5,
+              (box.min[2] + box.max[2]) * 0.5,
+            ];
         const ray = { origin: [x, y + 1, z], direction: [0, -1, 0] } as const;
         expect(pickMacroBay(ray, [box], [])).toBeNull();
         expect(pickMacroBay(ray, [{ ...box, nonInteractive: false }], [])).not.toBeNull();
       });
       return rails;
     });
-    expect(counts).toEqual([4, 10, 6]);
+    expect(counts).toEqual([4, 4, 10, 6]);
   });
 
   it('keeps pre-norm BF16 and separates selective FP32 gate from FP8 expert bodies', () => {
@@ -246,7 +253,13 @@ describe('Phase 0B polish regressions (MoE Step-6/Step-0 reveal, L-01 precision,
     expect(scene.partCatalog['w-router'].badge).toContain('FP64');
     expect(scene.partCatalog['w-router'].specs[0]).toContain('BF16');
     expect(scene.partCatalog['router-unbiased'].badge).toContain('FP64');
+    expect(scene.partCatalog['router'].badge).toContain('FP64');
+    expect(scene.partCatalog['router'].badge).toContain('Σw = 2.500');
     expect(scene.cellPopover!.badge).toContain('BF16/FP64');
+
+    const nanoScene = buildMoECutaway({ ...options, simOverride: runMoeSim(4) });
+    expect(nanoScene.partCatalog['router'].badge).toBe('Always FP32 · Σw = 2.500');
+    expect(nanoScene.partCatalog['router-unbiased'].badge).toBe('Always FP32 · All 6 in Denom');
   });
 
   it('degrades stale u_mod cells to rmsnorm on unmodulated sims and omits duplicate = val in popovers', () => {

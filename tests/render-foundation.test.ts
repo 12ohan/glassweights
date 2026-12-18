@@ -397,4 +397,92 @@ describe('RenderDevice custom clearColor (#21) & SheetsPass reveal-only upload (
     expect(pass.uploadReveal(revB)).toBe(false);
     m.assertClean();
   });
+
+  it('clamps backing dimensions in ensureSize against GPU MAX_RENDERBUFFER_SIZE and MAX_VIEWPORT_DIMS and guards mock GLs', () => {
+    const makeLimitedCanvas = (
+      maxRb: unknown,
+      maxVp: unknown,
+      opts?: { throwOnParam?: boolean },
+    ) => {
+      const storageDims: Array<[number, number]> = [];
+      let lost = false;
+      let curRb = maxRb;
+      let curVp = maxVp;
+      const gl = new Proxy({}, {
+        get(_, key: string) {
+          if (key === key.toUpperCase()) return key;
+          return (...args: any[]) => {
+            switch (key) {
+              case 'getInternalformatParameter': return new Int32Array([4]);
+              case 'getParameter':
+                if (opts?.throwOnParam) throw new Error('getParameter unsupported');
+                if (args[0] === 'MAX_RENDERBUFFER_SIZE') return curRb;
+                if (args[0] === 'MAX_VIEWPORT_DIMS') return curVp;
+                return null;
+              case 'createFramebuffer':
+              case 'createRenderbuffer':
+                return {};
+              case 'checkFramebufferStatus':
+                return 'FRAMEBUFFER_COMPLETE';
+              case 'isContextLost':
+                return lost;
+              case 'renderbufferStorageMultisample':
+                storageDims.push([args[3], args[4]]);
+                break;
+              case 'renderbufferStorage':
+                storageDims.push([args[2], args[3]]);
+                break;
+            }
+          };
+        },
+      }) as WebGL2RenderingContext;
+      const canvas = { getContext: () => gl, width: 0, height: 0 } as unknown as HTMLCanvasElement;
+      return {
+        canvas,
+        storageDims,
+        setLimits(rb: unknown, vp: unknown) { curRb = rb; curVp = vp; },
+        setLost(v: boolean) { lost = v; },
+      };
+    };
+
+    // Clamps to min(MAX_RENDERBUFFER_SIZE, MAX_VIEWPORT_DIMS) per axis and scales insets proportionally
+    const limited = makeLimitedCanvas(3072, new Int32Array([4096, 2048]));
+    const dev = new RenderDevice(limited.canvas);
+    const huge = makeViewportMetrics(0, 0, 4000, 2000, 2, 100, 100); // raw 8000 x 4000
+    const fb = dev.ensureSize(huge);
+    expect(fb.backingWidth).toBe(3072);
+    expect(fb.backingHeight).toBe(2048);
+    expect(limited.canvas.width).toBe(3072);
+    expect(limited.canvas.height).toBe(2048);
+    expect(fb.vpWidth).toBe(3072);
+    expect(fb.vpY).toBe(Math.round(100 * 2 * (2048 / 4000)));
+    expect(fb.vpY + fb.vpHeight).toBeLessThanOrEqual(fb.backingHeight);
+    expect(limited.storageDims.every(([w, h]) => w === 3072 && h === 2048)).toBe(true);
+
+    // Context restore re-queries GPU limits cleanly
+    limited.setLost(true);
+    dev.markLost(true);
+    limited.setLimits(2048, new Int32Array([1536, 1024]));
+    limited.setLost(false);
+    dev.markLost(false);
+    const fbRestored = dev.ensureSize(huge);
+    expect(fbRestored.backingWidth).toBe(1536);
+    expect(fbRestored.backingHeight).toBe(1024);
+    dev.dispose();
+
+    // Mock GLs returning 0 / null / undefined / throwing do not clamp normal sizes
+    for (const [rb, vp, throwOnParam] of [
+      [0, new Int32Array([0, 0]), false],
+      [null, null, false],
+      [undefined, undefined, false],
+      [0, null, true],
+    ] as const) {
+      const m = makeLimitedCanvas(rb, vp, { throwOnParam });
+      const d = new RenderDevice(m.canvas);
+      const out = d.ensureSize(makeViewportMetrics(0, 0, 1200, 900, 2));
+      expect(out.backingWidth).toBe(2400);
+      expect(out.backingHeight).toBe(1800);
+      d.dispose();
+    }
+  });
 });

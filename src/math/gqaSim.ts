@@ -9,6 +9,7 @@
  * Token labels are educational words (not Nemotron tokenizer output or checkpoint inference).
  */
 
+import { fmtSigned } from '../shared/format';
 import { boundedIndex, finite, queryLength, rawInputRms } from './cacheContracts';
 export const EDUCATIONAL_TOKENS = [
   'How',
@@ -776,12 +777,7 @@ export function runGqaSim(tokens: number, fixture?: GqaSimFixture): GqaSimResult
 // FORMATTING HELPERS & EXACT LIVE FORMULA INSPECTOR
 // ============================================================================
 
-export function fmtSigned(v: number, digits = 3): string {
-  if (!Number.isFinite(v)) return v < 0 ? '−∞' : '+∞';
-  const rounded = Math.abs(v) < 0.5 * Math.pow(10, -digits) ? 0 : v;
-  const sign = rounded > 0 ? '+' : rounded < 0 ? '−' : '';
-  return `${sign}${Math.abs(rounded).toFixed(digits)}`;
-}
+export { fmtSigned };
 
 export function fmtProb(v: number, digits = 3): string {
   return Math.max(0, v).toFixed(digits);

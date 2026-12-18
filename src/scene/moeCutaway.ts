@@ -401,6 +401,9 @@ function buildMoePartCatalog(params: {
     sim,
     hideFocusedWeight = false,
   } = params;
+  const isF64Router = sim.routerPrecisionPolicy === 'float64_reference';
+  const routerPrecLabel = isF64Router ? 'FP64 Scoring' : 'Always FP32';
+  const routerPrec = describeRouterPrecision(sim.routerPrecisionPolicy);
   const partCatalog: Record<string, CutawayPartInfo> = {
     'residual-in': {
       id: 'residual-in',
@@ -423,27 +426,23 @@ function buildMoePartCatalog(params: {
         'Independent per token.',
       ],
     },
-    'w-router': (() => {
-      const isF64 = sim.routerPrecisionPolicy === 'float64_reference';
-      const rp = describeRouterPrecision(sim.routerPrecisionPolicy);
-      return {
-        id: 'w-router',
-        title: 'Router Gate Linear (W_router · 128 × 2,688)',
-        badge: isF64 ? `${rp.storage} Store · ${rp.arithmetic} Score (Never FP8)` : 'Always FP32 (Never FP8)',
-        summary:
-          'Sigmoid scores use e_score_correction_bias only for Top-6 selection.',
-        specs: [
-          isF64
-            ? `Production: 128 × 2,688 (344K params, ${rp.storage} store, ${rp.arithmetic} score) · Miniature: 128 × 8 (${rp.miniature}, no bias)`
-            : 'Production: 128 × 2,688 (344K params, FP32) · Miniature: 128 × 8 (no bias)',
-          'e_score_correction_bias guides load-balanced selection without distorting expert weights.',
-        ],
-      };
-    })(),
+    'w-router': {
+      id: 'w-router',
+      title: 'Router Gate Linear (W_router · 128 × 2,688)',
+      badge: isF64Router ? `${routerPrec.storage} Store · ${routerPrec.arithmetic} Score (Never FP8)` : 'Always FP32 (Never FP8)',
+      summary:
+        'Sigmoid scores use e_score_correction_bias only for Top-6 selection.',
+      specs: [
+        isF64Router
+          ? `Production: 128 × 2,688 (344K params, ${routerPrec.storage} store, ${routerPrec.arithmetic} score) · Miniature: 128 × 8 (${routerPrec.miniature}, no bias)`
+          : 'Production: 128 × 2,688 (344K params, FP32) · Miniature: 128 × 8 (no bias)',
+        'e_score_correction_bias guides load-balanced selection without distorting expert weights.',
+      ],
+    },
     'router-unbiased': {
       id: 'router-unbiased',
       title: 'Unbiased Sigmoid Scores (Bias Stripped)',
-      badge: sim.routerPrecisionPolicy === 'float64_reference' ? 'FP64 Scoring · All 6 in Denom' : 'Always FP32 · All 6 in Denom',
+      badge: `${routerPrecLabel} · All 6 in Denom`,
       summary:
         'After Top-6 winners are selected using biased choice scores (σ + e_score_correction_bias), the bias is discarded. All six selected UNBIASED sigmoid scores σ_m (including the numerator expert itself) sum into the normalization denominator Σ₆ σ_m.',
       specs: [
@@ -454,7 +453,7 @@ function buildMoePartCatalog(params: {
     router: {
       id: 'router',
       title: 'Top-6 Router Weights (Unbiased σ → ×2.5)',
-      badge: 'Always FP32 · Σw = 2.500',
+      badge: `${routerPrecLabel} · Σw = 2.500`,
       summary:
         'Normalizes the 6 UNBIASED sigmoid scores (excluding e_score_correction_bias) by their 6-term sum Σ_{m=1..6} σ_m (including the numerator expert itself) and multiplies by routed_scaling_factor = 2.5.',
       specs: [

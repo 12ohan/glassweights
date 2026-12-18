@@ -129,21 +129,8 @@ export class PassResources {
   }
 }
 
-function computeFramebufferViewport(metrics: ViewportMetrics): FramebufferViewport {
-  const backingWidth = Math.max(1, Math.round(metrics.hostWidth * metrics.dpr));
-  const backingHeight = Math.max(1, Math.round(metrics.hostHeight * metrics.dpr));
-  const topPx = Math.round(metrics.insetTop * metrics.dpr);
-  const bottomPx = Math.round(metrics.insetBottom * metrics.dpr);
-  const vpHeight = Math.max(1, backingHeight - topPx - bottomPx);
-  return {
-    backingWidth,
-    backingHeight,
-    vpX: 0,
-    vpY: bottomPx,
-    vpWidth: backingWidth,
-    vpHeight,
-  };
-}
+const dimCap = (v: unknown): number =>
+  Number.isFinite(v) && (v as number) >= 1 ? Math.floor(v as number) : Infinity;
 
 interface FrameTarget {
   primary?: WebGLFramebuffer;
@@ -164,6 +151,8 @@ export class RenderDevice {
   private width = 0;
   private height = 0;
   private preferredSamples = 0;
+  private maxW = Infinity;
+  private maxH = Infinity;
   private lost = false;
   private fboAllocFailed = false;
 
@@ -180,7 +169,7 @@ export class RenderDevice {
       throw new Error('WebGL2 is not available in this browser.');
     }
     this.gl = gl;
-    this.preferredSamples = this.queryBestSampleCount();
+    this.queryCaps();
   }
 
   get isReady(): boolean {
@@ -205,7 +194,7 @@ export class RenderDevice {
       this.destroyFramebuffer();
       generations.set(this.gl, {});
     } else {
-      this.preferredSamples = this.queryBestSampleCount();
+      this.queryCaps();
     }
     this.lost = value;
   }
@@ -238,8 +227,37 @@ export class RenderDevice {
     }
   }
 
+  private queryCaps(): void {
+    this.preferredSamples = this.queryBestSampleCount();
+    this.maxW = this.maxH = Infinity;
+    try {
+      const gl = this.gl;
+      const rb = dimCap(gl.getParameter?.(gl.MAX_RENDERBUFFER_SIZE));
+      this.maxW = this.maxH = rb;
+      const vp = gl.getParameter?.(gl.MAX_VIEWPORT_DIMS) as ArrayLike<number> | null;
+      this.maxW = Math.min(rb, dimCap(vp?.[0]));
+      this.maxH = Math.min(rb, dimCap(vp?.[1]));
+    } catch { /* mock or throwing GL */ }
+  }
+
   ensureSize(metrics: ViewportMetrics): FramebufferViewport {
-    const fb = computeFramebufferViewport(metrics);
+    const rawW = Math.max(1, Math.round(metrics.hostWidth * metrics.dpr));
+    const rawH = Math.max(1, Math.round(metrics.hostHeight * metrics.dpr));
+    const backingWidth = Math.min(rawW, this.maxW);
+    const backingHeight = Math.min(rawH, this.maxH);
+    const s = metrics.dpr * (backingHeight / rawH);
+    const topPx = Math.round(metrics.insetTop * s);
+    const bottomPx = Math.round(metrics.insetBottom * s);
+    const vpY = Math.max(0, Math.min(backingHeight - 1, bottomPx));
+    const vpHeight = Math.max(1, Math.min(backingHeight - vpY, backingHeight - topPx - vpY));
+    const fb: FramebufferViewport = {
+      backingWidth,
+      backingHeight,
+      vpX: 0,
+      vpY,
+      vpWidth: backingWidth,
+      vpHeight,
+    };
     if (!this.isReady) return fb;
     if (this.canvas.width !== fb.backingWidth || this.canvas.height !== fb.backingHeight) {
       this.canvas.width = fb.backingWidth;

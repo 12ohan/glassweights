@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { formatMemoryReadout, memoryFor } from '../src/model/memory';
+import {
+  formatMemoryReadout,
+  logPositionFromTokens,
+  MAX_SCALING_TOKENS,
+  memoryFor,
+  tokensFromLogPosition,
+} from '../src/model/memory';
 import { NEMOTRON_SPEC } from '../src/model/spec';
 
 describe('Fixture 3: Fixed and growing bytes', () => {
@@ -75,5 +81,25 @@ describe('Fixture 4: Crossover with reference', () => {
     const fp8At = memoryFor(NEMOTRON_SPEC, 16_070, 'fp8_selective');
     expect(fp8Below.kvBytes).toBeLessThan(fp8Below.fixedMambaBytes);
     expect(fp8At.kvBytes).toBeGreaterThanOrEqual(fp8At.fixedMambaBytes);
+  });
+
+  it('clamps non-finite log-position inputs cleanly and formats large memory readouts adaptively', () => {
+    expect(tokensFromLogPosition(Number.NaN)).toBe(1);
+    expect(tokensFromLogPosition(Number.NEGATIVE_INFINITY)).toBe(1);
+    expect(tokensFromLogPosition(Number.POSITIVE_INFINITY)).toBe(MAX_SCALING_TOKENS);
+
+    expect(logPositionFromTokens(Number.NaN)).toBe(0);
+    expect(logPositionFromTokens(Number.NEGATIVE_INFINITY)).toBe(0);
+    expect(logPositionFromTokens(Number.POSITIVE_INFINITY)).toBe(1);
+
+    const at1K = formatMemoryReadout(memoryFor(NEMOTRON_SPEC, 1_024, 'bf16'));
+    expect(at1K.mambaText).toBe('Mamba state 47.1 MiB fixed');
+    expect(at1K.kvText).toBe('KV 6.0 MiB (+6 KiB/token)');
+    expect(at1K.referenceText).toBe('52-layer GQA reference 52.0 MiB (+52 KiB/token)');
+
+    const at1M = formatMemoryReadout(memoryFor(NEMOTRON_SPEC, MAX_SCALING_TOKENS, 'bf16'));
+    expect(at1M.mambaText).toBe('Mamba state 47.1 MiB fixed');
+    expect(at1M.kvText).toBe('KV 6.00 GiB (+6 KiB/token)');
+    expect(at1M.referenceText).toBe('52-layer GQA reference 52.0 GiB (+52 KiB/token)');
   });
 });

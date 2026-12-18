@@ -237,6 +237,7 @@ class GqaSheetBuilder {
     const hy = Math.max(s.ey * 0.5, 0.06);
     const hz = s.ez * 0.5;
     this.pickBoxes.push({
+      nonInteractive: s.sheetKind === SHEET_KIND_GHOST_RAIL,
       bayId: this.bayId,
       partId: s.partId,
       headIndex: s.headIndex,

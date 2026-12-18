@@ -2,10 +2,12 @@ import { describe, expect, it } from 'vitest';
 import {
   describeCellFormula,
   EDUCATIONAL_TOKENS,
+  fmtSigned as gqaFmtSigned,
   GQA_SIM_CONFIG,
   runGqaSim,
   stepperCellForState,
 } from '../src/math/gqaSim';
+import { fmtSigned as sharedFmtSigned } from '../src/shared/format';
 import { pickMacroBay } from '../src/render/pick';
 import { pickHitToGqaCell } from '../src/scene/hybridPick';
 import { buildGqaValueAtlas } from '../src/scene/gqaAtlas';
@@ -349,6 +351,15 @@ describe('Stage A+1 Increment 2: Deterministic Float32 GQA Live Mathematics', ()
     expect(syncedFromConcat.activeFormula?.headBadge).toBe('Q19 → KV1');
     // Ensure dependency highlight ribbons were drawn (flowIndices increased relative to unfocused base)
     expect(syncedFromConcat.flowIndices?.length ?? 0).toBeGreaterThan(baseGqa.flowIndices?.length ?? 0);
+  });
+
+  it('unifies gqaSim.fmtSigned with shared/format so NaN formats as em-dash instead of +∞', () => {
+    expect(gqaFmtSigned).toBe(sharedFmtSigned);
+    expect(gqaFmtSigned(Number.NaN)).toBe('—');
+    expect(gqaFmtSigned(Number.POSITIVE_INFINITY)).toBe('+∞');
+    expect(gqaFmtSigned(Number.NEGATIVE_INFINITY)).toBe('−∞');
+    expect(gqaFmtSigned(0)).toBe('+0.000');
+    expect(gqaFmtSigned(-1.25, 2)).toBe('−1.25');
   });
 });
 
