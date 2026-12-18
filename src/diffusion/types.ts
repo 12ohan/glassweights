@@ -876,6 +876,13 @@ export const DEFAULT_DIFFUSION_SESSION_BOUNDS: DiffusionSessionBounds = Object.f
   eagerTraceLayers: Object.freeze([0, 19, 39] as const),
 });
 
+/** Maximum authorized browser KV capacity for extended 30–40 step exploration. */
+export const DIFFUSION_MAX_KV_CAPACITY = 64 as const;
+
+/** Compact generation horizon presets (`maxNewTokens`) exposed in the UI. */
+export const DIFFUSION_HORIZON_PRESETS = Object.freeze([16, 32, 40] as const);
+export type DiffusionHorizonPreset = (typeof DIFFUSION_HORIZON_PRESETS)[number];
+
 export interface DiffusionSessionConfig {
   readonly mode: DiffusionExecutionMode;
   readonly causalContext: boolean;
@@ -898,6 +905,7 @@ export interface DiffusionSessionConfigPatch {
   readonly samplerBThreshold?: number;
   readonly maxDraftPassesPerCycle?: number;
   readonly samplingSeed?: number;
+  readonly kvCapacity?: number;
   readonly allowExplicitRePrefill?: boolean;
 }
 

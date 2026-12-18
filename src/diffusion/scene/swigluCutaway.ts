@@ -63,6 +63,7 @@ import type { DimensionCaliper, LandmarkAnchor } from '../../render/primitives';
 import type { ActiveSheetCellGrid, CellPopoverSpec } from '../../shared/overlayLayout';
 import { formatDiffusionSwigluCellFormula } from '../swiglu';
 import {
+  computeSubStepSheetReveal,
   DIFFUSION_EPISTEMIC_NOTE,
   LineBufferBuilder,
   RibbonBufferBuilder,
@@ -466,9 +467,28 @@ export function buildDiffusionSwigluCutaway(
     activeOpPartIds.add(activePartId);
   }
 
-  // Progressive accumulation reveal state (`focus.swigluAccumReveal < 0.999`)
+  // Progressive accumulation reveal state (`focus.swigluAccumReveal < 1` or cutaway sub-step micro-reveal)
   const clampedReveal = Math.max(0, Math.min(1, focus.swigluAccumReveal));
   const useReveal = clampedReveal < 1;
+  const activeSubStep =
+    !useReveal &&
+    focus.activeStepperSubStep !== undefined &&
+    focus.activeStepperSubStep !== null
+      ? focus.activeStepperSubStep
+      : null;
+  const subStepTargets: ReadonlySet<string> = new Set(
+    stepIdx === 0
+      ? ['norm2']
+      : stepIdx === 1
+        ? ['gate_pre', 'gate_silu']
+        : stepIdx === 2
+          ? ['up_val']
+          : stepIdx === 3
+            ? ['gated']
+            : stepIdx === 4
+              ? ['swiglu_out']
+              : ['layer_out'],
+  );
   function visibleCells(p: SwigluSheetPlacement): number {
     return Math.floor(clampedReveal * (p.gridCols * p.gridRows));
   }
@@ -543,6 +563,17 @@ export function buildDiffusionSwigluCutaway(
       revealRowFrontier = Math.floor(cellCursor / p.gridCols);
       revealColFrontier = cellCursor % p.gridCols;
       revealPulsePhase = (clampedReveal * totalCells) % 1;
+    } else if (activeSubStep !== null && subStepTargets.has(p.id)) {
+      const sr = computeSubStepSheetReveal(
+        activeSubStep,
+        DIFFUSION_SWIGLU_STEPPER_STEPS.length,
+        p.gridCols,
+        p.gridRows,
+      );
+      revealMode = sr.revealMode;
+      revealColFrontier = sr.revealColFrontier;
+      revealRowFrontier = sr.revealRowFrontier;
+      revealPulsePhase = sr.revealPulsePhase;
     }
 
     const slice = atlasResult.slices[p.tensorKey]!;

@@ -84,6 +84,7 @@ import {
   DIFFUSION_GQA_MAX_KEY,
 } from './gqaRopeAtlas';
 import {
+  computeSubStepSheetReveal,
   DIFFUSION_EPISTEMIC_NOTE,
   DIFFUSION_LORA_RAIL_BADGE,
   DIFFUSION_PROJECTION_REVERSAL_BADGE,
@@ -368,16 +369,52 @@ export function buildDiffusionGqaRopeCutaway(
 
   const S = atlasResult.queryTokens;
   const K = atlasResult.keyTokens;
+  const fullK = atlasResult.totalKeyTokens;
+  const keyWindowStart = atlasResult.keyWindowStart;
+  const keyWindowEnd = atlasResult.keyWindowEnd;
+  const keyWindowLabel = atlasResult.keyWindowLabel;
   const focusRow = clampInt(selectedTokenRow, 0, S - 1);
   const activeCell = focus.pinnedCell ?? focus.hoveredCell;
   const focusKeyCol =
     activeCell &&
     (activeCell.tensorKey === 'scores' || activeCell.tensorKey === 'softmax') &&
     activeCell.col !== null
-      ? clampInt(activeCell.col, 0, K - 1)
-      : activeCell?.tensorKey === 'k_full' && activeCell.row !== null
-        ? clampInt(activeCell.row, 0, K-1)
-        : clampInt(cachePositions[focusRow], 0, K-1);
+      ? clampInt(keyWindowStart + activeCell.col, 0, fullK - 1)
+      : (activeCell?.tensorKey === 'k_full' || activeCell?.tensorKey === 'v_full') &&
+          activeCell.row !== null
+        ? clampInt(keyWindowStart + activeCell.row, 0, fullK - 1)
+        : clampInt(cachePositions[focusRow] ?? fullK - 1, 0, fullK - 1);
+  const focusKeyLocalCol = clampInt(focusKeyCol - keyWindowStart, 0, K - 1);
+
+  const activeSubStep =
+    focus.activeStepperSubStep !== undefined && focus.activeStepperSubStep !== null
+      ? focus.activeStepperSubStep
+      : null;
+  const isSheetInActiveSubStep = (partId: string): boolean => {
+    if (activeSubStep === null) return false;
+    switch (activeStep) {
+      case 0:
+        return partId === 'rmsnorm_u' || partId === 'q_pre' || partId === 'k_pre';
+      case 1:
+        return partId === 'q_rot' || partId === 'k_rot';
+      case 2:
+        return partId === 'q_scaled';
+      case 3:
+        return partId.startsWith('scores_g');
+      case 4:
+        return partId.startsWith('softmax_g') || partId === 'attn_concat';
+      case 5:
+        return (
+          partId === 'o_proj_base' ||
+          partId === 'lora_hidden' ||
+          partId === 'lora_delta' ||
+          partId === 'attn_out' ||
+          partId === 'post_attn_resid'
+        );
+      default:
+        return false;
+    }
+  };
 
   const ropePhasor = computeRopePhasorTelemetry(trace, config, {
     layerIndex,
@@ -447,6 +484,15 @@ export function buildDiffusionGqaRopeCutaway(
     );
     const aabb = sheetFrameWorldAabb(frame);
 
+    const reveal = isSheetInActiveSubStep(spec.partId)
+      ? computeSubStepSheetReveal(
+          activeSubStep,
+          GQA_ROPE_STEPPER_STEPS.length,
+          spec.gridCols,
+          spec.gridRows,
+        )
+      : null;
+
     sheets.push({
       cx: spec.cx,
       cy: 0,
@@ -461,6 +507,7 @@ export function buildDiffusionGqaRopeCutaway(
       highlight: isPartFocused(spec.partId) ? SHEET_HL_ACTIVE : spec.highlight,
       slice: spec.slice,
       frame,
+      ...(reveal ? reveal : {}),
     });
 
     solidPickBoxes.push({
@@ -474,7 +521,7 @@ export function buildDiffusionGqaRopeCutaway(
       ...(spec.tapIndex !== undefined ? { tapIndex: spec.tapIndex } : {}),
       ...(spec.tokenIndex !== undefined ? { tokenIndex: spec.tokenIndex } : {}),
       absoluteTokenOffset: ['k_full','v_full','rope_cos','rope_sin','llama4_scale'].includes(spec.tensorKey)
-        ? 0 : absTokenOffset,
+        ? keyWindowStart : absTokenOffset,
       semanticTag: spec.semanticTag ?? spec.tensorKey,
       min: aabb.min,
       max: aabb.max,
@@ -733,8 +780,8 @@ export function buildDiffusionGqaRopeCutaway(
     role: SHEET_ROLE_NORM,
     highlight: activeStep === 1 ? SHEET_HL_OPERAND_B : SHEET_HL_NORMAL,
     slice: atlasResult.slices['rope_cos']!,
-    badge: 'YaRN cos [32×4]',
-    summary: 'Half-split YaRN cosine table across positions 0..31 and 4 dyadic rotary planes.',
+    badge: keyWindowLabel ? `YaRN cos [32×4] · ${keyWindowLabel}` : 'YaRN cos [32×4]',
+    summary: `Half-split YaRN cosine table across positions ${keyWindowStart}..${keyWindowStart + DIFFUSION_GQA_MAX_KEY - 1} and 4 dyadic rotary planes.`,
     specs: [
       `Plane 0 (original): ω=1.0`,
       `Plane 1 (blended): ω=0.3125`,
@@ -849,10 +896,15 @@ export function buildDiffusionGqaRopeCutaway(
     CELL_TARGET_FRAME,
     0.028,
   );
+  const ropeLocalRow = clampInt(
+    ropePhasor.queryPosition - keyWindowStart,
+    0,
+    DIFFUSION_GQA_MAX_KEY - 1,
+  );
   flow.addCellHighlightOnFrame(
     ropeCosSheet.frame,
-    clampInt(ropePhasor.queryPosition, 0, 31),
-    clampInt(ropePhasor.queryPosition, 0, 31),
+    ropeLocalRow,
+    ropeLocalRow,
     selectedRotaryPlane,
     selectedRotaryPlane,
     32,
@@ -992,8 +1044,8 @@ export function buildDiffusionGqaRopeCutaway(
 
   flow.addCellHighlightOnFrame(
     llama4Sheet.frame,
-    clampInt(ropePhasor.queryPosition, 0, 31),
-    clampInt(ropePhasor.queryPosition, 0, 31),
+    ropeLocalRow,
+    ropeLocalRow,
     0,
     0,
     32,
@@ -1062,8 +1114,10 @@ export function buildDiffusionGqaRopeCutaway(
   addSheet({
     partId: 'k_full',
     tensorKey: 'k_full',
-    label: `K_full [${K}×64]`,
-    sublabel: `Past ${attn.pastLen} + New ${S} · 8 KV`,
+    label: keyWindowLabel ? `K_full [${K}×64] (${keyWindowLabel})` : `K_full [${K}×64]`,
+    sublabel: keyWindowLabel
+      ? `${keyWindowLabel} · Past ${attn.pastLen} + New ${S} · 8 KV`
+      : `Past ${attn.pastLen} + New ${S} · 8 KV`,
     cx: 14.3,
     cz: 1.4,
     ex: 3.1,
@@ -1073,10 +1127,10 @@ export function buildDiffusionGqaRopeCutaway(
     role: SHEET_ROLE_KV_K,
     highlight: activeStep === 3 ? SHEET_HL_OPERAND_B : SHEET_HL_NORMAL,
     slice: atlasResult.slices['k_full']!,
-    badge: `KV Bank K [${K}×64]`,
-    summary: `Concatenated keys (${attn.pastLen} cached + ${S} current) across 8 KV heads (unscaled by Llama-4).`,
+    badge: keyWindowLabel ? `KV Bank K [${K}×64] · ${keyWindowLabel}` : `KV Bank K [${K}×64]`,
+    summary: `Concatenated keys (${attn.pastLen} cached + ${S} current) across 8 KV heads (unscaled by Llama-4).${keyWindowLabel ? ` Tail-aligned window: ${keyWindowLabel}.` : ''}`,
     specs: [
-      `Shape: [${K}, 64] (8 KV heads × 8 headDim)`,
+      `Shape: [${K}, 64] (8 KV heads × 8 headDim${keyWindowLabel ? ` · ${keyWindowLabel}` : ''})`,
       `useCache: ${attn.useCache ? 'true (committed)' : 'false (transient concat)'}`,
     ],
   });
@@ -1084,8 +1138,10 @@ export function buildDiffusionGqaRopeCutaway(
   addSheet({
     partId: 'v_full',
     tensorKey: 'v_full',
-    label: `V_full [${K}×64]`,
-    sublabel: `Past ${attn.pastLen} + New ${S} · 8 KV`,
+    label: keyWindowLabel ? `V_full [${K}×64] (${keyWindowLabel})` : `V_full [${K}×64]`,
+    sublabel: keyWindowLabel
+      ? `${keyWindowLabel} · Past ${attn.pastLen} + New ${S} · 8 KV`
+      : `Past ${attn.pastLen} + New ${S} · 8 KV`,
     cx: 14.3,
     cz: 4.9,
     ex: 3.1,
@@ -1095,9 +1151,12 @@ export function buildDiffusionGqaRopeCutaway(
     role: SHEET_ROLE_KV_V,
     highlight: activeStep === 4 ? SHEET_HL_OPERAND_B : SHEET_HL_NORMAL,
     slice: atlasResult.slices['v_full']!,
-    badge: `KV Bank V [${K}×64]`,
-    summary: 'Concatenated values across 8 KV heads weighted by Softmax probabilities.',
-    specs: [`Shape: [${K}, 64]`, `4:1 GQA broadcast across 32 Q heads`],
+    badge: keyWindowLabel ? `KV Bank V [${K}×64] · ${keyWindowLabel}` : `KV Bank V [${K}×64]`,
+    summary: `Concatenated values across 8 KV heads weighted by Softmax probabilities.${keyWindowLabel ? ` Tail-aligned window: ${keyWindowLabel}.` : ''}`,
+    specs: [
+      `Shape: [${K}, 64]${keyWindowLabel ? ` (${keyWindowLabel})` : ''}`,
+      `4:1 GQA broadcast across 32 Q heads`,
+    ],
   });
 
   // Bypass ribbon K_rot -> K_full (keys never scaled) & W_V -> V_full
@@ -1144,7 +1203,9 @@ export function buildDiffusionGqaRopeCutaway(
       partId: `scores_g${g}`,
       tensorKey: 'scores',
       label: `Scores KV${g} (Q${qHead})`,
-      sublabel: isSelGroup ? `[${S}×${K}] · ${attn.maskMode}` : undefined,
+      sublabel: isSelGroup
+        ? `[${S}×${K}] · ${attn.maskMode}${keyWindowLabel ? ` · ${keyWindowLabel}` : ''}`
+        : undefined,
       cx: scoreGridXs[colSlot]!,
       cz: groupZs[rowSlot]!,
       ex: 1.78,
@@ -1164,12 +1225,15 @@ export function buildDiffusionGqaRopeCutaway(
       headIndex: qHead,
       groupIndex: g,
       semanticTag: 'gqa_scores',
-      badge: `KV${g} · Q${qHead} [${S}×${K}]`,
-      summary: `Scaled dot-product scores ⟨Q_scaled[h${qHead}], K_rot[kv${g}]⟩ / √8 with explicit D24 RG32F mask channel G ∈ {0, 1}.`,
+      badge: keyWindowLabel
+        ? `KV${g} · Q${qHead} [${S}×${K}] · ${keyWindowLabel}`
+        : `KV${g} · Q${qHead} [${S}×${K}]`,
+      summary: `Scaled dot-product scores ⟨Q_scaled[h${qHead}], K_rot[kv${g}]⟩ / √8 with explicit D24 RG32F mask channel G ∈ {0, 1}.${keyWindowLabel ? ` Tail-aligned window: ${keyWindowLabel}.` : ''}`,
       specs: [
         `KV group ${g} serves Q heads ${g * 4}..${g * 4 + 3}`,
         `Displayed Q head: h${qHead}`,
         `Mask mode: ${attn.maskMode}`,
+        ...(keyWindowLabel ? [`Key window: ${keyWindowLabel}`] : []),
       ],
       landmarkTier: isSelGroup ? 'primary' : 'detail',
       landmarkTone: isSelGroup ? 'gold' : 'muted',
@@ -1179,7 +1243,9 @@ export function buildDiffusionGqaRopeCutaway(
       partId: `softmax_g${g}`,
       tensorKey: 'softmax',
       label: `Softmax KV${g} (Q${qHead})`,
-      sublabel: isSelGroup ? `[${S}×${K}] probs` : undefined,
+      sublabel: isSelGroup
+        ? `[${S}×${K}] probs${keyWindowLabel ? ` · ${keyWindowLabel}` : ''}`
+        : undefined,
       cx: softmaxGridXs[colSlot]!,
       cz: groupZs[rowSlot]!,
       ex: 1.78,
@@ -1199,11 +1265,11 @@ export function buildDiffusionGqaRopeCutaway(
       headIndex: qHead,
       groupIndex: g,
       semanticTag: 'gqa_softmax',
-      badge: `KV${g} · Q${qHead} Probs`,
-      summary: `Row-wise softmax attention weights for KV group ${g} (Q head ${qHead}); masked entries are exact 0.0 with RG32F G=1.0.`,
+      badge: keyWindowLabel ? `KV${g} · Q${qHead} · ${keyWindowLabel}` : `KV${g} · Q${qHead} Probs`,
+      summary: `Row-wise softmax attention weights for KV group ${g} (Q head ${qHead}); masked entries are exact 0.0 with RG32F G=1.0.${keyWindowLabel ? ` Tail-aligned window: ${keyWindowLabel}.` : ''}`,
       specs: [
         `KV group ${g} -> Q head ${qHead}`,
-        `Shape: [${S}, ${K}]`,
+        `Shape: [${S}, ${K}]${keyWindowLabel ? ` (${keyWindowLabel})` : ''}`,
       ],
       landmarkTier: isSelGroup ? 'primary' : 'detail',
       landmarkTone: isSelGroup ? 'cyan' : 'muted',
@@ -1570,7 +1636,8 @@ export function buildDiffusionGqaRopeCutaway(
   const picked = inspectSheet(activeCell, solidPickBoxes, atlasResult.audit.regions,
     atlasResult.atlas.data, atlasResult.atlas.width, flow,
     loraActive ? 'Draft LoRA ON' : 'LoRA OFF',
-    activeCell?.partId ? partCatalog[activeCell.partId]?.summary : undefined);
+    activeCell?.partId ? partCatalog[activeCell.partId]?.summary : undefined,
+    { keyWindowStart, keyWindowLabel });
   const activeFormula = picked?.formula ?? buildGqaRopeFormulaReadout({
     trace,
     config,
@@ -1580,6 +1647,8 @@ export function buildDiffusionGqaRopeCutaway(
     selectedRotaryPlane,
     focusRow,
     focusKeyCol,
+    keyWindowStart,
+    keyWindowLabel,
     activeStep,
     activeCell,
     ropePhasor,
@@ -1593,11 +1662,13 @@ export function buildDiffusionGqaRopeCutaway(
     config,
     S,
     K,
+    keyWindowStart,
+    keyWindowLabel,
     selectedQHead,
     selectedKvHead,
     selectedRotaryPlane,
     focusRow,
-    focusKeyCol,
+    focusKeyLocalCol,
     activeScoreSheet,
     activeSoftmaxSheet,
     llama4Sheet,
@@ -1621,6 +1692,7 @@ export function buildDiffusionGqaRopeCutaway(
       label: DIFFUSION_LORA_RAIL_BADGE,
       tone: loraActive ? 'lora' : 'muted',
     },
+    ...(keyWindowLabel ? [{ label: keyWindowLabel, tone: 'gold' as const }] : []),
   ];
 
   const fitBounds: AABB = {
@@ -1631,7 +1703,7 @@ export function buildDiffusionGqaRopeCutaway(
   const scene: DiffusionSpatialScene = {
     viewMode: 'gqa_rope',
     title: `Layer ${String(layerIndex + 1).padStart(2, '0')} · 32Q/8KV RoPE + YaRN + LoRA GQA`,
-    subtitle: `${page.label} · Q${selectedQHead}→KV${selectedKvHead} · plane (${selectedRotaryPlane},${selectedRotaryPlane + 4}) ${ropePhasor.yarnZone} · Llama-4 ×${ropePhasor.llama4Scale.toFixed(4)} · ${attn.maskMode}`,
+    subtitle: `${page.label}${keyWindowLabel ? ` · ${keyWindowLabel}` : ''} · Q${selectedQHead}→KV${selectedKvHead} · plane (${selectedRotaryPlane},${selectedRotaryPlane + 4}) ${ropePhasor.yarnZone} · Llama-4 ×${ropePhasor.llama4Scale.toFixed(4)} · ${attn.maskMode}`,
     layerIndex,
     solidData: packedSolids.data,
     solidCount: packedSolids.count,
@@ -1672,6 +1744,10 @@ export function buildDiffusionGqaRopeCutaway(
       selectedRotaryPlane,
       queryTokens: S,
       keyTokens: K,
+      totalKeyTokens: fullK,
+      keyWindowStart,
+      keyWindowEnd,
+      keyWindowLabel,
       maskMode: attn.maskMode,
       loraActive,
       maskedScoreCellCount: atlasResult.maskedScoreCellCount,
@@ -1704,6 +1780,8 @@ function buildGqaRopeFormulaReadout(params: {
   readonly selectedRotaryPlane: number;
   readonly focusRow: number;
   readonly focusKeyCol: number;
+  readonly keyWindowStart: number;
+  readonly keyWindowLabel: string | null;
   readonly activeStep: number;
   readonly activeCell: DiffusionPickIdentity | null;
   readonly ropePhasor: DiffusionRopePhasorTelemetry;
@@ -1717,6 +1795,8 @@ function buildGqaRopeFormulaReadout(params: {
     selectedRotaryPlane,
     focusRow,
     focusKeyCol,
+    keyWindowStart,
+    keyWindowLabel,
     activeStep,
     activeCell,
     ropePhasor,
@@ -1746,7 +1826,7 @@ function buildGqaRopeFormulaReadout(params: {
         : focusRow;
     const kCol =
       activeCell?.col !== null && activeCell?.col !== undefined
-        ? clampInt(activeCell.col, 0, attn.kvLen - 1)
+        ? clampInt(keyWindowStart + activeCell.col, 0, attn.kvLen - 1)
         : focusKeyCol;
 
     const idx = qHead * attn.seqLen * attn.kvLen + qRow * attn.kvLen + kCol;
@@ -1769,7 +1849,9 @@ function buildGqaRopeFormulaReadout(params: {
     return {
       tensorLabel: isProb ? 'Attention Softmax' : 'GQA Attention Score',
       coordLabel: `h${qHead}→kv${kvHead} [q=${qRow}, k=${kCol}]`,
-      headBadge: `Q${qHead} · KV${kvHead} (4:1)`,
+      headBadge: keyWindowLabel
+        ? `Q${qHead} · KV${kvHead} · ${keyWindowLabel}`
+        : `Q${qHead} · KV${kvHead} (4:1)`,
       value: isMasked ? (isProb ? 0 : -Infinity) : val,
       isMasked,
       valueText: isMasked
@@ -1778,7 +1860,7 @@ function buildGqaRopeFormulaReadout(params: {
           : '= −∞ (masked)'
         : `= ${fmtSigned(val, isProb ? 4 : 3)}`,
       equation: eq,
-      subEquation: `Mask: ${attn.maskMode} · D24 RG32F G=${isMasked ? '1.0' : '0.0'}`,
+      subEquation: `Mask: ${attn.maskMode} · D24 RG32F G=${isMasked ? '1.0' : '0.0'}${keyWindowLabel ? ` · ${keyWindowLabel}` : ''}`,
     };
   }
 
@@ -1909,11 +1991,13 @@ function buildActiveCellGrids(params: {
   readonly config: DiffusionMiniConfig;
   readonly S: number;
   readonly K: number;
+  readonly keyWindowStart: number;
+  readonly keyWindowLabel: string | null;
   readonly selectedQHead: number;
   readonly selectedKvHead: number;
   readonly selectedRotaryPlane: number;
   readonly focusRow: number;
-  readonly focusKeyCol: number;
+  readonly focusKeyLocalCol: number;
   readonly activeScoreSheet: RegisteredSheet | null;
   readonly activeSoftmaxSheet: RegisteredSheet | null;
   readonly llama4Sheet: RegisteredSheet;
@@ -1925,10 +2009,12 @@ function buildActiveCellGrids(params: {
     config,
     S,
     K,
+    keyWindowStart,
+    keyWindowLabel,
     selectedQHead,
     selectedRotaryPlane,
     focusRow,
-    focusKeyCol,
+    focusKeyLocalCol,
     activeScoreSheet,
     activeSoftmaxSheet,
     llama4Sheet,
@@ -1945,13 +2031,18 @@ function buildActiveCellGrids(params: {
     const headBase = selectedQHead * attn.seqLen * attn.kvLen;
     for (let r = 0; r < S; r++) {
       for (let c = 0; c < K; c++) {
-        const sVal = attn.scores[headBase + r * attn.kvLen + c]!;
+        const absK = keyWindowStart + c;
+        const sVal = attn.scores[headBase + r * attn.kvLen + absK]!;
         const isM = !Number.isFinite(sVal);
         masked[r * K + c] = isM ? 1 : 0;
         scoreVals[r * K + c] = isM ? 0 : sVal;
-        probVals[r * K + c] = isM ? 0 : attn.probs[headBase + r * attn.kvLen + c]!;
+        probVals[r * K + c] = isM ? 0 : attn.probs[headBase + r * attn.kvLen + absK]!;
       }
     }
+    const keyColLabels =
+      keyWindowStart > 0
+        ? Array.from({ length: K }, (_, c) => `k${keyWindowStart + c}`)
+        : undefined;
 
     grids.push({
       originWorld: activeScoreSheet.frame.center,
@@ -1963,9 +2054,10 @@ function buildActiveCellGrids(params: {
       values: scoreVals,
       masked,
       format: 'signed',
-      activeCol: focusKeyCol,
+      activeCol: focusKeyLocalCol,
       activeRow: focusRow,
-      colDimLabel: `K=${K}`,
+      ...(keyColLabels ? { colLabels: keyColLabels } : {}),
+      colDimLabel: keyWindowLabel ?? `K=${K}`,
       rowDimLabel: `S=${S}`,
     });
 
@@ -1979,9 +2071,10 @@ function buildActiveCellGrids(params: {
       values: probVals,
       masked,
       format: 'prob',
-      activeCol: focusKeyCol,
+      activeCol: focusKeyLocalCol,
       activeRow: focusRow,
-      colDimLabel: `K=${K}`,
+      ...(keyColLabels ? { colLabels: keyColLabels } : {}),
+      colDimLabel: keyWindowLabel ?? `K=${K}`,
       rowDimLabel: `S=${S}`,
     });
   }
@@ -2002,12 +2095,12 @@ function buildActiveCellGrids(params: {
     colDimLabel: 'ω',
   });
 
-  // Llama-4 scale [32×1]
+  // Llama-4 scale [32×1] aligned with [keyWindowStart .. keyWindowStart + 31]
   const l4Vals = new Float32Array(DIFFUSION_GQA_MAX_KEY);
-  for (let p = 0; p < DIFFUSION_GQA_MAX_KEY; p++) {
-    l4Vals[p] = Math.fround(
+  for (let i = 0; i < DIFFUSION_GQA_MAX_KEY; i++) {
+    l4Vals[i] = Math.fround(
       computeLlama4AttnScale(
-        p,
+        keyWindowStart + i,
         config.rope.llama4Beta,
         config.rope.originalMaxPositionEmbeddings,
       ),
@@ -2023,7 +2116,7 @@ function buildActiveCellGrids(params: {
     values: l4Vals,
     format: 'prob',
     activeCol: 0,
-    activeRow: clampInt(ropePhasor.queryPosition, 0, DIFFUSION_GQA_MAX_KEY - 1),
+    activeRow: clampInt(ropePhasor.queryPosition - keyWindowStart, 0, DIFFUSION_GQA_MAX_KEY - 1),
     colDimLabel: 's_L4',
   });
 

@@ -43,6 +43,8 @@ import { SolidsPass } from '../../render/solids';
 import { handleTablistKeydown } from '../../shared/a11y';
 import { mountModelSwitcher } from '../../shared/modelSwitcher';
 import type { OverlayRect } from '../../shared/overlayLayout';
+import { watchDevicePixelRatio } from '../../shared/playback';
+import type { StepperStepDef } from '../../math/formulaFormat';
 import {
   buildDiffusionArchReadouts,
   buildDiffusionNfeTpfReadout,
@@ -71,6 +73,7 @@ import {
   type DiffusionSpatialViewMode,
 } from '../scene/types';
 import { createDiffusionSession, type DiffusionSession } from '../session';
+import { checkKvCapacityForStep } from '../spec';
 import type {
   DiffusionDiscrepancyCategory,
   DiffusionFreeExploreRestoreState,
@@ -84,14 +87,29 @@ import {
 } from '../story/walkthrough';
 import {
   DIFFUSION_DYADIC_YARN_INV_FREQ,
+  DIFFUSION_HORIZON_PRESETS,
+  DIFFUSION_MAX_KV_CAPACITY,
   DIFFUSION_MINI_CONFIG,
   DIFFUSION_MINI_VOCAB,
   type DiffusionExecutionMode,
   type DiffusionExplorerMaskMode,
+  type DiffusionHorizonPreset,
   type DiffusionSessionConfigPatch,
   type DiffusionSessionMemoryReport,
   type YarnPlaneZone,
 } from '../types';
+import {
+  advanceSwigluReveal,
+  createCutawayStepperPlaybackController,
+  createTimelinePlaybackController,
+  DIFFUSION_MICRO_SUBSTEP_COUNT,
+  formatSubStepLabel,
+  getPhaseSubStepRange,
+  mapSubStepToPhase,
+  parseDiffusionViewQuery,
+  resolveSwigluRevealPlayStart,
+  syncDiffusionViewQuery,
+} from './playbackController';
 import { DiffusionSpatialOverlay } from './spatialOverlay';
 import {
   buildDiffusionTimelineDockState,
@@ -367,12 +385,30 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   // Isolated 4-Act Guided Tour (owns its own private DiffusionSession)
   const tour = createDiffusionGuidedTour(model);
 
-  let focus: DiffusionFocusState = { ...DEFAULT_DIFFUSION_FOCUS_STATE };
+  const initialQuery = parseDiffusionViewQuery();
+  let focus: DiffusionFocusState = {
+    ...DEFAULT_DIFFUSION_FOCUS_STATE,
+    ...(initialQuery.viewMode !== null ? { viewMode: initialQuery.viewMode } : {}),
+    ...(initialQuery.stepperStep !== null && initialQuery.viewMode !== 'mask_explorer'
+      ? { activeStepperStep: initialQuery.stepperStep }
+      : {}),
+    ...(initialQuery.maskTab !== null ? { selectedMaskTab: initialQuery.maskTab } : {}),
+  };
   let resolvedCtx: DiffusionResolvedSessionContext = resolveDiffusionSessionContext(session);
   let scene: DiffusionSpatialScene = buildDiffusionSpatialScene(resolvedCtx, focus);
 
   // Scrubber override for 2D RoPE phasor position (`null` = follow live record queryPosition)
   let ropeScrubPosition: number | null = null;
+
+  // Cutaway 36-sub-step micro-reveal cursor & SwiGLU accumulation reveal playback state
+  let stepperSubStepCursor =
+    scene.stepperSteps && scene.stepperSteps.length > 0
+      ? getPhaseSubStepRange(focus.activeStepperStep, scene.stepperSteps.length).start
+      : 0;
+  let renderedStepperSteps: readonly StepperStepDef[] | null = null;
+  let stepperPillButtons: HTMLButtonElement[] = [];
+  let swigluRevealPlaying = false;
+  let swigluRevealLastMs = 0;
 
   // Collapsible 3-tab Editorial Inspector state
   let inspectorOpen = false;
@@ -428,6 +464,25 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
 
   function getDisplayedSession(): DiffusionSession {
     return tour.isActive() ? tour.getTourSession() : session;
+  }
+
+  function isRecordTerminalForSession(activeSession: DiffusionSession): boolean {
+    const state = activeSession.getState();
+    const rec = resolvedCtx.record;
+    const isCapExhausted =
+      rec.lifecyclePhase === 'capacity_exhausted' &&
+      !checkKvCapacityForStep(
+        state.config.mode,
+        rec.kvSnapshot.seqLen,
+        state.bounds.kvCapacity,
+        state.config.blockLength,
+      ).canProceed;
+    return (
+      rec.lifecyclePhase === 'completed_eos' ||
+      isCapExhausted ||
+      (rec.lifecyclePhase === 'completed_max_tokens' &&
+        rec.generatedTokenIds.length >= state.config.maxNewTokens)
+    );
   }
 
   function refreshMemoryReport(): DiffusionSessionMemoryReport {
@@ -583,6 +638,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   stepBackBtn.dataset.testid = 'diffusion-step-back-btn';
   stepBackBtn.addEventListener('click', () => {
     if (tour.isActive()) return;
+    timelinePlayback.pause();
     const prev = session.stepBack();
     if (prev) {
       pendingRePrefill = null;
@@ -598,6 +654,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   stepFwdBtn.dataset.testid = 'diffusion-step-forward-btn';
   stepFwdBtn.addEventListener('click', () => {
     if (tour.isActive()) return;
+    timelinePlayback.pause();
     const next = session.stepForward();
     if (next) {
       pendingRePrefill = null;
@@ -612,6 +669,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   stepBtn.title = 'Execute one generation step / block / speculative cycle';
   stepBtn.dataset.testid = 'diffusion-step-btn';
   stepBtn.addEventListener('click', () => {
+    timelinePlayback.pause();
     executeIntent('step');
   });
 
@@ -620,6 +678,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   runBtn.title = 'Run session deterministically to completion / EOS / capacity';
   runBtn.dataset.testid = 'diffusion-run-btn';
   runBtn.addEventListener('click', () => {
+    timelinePlayback.pause();
     executeIntent('run');
   });
 
@@ -629,6 +688,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   resetBtn.dataset.testid = 'diffusion-reset-btn';
   resetBtn.addEventListener('click', () => {
     if (tour.isActive()) return;
+    timelinePlayback.pause();
     pendingRePrefill = null;
     ropeScrubPosition = null;
     session.reset();
@@ -637,7 +697,39 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     announce('Session reset to initial prompt prefill');
   });
 
-  execGroup.append(stepBackBtn, stepFwdBtn, stepBtn, runBtn, resetBtn);
+  // Compact generation horizon presets (16 / 32 / 40 tokens; raises kvCapacity to 64 for 32/40)
+  const horizonSeg = el('div', 'df-segmented df-horizon-presets');
+  horizonSeg.dataset.testid = 'diffusion-horizon-presets';
+  horizonSeg.setAttribute('role', 'group');
+  horizonSeg.setAttribute('aria-label', 'Max new token horizon presets');
+  const horizonButtons = new Map<DiffusionHorizonPreset, HTMLButtonElement>();
+  for (const preset of DIFFUSION_HORIZON_PRESETS) {
+    const btn = el('button', 'df-seg-btn df-horizon-btn', String(preset));
+    btn.type = 'button';
+    btn.dataset.testid = `diffusion-horizon-${preset}`;
+    const capNote = preset > 16 ? `KV cap ${DIFFUSION_MAX_KV_CAPACITY}` : 'KV cap 32';
+    btn.title = `Set generation horizon to ${preset} new tokens (${capNote})`;
+    btn.addEventListener('click', () => {
+      if (tour.isActive()) return;
+      timelinePlayback.pause();
+      const targetCap =
+        preset > 16
+          ? DIFFUSION_MAX_KV_CAPACITY
+          : Math.max(DIFFUSION_MINI_CONFIG.kvCapacity, resolvedCtx.kvSnapshot.seqLen);
+      try {
+        session.updateConfig({ maxNewTokens: preset, kvCapacity: targetCap });
+        ropeScrubPosition = null;
+        rebuildFromSession(false);
+        announce(`Horizon set to ${preset} new tokens (KV capacity ${targetCap})`);
+      } catch (err) {
+        announce(String(err));
+      }
+    });
+    horizonSeg.appendChild(btn);
+    horizonButtons.set(preset, btn);
+  }
+
+  execGroup.append(stepBackBtn, stepFwdBtn, stepBtn, runBtn, resetBtn, horizonSeg);
 
   // 2c. Context-sensitive view controls
   const contextGroup = el('div', 'df-strip-group df-context-controls');
@@ -741,6 +833,9 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     if (focus.selectedMaskTab === tabId) return;
     focus = { ...focus, selectedMaskTab: tabId, pinnedCell: null, selectedPartId: null };
     rebuildSceneOnly(false);
+    if (!tour.isActive()) {
+      syncDiffusionViewQuery(focus.viewMode, focus.activeStepperStep, focus.selectedMaskTab);
+    }
     const tabDef = MASK_TABS.find((t) => t.id === tabId);
     announce(`Mask Explorer: ${tabDef?.label ?? tabId}`);
   }
@@ -771,10 +866,18 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     });
   });
 
-  // SwiGLU accumulation reveal slider
-  const swigluWrap = el('label', 'df-field df-slider-field');
-  swigluWrap.appendChild(el('span', 'df-field-label', 'Accum Reveal'));
+  // SwiGLU accumulation reveal Play toggle + slider
+  const swigluWrap = el('div', 'df-field df-slider-field');
+  const swigluLabel = el('label', 'df-field-label', 'Accum Reveal');
+  swigluLabel.htmlFor = 'diffusion-swiglu-reveal-input';
+  const swigluPlayBtn = el('button', 'df-btn df-btn--compact df-swiglu-play-btn', '▶ Play');
+  swigluPlayBtn.type = 'button';
+  swigluPlayBtn.dataset.testid = 'diffusion-swiglu-play';
+  swigluPlayBtn.setAttribute('aria-pressed', 'false');
+  swigluPlayBtn.title = 'Animate SwiGLU progressive accumulation reveal 0% → 100% (rewinds from 100%)';
+
   const swigluSlider = el('input', 'df-range');
+  swigluSlider.id = 'diffusion-swiglu-reveal-input';
   swigluSlider.type = 'range';
   swigluSlider.min = '0';
   swigluSlider.max = '100';
@@ -783,19 +886,138 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   swigluSlider.dataset.testid = 'diffusion-swiglu-reveal';
   swigluSlider.setAttribute('aria-label', 'SwiGLU progressive accumulation reveal percentage');
   const swigluReadout = el('span', 'df-mono-val', '100%');
-  swigluSlider.addEventListener('input', () => {
-    const pct = Math.max(0, Math.min(100, Number(swigluSlider.value) || 0));
+
+  function syncSwigluPlayUi(): void {
+    swigluPlayBtn.textContent = swigluRevealPlaying ? '⏸ Pause' : '▶ Play';
+    swigluPlayBtn.classList.toggle('is-active', swigluRevealPlaying);
+    swigluPlayBtn.setAttribute('aria-pressed', String(swigluRevealPlaying));
+  }
+
+  function pauseSwigluReveal(): void {
+    if (!swigluRevealPlaying) return;
+    swigluRevealPlaying = false;
+    swigluRevealLastMs = 0;
+    syncSwigluPlayUi();
+  }
+
+  swigluPlayBtn.addEventListener('click', () => {
+    if (swigluRevealPlaying) {
+      pauseSwigluReveal();
+      return;
+    }
+    stepperPlayback.pause();
+    const startReveal = resolveSwigluRevealPlayStart(focus.swigluAccumReveal);
+    swigluRevealPlaying = true;
+    swigluRevealLastMs = 0;
+    syncSwigluPlayUi();
+    focus = { ...focus, swigluAccumReveal: startReveal, activeStepperSubStep: null };
+    const pct = startReveal * 100;
+    swigluSlider.value = String(pct);
     swigluReadout.textContent = `${Number(pct.toFixed(2))}%`;
-    focus = { ...focus, swigluAccumReveal: pct / 100 };
     rebuildSceneOnly(false, true, true);
   });
-  swigluWrap.append(swigluSlider, swigluReadout);
 
-  // Stepper buttons container (populated dynamically from `scene.stepperSteps`)
+  swigluSlider.addEventListener('input', () => {
+    pauseSwigluReveal();
+    const pct = Math.max(0, Math.min(100, Number(swigluSlider.value) || 0));
+    swigluReadout.textContent = `${Number(pct.toFixed(2))}%`;
+    focus = { ...focus, swigluAccumReveal: pct / 100, activeStepperSubStep: null };
+    rebuildSceneOnly(false, true, true);
+  });
+  swigluWrap.append(swigluLabel, swigluPlayBtn, swigluSlider, swigluReadout);
+
+  // Persistent Cutaway Op-Stepper: Play + 3–6 phase pills + 36-sub-step micro-reveal scrubber
   const stepperWrap = el('div', 'df-segmented df-stepper-bar');
   stepperWrap.dataset.testid = 'diffusion-stepper-bar';
   stepperWrap.setAttribute('role', 'group');
   stepperWrap.setAttribute('aria-label', 'Operation steps');
+
+  const stepperPlayBtn = el('button', 'df-seg-btn df-stepper-play-btn', '▶ Play');
+  stepperPlayBtn.type = 'button';
+  stepperPlayBtn.dataset.testid = 'diffusion-stepper-play';
+  stepperPlayBtn.setAttribute('aria-pressed', 'false');
+  stepperPlayBtn.title = 'Play / pause 36-sub-step cutaway micro-reveal loop';
+
+  const stepperPillsWrap = el('div', 'df-stepper-pills');
+  const stepperSubWrap = el('div', 'df-stepper-sub');
+  const stepperSubSlider = el('input', 'df-range df-stepper-sub-range');
+  stepperSubSlider.type = 'range';
+  stepperSubSlider.min = '0';
+  stepperSubSlider.max = String(DIFFUSION_MICRO_SUBSTEP_COUNT - 1);
+  stepperSubSlider.step = '1';
+  stepperSubSlider.value = String(stepperSubStepCursor);
+  stepperSubSlider.dataset.testid = 'diffusion-stepper-substep';
+  stepperSubSlider.setAttribute('aria-label', 'Cutaway 36-sub-step micro-reveal scrubber');
+  const stepperSubLabel = el(
+    'span',
+    'df-mono-val df-stepper-sub-val',
+    formatSubStepLabel(stepperSubStepCursor),
+  );
+  stepperSubLabel.dataset.testid = 'diffusion-stepper-substep-label';
+  stepperSubWrap.append(stepperSubSlider, stepperSubLabel);
+  stepperWrap.append(stepperPlayBtn, stepperPillsWrap, stepperSubWrap);
+
+  const stepperPlayback = createCutawayStepperPlaybackController({
+    getSubStep: () => stepperSubStepCursor,
+    getPhaseCount: () =>
+      focus.viewMode !== 'mask_explorer' && scene.stepperSteps ? scene.stepperSteps.length : 0,
+    setSubStep(subStep: number, phaseIndex: number) {
+      const phaseChanged = focus.activeStepperStep !== phaseIndex;
+      stepperSubStepCursor = subStep;
+      focus = {
+        ...focus,
+        activeStepperStep: phaseIndex,
+        activeStepperSubStep: subStep,
+      };
+      stepperSubSlider.value = String(subStep);
+      stepperSubLabel.textContent = formatSubStepLabel(subStep);
+      if (phaseChanged) {
+        rebuildSceneOnly(false);
+      } else {
+        rebuildSceneOnly(false, true, true);
+      }
+    },
+    onPlayingChange(playing: boolean) {
+      stepperPlayBtn.textContent = playing ? '⏸ Pause' : '▶ Play';
+      stepperPlayBtn.classList.toggle('is-active', playing);
+      stepperPlayBtn.setAttribute('aria-pressed', String(playing));
+      if (!playing && !tour.isActive()) {
+        syncDiffusionViewQuery(focus.viewMode, focus.activeStepperStep, focus.selectedMaskTab);
+      }
+    },
+  });
+
+  stepperPlayBtn.addEventListener('click', () => {
+    pauseSwigluReveal();
+    stepperPlayback.toggle();
+  });
+
+  stepperSubSlider.addEventListener('input', () => {
+    stepperPlayback.pause();
+    pauseSwigluReveal();
+    const steps = scene.stepperSteps;
+    if (!steps || steps.length === 0) return;
+    const raw = Number.parseInt(stepperSubSlider.value, 10);
+    if (!Number.isInteger(raw)) return;
+    const sub = Math.max(0, Math.min(DIFFUSION_MICRO_SUBSTEP_COUNT - 1, raw));
+    const nextPhase = mapSubStepToPhase(sub, steps.length);
+    const phaseChanged = nextPhase !== focus.activeStepperStep;
+    stepperSubStepCursor = sub;
+    stepperSubLabel.textContent = formatSubStepLabel(sub);
+    focus = {
+      ...focus,
+      activeStepperStep: nextPhase,
+      activeStepperSubStep: sub,
+    };
+    if (phaseChanged) {
+      rebuildSceneOnly(false);
+      if (!tour.isActive()) {
+        syncDiffusionViewQuery(focus.viewMode, focus.activeStepperStep, focus.selectedMaskTab);
+      }
+    } else {
+      rebuildSceneOnly(false, true, true);
+    }
+  });
 
   const pageButton = el('button', 'df-btn');
   pageButton.type = 'button';
@@ -1131,8 +1353,9 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   posSlider.dataset.testid = 'diffusion-rope-pos-scrubber';
   posSlider.setAttribute('aria-label', 'RoPE position index 0 to 31');
   posSlider.addEventListener('input', () => {
+    const maxPos = Math.max(31, Number.parseInt(posSlider.max, 10) || 31);
     const p = Number.parseInt(posSlider.value, 10);
-    if (Number.isInteger(p) && p >= 0 && p <= 31) {
+    if (Number.isInteger(p) && p >= 0 && p <= maxPos) {
       ropeScrubPosition = p;
       updateRopePhasorDock();
     }
@@ -1182,10 +1405,86 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   workspace.append(stage, phasorCard);
   shell.appendChild(workspace);
 
-  // 5. Unified Tri-Mode Event Timeline Dock (mounted between stage and formulaDock)
+  // 5. Unified Tri-Mode Event Timeline Dock + Playback Controller
+  function updateTimelineDockUi(): void {
+    const tourActive = tour.isActive();
+    const activeSession = getDisplayedSession();
+    const pbState = timelinePlayback.getState();
+    timelineDock.update(
+      buildDiffusionTimelineDockState(activeSession, { isReadOnly: tourActive }),
+      {
+        playing: pbState.playing,
+        loop: pbState.loop,
+        canStreamFromSingle: !tourActive && !isRecordTerminalForSession(activeSession),
+      },
+    );
+  }
+
+  const timelinePlayback = createTimelinePlaybackController({
+    getBranchSnapshot() {
+      const tourActive = tour.isActive();
+      const activeSession = getDisplayedSession();
+      const state = activeSession.getState();
+      const branchRecs = activeSession.getBranchRecords(state.activeBranchId);
+      const activeIdx = Math.max(
+        0,
+        branchRecs.findIndex((r) => r.recordId === state.activeRecordId),
+      );
+      return {
+        recordCount: branchRecs.length,
+        activeIndex: activeIdx,
+        isTerminal: isRecordTerminalForSession(activeSession),
+        isReadOnly: tourActive,
+      };
+    },
+    seekToIndex(index: number) {
+      if (tour.isActive()) return;
+      const state = session.getState();
+      const branchRecs = session.getBranchRecords(state.activeBranchId);
+      const target = branchRecs[index];
+      if (!target) return;
+      session.seekRecord(target.recordId, state.activeBranchId);
+      pendingRePrefill = null;
+      ropeScrubPosition = null;
+      rebuildFromSession(false);
+    },
+    executeLiveStep(): boolean {
+      if (tour.isActive()) return false;
+      const state = session.getState();
+      const prevId = state.activeRecordId;
+      try {
+        const next = session.step();
+        if (next.recordId === prevId) return false;
+        ropeScrubPosition = null;
+        rebuildFromSession(false);
+        return true;
+      } catch (err) {
+        if (err instanceof KvProvenanceMismatchError) {
+          timelinePlayback.pause();
+          pendingRePrefill = {
+            patch: { ...state.config },
+            action: 'step',
+            label: 'step',
+            epoch,
+            record: state.activeRecordId,
+            lane: state.activeBranchId,
+            errorMessage: err.message,
+          };
+          syncChromeUi();
+          return false;
+        }
+        throw err;
+      }
+    },
+    onStateChange() {
+      updateTimelineDockUi();
+    },
+  });
+
   const timelineDock = createDiffusionTimelineDock(shell, {
     onSeekRecord(recordId: string, lane: string) {
       if (tour.isActive()) return;
+      timelinePlayback.pause();
       try {
         const rec = session.seekRecord(recordId, lane);
         pendingRePrefill = null;
@@ -1198,9 +1497,40 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     },
     onDeleteBranch(branchId: string) {
       if (tour.isActive()) return;
+      timelinePlayback.pause();
       if (session.deleteBranch(branchId)) {
         rebuildFromSession(false);
         announce(`Deleted inactive branch ${branchId}`);
+      }
+    },
+    onTogglePlay() {
+      if (tour.isActive()) return;
+      timelinePlayback.togglePlay();
+    },
+    onToggleLoop() {
+      if (tour.isActive()) return;
+      timelinePlayback.toggleLoop();
+      announce(
+        timelinePlayback.isLoopEnabled()
+          ? 'Timeline loop enabled (1500 ms end dwell)'
+          : 'Timeline loop disabled',
+      );
+    },
+    onScrubIndex(index: number) {
+      if (tour.isActive()) return;
+      timelinePlayback.pause();
+      const state = session.getState();
+      const branchRecs = session.getBranchRecords(state.activeBranchId);
+      const target = branchRecs[Math.max(0, Math.min(branchRecs.length - 1, index))];
+      if (!target || target.recordId === state.activeRecordId) return;
+      try {
+        const rec = session.seekRecord(target.recordId, state.activeBranchId);
+        pendingRePrefill = null;
+        ropeScrubPosition = null;
+        rebuildFromSession(false);
+        announce(`Timeline scrub: record #${rec.recordIndex}`);
+      } catch (error) {
+        announce(String(error));
       }
     },
   }, sessionStatsEl);
@@ -1259,6 +1589,9 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
 
   function suspendRendering(message: string): void {
     suspended = true;
+    timelinePlayback.pause();
+    stepperPlayback.pause();
+    pauseSwigluReveal();
     if (rafId !== null) window.cancelAnimationFrame(rafId);
     rafId = null;
     rafActive = false;
@@ -1448,6 +1781,40 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   function renderFrame(nowMs: number): void {
     if (disposed) return;
 
+    if (swigluRevealPlaying && focus.viewMode === 'swiglu' && !suspended) {
+      if (swigluRevealLastMs <= 0) {
+        // Draw the starting (e.g. rewound 0%) frame first before advancing.
+        swigluRevealLastMs = nowMs;
+      } else {
+        const dtMs = Math.max(0, nowMs - swigluRevealLastMs);
+        swigluRevealLastMs = nowMs;
+        const nextReveal = advanceSwigluReveal(focus.swigluAccumReveal, dtMs);
+        if (nextReveal !== focus.swigluAccumReveal) {
+          const prevScene = scene;
+          focus = { ...focus, swigluAccumReveal: nextReveal, activeStepperSubStep: null };
+          scene = buildDiffusionSpatialScene(resolvedCtx, focus);
+          const canRevealOnly =
+            !scene.glass &&
+            !prevScene.glass &&
+            pendingUploadMode !== 'full' &&
+            Boolean(scene.atlasKey) &&
+            prevScene.atlasKey === scene.atlasKey &&
+            prevScene.sheetCount === scene.sheetCount &&
+            prevScene.solidCount === scene.solidCount &&
+            prevScene.lineCount === scene.lineCount &&
+            prevScene.ribbonCount === scene.ribbonCount &&
+            (prevScene.flowVertices?.length ?? 0) === (scene.flowVertices?.length ?? 0) &&
+            (prevScene.flowIndices?.length ?? 0) === (scene.flowIndices?.length ?? 0);
+          pendingUploadMode = canRevealOnly ? 'reveal' : 'full';
+          const pct = nextReveal * 100;
+          swigluSlider.value = String(pct);
+          swigluReadout.textContent = `${Number(pct.toFixed(2))}%`;
+          syncFormula();
+          if (inspectorOpen) syncInspectorUi();
+        }
+      }
+    }
+
     const keepAnimating = camera.advance(frameTime ? (nowMs - frameTime) / 1000 : 1 / 60);
     frameTime = keepAnimating ? nowMs : 0;
     const metrics = measureViewport();
@@ -1490,7 +1857,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     dirty = false;
 
     // Strict idle-RAF gating: ONLY schedule another RAF if animating or still dirty
-    if (keepAnimating || dirty) {
+    if (keepAnimating || dirty || (swigluRevealPlaying && focus.viewMode === 'swiglu')) {
       scheduleRaf();
     }
   }
@@ -1920,6 +2287,8 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   // ==========================================================================
 
   function applyTourBeat(beat: DiffusionTourBeatSnapshot, entering = false): void {
+    stepperPlayback.pause();
+    pauseSwigluReveal();
     tourBody.scrollTop = 0;
     const prevView = focus.viewMode;
     focus = cloneFocusState(beat.focus);
@@ -1939,6 +2308,9 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
 
   function enterGuidedTour(): void {
     if (tour.isActive()) return;
+    timelinePlayback.pause();
+    stepperPlayback.pause();
+    pauseSwigluReveal();
     const feState = session.getState();
     const snapshot: DiffusionFreeExploreRestoreState = {
       activeRecordId: feState.activeRecordId,
@@ -1959,6 +2331,8 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
 
   function exitGuidedTour(): void {
     if (!tour.isActive()) return;
+    stepperPlayback.pause();
+    pauseSwigluReveal();
     const restored = tour.exit();
     pendingRePrefill = null;
     if (restored) {
@@ -2060,8 +2434,18 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     const zone: YarnPlaneZone = zones[plane] ?? DEFAULT_PLANE_ZONES[plane] ?? 'original';
 
     const livePos = tel ? tel.queryPosition : 0;
-    const activePos = ropeScrubPosition !== null ? ropeScrubPosition : livePos;
-    posSlider.value = String(Math.max(0, Math.min(31, activePos)));
+    const maxPos = Math.max(31, resolvedCtx.kvSnapshot.capacity - 1);
+    if (ropeScrubPosition !== null && ropeScrubPosition > maxPos) {
+      ropeScrubPosition = maxPos;
+    }
+    const activePos = Math.max(
+      0,
+      Math.min(maxPos, ropeScrubPosition !== null ? ropeScrubPosition : livePos),
+    );
+    posSlider.max = String(maxPos);
+    posSlider.setAttribute('aria-label', `RoPE position index 0 to ${maxPos}`);
+    boundaryTick.style.left = `${(16 / maxPos) * 100}%`;
+    posSlider.value = String(activePos);
     scrubberPosLabel.textContent =
       ropeScrubPosition !== null
         ? `p = ${activePos} · live p = ${livePos}`
@@ -2156,7 +2540,10 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
 
     phasorLegend.classList.toggle('is-l4-boosted', llama4Scale > 1.0001);
 
-    const scaleFlag = llama4Scale > 1.0001 ? 'BOOSTED (+6.93%)' : '1.0× (in-window)';
+    const scaleFlag =
+      llama4Scale > 1.0001
+        ? `BOOSTED (+${((llama4Scale - 1) * 100).toFixed(2)}%)`
+        : '1.0× (in-window)';
     phasorTelemetryEl.textContent =
       `${formatLayerCode(focus.selectedLayerIndex)} ${formatQHeadCode(focus.selectedQHead)}/KV${focus.selectedKvHead} · ` +
       `plane ${ROTARY_PLANE_LABELS[plane]} · inv_freq=${invFreq} · ` +
@@ -2194,17 +2581,19 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
       btn.disabled = tourActive;
     }
 
-    // 3. Execution buttons (disabled during Tour)
-    const isTerminal =
-      rec.lifecyclePhase === 'completed_eos' ||
-      rec.lifecyclePhase === 'capacity_exhausted' ||
-      (rec.lifecyclePhase === 'completed_max_tokens' &&
-        rec.generatedTokenIds.length >= state.config.maxNewTokens);
+    // 3. Execution buttons & Horizon presets (disabled during Tour)
+    const isTerminal = isRecordTerminalForSession(activeSession);
     stepBackBtn.disabled = tourActive || idxInBranch <= 0;
     stepFwdBtn.disabled = tourActive || idxInBranch < 0 || idxInBranch >= branchRecs.length - 1;
     stepBtn.disabled = tourActive || isTerminal;
     runBtn.disabled = tourActive || isTerminal;
     resetBtn.disabled = tourActive;
+    for (const [preset, btn] of horizonButtons.entries()) {
+      const isActive = state.config.maxNewTokens === preset;
+      btn.classList.toggle('is-active', isActive);
+      btn.setAttribute('aria-pressed', String(isActive));
+      btn.disabled = tourActive;
+    }
 
     // 4. Context-sensitive view controls
     const showLayer =
@@ -2239,29 +2628,65 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     }
 
     swigluWrap.hidden = !showSwiglu;
+    if (!showSwiglu) pauseSwigluReveal();
     swigluSlider.value = String(focus.swigluAccumReveal * 100);
     swigluReadout.textContent = `${Number((focus.swigluAccumReveal * 100).toFixed(2))}%`;
+    syncSwigluPlayUi();
 
     // The Mask Explorer exposes its five steps through the roving tablist above.
-    const restoreStepFocus = stepperWrap.contains(document.activeElement);
-    stepperWrap.replaceChildren();
-    if (!showMasks && scene.stepperSteps?.length) {
+    const steps = !showMasks && scene.stepperSteps?.length ? scene.stepperSteps : null;
+    if (steps) {
       stepperWrap.hidden = false;
-      for (const st of scene.stepperSteps) {
-        const btn = el('button', 'df-seg-btn', st.shortLabel);
-        btn.type = 'button';
-        btn.title = `${st.title}: ${st.summary}`;
-        btn.setAttribute('aria-pressed', String(st.index === focus.activeStepperStep));
-        btn.classList.toggle('is-active', st.index === focus.activeStepperStep);
-        btn.addEventListener('click', () => {
-          if (focus.activeStepperStep === st.index) return;
-          focus = { ...focus, activeStepperStep: st.index };
-          rebuildSceneOnly(false);
-        });
-        stepperWrap.appendChild(btn);
-        if (restoreStepFocus && st.index === focus.activeStepperStep) btn.focus({ preventScroll: true });
+      if (renderedStepperSteps !== steps) {
+        renderedStepperSteps = steps;
+        stepperPillsWrap.replaceChildren();
+        stepperPillButtons = [];
+        for (const st of steps) {
+          const btn = el('button', 'df-seg-btn', st.shortLabel);
+          btn.type = 'button';
+          btn.title = `${st.title}: ${st.summary}`;
+          btn.addEventListener('click', () => {
+            stepperPlayback.pause();
+            const range = getPhaseSubStepRange(st.index, steps.length);
+            stepperSubStepCursor = range.start;
+            focus = { ...focus, activeStepperStep: st.index, activeStepperSubStep: null };
+            rebuildSceneOnly(false);
+            if (!tour.isActive()) {
+              syncDiffusionViewQuery(
+                focus.viewMode,
+                focus.activeStepperStep,
+                focus.selectedMaskTab,
+              );
+            }
+          });
+          stepperPillsWrap.appendChild(btn);
+          stepperPillButtons.push(btn);
+        }
       }
+      for (let i = 0; i < steps.length; i++) {
+        const st = steps[i]!;
+        const btn = stepperPillButtons[i];
+        if (!btn) continue;
+        const isActive = st.index === focus.activeStepperStep;
+        btn.setAttribute('aria-pressed', String(isActive));
+        btn.classList.toggle('is-active', isActive);
+      }
+      if (focus.activeStepperSubStep !== undefined && focus.activeStepperSubStep !== null) {
+        stepperSubStepCursor = focus.activeStepperSubStep;
+      } else {
+        const curRange = getPhaseSubStepRange(focus.activeStepperStep, steps.length);
+        if (stepperSubStepCursor < curRange.start || stepperSubStepCursor > curRange.end) {
+          stepperSubStepCursor = curRange.start;
+        }
+      }
+      stepperSubSlider.value = String(stepperSubStepCursor);
+      stepperSubLabel.textContent = formatSubStepLabel(stepperSubStepCursor);
+      const isStepperPlaying = stepperPlayback.isPlaying();
+      stepperPlayBtn.textContent = isStepperPlaying ? '⏸ Pause' : '▶ Play';
+      stepperPlayBtn.classList.toggle('is-active', isStepperPlaying);
+      stepperPlayBtn.setAttribute('aria-pressed', String(isStepperPlaying));
     } else {
+      stepperPlayback.pause();
       stepperWrap.hidden = true;
     }
 
@@ -2307,9 +2732,7 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     syncTourHud();
     updateRopePhasorDock();
     syncInspectorUi();
-    timelineDock.update(
-      buildDiffusionTimelineDockState(activeSession, { isReadOnly: tourActive }),
-    );
+    updateTimelineDockUi();
 
     syncFormula();
   }
@@ -2384,7 +2807,10 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     scene = buildDiffusionSpatialScene(resolvedCtx, focus);
     const canRevealOnly =
       revealOnly &&
-      focus.viewMode === 'swiglu' &&
+      (focus.viewMode === 'swiglu' ||
+        focus.viewMode === 'gqa_rope' ||
+        focus.viewMode === 'embedding' ||
+        focus.viewMode === 'output') &&
       !scene.glass &&
       !prevScene.glass &&
       pendingUploadMode !== 'full' &&
@@ -2416,6 +2842,10 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
       fitCameraToScene(true);
       return;
     }
+    timelinePlayback.pause();
+    stepperPlayback.pause();
+    pauseSwigluReveal();
+    stepperSubStepCursor = 0;
     focus = {
       ...focus,
       viewMode: mode,
@@ -2424,13 +2854,18 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
       hoveredCell: null,
       pinnedCell: null,
       activeStepperStep: 0,
+      activeStepperSubStep: null,
     };
     rebuildSceneOnly(true);
+    if (!tour.isActive()) {
+      syncDiffusionViewQuery(focus.viewMode, focus.activeStepperStep, focus.selectedMaskTab);
+    }
     const desc = DIFFUSION_SPATIAL_VIEW_MODES.find((d) => d.id === mode);
     announce(`Spatial view: ${desc?.label ?? mode}`);
   }
 
   function handleModeSwitch(preset: ModePreset): void {
+    timelinePlayback.pause();
     executeIntent('switch', preset.patch, preset.label);
   }
 
@@ -2603,6 +3038,11 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
   };
   compactScreen.addEventListener('change', onBreakpointChange);
   window.addEventListener('resize', markDirtyAndRender);
+  const unwatchDpr = watchDevicePixelRatio(() => {
+    if (disposed) return;
+    overlay.clearMetricCache();
+    markDirtyAndRender();
+  });
 
   // ==========================================================================
   // READ-ONLY WINDOW DIAGNOSTIC HANDLE
@@ -2733,6 +3173,10 @@ export function mountDiffusionSpatialApp(root: HTMLElement): DiffusionSpatialApp
     dispose(): void {
       if (disposed) return;
       disposed = true;
+      timelinePlayback.dispose();
+      stepperPlayback.dispose();
+      pauseSwigluReveal();
+      unwatchDpr();
       if (rafId !== null) {
         window.cancelAnimationFrame(rafId);
         rafId = null;

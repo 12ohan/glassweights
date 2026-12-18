@@ -335,6 +335,40 @@ export function cropKvSnapshot(
 }
 
 /**
+ * Structurally rebases `snapshot` to a new `capacity` (`snapshot.seqLen <= newCapacity`),
+ * preserving every `KvPositionSlab` reference verbatim (0-ULP prefix sharing) and
+ * recomputing `snapshotDigest` cleanly.
+ */
+export function rebaseKvSnapshotCapacity(
+  snapshot: PersistentKvSnapshot,
+  newCapacity: number,
+): PersistentKvSnapshot {
+  if (!Number.isInteger(newCapacity) || newCapacity < snapshot.seqLen) {
+    throw new RangeError(
+      `newCapacity (${newCapacity}) must be an integer >= snapshot.seqLen (${snapshot.seqLen})`,
+    );
+  }
+  if (newCapacity === snapshot.capacity) {
+    return snapshot;
+  }
+  const snapshotDigest = computeSnapshotDigest(
+    snapshot.seqLen,
+    newCapacity,
+    snapshot.kvMaskProvenance,
+    snapshot.committedTokenIds,
+    snapshot.slabs,
+  );
+  return Object.freeze({
+    seqLen: snapshot.seqLen,
+    capacity: newCapacity,
+    kvMaskProvenance: snapshot.kvMaskProvenance,
+    committedTokenIds: snapshot.committedTokenIds,
+    slabs: snapshot.slabs,
+    snapshotDigest,
+  });
+}
+
+/**
  * Returns the cropped/rejected suffix slabs (`snapshotBeforeCrop.slabs.slice(croppedLen)`).
  */
 export function extractCroppedSuffixSlabs(

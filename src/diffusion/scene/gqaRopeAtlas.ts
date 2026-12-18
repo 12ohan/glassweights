@@ -65,6 +65,14 @@ export interface DiffusionGqaRopeAtlasResult {
   readonly selectedQHeadsPerGroup: readonly number[];
   readonly queryTokens: number;
   readonly keyTokens: number;
+  /** Full un-windowed KV sequence length (`attn.kvLen`). */
+  readonly totalKeyTokens: number;
+  /** Tail-aligned 32-key inspection window start (`Math.max(0, totalKeyTokens - 32)`). */
+  readonly keyWindowStart: number;
+  /** Tail-aligned 32-key inspection window inclusive end (`keyWindowStart + keyTokens - 1`). */
+  readonly keyWindowEnd: number;
+  /** Explicit window badge (`"Keys 15..46 of 47"`) when `keyWindowStart > 0`, else `null`. */
+  readonly keyWindowLabel: string | null;
   readonly maskedScoreCellCount: number;
   readonly maskedSoftmaxCellCount: number;
   readonly atlasKey: string;
@@ -177,6 +185,12 @@ export function buildDiffusionGqaRopeAtlas(
   const K = clampInt(attn.kvLen, 1, DIFFUSION_GQA_MAX_KEY);
   const fullS = attn.seqLen;
   const fullK = attn.kvLen;
+  const keyWindowStart = Math.max(0, fullK - DIFFUSION_GQA_MAX_KEY);
+  const keyWindowEnd = keyWindowStart + K - 1;
+  const keyWindowLabel =
+    keyWindowStart > 0
+      ? `Keys ${keyWindowStart}..${keyWindowEnd} of ${fullK}`
+      : null;
 
   const clampedLayer = clampInt(options.layerIndex, 0, config.numLayers - 1);
   const clampedQHead = clampInt(options.selectedQHead, 0, nQ - 1);
@@ -205,11 +219,12 @@ export function buildDiffusionGqaRopeAtlas(
   const loraHidden = attn.loraHidden ?? new Float32Array(S * loraRank);
   const loraDelta = attn.loraDelta ?? new Float32Array(S * d);
 
-  // Precompute 32-position YaRN cos/sin (planes 0..3) and Llama-4 scales (pos 0..31)
+  // Precompute 32-position YaRN cos/sin (planes 0..3) and Llama-4 scales aligned with [keyWindowStart .. keyWindowStart + 31]
   const yarn = computeYarnInvFreq(config.rope);
   const allPos32 = new Int32Array(DIFFUSION_GQA_MAX_KEY);
-  for (let p = 0; p < DIFFUSION_GQA_MAX_KEY; p++) {
-    allPos32[p] = p;
+  for (let i = 0; i < DIFFUSION_GQA_MAX_KEY; i++) {
+    const absIdx = keyWindowStart + i;
+    allPos32[i] = absIdx < options.keyPositionIds.length ? options.keyPositionIds[absIdx]! : absIdx;
   }
   const cosSin32 = computeRopeCosSin(
     yarn.invFreq,
@@ -220,14 +235,14 @@ export function buildDiffusionGqaRopeAtlas(
   const ropeCos32x4 = new Float32Array(DIFFUSION_GQA_MAX_KEY * halfDim);
   const ropeSin32x4 = new Float32Array(DIFFUSION_GQA_MAX_KEY * halfDim);
   const llama4Scale32x1 = new Float32Array(DIFFUSION_GQA_MAX_KEY);
-  for (let p = 0; p < DIFFUSION_GQA_MAX_KEY; p++) {
+  for (let i = 0; i < DIFFUSION_GQA_MAX_KEY; i++) {
     for (let plane = 0; plane < halfDim; plane++) {
-      ropeCos32x4[p * halfDim + plane] = cosSin32.cos[p * config.headDim + plane]!;
-      ropeSin32x4[p * halfDim + plane] = cosSin32.sin[p * config.headDim + plane]!;
+      ropeCos32x4[i * halfDim + plane] = cosSin32.cos[i * config.headDim + plane]!;
+      ropeSin32x4[i * halfDim + plane] = cosSin32.sin[i * config.headDim + plane]!;
     }
-    llama4Scale32x1[p] = Math.fround(
+    llama4Scale32x1[i] = Math.fround(
       computeLlama4AttnScale(
-        p,
+        allPos32[i]!,
         config.rope.llama4Beta,
         config.rope.originalMaxPositionEmbeddings,
       ),
@@ -338,8 +353,17 @@ export function buildDiffusionGqaRopeAtlas(
 
   // ==========================================================================
   // BAND 2: 64-col KV matrices (`x = 0..255`, `y = band2Y .. band2Y + max(K, 2*S, 16) - 1`)
+  // Tail-aligned window `[keyWindowStart .. keyWindowStart + K - 1]` when `fullK > 32`.
   // ==========================================================================
   const band2Y = yCursor;
+  const kFullWindow = attn.kFull.subarray(
+    keyWindowStart * kvDim,
+    (keyWindowStart + K) * kvDim,
+  );
+  const vFullWindow = attn.vFull.subarray(
+    keyWindowStart * kvDim,
+    (keyWindowStart + K) * kvDim,
+  );
   slices['k_full'] = packRowMajorMatrix(
     writer,
     regions,
@@ -348,7 +372,7 @@ export function buildDiffusionGqaRopeAtlas(
     band2Y,
     K,
     kvDim,
-    attn.kFull,
+    kFullWindow,
     kvDim,
     0,
   );
@@ -360,7 +384,7 @@ export function buildDiffusionGqaRopeAtlas(
     band2Y,
     K,
     kvDim,
-    attn.vFull,
+    vFullWindow,
     kvDim,
     0,
   );
@@ -584,7 +608,8 @@ export function buildDiffusionGqaRopeAtlas(
     for (let r = 0; r < S; r++) {
       const rowBase = headBase + r * fullK;
       for (let c = 0; c < K; c++) {
-        const sVal = attn.scores[rowBase + c]!;
+        const absK = keyWindowStart + c;
+        const sVal = attn.scores[rowBase + absK]!;
         const isMasked = !Number.isFinite(sVal);
         if (isMasked) {
           writer.setTexel(x0 + c, scoresBandY + r, 0.0, true);
@@ -595,7 +620,7 @@ export function buildDiffusionGqaRopeAtlas(
           writer.setTexel(x0 + c, scoresBandY + r, sVal, false);
         }
 
-        const pVal = attn.probs[rowBase + c]!;
+        const pVal = attn.probs[rowBase + absK]!;
         if (isMasked) {
           writer.setTexel(x0 + c, softmaxBandY + r, 0.0, true);
           maskedSoftmaxCellCount++;
@@ -667,6 +692,7 @@ export function buildDiffusionGqaRopeAtlas(
       attn.loraEnabled ? 'lora1' : 'lora0',
       `S${S}`,
       `K${K}`,
+      `W${keyWindowStart}..${keyWindowEnd}/${fullK}`,
       Array.from(options.positionIds).join(','),
       Array.from(options.cachePositions).join(','),
       Array.from(options.keyPositionIds).join(','),
@@ -686,6 +712,10 @@ export function buildDiffusionGqaRopeAtlas(
     selectedQHeadsPerGroup: Object.freeze(selectedQHeadsPerGroup),
     queryTokens: S,
     keyTokens: K,
+    totalKeyTokens: fullK,
+    keyWindowStart,
+    keyWindowEnd,
+    keyWindowLabel,
     maskedScoreCellCount,
     maskedSoftmaxCellCount,
     atlasKey,

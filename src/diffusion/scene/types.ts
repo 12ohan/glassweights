@@ -180,6 +180,8 @@ export interface DiffusionFocusState {
   readonly hoveredCell: DiffusionPickIdentity | null;
   readonly pinnedCell: DiffusionPickIdentity | null;
   readonly activeStepperStep: number;
+  /** Optional 36-sub-step micro-reveal cursor (`0..35`) for cutaway steppers (`null` = full phase). */
+  readonly activeStepperSubStep?: number | null;
   /** Progressive accumulation reveal in `[0..1]` (`1` = 100% revealed) for SwiGLU cutaway. */
   readonly swigluAccumReveal: number;
   /** Focused query token row index within the active pass (`0..S-1`). */
@@ -198,6 +200,7 @@ export const DEFAULT_DIFFUSION_FOCUS_STATE: DiffusionFocusState = Object.freeze(
   hoveredCell: null,
   pinnedCell: null,
   activeStepperStep: 0,
+  activeStepperSubStep: null,
   swigluAccumReveal: 1.0,
   selectedTokenRow: 0,
 });

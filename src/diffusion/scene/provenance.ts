@@ -34,6 +34,7 @@ import {
   SHEET_KIND_STANDARD,
   SHEET_REVEAL_FLOATS,
   SHEET_REVEAL_NONE,
+  SHEET_REVEAL_ROW_MAJOR,
   SHEET_ROLE_NEUTRAL,
 } from '../../render/sheets';
 import type { AtlasSlice, TexRect } from '../../scene/atlasPacker';
@@ -77,6 +78,81 @@ export const DIFFUSION_LORA_RAIL_BADGE =
 
 export const DIFFUSION_EPISTEMIC_NOTE =
   'Educational 40L miniature simulator (d=8, 32Q/8KV, dHead=8, dyadic YaRN) — NOT 14B checkpoint weights.' as const;
+
+// ============================================================================
+// 36-SUB-STEP CUTAWAY MICRO-REVEAL HELPERS
+// ============================================================================
+
+export const DIFFUSION_MICRO_SUBSTEP_COUNT = 36 as const;
+
+export function mapSubStepToPhase(subStep: number, phaseCount: number): number {
+  const count = Math.max(1, Math.trunc(phaseCount));
+  const clamped = Math.max(0, Math.min(DIFFUSION_MICRO_SUBSTEP_COUNT - 1, Math.trunc(subStep)));
+  return Math.min(count - 1, Math.floor((clamped * count) / DIFFUSION_MICRO_SUBSTEP_COUNT));
+}
+
+export function getPhaseSubStepRange(
+  phaseIndex: number,
+  phaseCount: number,
+): { readonly start: number; readonly end: number } {
+  const count = Math.max(1, Math.trunc(phaseCount));
+  const phase = Math.max(0, Math.min(count - 1, Math.trunc(phaseIndex)));
+  const start = Math.floor((phase * DIFFUSION_MICRO_SUBSTEP_COUNT) / count);
+  const end = Math.max(
+    start,
+    Math.floor(((phase + 1) * DIFFUSION_MICRO_SUBSTEP_COUNT) / count) - 1,
+  );
+  return { start, end };
+}
+
+export function computeSubStepPhaseProgress(subStep: number, phaseCount: number): number {
+  const clamped = Math.max(0, Math.min(DIFFUSION_MICRO_SUBSTEP_COUNT - 1, Math.trunc(subStep)));
+  const phase = mapSubStepToPhase(clamped, phaseCount);
+  const { start, end } = getPhaseSubStepRange(phase, phaseCount);
+  const span = Math.max(1, end - start + 1);
+  return Math.max(0, Math.min(1, (clamped - start + 1) / span));
+}
+
+export function computeSubStepSheetReveal(
+  subStep: number | null | undefined,
+  phaseCount: number,
+  gridCols: number,
+  gridRows: number,
+): {
+  readonly revealMode: number;
+  readonly revealColFrontier: number;
+  readonly revealRowFrontier: number;
+  readonly revealPulsePhase: number;
+} {
+  const cols = Math.max(1, gridCols);
+  const rows = Math.max(1, gridRows);
+  if (subStep === null || subStep === undefined || !Number.isFinite(subStep)) {
+    return {
+      revealMode: SHEET_REVEAL_NONE,
+      revealColFrontier: cols - 1,
+      revealRowFrontier: rows - 1,
+      revealPulsePhase: 0,
+    };
+  }
+  const progress = computeSubStepPhaseProgress(subStep, phaseCount);
+  if (progress >= 0.999) {
+    return {
+      revealMode: SHEET_REVEAL_NONE,
+      revealColFrontier: cols - 1,
+      revealRowFrontier: rows - 1,
+      revealPulsePhase: 0,
+    };
+  }
+  const totalCells = cols * rows;
+  const visible = Math.max(1, Math.min(totalCells, Math.ceil(progress * totalCells)));
+  const cursor = visible - 1;
+  return {
+    revealMode: SHEET_REVEAL_ROW_MAJOR,
+    revealRowFrontier: Math.floor(cursor / cols),
+    revealColFrontier: cursor % cols,
+    revealPulsePhase: (progress * totalCells) % 1,
+  };
+}
 
 // ============================================================================
 // SESSION RESOLUTION & PROVENANCE BADGES

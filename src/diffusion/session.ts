@@ -36,6 +36,7 @@ import {
   extractCroppedSuffixSlabs,
   materializeLayerPastKv,
   materializePastKvs,
+  rebaseKvSnapshotCapacity,
 } from './kvCache';
 import { createXoshiro128ss, mixSeed32 } from './prng';
 import { computeYarnInvFreq } from './rope';
@@ -44,6 +45,7 @@ import { checkKvCapacityForStep } from './spec';
 import { runLinearSpecCycle } from './speculative';
 import {
   DEFAULT_DIFFUSION_SESSION_BOUNDS,
+  DIFFUSION_MAX_KV_CAPACITY,
   type BrowserGuardFlags,
   type CroppedKvProvenance,
   type DiffusionExecutionMode,
@@ -171,8 +173,14 @@ function validateBounds(
   if (!Number.isInteger(maxRecords) || maxRecords < 1) {
     throw new RangeError(`maxRecords must be an integer >= 1, received ${maxRecords}`);
   }
-  if (!Number.isInteger(kvCapacity) || kvCapacity < 1) {
-    throw new RangeError(`kvCapacity must be an integer >= 1, received ${kvCapacity}`);
+  if (
+    !Number.isInteger(kvCapacity) ||
+    kvCapacity < 1 ||
+    kvCapacity > DIFFUSION_MAX_KV_CAPACITY
+  ) {
+    throw new RangeError(
+      `kvCapacity must be an integer in [1, ${DIFFUSION_MAX_KV_CAPACITY}], received ${kvCapacity}`,
+    );
   }
   if (!Number.isInteger(maxRetainedBytes) || maxRetainedBytes < 1) {
     throw new RangeError(
@@ -407,7 +415,7 @@ function accountLayerTrace(
 
 export class DiffusionSession {
   readonly model: DiffusionModelParameters;
-  private readonly bounds: DiffusionSessionBounds;
+  private bounds: DiffusionSessionBounds;
   private readonly eagerTraceLayerSet: ReadonlySet<number>;
   private config: DiffusionSessionConfig;
   private promptTokenIds: Int32Array;
@@ -427,7 +435,11 @@ export class DiffusionSession {
     options?: CreateDiffusionSessionOptions,
   ) {
     this.model = model;
-    this.bounds = validateBounds(model, options?.bounds);
+    const initialBoundsPatch: Partial<DiffusionSessionBounds> | undefined =
+      options?.config?.kvCapacity !== undefined
+        ? { ...options?.bounds, kvCapacity: options.config.kvCapacity }
+        : options?.bounds;
+    this.bounds = validateBounds(model, initialBoundsPatch);
     this.eagerTraceLayerSet = Object.freeze(new Set(this.bounds.eagerTraceLayers));
     this.config = mergeSessionConfig(createDefaultConfig(model), options?.config);
     this.promptTokenIds = validatePromptTokens(
@@ -531,8 +543,48 @@ export class DiffusionSession {
     return this.transaction(s => s.updateConfigStaged(patch));
   }
 
+  setKvCapacity(nextCapacity: number): number {
+    return this.transaction(s => s.setKvCapacityStaged(nextCapacity));
+  }
+
+  private setKvCapacityStaged(nextCapacity: number): number {
+    if (
+      !Number.isInteger(nextCapacity) ||
+      nextCapacity < this.promptTokenIds.length ||
+      nextCapacity > DIFFUSION_MAX_KV_CAPACITY
+    ) {
+      throw new RangeError(
+        `kvCapacity must be an integer in [${this.promptTokenIds.length}, ${DIFFUSION_MAX_KV_CAPACITY}], received ${nextCapacity}`,
+      );
+    }
+    const active = this.getActiveRecord();
+    if (active !== null && nextCapacity < active.kvSnapshot.seqLen) {
+      throw new RangeError(
+        `kvCapacity (${nextCapacity}) cannot be smaller than active kvSnapshot.seqLen (${active.kvSnapshot.seqLen})`,
+      );
+    }
+    this.bounds = Object.freeze({
+      ...this.bounds,
+      kvCapacity: nextCapacity,
+    });
+    if (active !== null && active.kvSnapshot.capacity !== nextCapacity) {
+      const rebasedKv = rebaseKvSnapshotCapacity(active.kvSnapshot, nextCapacity);
+      this.records.set(
+        active.recordId,
+        Object.freeze({
+          ...active,
+          kvSnapshot: rebasedKv,
+        }),
+      );
+    }
+    return this.bounds.kvCapacity;
+  }
+
   private updateConfigStaged(patch: DiffusionSessionConfigPatch): DiffusionSessionConfig {
     const nextConfig = mergeSessionConfig(this.config, patch);
+    if (patch.kvCapacity !== undefined) {
+      this.setKvCapacityStaged(patch.kvCapacity);
+    }
     const active = this.getActiveRecord();
 
     if (active !== null) {
@@ -572,12 +624,20 @@ export class DiffusionSession {
       return this.executeInitialPrefill(explicitVariates);
     }
 
-    // Check if already terminal (allow continuation if maxNewTokens was raised)
+    // Check if already terminal (allow continuation if maxNewTokens or kvCapacity was raised)
     const isMaxTokensStillReached =
       active.generatedTokenIds.length >= this.config.maxNewTokens;
+    const isCapacityStillExhausted =
+      active.lifecyclePhase === 'capacity_exhausted' &&
+      !checkKvCapacityForStep(
+        this.config.mode,
+        active.kvSnapshot.seqLen,
+        this.bounds.kvCapacity,
+        this.config.blockLength,
+      ).canProceed;
     if (
       active.lifecyclePhase === 'completed_eos' ||
-      active.lifecyclePhase === 'capacity_exhausted' ||
+      isCapacityStillExhausted ||
       isMaxTokensStillReached
     ) {
       return active;
@@ -637,9 +697,17 @@ export class DiffusionSession {
     for (let i = 0; i < stepLimit; i++) {
       const current = this.getActiveRecord();
       if (current !== null) {
+        const isCapacityStillExhausted =
+          current.lifecyclePhase === 'capacity_exhausted' &&
+          !checkKvCapacityForStep(
+            this.config.mode,
+            current.kvSnapshot.seqLen,
+            this.bounds.kvCapacity,
+            this.config.blockLength,
+          ).canProceed;
         const isTerminal =
           current.lifecyclePhase === 'completed_eos' ||
-          current.lifecyclePhase === 'capacity_exhausted' ||
+          isCapacityStillExhausted ||
           (current.lifecyclePhase === 'completed_max_tokens' &&
             current.generatedTokenIds.length >= this.config.maxNewTokens);
         if (isTerminal) break;
@@ -754,6 +822,12 @@ export class DiffusionSession {
     promptTokenIds?: ArrayLike<number>,
     configPatch?: DiffusionSessionConfigPatch,
   ): void {
+    if (configPatch?.kvCapacity !== undefined) {
+      this.bounds = validateBounds(this.model, {
+        ...this.bounds,
+        kvCapacity: configPatch.kvCapacity,
+      });
+    }
     if (configPatch !== undefined) {
       this.config = mergeSessionConfig(this.config, configPatch);
     }
@@ -1022,9 +1096,16 @@ export class DiffusionSession {
   // comparison consumes a generator from history or changes the active cursor.
   projectSpec(record: DiffusionSessionRecord, config: DiffusionSessionConfig) {
     const seedToken = record.pendingSeedToken;
-    const { kvSnapshot } = record;
+    const effectiveCap = Math.max(record.kvSnapshot.capacity, this.bounds.kvCapacity);
+    const kvSnapshot =
+      record.kvSnapshot.capacity === effectiveCap
+        ? record.kvSnapshot
+        : rebaseKvSnapshotCapacity(record.kvSnapshot, effectiveCap);
+    const isCapacityExhausted =
+      record.lifecyclePhase === 'capacity_exhausted' &&
+      kvSnapshot.seqLen + config.blockLength > kvSnapshot.capacity;
     if (seedToken === null || seedToken === this.model.config.eosTokenId ||
-        record.lifecyclePhase === 'completed_eos' || record.lifecyclePhase === 'capacity_exhausted' ||
+        record.lifecyclePhase === 'completed_eos' || isCapacityExhausted ||
         kvSnapshot.kvMaskProvenance !== 'token_causal' ||
         requiredKvProvenanceForConfig(config) !== 'token_causal' ||
         kvSnapshot.seqLen + config.blockLength > kvSnapshot.capacity) return null;
@@ -1325,7 +1406,11 @@ export class DiffusionSession {
     const seedAlreadyEmitted = this.isSeedAlreadyEmitted(parent);
     const inputToken = parent.pendingSeedToken!;
 
-    const pastKvs = materializePastKvs(parent.kvSnapshot);
+    const parentKv =
+      parent.kvSnapshot.capacity === this.bounds.kvCapacity
+        ? parent.kvSnapshot
+        : rebaseKvSnapshotCapacity(parent.kvSnapshot, this.bounds.kvCapacity);
+    const pastKvs = materializePastKvs(parentKv);
     const stepForward = runDiffusionForwardPass(this.model, {
       tokenIds: [inputToken],
       maskMode: 'causal',
@@ -1335,7 +1420,7 @@ export class DiffusionSession {
       retainedTraceLayers: this.eagerTraceLayerSet,
     });
     const kvSnapshot = appendNewKvsToSnapshot(
-      parent.kvSnapshot,
+      parentKv,
       stepForward.newKvs,
       [inputToken],
       'token_causal',
@@ -1413,9 +1498,13 @@ export class DiffusionSession {
       );
     }
 
+    const parentKv =
+      parent.kvSnapshot.capacity === this.bounds.kvCapacity
+        ? parent.kvSnapshot
+        : rebaseKvSnapshotCapacity(parent.kvSnapshot, this.bounds.kvCapacity);
     const seedAlreadyEmitted = this.isSeedAlreadyEmitted(parent);
     const blockResult = runDlmBlockCycle(this.model, {
-      kvSnapshot: parent.kvSnapshot,
+      kvSnapshot: parentKv,
       blockIndex: parent.recordIndex,
       blockLength: cfg.blockLength,
       causalContext: cfg.causalContext,
@@ -1487,8 +1576,12 @@ export class DiffusionSession {
     const seedAlreadyEmitted = this.isSeedAlreadyEmitted(parent);
     const seedToken = parent.pendingSeedToken!;
 
+    const parentKv =
+      parent.kvSnapshot.capacity === this.bounds.kvCapacity
+        ? parent.kvSnapshot
+        : rebaseKvSnapshotCapacity(parent.kvSnapshot, this.bounds.kvCapacity);
     const cycle = runLinearSpecCycle(this.model, {
-      kvSnapshot: parent.kvSnapshot,
+      kvSnapshot: parentKv,
       maxEmissions: cfg.maxNewTokens - parent.generatedTokenIds.length - Number(!seedAlreadyEmitted),
       seedToken,
       blockLength: cfg.blockLength,

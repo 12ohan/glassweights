@@ -86,6 +86,7 @@ import {
 } from '../types';
 import {
   auditAtlasRegions,
+  computeSubStepSheetReveal,
   DIFFUSION_EPISTEMIC_NOTE,
   LineBufferBuilder,
   RibbonBufferBuilder,
@@ -226,6 +227,10 @@ export function buildDiffusionEmbeddingCutaway(
   const S = Math.max(1, Math.min(cp.inputTokenIds.length, MAX_BOOKEND_SEQ));
   const activeStep = clampInt(focus.activeStepperStep, 0, DIFFUSION_EMBED_STEPPER_STEPS.length - 1);
   const stepDef = DIFFUSION_EMBED_STEPPER_STEPS[activeStep]!;
+  const activeSubStep =
+    focus.activeStepperSubStep !== undefined && focus.activeStepperSubStep !== null
+      ? focus.activeStepperSubStep
+      : null;
 
   const size = DIFFUSION_BOOKEND_ATLAS_SIZE;
   const writer = createRg32fAtlas(size, size);
@@ -281,6 +286,10 @@ export function buildDiffusionEmbeddingCutaway(
     FRAME_XZ_AXES.axisU,
     FRAME_XZ_AXES.axisN,
   );
+  const tableReveal =
+    activeSubStep !== null && activeStep === 1
+      ? computeSubStepSheetReveal(activeSubStep, DIFFUSION_EMBED_STEPPER_STEPS.length, d, V)
+      : null;
   sheets.push({
     cx: tableCx,
     cy: 0.0,
@@ -295,6 +304,7 @@ export function buildDiffusionEmbeddingCutaway(
     highlight: activeStep === 1 ? SHEET_HL_ACTIVE : activeStep === 2 ? SHEET_HL_DIMMED : SHEET_HL_NORMAL,
     slice: embedSlice,
     frame: tableFrame,
+    ...(tableReveal ?? {}),
   });
   const tableAabb = sheetFrameWorldAabb(tableFrame);
   solidPickBoxes.push({
@@ -319,6 +329,10 @@ export function buildDiffusionEmbeddingCutaway(
     FRAME_XZ_AXES.axisU,
     FRAME_XZ_AXES.axisN,
   );
+  const actReveal =
+    activeSubStep !== null && (activeStep === 0 || activeStep === 2)
+      ? computeSubStepSheetReveal(activeSubStep, DIFFUSION_EMBED_STEPPER_STEPS.length, d, S)
+      : null;
   sheets.push({
     cx: actCx,
     cy: 0.0,
@@ -333,6 +347,7 @@ export function buildDiffusionEmbeddingCutaway(
     highlight: activeStep === 0 ? SHEET_HL_ACTIVE : activeStep === 2 ? SHEET_HL_OPERAND_A : SHEET_HL_PATHWAY,
     slice: activeSlice,
     frame: actFrame,
+    ...(actReveal ?? {}),
   });
   const actAabb = sheetFrameWorldAabb(actFrame);
   solidPickBoxes.push({
@@ -706,6 +721,10 @@ export function buildDiffusionOutputCutaway(
   const cfg = record.configAtStep;
   const activeStep = clampInt(focus.activeStepperStep, 0, DIFFUSION_OUTPUT_STEPPER_STEPS.length - 1);
   const stepDef = DIFFUSION_OUTPUT_STEPPER_STEPS[activeStep]!;
+  const activeSubStep =
+    focus.activeStepperSubStep !== undefined && focus.activeStepperSubStep !== null
+      ? focus.activeStepperSubStep
+      : null;
 
   const size = DIFFUSION_BOOKEND_ATLAS_SIZE;
   const writer = createRg32fAtlas(size, size);
@@ -770,6 +789,10 @@ export function buildDiffusionOutputCutaway(
     FRAME_XZ_AXES.axisU,
     FRAME_XZ_AXES.axisN,
   );
+  const normReveal =
+    activeSubStep !== null && activeStep === 0
+      ? computeSubStepSheetReveal(activeSubStep, DIFFUSION_OUTPUT_STEPPER_STEPS.length, d, S)
+      : null;
   sheets.push({
     cx: normCx,
     cy: 0.0,
@@ -784,6 +807,7 @@ export function buildDiffusionOutputCutaway(
     highlight: activeStep === 0 ? SHEET_HL_ACTIVE : activeStep === 1 ? SHEET_HL_PATHWAY : SHEET_HL_DIMMED,
     slice: normSlice,
     frame: normFrame,
+    ...(normReveal ?? {}),
   });
   const normAabb = sheetFrameWorldAabb(normFrame);
   solidPickBoxes.push({
@@ -807,6 +831,10 @@ export function buildDiffusionOutputCutaway(
     FRAME_XZ_AXES.axisU,
     FRAME_XZ_AXES.axisN,
   );
+  const headReveal =
+    activeSubStep !== null && activeStep === 1
+      ? computeSubStepSheetReveal(activeSubStep, DIFFUSION_OUTPUT_STEPPER_STEPS.length, d, V)
+      : null;
   sheets.push({
     cx: headCx,
     cy: 0.0,
@@ -821,6 +849,7 @@ export function buildDiffusionOutputCutaway(
     highlight: activeStep === 1 ? SHEET_HL_ACTIVE : activeStep === 0 || activeStep === 2 ? SHEET_HL_PATHWAY : SHEET_HL_DIMMED,
     slice: headSlice,
     frame: headFrame,
+    ...(headReveal ?? {}),
   });
   const headAabb = sheetFrameWorldAabb(headFrame);
   solidPickBoxes.push({
@@ -843,6 +872,10 @@ export function buildDiffusionOutputCutaway(
     FRAME_XZ_AXES.axisU,
     FRAME_XZ_AXES.axisN,
   );
+  const logitsReveal =
+    activeSubStep !== null && activeStep === 2
+      ? computeSubStepSheetReveal(activeSubStep, DIFFUSION_OUTPUT_STEPPER_STEPS.length, V, S)
+      : null;
   sheets.push({
     cx: logitsCx,
     cy: 0.0,
@@ -857,6 +890,7 @@ export function buildDiffusionOutputCutaway(
     highlight: activeStep === 2 ? SHEET_HL_ACTIVE : activeStep === 1 ? SHEET_HL_PATHWAY : SHEET_HL_DIMMED,
     slice: logitsSlice,
     frame: logitsFrame,
+    ...(logitsReveal ?? {}),
   });
   const logitsAabb = sheetFrameWorldAabb(logitsFrame);
   solidPickBoxes.push({
@@ -880,6 +914,10 @@ export function buildDiffusionOutputCutaway(
     FRAME_XZ_AXES.axisU,
     FRAME_XZ_AXES.axisN,
   );
+  const probsReveal =
+    activeSubStep !== null && activeStep === 3
+      ? computeSubStepSheetReveal(activeSubStep, DIFFUSION_OUTPUT_STEPPER_STEPS.length, V, S)
+      : null;
   sheets.push({
     cx: probsCx,
     cy: 0.0,
@@ -894,6 +932,7 @@ export function buildDiffusionOutputCutaway(
     highlight: activeStep === 3 ? SHEET_HL_OPERAND_A : activeStep === 2 ? SHEET_HL_NORMAL : SHEET_HL_DIMMED,
     slice: probsSlice,
     frame: probsFrame,
+    ...(probsReveal ?? {}),
   });
   const probsAabb = sheetFrameWorldAabb(probsFrame);
   solidPickBoxes.push({
@@ -931,6 +970,7 @@ export function buildDiffusionOutputCutaway(
     highlight: activeStep === 3 ? SHEET_HL_OPERAND_B : SHEET_HL_DIMMED,
     slice: tempProbsSlice,
     frame: tempFrame,
+    ...(probsReveal ?? {}),
   });
   const tempAabb = sheetFrameWorldAabb(tempFrame);
   solidPickBoxes.push({

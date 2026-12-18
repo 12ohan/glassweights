@@ -87,6 +87,8 @@ import type {
 } from '../types';
 import {
   auditAtlasRegions,
+  computeSubStepPhaseProgress,
+  computeSubStepSheetReveal,
   DIFFUSION_EPISTEMIC_NOTE,
   LineBufferBuilder,
   SheetBufferBuilder,
@@ -454,9 +456,23 @@ export function buildDiffusionSpecVerifyScene(
   const contacts: [number, number, number, number][] = [];
   const activeStep = clampInt(focus.activeStepperStep, 0, DIFFUSION_SPEC_STEPPER_STEPS.length - 1);
   const stepDef = DIFFUSION_SPEC_STEPPER_STEPS[activeStep]!;
+  const activeSubStep =
+    focus.activeStepperSubStep !== undefined && focus.activeStepperSubStep !== null
+      ? focus.activeStepperSubStep
+      : null;
+  const subStepProgress =
+    activeSubStep !== null
+      ? computeSubStepPhaseProgress(activeSubStep, DIFFUSION_SPEC_STEPPER_STEPS.length)
+      : 1;
   const selected = focus.hoveredPartId ?? focus.selectedPartId;
-  const emphasis = (part: string, step: number) =>
-    selected === part ? 1 : activeStep === step ? 0.93 : 0.73;
+  const emphasis = (part: string, step: number, itemFrac?: number) => {
+    if (selected === part) return 1;
+    if (activeStep !== step) return 0.73;
+    if (activeSubStep !== null && itemFrac !== undefined && itemFrac > subStepProgress) {
+      return 0.46;
+    }
+    return 0.93;
+  };
   const lines = new LineBufferBuilder();
   const sheets = new SheetBufferBuilder();
   const flow = new FlowRibbonBuilder();
@@ -498,23 +514,24 @@ export function buildDiffusionSpecVerifyScene(
     });
   }
 
-  // Pack 32-slot KV L2 norms into atlas `(x=0, y=36, cols=32, rows=2)` (row 0 = K, row 1 = V)
-  const kvNorms = new Float32Array(capacity * 2);
+  // Pack capacity-slot KV L2 norms into atlas `(x=0, y=36, cols=atlasKvCols, rows=2)` (row 0 = K, row 1 = V)
+  const atlasKvCols = Math.max(1, Math.min(size, capacity));
+  const kvNorms = new Float32Array(atlasKvCols * 2);
   const croppedByPos = new Map<number, KvPositionSlab>();
   for (const slab of spec.croppedSuffixSlabs) {
     croppedByPos.set(slab.position, slab);
   }
-  for (let pos = 0; pos < capacity; pos++) {
+  for (let pos = 0; pos < atlasKvCols; pos++) {
     const slab = spec.postCropKvSnapshot.slabs[pos] ?? croppedByPos.get(pos) ?? null;
     if (slab) {
       kvNorms[pos] = l2Norm(slab.k);
-      kvNorms[capacity + pos] = l2Norm(slab.v);
+      kvNorms[atlasKvCols + pos] = l2Norm(slab.v);
     }
   }
   const kvNormMax = computeMaxAbs(kvNorms, 0.25);
   for (let r = 0; r < 2; r++) {
-    for (let c = 0; c < capacity; c++) {
-      const val = kvNorms[r * capacity + c]!;
+    for (let c = 0; c < atlasKvCols; c++) {
+      const val = kvNorms[r * atlasKvCols + c]!;
       writer.setTexel(c, 36 + r, val, false);
     }
   }
@@ -522,13 +539,13 @@ export function buildDiffusionSpecVerifyScene(
     id: 'kv_slot_norms',
     x0: 0,
     y0: 36,
-    cols: capacity,
+    cols: atlasKvCols,
     rows: 2,
     mode: 1,
     isMaskOrScore: false,
   });
   slices.kv_slot_norms = {
-    rect: writer.makeRect(0, 36, capacity, 2),
+    rect: writer.makeRect(0, 36, atlasKvCols, 2),
     scale: 1.0 / kvNormMax,
     mode: 1,
   };
@@ -590,8 +607,8 @@ export function buildDiffusionSpecVerifyScene(
       };
     }
 
-    // 3. Pack causal verify mask [B × min(32, cacheLen + B)] at (0, 42) with explicit G ∈ {0, 1} (D24)
-    const verifyKvLen = Math.min(capacity, spec.cacheLenBeforeVerify + B);
+    // 3. Pack causal verify mask [B × min(64, capacity, cacheLen + B)] at (0, 42) with explicit G ∈ {0, 1} (D24)
+    const verifyKvLen = Math.min(size, capacity, spec.cacheLenBeforeVerify + B);
     for (let r = 0; r < B; r++) {
       const maxK = spec.cacheLenBeforeVerify + r;
       for (let c = 0; c < verifyKvLen; c++) {
@@ -650,7 +667,7 @@ export function buildDiffusionSpecVerifyScene(
         center: [x, tileH / 2, draftZ], extent: [tileW, tileH, tileD],
         tint: isSeed ? GLASS.sapphire : isAcceptedDraft ? GLASS.teal : isFirstMismatch ? GLASS.coral : GLASS.slate,
         signal: draftRms[i] / peakRms,
-        opacity: emphasis(`draft_slot_${i}`, 0),
+        opacity: emphasis(`draft_slot_${i}`, 0, (i + 1) / B),
       });
 
       solidPickBoxes.push({
@@ -692,7 +709,7 @@ export function buildDiffusionSpecVerifyScene(
       slabs.push({
         center: [x, tileH / 2, verifyZ], extent: [tileW, tileH, tileD],
         tint: isCorrectionRow ? GLASS.amber : isMatchRow ? GLASS.teal : GLASS.ice,
-        signal: verifySignal(i), opacity: emphasis(`verify_row_${i}`, 1),
+        signal: verifySignal(i), opacity: emphasis(`verify_row_${i}`, 1, (i + 1) / B),
       });
 
       solidPickBoxes.push({
@@ -847,6 +864,10 @@ export function buildDiffusionSpecVerifyScene(
         gridRows: B,
         frame: deltaSheetFrame,
       };
+      const deltaReveal =
+        activeSubStep !== null && activeStep === 0
+          ? computeSubStepSheetReveal(activeSubStep, DIFFUSION_SPEC_STEPPER_STEPS.length, V, B)
+          : null;
       sheets.push({
         cx: deltaCx,
         cy: sheetY,
@@ -861,6 +882,7 @@ export function buildDiffusionSpecVerifyScene(
         highlight: spec.loraEnabled ? SHEET_HL_ACTIVE : SHEET_HL_OPERAND_A,
         slice: slices.draft_lora_delta,
         frame: deltaSheetFrame,
+        ...(deltaReveal ?? {}),
       });
       const dAabb = sheetFrameWorldAabb(deltaSheetFrame);
       solidPickBoxes.push({
@@ -962,11 +984,11 @@ export function buildDiffusionSpecVerifyScene(
   }
 
   // --------------------------------------------------------------------------
-  // COUPLED 0..31 KV CACHE LIFECYCLE STRIP (z = 4.0)
+  // COUPLED 0..(capacity-1) KV CACHE LIFECYCLE STRIP (z = 4.0)
   // --------------------------------------------------------------------------
   const kvStripZ = 4.05;
-  const slotPitch = 0.48;
-  const slotW = 0.40;
+  const slotPitch = capacity > 32 ? (32 * 0.48) / capacity : 0.48;
+  const slotW = capacity > 32 ? slotPitch * (0.40 / 0.48) : 0.40;
   const slotD = 0.72;
   const kvStartX = -((capacity - 1) * slotPitch) * 0.5;
   const postCropLen = spec.postCropKvSnapshot.seqLen;
@@ -999,13 +1021,15 @@ export function buildDiffusionSpecVerifyScene(
       h = 0.24;
     }
 
+    const normIdx = Math.min(atlasKvCols - 1, pos);
     slabs.push({
       center: [x, h / 2, kvStripZ], extent: [slotW, h, slotD], tint,
-      signal: (kvNorms[pos] + kvNorms[capacity + pos]) / (2 * kvNormMax),
-      opacity: stateTag === 'empty_capacity' ? 0.23 : emphasis(`kv_slot_${pos}`, 3),
+      signal: (kvNorms[normIdx] + kvNorms[atlasKvCols + normIdx]) / (2 * kvNormMax),
+      opacity: stateTag === 'empty_capacity' ? 0.23 : emphasis(`kv_slot_${pos}`, 3, (pos + 1) / Math.max(1, preCropLen)),
     });
 
-    if (pos % 4 === 0 || pos === capacity - 1 || pos === kvSnapshot.seqLen - 1) {
+    const tickStride = capacity > 32 ? 8 : 4;
+    if (pos % tickStride === 0 || pos === capacity - 1 || pos === kvSnapshot.seqLen - 1) {
       kvDepthTicks.push({
         token: pos,
         world: [x, 0.08, kvStripZ + slotD * 0.5 + 0.22],
@@ -1041,7 +1065,7 @@ export function buildDiffusionSpecVerifyScene(
     ex: normStripW,
     ey: 0.12,
     ez: 0.54,
-    gridCols: capacity,
+    gridCols: atlasKvCols,
     gridRows: 2,
     sheetKind: SHEET_KIND_STANDARD,
     role: SHEET_ROLE_KV_K,
@@ -1052,7 +1076,7 @@ export function buildDiffusionSpecVerifyScene(
 
   solidPickBoxes.push({
     bayId: 0, partId: 'kv_slot_norms', tensorKey: 'kv_slot_norms',
-    gridCols: capacity, gridRows: 2, frame: normStripFrame,
+    gridCols: atlasKvCols, gridRows: 2, frame: normStripFrame,
     ...sheetFrameWorldAabb(normStripFrame),
   });
   partCatalog.kv_slot_norms = { id:'kv_slot_norms', title:'KV slot norms',
@@ -1242,13 +1266,13 @@ export function buildDiffusionSpecVerifyScene(
       isMasked: false,
       valueText: `${kvSnapshot.seqLen}/${capacity}`,
       equation: spec.statusBanner,
-      subEquation: 'Linear self-speculation requires token_causal KV provenance and seqLen + B <= 32.',
+      subEquation: `Linear self-speculation requires token_causal KV provenance and seqLen + B <= ${capacity}.`,
     };
   }
 
   partCatalog.kv_lifecycle_strip = {
     id: 'kv_lifecycle_strip',
-    title: '0..31 Persistent KV Cache Lifecycle Strip',
+    title: `0..${capacity - 1} Persistent KV Cache Lifecycle Strip`,
     badge: `${kvSnapshot.seqLen}/${capacity} live${!spec.isLiveSpecRecord && spec.hasActiveCycle ? ' · projected '+postCropLen : ''} · ${spec.postCropKvSnapshot.kvMaskProvenance}`,
     summary:
       'Immutable per-position shared KV slabs (20.00 KiB/tok across 40 layers). Shows prefix, accepted verified, real cropped suffix norms, transient draft ghost, and empty capacity.',
@@ -1303,7 +1327,7 @@ export function buildDiffusionSpecVerifyScene(
 
   return {
     viewMode: 'spec_verify',
-    title: 'Speculative Verification & 0..31 KV Lifecycle Strip',
+    title: `Speculative Verification & 0..${capacity - 1} KV Lifecycle Strip`,
     subtitle: `Step ${activeStep + 1}/4 (${stepDef.shortLabel}) · ${spec.statusBanner} · matched=${spec.matchedDraftCount}, accepted=${spec.acceptedCount}, cropped=${spec.croppedSuffixSlabs.length}`,
     layerIndex: null,
     glass: { slabs, floor: { y: 0, radius: 23, spacing: 0.85, contacts } },

@@ -62,7 +62,7 @@ interface PlacedRect {
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const MAX_OPERAND_DOTS = 4;
-const MAX_KV_CAPACITY_TICKS = 32;
+const MAX_KV_CAPACITY_TICKS = 64;
 
 const OPERAND_SWATCH_HEX: Readonly<Record<'indigo' | 'teal' | 'red', string>> = {
   indigo: '#3861BD',

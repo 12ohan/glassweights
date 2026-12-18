@@ -5,12 +5,20 @@ import type { CellPopoverSpec } from '../../shared/overlayLayout';
 import { CELL_TARGET_FILL, CELL_TARGET_FRAME, drawCellHighlight3D, spanFromSheetGrid } from '../../scene/sheetInspector';
 import type { DiffusionAtlasRegionBox, DiffusionPickIdentity } from './types';
 
+export interface InspectSheetOptions {
+  /** Sliding key-window start offset for windowed GQA score/KV sheets (`0` when unwindowed). */
+  readonly keyWindowStart?: number;
+  /** Explicit window label (`"Keys 15..46 of 47"`) appended to badges when windowed. */
+  readonly keyWindowLabel?: string | null;
+}
+
 // The packed region is the physical-axis descriptor. Inspect its actual R/G
 // texel, not a nearby activation selected by the current stepper or head.
 export function inspectSheet(
   cell: DiffusionPickIdentity | null, boxes: readonly PickBox[],
   regions: readonly DiffusionAtlasRegionBox[], data: Float32Array, width: number,
   flow: FlowRibbonBuilder, note: string, detail?: string,
+  options?: InspectSheetOptions,
 ): { formula: LayerFormulaReadout; popover: CellPopoverSpec } | null {
   if (!cell?.tensorKey || cell.row === null || cell.col === null) return null;
   const key = cell.tensorKey;
@@ -31,15 +39,28 @@ export function inspectSheet(
   const span = spanFromSheetGrid({ cx, cy, cz, ex, ey, ez, gridCols:cols, gridRows:rows, frame }, r,r,c,c);
   drawCellHighlight3D(flow, span, CELL_TARGET_FILL, CELL_TARGET_FRAME, 0.022, true);
 
+  const keyOffset = options?.keyWindowStart ?? 0;
+  const keyRowIndexed =
+    key === 'k_full' ||
+    key === 'v_full' ||
+    key === 'rope_cos' ||
+    key === 'rope_sin' ||
+    key === 'llama4_scale';
+  const isKeyWindowedSheet = keyOffset > 0 && (grouped || keyRowIndexed);
+  const absCol = grouped ? keyOffset + c : c;
+  const absRow = keyRowIndexed ? keyOffset + r : r;
+
   const transposed = ['w_q','w_k','w_v','w_gate','w_up','w_down'].includes(key);
   const position = cell.absPosition === null ? '' : ` · p=${cell.absPosition}`;
-  const coords = grouped ? `q=${r}, k=${c}` : `${r},${c}`;
+  const coords = grouped ? `q=${r}, k=${absCol}` : `${absRow},${c}`;
   const coordLabel = `[${coords}]${position}`;
-  const headBadge = [
+  const headParts = [
     cell.qHeadIndex === null ? '' : 'Q'+cell.qHeadIndex,
     cell.kvHeadIndex === null ? '' : 'KV'+cell.kvHeadIndex,
     cell.rotaryPlane === null ? '' : 'plane '+cell.rotaryPlane,
-  ].filter(Boolean).join(' · ') || note;
+    isKeyWindowedSheet && options?.keyWindowLabel ? options.keyWindowLabel : '',
+  ].filter(Boolean);
+  const headBadge = headParts.join(' · ') || note;
   const source = transposed ? `${key}ᵀ[${r},${c}] = ${key}[${c},${r}]`
     : key === 'special_embeddings' ? `embed_tokens[${32+r},${c}]`
     : key === 'active_embeddings' ? `h₀[${r},${c}]`
@@ -47,9 +68,10 @@ export function inspectSheet(
     : `${regionId}[${coords}]`;
   const valueText = isMasked ? (key==='scores' ? '−∞ (masked)' : '0 (masked)') : value.toPrecision(6);
   const equation = `${source} = ${valueText}`;
+  const subParts = [detail ?? note, isKeyWindowedSheet ? options?.keyWindowLabel : null].filter(Boolean);
   const formula: LayerFormulaReadout = {
     tensorLabel: key, coordLabel, headBadge, value, valueText, equation, isMasked,
-    subEquation: detail ?? note,
+    subEquation: subParts.join(' · '),
   };
   return { formula, popover: { world:span.frontPoint, tensorLabel:key, coordLabel, badge:headBadge, equation, valueText } };
 }

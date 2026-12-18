@@ -131,10 +131,6 @@ function layerCenterY(layerIndex0: number): number {
   return -layerIndex0 * LAYER_PITCH_Y - decadesCompleted * DECADE_GAP_Y;
 }
 
-function kvSlotCenterZ(pos0: number): number {
-  return KV_START_Z + pos0 * KV_SLOT_PITCH_Z + KV_SLOT_DEPTH_Z * 0.5;
-}
-
 function formatLayerPartId(layerIndex0: number): string {
   return `layer-${String(layerIndex0 + 1).padStart(2, '0')}`;
 }
@@ -442,10 +438,13 @@ export function buildDiffusionMacroScene(
   };
 
   // --------------------------------------------------------------------------
-  // 4. 0..31 KV CACHE RAIL ALONG `+Z`
+  // 4. 0..(kvCapacity-1) KV CACHE RAIL ALONG `+Z`
   // --------------------------------------------------------------------------
   const kvRailY = layerCenterY(selectedLayer);
   const kvActive = selectedPartId === 'kv_rail' || hoveredPartId === 'kv_rail';
+  const kvPitchZ = kvCapacity > 32 ? (32 * KV_SLOT_PITCH_Z) / kvCapacity : KV_SLOT_PITCH_Z;
+  const kvDepthZ = kvCapacity > 32 ? kvPitchZ * (KV_SLOT_DEPTH_Z / KV_SLOT_PITCH_Z) : KV_SLOT_DEPTH_Z;
+  const slotCenterZ = (pos0: number) => KV_START_Z + pos0 * kvPitchZ + kvDepthZ * 0.5;
 
   // Vertical collector bus on front of GQA stack showing all 40 layers write/read KV
   ribbons.push({
@@ -475,9 +474,9 @@ export function buildDiffusionMacroScene(
 
   // Render committed slabs 0..kvSeqLen-1 and empty ghost ticks kvSeqLen..kvCapacity-1
   for (let pos = 0; pos < kvCapacity; pos++) {
-    const cz = kvSlotCenterZ(pos);
-    const z0 = cz - KV_SLOT_DEPTH_Z * 0.5;
-    const z1 = cz + KV_SLOT_DEPTH_Z * 0.5;
+    const cz = slotCenterZ(pos);
+    const z0 = cz - kvDepthZ * 0.5;
+    const z1 = cz + kvDepthZ * 0.5;
 
     if (pos < kvSeqLen) {
       const slab = ctx.kvSnapshot.slabs[pos];
@@ -488,7 +487,7 @@ export function buildDiffusionMacroScene(
       const end = offset + cfg.kvProjOutDim;
       const level = Math.hypot(rms(slab.k.subarray(offset, end)), rms(slab.v.subarray(offset, end)));
       slabs.push({
-        center: [KV_RAIL_X, kvRailY, cz], extent: [KV_SLAB_EX, KV_SLAB_EY, KV_SLOT_DEPTH_Z],
+        center: [KV_RAIL_X, kvRailY, cz], extent: [KV_SLAB_EX, KV_SLAB_EY, kvDepthZ],
         signal: level / (level + 0.35), opacity: kvActive ? 1 : 0.79,
         tint: kvActive || isLlama4Extended ? GLASS.amber : isCausalSlab ? GLASS.teal : GLASS.cyan,
       });
@@ -518,8 +517,8 @@ export function buildDiffusionMacroScene(
     }
   }
 
-  // Full 0..31 rail perimeter guide & Llama-4 pos=16 threshold line
-  const kvMaxZ = kvSlotCenterZ(kvCapacity - 1) + KV_SLOT_DEPTH_Z * 0.5;
+  // Full 0..(kvCapacity-1) rail perimeter guide & Llama-4 pos=16 threshold line
+  const kvMaxZ = slotCenterZ(kvCapacity - 1) + kvDepthZ * 0.5;
   lines.addDashedFrameXZ(
     KV_RAIL_X - KV_SLAB_EX * 0.5 - 0.12,
     KV_START_Z - 0.10,
@@ -531,7 +530,7 @@ export function buildDiffusionMacroScene(
   );
   if (cfg.rope.originalMaxPositionEmbeddings < kvCapacity) {
     const l4Z =
-      kvSlotCenterZ(cfg.rope.originalMaxPositionEmbeddings) - KV_SLOT_PITCH_Z * 0.5;
+      slotCenterZ(cfg.rope.originalMaxPositionEmbeddings) - kvPitchZ * 0.5;
     lines.addSegment(
       KV_RAIL_X - KV_SLAB_EX * 0.5 - 0.35,
       kvRailY - KV_SLAB_EY * 0.5,
@@ -545,11 +544,11 @@ export function buildDiffusionMacroScene(
     );
   }
 
-  const tickSet = new Set([0, 7, 15, 16, 23, kvCapacity - 1, kvSeqLen - 1]);
+  const tickSet = new Set([0, 7, 15, 16, 23, 31, 32, 47, kvCapacity - 1, kvSeqLen - 1]);
   for (const tok of [...tickSet].filter(t => t >= 0 && t < kvCapacity).sort((a,b) => a-b)) {
     kvDepthTicks.push({
       token: tok,
-      world: [KV_RAIL_X + KV_SLAB_EX * 0.5 + 0.32, kvRailY, kvSlotCenterZ(tok)],
+      world: [KV_RAIL_X + KV_SLAB_EX * 0.5 + 0.32, kvRailY, slotCenterZ(tok)],
     });
   }
 
@@ -575,7 +574,7 @@ export function buildDiffusionMacroScene(
       kvProvenance === 'token_causal'
         ? 'token_causal · 40L × 8KV × dHead=8 (20 KiB/tok)'
         : 'block_bidirectional · 40L × 8KV × dHead=8 (20 KiB/tok)',
-    world: [KV_RAIL_X, kvRailY + KV_SLAB_EY * 0.5 + 0.45, kvSlotCenterZ(Math.min(kvCapacity - 1, Math.max(0, kvSeqLen - 1)))],
+    world: [KV_RAIL_X, kvRailY + KV_SLAB_EY * 0.5 + 0.45, slotCenterZ(Math.min(kvCapacity - 1, Math.max(0, kvSeqLen - 1)))],
     bayId: 42,
     partId: 'kv_rail',
     tone: kvProvenance === 'token_causal' ? 'default' : 'cyan',
@@ -584,7 +583,7 @@ export function buildDiffusionMacroScene(
   });
   partCatalog['kv_rail'] = {
     id: 'kv_rail',
-    title: '0..31 Persistent KV Cache Rail',
+    title: `0..${kvCapacity - 1} Persistent KV Cache Rail`,
     badge: `${kvSeqLen}/${kvCapacity} slots · ${kvProvenance}`,
     summary:
       'Immutable per-position shared KV slab pool across all 40 layers (8 KV heads × 8 headDim × K/V = 20.00 KiB/tok). Active slabs distinguish token_causal vs block_bidirectional provenance; pos >= 16 triggers live Llama-4 query temperature scaling.',

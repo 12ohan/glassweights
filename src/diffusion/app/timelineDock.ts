@@ -29,6 +29,10 @@ import type {
   DiffusionSessionRecord,
   DiffusionSessionRecordKind,
 } from '../types';
+import {
+  formatTimelinePlayButtonLabel,
+  resolveTimelinePlayButtonKind,
+} from './playbackController';
 
 // ============================================================================
 // PURE HEADLESS TIMELINE & A11Y HELPERS
@@ -317,10 +321,22 @@ export function isReducedMotionPreferred(
 export interface DiffusionTimelineDockCallbacks {
   onSeekRecord(recordId: string, branchId: string): void;
   onDeleteBranch(branchId: string): void;
+  onTogglePlay?(): void;
+  onToggleLoop?(): void;
+  onScrubIndex?(index: number): void;
+}
+
+export interface DiffusionTimelinePlaybackUiState {
+  readonly playing: boolean;
+  readonly loop: boolean;
+  readonly canStreamFromSingle: boolean;
 }
 
 export interface DiffusionTimelineDockController {
-  update(state: DiffusionTimelineDockState): void;
+  update(
+    state: DiffusionTimelineDockState,
+    playback?: DiffusionTimelinePlaybackUiState,
+  ): void;
   getElement(): HTMLElement;
   dispose(): void;
 }
@@ -371,7 +387,49 @@ export function createDiffusionTimelineDock(
   memoryTrack.appendChild(memoryFill);
   memoryWrap.append(memoryText, memoryTrack);
 
-  header.append(titleWrap);
+  // Compact playback + opt-in Loop + O(1) range scrubber cluster
+  const playControls = el('div', 'df-timeline-controls');
+  playControls.dataset.testid = 'diffusion-timeline-controls';
+
+  const playBtn = el('button', 'df-timeline-ctrl-btn df-timeline-play-btn', '▶ Play');
+  playBtn.type = 'button';
+  playBtn.dataset.testid = 'diffusion-timeline-play';
+  playBtn.setAttribute('aria-pressed', 'false');
+  playBtn.title = 'Play / Replay recorded branch or stream 1 live step per tick from Prefill #0';
+  playBtn.addEventListener('click', () => {
+    callbacks.onTogglePlay?.();
+  });
+
+  const loopBtn = el('button', 'df-timeline-ctrl-btn df-timeline-loop-btn', 'Loop');
+  loopBtn.type = 'button';
+  loopBtn.dataset.testid = 'diffusion-timeline-loop';
+  loopBtn.setAttribute('aria-pressed', 'false');
+  loopBtn.title = 'Opt-in Loop (default OFF · 1500 ms end dwell before wrapping)';
+  loopBtn.addEventListener('click', () => {
+    callbacks.onToggleLoop?.();
+  });
+
+  const scrubSlider = el('input', 'df-range df-timeline-scrubber');
+  scrubSlider.type = 'range';
+  scrubSlider.min = '0';
+  scrubSlider.max = '0';
+  scrubSlider.step = '1';
+  scrubSlider.value = '0';
+  scrubSlider.dataset.testid = 'diffusion-timeline-scrubber';
+  scrubSlider.setAttribute('aria-label', 'Scrub active branch timeline steps');
+  scrubSlider.addEventListener('input', () => {
+    const idx = Number.parseInt(scrubSlider.value, 10);
+    if (Number.isInteger(idx) && idx >= 0) {
+      callbacks.onScrubIndex?.(idx);
+    }
+  });
+
+  const scrubLabel = el('span', 'df-timeline-scrub-label', '1/1');
+  scrubLabel.dataset.testid = 'diffusion-timeline-scrub-label';
+
+  playControls.append(playBtn, loopBtn, scrubSlider, scrubLabel);
+
+  header.append(titleWrap, playControls);
   if (sessionStats) header.appendChild(sessionStats);
   header.appendChild(memoryWrap);
 
@@ -382,12 +440,46 @@ export function createDiffusionTimelineDock(
   host.appendChild(root);
 
   let disposed = false;
+  let lastScrolledActiveKey: string | null = null;
 
-  function update(state: DiffusionTimelineDockState): void {
+  function update(
+    state: DiffusionTimelineDockState,
+    playback?: DiffusionTimelinePlaybackUiState,
+  ): void {
     if (disposed) return;
 
     root.classList.toggle('is-readonly', state.isReadOnly);
     readOnlyBadge.hidden = !state.isReadOnly;
+
+    // Sync Play / Replay / Pause, opt-in Loop, and O(1) range scrubber
+    const activeBranch = state.branches.find((b) => b.isActive) ?? state.branches[0] ?? null;
+    const activeNodeCount = activeBranch ? activeBranch.nodes.length : 0;
+    const activeNodeIdx = activeBranch
+      ? Math.max(0, activeBranch.nodes.findIndex((n) => n.isActive))
+      : 0;
+    const isPlaying = playback?.playing === true;
+    const isLoop = playback?.loop === true;
+    const canStream = playback?.canStreamFromSingle !== false;
+
+    const btnKind = resolveTimelinePlayButtonKind(isPlaying, activeNodeCount, activeNodeIdx);
+    playBtn.textContent = formatTimelinePlayButtonLabel(btnKind);
+    playBtn.classList.toggle('is-playing', isPlaying);
+    playBtn.setAttribute('aria-pressed', String(isPlaying));
+    playBtn.disabled =
+      state.isReadOnly ||
+      activeNodeCount === 0 ||
+      (activeNodeCount === 1 && !canStream && !isPlaying);
+
+    loopBtn.classList.toggle('is-active', isLoop);
+    loopBtn.setAttribute('aria-pressed', String(isLoop));
+    loopBtn.disabled = state.isReadOnly;
+
+    const maxScrub = Math.max(0, activeNodeCount - 1);
+    scrubSlider.max = String(maxScrub);
+    scrubSlider.value = String(Math.min(maxScrub, activeNodeIdx));
+    scrubSlider.disabled = state.isReadOnly || maxScrub <= 0;
+    scrubLabel.textContent =
+      activeNodeCount > 0 ? `${Math.min(activeNodeCount, activeNodeIdx + 1)}/${activeNodeCount}` : '0/0';
 
     memoryText.textContent = state.memoryLabel;
     memoryFill.style.width = `${state.memoryBarPct.toFixed(1)}%`;
@@ -399,6 +491,7 @@ export function createDiffusionTimelineDock(
     }
 
     lanesWrap.innerHTML = '';
+    let activeNodeEl: HTMLButtonElement | null = null;
 
     for (const branch of state.branches) {
       const row = el('div', 'df-timeline-branch');
@@ -447,6 +540,7 @@ export function createDiffusionTimelineDock(
         if (node.isActive) {
           btn.classList.add('is-active');
           btn.setAttribute('aria-current', 'step');
+          activeNodeEl = btn;
         }
         if (node.isForkSource) btn.classList.add('is-fork-source');
         if (node.hasGuardWarning) btn.classList.add('has-warning');
@@ -478,6 +572,14 @@ export function createDiffusionTimelineDock(
 
       row.append(meta, nodesTrack);
       lanesWrap.appendChild(row);
+    }
+
+    const activeKey = `${state.activeBranchId}:${state.activeRecordId ?? ''}`;
+    if (activeNodeEl && activeKey !== lastScrolledActiveKey) {
+      lastScrolledActiveKey = activeKey;
+      if (typeof activeNodeEl.scrollIntoView === 'function') {
+        activeNodeEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
     }
   }
 

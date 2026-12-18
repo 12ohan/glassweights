@@ -33,8 +33,9 @@ import {
 } from './sampler';
 import { checkKvCapacityForStep } from './spec';
 import { runLinearSpecCycle } from './speculative';
-import type {
-  BrowserGuardFlags,
+import {
+  DIFFUSION_MAX_KV_CAPACITY,
+  type BrowserGuardFlags,
   CroppedKvProvenance,
   DiffusionExecutionOptions,
   DiffusionExecutionResult,
@@ -146,9 +147,13 @@ function validateCommonOptions(
   }
 
   const kvCapacity = options.kvCapacity ?? model.config.kvCapacity;
-  if (!Number.isInteger(kvCapacity) || kvCapacity < promptLen) {
+  if (
+    !Number.isInteger(kvCapacity) ||
+    kvCapacity < promptLen ||
+    kvCapacity > DIFFUSION_MAX_KV_CAPACITY
+  ) {
     throw new RangeError(
-      `kvCapacity (${kvCapacity}) must be an integer >= promptTokenIds.length (${promptLen})`,
+      `kvCapacity (${kvCapacity}) must be an integer in [${promptLen}, ${DIFFUSION_MAX_KV_CAPACITY}]`,
     );
   }
 
