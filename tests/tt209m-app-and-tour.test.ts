@@ -406,3 +406,45 @@ it('discloses EDLM batch-equivalent NFE alongside actual serial Tower A calls (#
   expect(txt).toContain('NFE=33 batch-equivalent');
   expect(txt).toContain('8 serial Tower A calls');
 });
+
+it('distinguishes Replay pending vs Replay unavailable vs Missing replay in View 5 top KPIs (P3-1)', async () => {
+  const traces = await loadTt209mTraces();
+  const s = createTt209mSession({ activeArmId: 'arm3_dilution', e3aItemIdx: 0 });
+  const spec = s.getSpec();
+  const state = s.getState();
+
+  const extractTopKpis = (html: string): string => {
+    const m = html.match(/Active Arm Bidir Margin[\s\S]*?Stage D Reversal Acc/);
+    expect(m).toBeTruthy();
+    return m![0]!;
+  };
+
+  // Pending: traces === null, no error
+  const pendingHtml = buildRepairViewHtml(spec, state, null, null).html;
+  const pendingKpis = extractTopKpis(pendingHtml);
+  expect(pendingKpis).toContain('Replay pending');
+  expect(pendingKpis).not.toContain('Replay unavailable');
+  expect(pendingKpis).not.toContain('Not measured here');
+
+  // Failed: traces === null, tracesError != null
+  const errorHtml = buildRepairViewHtml(spec, state, null, 'HTTP 503 offline').html;
+  const errorKpis = extractTopKpis(errorHtml);
+  expect(errorKpis).toContain('Replay unavailable');
+  expect(errorKpis).not.toContain('Replay pending');
+  expect(errorKpis).not.toContain('Not measured here');
+
+  // Missing arm entry when traces loaded
+  const partial = structuredClone(traces);
+  Reflect.deleteProperty(partial.diffusionRepairTrace.e3a.items[0]!.byArm, 'arm3_dilution');
+  const missingHtml = buildRepairViewHtml(spec, state, partial, null).html;
+  const missingKpis = extractTopKpis(missingHtml);
+  expect(missingKpis).toContain('Missing replay');
+  expect(missingKpis).not.toContain('Not measured here');
+
+  // Loaded: renders measured margins in nats
+  const loadedHtml = buildRepairViewHtml(spec, state, traces, null).html;
+  const loadedKpis = extractTopKpis(loadedHtml);
+  expect(loadedKpis).toContain('nats');
+  expect(loadedKpis).not.toContain('Replay pending');
+  expect(loadedKpis).not.toContain('Replay unavailable');
+});

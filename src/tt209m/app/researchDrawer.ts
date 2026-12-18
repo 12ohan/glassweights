@@ -5,10 +5,17 @@
 
 import { handleTablistKeydown, syncRovingTabindex } from '../../shared/a11y';
 import { unpackFlatTensor2D } from '../dataLoader';
-import { TT209M_SESSION_RAM_CAP_BYTES, type TwoTower209mSession } from '../session';
+import {
+  TT209M_MINI_DEFAULT_STEPS,
+  TT209M_MINI_STEP_PRESETS,
+  type MiniTrajectoryRunResult,
+  type Tt209mMiniStepPreset,
+} from '../miniEngine';
+import { toCoreArm, TT209M_SESSION_RAM_CAP_BYTES, type TwoTower209mSession } from '../session';
 import {
   CORE_ARM_IDS,
   ALL_ARM_IDS,
+  TT209M_MINI_CONFIG,
   type Tt209mFindingEntry,
   type Tt209mSpecBundle,
   escapeHtml,
@@ -17,6 +24,7 @@ import {
   type Tt209mCoreArmId,
   type Tt209mTracesBundle,
 } from '../types';
+import { createTt209mTimelinePlayer } from './timelinePlayback';
 import type { Tt209mDrawerTabId } from './types';
 
 // Derive corrections without altering the immutable exporter record.
@@ -54,7 +62,12 @@ function ledgerBadgeClass(primaryTag: string): string {
   return 'tt209m-badge-t4';
 }
 
-interface DrawerState { ledgerFilter: string; miniArm: Tt209mCoreArmId | null }
+interface DrawerState {
+  ledgerFilter: string;
+  miniArm: Tt209mCoreArmId | null;
+  miniSteps?: Tt209mMiniStepPreset;
+  miniStepIdx?: number;
+}
 
 export interface Tt209mResearchDrawerHandle {
   snapshot(): DrawerState;
@@ -64,6 +77,7 @@ export interface Tt209mResearchDrawerHandle {
   getTab(): Tt209mDrawerTabId;
   setOpen(open: boolean): void;
   setTab(tab: Tt209mDrawerTabId): void;
+  pausePlayback(): void;
   update(traces: Tt209mTracesBundle | null, tracesError?: string | null): void;
   destroy(): void;
 }
@@ -84,6 +98,106 @@ export function createTt209mResearchDrawer(
   let latestTracesError: string | null = null;
   let drawerMiniArmOverride: Tt209mCoreArmId | null = null;
   let lastSyncedActiveArm = session.getState().activeArmId;
+  let miniTargetSteps: Tt209mMiniStepPreset = TT209M_MINI_DEFAULT_STEPS;
+  let miniStepIdx = 0;
+
+  const normalizeStepPreset = (raw: number | undefined): Tt209mMiniStepPreset => {
+    for (const preset of TT209M_MINI_STEP_PRESETS) {
+      if (preset === raw) return preset;
+    }
+    return TT209M_MINI_DEFAULT_STEPS;
+  };
+
+  const resolveArmOverride = (): Tt209mCoreArmId | undefined => {
+    const curStateArm = session.getState().activeArmId;
+    if (curStateArm !== lastSyncedActiveArm) {
+      lastSyncedActiveArm = curStateArm;
+      drawerMiniArmOverride = null;
+    }
+    return drawerMiniArmOverride ?? undefined;
+  };
+
+  const getMatchingTrajectory = (activeArmId: Tt209mCoreArmId): MiniTrajectoryRunResult | null => {
+    const traj = session.peekMiniTrajectory();
+    if (!traj || traj.armId !== activeArmId) return null;
+    return traj;
+  };
+
+  const renderTrajectoryReadoutHtml = (
+    traj: MiniTrajectoryRunResult | null,
+    stepIdx: number,
+  ): string => {
+    if (!traj || traj.steps.length === 0) {
+      return `<div class="tt209m-mini-traj-empty">Ready (${miniTargetSteps} steps default · press ▶ Play or pick 4 / 16 / 32 / 40 to execute real multi-block miniature TwoTower denoising).</div>`;
+    }
+    const clampedIdx = Math.max(0, Math.min(traj.steps.length - 1, stepIdx));
+    const frame = traj.steps[clampedIdx]!;
+    const pillsHtml = frame.blockTokens
+      .map((tid, slot) => {
+        const isMask = tid === TT209M_MINI_CONFIG.maskId;
+        const isNew = slot === frame.unmaskedSlot;
+        return `<span class="tt209m-mini-slot-pill ${isMask ? 'is-masked' : isNew ? 'is-new' : 'is-unmasked'}">s${slot}:${isMask ? '[M]' : `#${tid}`}</span>`;
+      })
+      .join('');
+    return `
+      <div class="tt209m-mini-traj-line">
+        <b>B${frame.blockIndex}</b> (cache ${frame.cacheLen} tok${frame.blockCommitted ? ' · committed' : ''}) · s${frame.unmaskedSlot} → <b>#${frame.sampledTokenId}</b> (p=${formatSafeFixed(frame.sampledProb, 3)}) · H=${formatSafeFixed(frame.meanEntropy, 3)} / min ${formatSafeFixed(frame.minEntropy, 3)} nats
+      </div>
+      <div class="tt209m-mini-slot-row">${pillsHtml}</div>
+      <div class="tt209m-mini-traj-meta">Denoises: ${traj.denoiseCalls} · Tower A commits: ${traj.towerACommitCalls} · Final cache: ${traj.finalCacheLen} tok · Buffer: ${(traj.byteLength / 1024).toFixed(2)} KiB</div>
+    `;
+  };
+
+  const updateMiniTrajectoryDom = (): void => {
+    if (!open || tab !== 'sim') return;
+    const activeMeta = session.peekBranchMeta();
+    const activeArmId = activeMeta?.armId ?? toCoreArm(session.getState().activeArmId);
+    const traj = getMatchingTrajectory(activeArmId);
+    const totalSteps = traj ? traj.steps.length : miniTargetSteps;
+    const maxIdx = Math.max(0, totalSteps - 1);
+    miniStepIdx = traj ? Math.max(0, Math.min(maxIdx, miniStepIdx)) : 0;
+
+    const playBtn = body.querySelector<HTMLButtonElement>('[data-testid="tt209m-mini-play"]');
+    const loopBtn = body.querySelector<HTMLButtonElement>('[data-testid="tt209m-mini-loop"]');
+    const slider = body.querySelector<HTMLInputElement>('[data-testid="tt209m-mini-step-slider"]');
+    const stepLbl = body.querySelector<HTMLElement>('[data-mini-step-label]');
+    const readout = body.querySelector<HTMLElement>('[data-testid="tt209m-mini-trajectory-readout"]');
+
+    if (!playBtn || !loopBtn || !slider || !stepLbl || !readout) {
+      render();
+      return;
+    }
+
+    const playing = miniPlayer.isPlaying();
+    const looping = miniPlayer.isLooping();
+    playBtn.textContent = miniPlayer.getButtonLabel();
+    playBtn.classList.toggle('is-active', playing);
+    playBtn.setAttribute('aria-pressed', String(playing));
+
+    loopBtn.classList.toggle('is-active', looping);
+    loopBtn.setAttribute('aria-pressed', String(looping));
+
+    slider.max = String(maxIdx);
+    slider.value = String(miniStepIdx);
+    stepLbl.textContent = `${miniStepIdx + 1}/${totalSteps}`;
+    readout.innerHTML = renderTrajectoryReadoutHtml(traj, miniStepIdx);
+  };
+
+  const miniPlayer = createTt209mTimelinePlayer({
+    stepIntervalMs: 320,
+    getIndex: () => miniStepIdx,
+    getMaxIndex: () => {
+      const traj = session.peekMiniTrajectory();
+      return traj ? Math.max(0, traj.steps.length - 1) : Math.max(0, miniTargetSteps - 1);
+    },
+    setIndex: (nextIdx) => {
+      miniStepIdx = nextIdx;
+    },
+    canPlay: () => open && tab === 'sim' && session.peekMiniTrajectory() !== null,
+    onStateChange: () => {
+      updateMiniTrajectoryDom();
+    },
+  });
 
   const root = document.createElement('aside');
   root.className = 'tt209m-drawer';
@@ -224,6 +338,18 @@ export function createTt209mResearchDrawer(
       const armBtns = CORE_ARM_IDS.map(
         (id) => `<button type="button" class="tt209m-chip ${activeBranch.armId === id ? 'is-active' : ''}" data-mini-arm="${id}">${id}</button>`,
       ).join('');
+      const traj = activeBranch.trajectory && activeBranch.trajectory.armId === activeBranch.armId
+        ? activeBranch.trajectory
+        : null;
+      const totalSteps = traj ? traj.steps.length : miniTargetSteps;
+      const maxIdx = Math.max(0, totalSteps - 1);
+      miniStepIdx = traj ? Math.max(0, Math.min(maxIdx, miniStepIdx)) : 0;
+      const stepBtns = TT209M_MINI_STEP_PRESETS.map(
+        (n) => `<button type="button" class="tt209m-chip ${miniTargetSteps === n ? 'is-active' : ''}" data-testid="tt209m-mini-steps-${n}" data-mini-steps="${n}" aria-pressed="${miniTargetSteps === n}">${n}</button>`,
+      ).join('');
+      const playLabel = miniPlayer.getButtonLabel();
+      const playing = miniPlayer.isPlaying();
+      const looping = miniPlayer.isLooping();
 
       bodyHtml = `
         <div class="tt209m-drawer-section">
@@ -238,6 +364,21 @@ export function createTt209mResearchDrawer(
             <button type="button" class="tt209m-btn" data-testid="tt209m-mini-run-mbe" data-mini-action="mbe">Test MBE Rollback</button>
             <button type="button" class="tt209m-btn" data-testid="tt209m-mini-run-edlm" data-mini-action="edlm">Run EDLM k=8</button>
             <button type="button" class="tt209m-btn" data-testid="tt209m-mini-fork" data-mini-action="fork">Fork Branch (${branches.length}/3)</button>
+          </div>
+          <div class="tt209m-mini-traj-card">
+            <div class="tt209m-mini-traj-head">
+              <span>Live Trajectory Steps</span>
+              <div class="tt209m-chip-row tt209m-mini-steps-row">${stepBtns}</div>
+            </div>
+            <div class="tt209m-mini-traj-controls">
+              <button type="button" class="tt209m-btn ${playing ? 'is-active' : ''}" data-testid="tt209m-mini-play" data-mini-action="togglePlay" aria-pressed="${playing}">${playLabel}</button>
+              <button type="button" class="tt209m-btn ${looping ? 'is-active' : ''}" data-testid="tt209m-mini-loop" data-mini-action="toggleLoop" aria-pressed="${looping}">Loop</button>
+              <label class="tt209m-dock-field tt209m-mini-scrubber">
+                <span>Step <b data-mini-step-label>${miniStepIdx + 1}/${totalSteps}</b></span>
+                <input type="range" min="0" max="${maxIdx}" value="${miniStepIdx}" data-testid="tt209m-mini-step-slider" data-mini-range="step" />
+              </label>
+            </div>
+            <div class="tt209m-mini-traj-readout" data-testid="tt209m-mini-trajectory-readout">${renderTrajectoryReadoutHtml(traj, miniStepIdx)}</div>
           </div>
           <div class="tt209m-chip-row">${branchBtns}</div>
           <div class="tt209m-mini-results" data-testid="tt209m-mini-results">
@@ -261,7 +402,7 @@ export function createTt209mResearchDrawer(
     body.setAttribute('aria-labelledby', tabs[selected].id);
     body.innerHTML = bodyHtml;
     if (identity) {
-      const field = ['testid', 'ledgerFilter', 'branchId', 'miniArm'].find(key => identity[key]);
+      const field = ['testid', 'ledgerFilter', 'branchId', 'miniArm', 'miniSteps'].find(key => identity[key]);
       if (field) {
         const match = Array.from(body.querySelectorAll('button')).find(b => b.dataset[field] === identity[field]);
         (match ?? tabs[selected]).focus({ preventScroll: true });
@@ -279,7 +420,9 @@ export function createTt209mResearchDrawer(
     }
     const tabBtn = target.closest<HTMLElement>('[data-drawer-tab]');
     if (tabBtn) {
-      tab = (tabBtn.dataset.drawerTab as Tt209mDrawerTabId) ?? 'inspect';
+      const nextTab = (tabBtn.dataset.drawerTab as Tt209mDrawerTabId) ?? 'inspect';
+      if (nextTab !== tab) miniPlayer.pause({ silent: true });
+      tab = nextTab;
       render();
       callbacks.onStateChanged();
       return;
@@ -290,11 +433,23 @@ export function createTt209mResearchDrawer(
       render();
       return;
     }
+    const miniStepsBtn = target.closest<HTMLElement>('[data-mini-steps]');
+    if (miniStepsBtn) {
+      miniPlayer.pause({ silent: true });
+      miniTargetSteps = normalizeStepPreset(Number(miniStepsBtn.dataset.miniSteps));
+      miniStepIdx = 0;
+      session.runMiniTrajectory(miniTargetSteps, resolveArmOverride());
+      render();
+      callbacks.onStateChanged();
+      return;
+    }
     const miniArmBtn = target.closest<HTMLElement>('[data-mini-arm]');
     if (miniArmBtn) {
+      miniPlayer.pause({ silent: true });
       const arm = miniArmBtn.dataset.miniArm as Tt209mCoreArmId;
       drawerMiniArmOverride = arm;
       lastSyncedActiveArm = session.getState().activeArmId;
+      miniStepIdx = 0;
       session.runMiniForward(arm);
       render();
       callbacks.onStateChanged();
@@ -302,39 +457,101 @@ export function createTt209mResearchDrawer(
     }
     const branchBtn = target.closest<HTMLElement>('[data-branch-id]');
     if (branchBtn && branchBtn.dataset.branchId) {
+      miniPlayer.pause({ silent: true });
       session.switchMiniBranch(branchBtn.dataset.branchId);
-      drawerMiniArmOverride = session.getActiveBranch().armId;
+      const activeBr = session.getActiveBranch();
+      drawerMiniArmOverride = activeBr.armId;
       lastSyncedActiveArm = session.getState().activeArmId;
+      if (activeBr.trajectory) {
+        miniTargetSteps = normalizeStepPreset(activeBr.trajectory.totalSteps);
+      }
+      miniStepIdx = 0;
       render();
       callbacks.onStateChanged();
       return;
     }
     const actionBtn = target.closest<HTMLElement>('[data-mini-action]');
     if (actionBtn) {
-      const curStateArm = session.getState().activeArmId;
-      if (curStateArm !== lastSyncedActiveArm) {
-        lastSyncedActiveArm = curStateArm;
-        drawerMiniArmOverride = null;
-      }
-      const armArg = drawerMiniArmOverride ?? undefined;
+      const armArg = resolveArmOverride();
       const action = actionBtn.dataset.miniAction;
-      if (action === 'forward') session.runMiniForward(armArg);
-      else if (action === 'mbe') session.runMiniMbeCheck(armArg);
-      else if (action === 'edlm') session.runMiniSampler('edlm_k8', armArg);
-      else if (action === 'fork') session.forkMiniBranch();
+      if (action === 'togglePlay') {
+        if (miniPlayer.isPlaying()) {
+          miniPlayer.pause();
+        } else {
+          const targetArm = armArg ?? toCoreArm(session.getState().activeArmId);
+          const curTraj = session.peekMiniTrajectory();
+          if (!curTraj || curTraj.armId !== targetArm || curTraj.totalSteps !== miniTargetSteps) {
+            session.runMiniTrajectory(miniTargetSteps, armArg);
+            miniStepIdx = 0;
+            render();
+            callbacks.onStateChanged();
+          }
+          miniPlayer.play();
+        }
+        return;
+      }
+      if (action === 'toggleLoop') {
+        miniPlayer.toggleLoop();
+        return;
+      }
+      miniPlayer.pause({ silent: true });
+      if (action === 'forward') {
+        miniStepIdx = 0;
+        session.runMiniForward(armArg);
+      } else if (action === 'mbe') {
+        session.runMiniMbeCheck(armArg);
+        if (!session.peekMiniTrajectory()) miniStepIdx = 0;
+      } else if (action === 'edlm') {
+        session.runMiniSampler('edlm_k8', armArg);
+        if (!session.peekMiniTrajectory()) miniStepIdx = 0;
+      } else if (action === 'fork') {
+        miniStepIdx = 0;
+        session.forkMiniBranch();
+      }
       render();
       callbacks.onStateChanged();
     }
   };
 
+  const onInput = (ev: Event): void => {
+    const target = ev.target as HTMLInputElement | null;
+    if (!target || target.dataset.miniRange !== 'step') return;
+    miniPlayer.pause({ silent: true });
+    const nextIdx = Number(target.value);
+    const armArg = resolveArmOverride();
+    const targetArm = armArg ?? toCoreArm(session.getState().activeArmId);
+    let curTraj = session.peekMiniTrajectory();
+    if (!curTraj || curTraj.armId !== targetArm || curTraj.totalSteps !== miniTargetSteps) {
+      curTraj = session.runMiniTrajectory(miniTargetSteps, armArg);
+      miniStepIdx = Math.max(0, Math.min(curTraj.steps.length - 1, Math.trunc(nextIdx) || 0));
+      render();
+      callbacks.onStateChanged();
+      return;
+    }
+    miniStepIdx = Math.max(0, Math.min(curTraj.steps.length - 1, Math.trunc(nextIdx) || 0));
+    updateMiniTrajectoryDom();
+  };
+
   root.addEventListener('click', onClick);
+  root.addEventListener('input', onInput);
+  root.addEventListener('change', onInput);
 
   return {
     root,
-    snapshot: () => ({ ledgerFilter, miniArm: drawerMiniArmOverride }),
+    snapshot: () => ({
+      ledgerFilter,
+      miniArm: drawerMiniArmOverride,
+      miniSteps: miniTargetSteps,
+      miniStepIdx,
+    }),
     restore(state, nextTab, nextOpen) {
+      miniPlayer.pause({ silent: true });
       ledgerFilter = state.ledgerFilter;
       drawerMiniArmOverride = state.miniArm;
+      miniTargetSteps = normalizeStepPreset(state.miniSteps);
+      miniStepIdx = typeof state.miniStepIdx === 'number' && Number.isFinite(state.miniStepIdx)
+        ? Math.max(0, Math.trunc(state.miniStepIdx))
+        : 0;
       lastSyncedActiveArm = session.getState().activeArmId;
       tab = nextTab;
       open = nextOpen;
@@ -344,13 +561,18 @@ export function createTt209mResearchDrawer(
     getTab: () => tab,
     setOpen(nextOpen) {
       if (open !== nextOpen) {
+        if (!nextOpen) miniPlayer.pause({ silent: true });
         open = nextOpen;
         render();
       }
     },
     setTab(nextTab) {
+      if (tab !== nextTab) miniPlayer.pause({ silent: true });
       tab = nextTab;
       if (open) render();
+    },
+    pausePlayback() {
+      miniPlayer.pause();
     },
     update(traces, tracesError = null) {
       latestTraces = traces;
@@ -359,11 +581,15 @@ export function createTt209mResearchDrawer(
       if (curStateArm !== lastSyncedActiveArm) {
         lastSyncedActiveArm = curStateArm;
         drawerMiniArmOverride = null;
+        miniPlayer.pause({ silent: true });
       }
       if (open) render();
     },
     destroy() {
+      miniPlayer.dispose();
       root.removeEventListener('click', onClick);
+      root.removeEventListener('input', onInput);
+      root.removeEventListener('change', onInput);
       root.removeEventListener('keydown', onKey);
       if (root.parentNode) root.parentNode.removeChild(root);
     },

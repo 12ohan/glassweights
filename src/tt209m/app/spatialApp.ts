@@ -14,6 +14,11 @@ import {
 } from '../../shared/a11y';
 import { MODEL_REGISTRY, type ModelEntryMeta } from '../../shared/modelRegistry';
 import { mountModelSwitcher, type ModelSwitcherHandle } from '../../shared/modelSwitcher';
+import {
+  readViewQueryParams,
+  syncViewQueryParams,
+  watchDevicePixelRatio,
+} from '../../shared/playback';
 import { loadTt209mTraces } from '../dataLoader';
 import { buildTt209mSpatialScene, isTt209mSpatial3DView, TT209M_VIEW_DESCRIPTORS } from '../scene';
 import type { Tt209mSpatialScene } from '../scene/types';
@@ -30,6 +35,7 @@ import {
 import { renderTt209mNative2DView } from './charts2d';
 import { createTt209mResearchDrawer, type Tt209mResearchDrawerHandle } from './researchDrawer';
 import { createTt209mSpatialOverlay, type Tt209mSpatialOverlayHandle } from './spatialOverlay';
+import { createTt209mTimelinePlayer } from './timelinePlayback';
 import {
   TT209M_APP_THEME,
   TT209M_STANDALONE_MODEL_META,
@@ -154,6 +160,32 @@ export function buildTt209mSwitcherEntries(
   return Object.freeze([...registry, TT209M_STANDALONE_MODEL_META]);
 }
 
+const VALID_TT209M_VIEW_IDS: readonly Tt209mViewId[] = TT209M_VIEW_DESCRIPTORS.map((d) => d.id);
+
+export function resolveTt209mInitialQueryState(
+  options: Tt209mAppMountOptions = {},
+  search?: string,
+): {
+  readonly viewId: Tt209mViewId;
+  readonly e3aStep?: number;
+  readonly samplerBlockIdx?: number;
+  readonly hadQuery: boolean;
+} {
+  const { view, step } = readViewQueryParams(search);
+  const queryView =
+    view && (VALID_TT209M_VIEW_IDS as readonly string[]).includes(view)
+      ? (view as Tt209mViewId)
+      : null;
+  const viewId: Tt209mViewId = options.initialView ?? queryView ?? 'macro';
+  const clampedStep = step !== null ? Math.max(0, Math.min(15, step)) : null;
+  return {
+    viewId,
+    ...(viewId === 'repair' && clampedStep !== null ? { e3aStep: clampedStep } : {}),
+    ...(viewId === 'samplers' && clampedStep !== null ? { samplerBlockIdx: clampedStep } : {}),
+    hadQuery: view !== null || step !== null,
+  };
+}
+
 // ============================================================================
 // 2. FULL 7-VIEW HYBRID C+ BROWSER APP SHELL
 // ============================================================================
@@ -162,9 +194,14 @@ export function createTt209mSpatialApp(
   host: HTMLElement,
   options: Tt209mAppMountOptions = {},
 ): Tt209mSpatialAppHandle {
+  const initialQuery = resolveTt209mInitialQueryState(options);
   const session: TwoTower209mSession = createTt209mSession({
-    viewId: options.initialView ?? 'macro',
+    viewId: initialQuery.viewId,
     activeArmId: options.initialArm ?? 'arm3_dilution',
+    ...(initialQuery.e3aStep !== undefined ? { e3aStep: initialQuery.e3aStep } : {}),
+    ...(initialQuery.samplerBlockIdx !== undefined
+      ? { samplerBlockIdx: initialQuery.samplerBlockIdx }
+      : {}),
   });
   const spec = session.getSpec();
   const tour = createTt209mGuidedTour();
@@ -210,6 +247,142 @@ export function createTt209mSpatialApp(
     if (st.mbeLiveSimMode && session.peekMbeRollback()?.armId !== toCoreArmId(st.activeArmId)) {
       session.runMiniMbeCheck();
     }
+  };
+
+  const syncUrlFromState = (): void => {
+    const st = session.getState();
+    const step =
+      st.viewId === 'repair'
+        ? st.e3aStep
+        : st.viewId === 'samplers'
+          ? st.samplerBlockIdx
+          : null;
+    syncViewQueryParams(st.viewId, step);
+  };
+
+  const hasRepairIterTrace = (): boolean => {
+    const st = session.getState();
+    return (
+      st.e3aItemIdx === 0 &&
+      Boolean(traces?.diffusionRepairTrace.e3a.items[0]?.byArm[st.activeArmId]?.iterativeUnmasking)
+    );
+  };
+
+  const getRepairMaxStep = (): number => {
+    const st = session.getState();
+    const steps =
+      traces?.diffusionRepairTrace.e3a.items[0]?.byArm[st.activeArmId]?.iterativeUnmasking?.steps;
+    return steps && steps.length > 0 ? steps.length - 1 : 15;
+  };
+
+  const hasSamplerBlockTrace = (): boolean => {
+    const st = session.getState();
+    return Boolean(
+      traces?.samplerTrace.byArm[st.activeArmId]?.samplers?.[st.samplerKind]?.blockSummaries?.length,
+    );
+  };
+
+  const getSamplerMaxBlock = (): number => {
+    const st = session.getState();
+    const sums =
+      traces?.samplerTrace.byArm[st.activeArmId]?.samplers?.[st.samplerKind]?.blockSummaries;
+    return sums && sums.length > 0 ? sums.length - 1 : 15;
+  };
+
+  const syncDockPlaybackControls = (): void => {
+    const st = session.getState();
+    if (st.viewId === 'repair') {
+      const hasIter = hasRepairIterTrace();
+      const slider = controlDock.querySelector<HTMLInputElement>('[data-testid="tt209m-ctrl-e3a-step"]');
+      if (slider) {
+        slider.max = String(getRepairMaxStep());
+        slider.value = String(st.e3aStep);
+        slider.disabled = !hasIter;
+        const b = slider.closest('.tt209m-dock-field')?.querySelector('b');
+        if (b) b.textContent = String(st.e3aStep + 1);
+      }
+      const playBtn = controlDock.querySelector<HTMLButtonElement>('[data-testid="tt209m-ctrl-e3a-play"]');
+      if (playBtn) {
+        const playing = repairPlayer.isPlaying();
+        playBtn.textContent = repairPlayer.getButtonLabel();
+        playBtn.classList.toggle('is-active', playing);
+        playBtn.setAttribute('aria-pressed', String(playing));
+        playBtn.disabled = !hasIter;
+      }
+      const loopBtn = controlDock.querySelector<HTMLButtonElement>('[data-testid="tt209m-ctrl-e3a-loop"]');
+      if (loopBtn) {
+        const looping = repairPlayer.isLooping();
+        loopBtn.classList.toggle('is-active', looping);
+        loopBtn.setAttribute('aria-pressed', String(looping));
+        loopBtn.disabled = !hasIter;
+      }
+    } else if (st.viewId === 'samplers') {
+      const hasSmp = hasSamplerBlockTrace();
+      const slider = controlDock.querySelector<HTMLInputElement>('[data-testid="tt209m-ctrl-smp-block"]');
+      if (slider) {
+        slider.max = String(getSamplerMaxBlock());
+        slider.value = String(st.samplerBlockIdx);
+        slider.disabled = !hasSmp;
+        const field = slider.closest('.tt209m-dock-field');
+        field?.classList.toggle('is-disabled', !hasSmp);
+        const b = field?.querySelector('b');
+        if (b) b.textContent = `B${st.samplerBlockIdx}`;
+      }
+      const playBtn = controlDock.querySelector<HTMLButtonElement>('[data-testid="tt209m-ctrl-smp-play"]');
+      if (playBtn) {
+        const playing = samplerPlayer.isPlaying();
+        playBtn.textContent = samplerPlayer.getButtonLabel();
+        playBtn.classList.toggle('is-active', playing);
+        playBtn.setAttribute('aria-pressed', String(playing));
+        playBtn.disabled = !hasSmp;
+      }
+      const loopBtn = controlDock.querySelector<HTMLButtonElement>('[data-testid="tt209m-ctrl-smp-loop"]');
+      if (loopBtn) {
+        const looping = samplerPlayer.isLooping();
+        loopBtn.classList.toggle('is-active', looping);
+        loopBtn.setAttribute('aria-pressed', String(looping));
+        loopBtn.disabled = !hasSmp;
+      }
+    }
+  };
+
+  const repairPlayer = createTt209mTimelinePlayer({
+    stepIntervalMs: 650,
+    getIndex: () => session.getState().e3aStep,
+    getMaxIndex: getRepairMaxStep,
+    setIndex: (nextStep) => {
+      session.patchState({ e3aStep: nextStep });
+      syncUrlFromState();
+    },
+    canPlay: () => !disposed && !contextLost && session.getState().viewId === 'repair' && hasRepairIterTrace(),
+    onStateChange: () => {
+      if (disposed) return;
+      syncUi({ preserveDock: true });
+      syncDockPlaybackControls();
+    },
+  });
+
+  const samplerPlayer = createTt209mTimelinePlayer({
+    stepIntervalMs: 650,
+    getIndex: () => session.getState().samplerBlockIdx,
+    getMaxIndex: getSamplerMaxBlock,
+    setIndex: (nextBlk) => {
+      session.patchState({ samplerBlockIdx: nextBlk });
+      syncUrlFromState();
+    },
+    canPlay: () =>
+      !disposed && !contextLost && session.getState().viewId === 'samplers' && hasSamplerBlockTrace(),
+    onStateChange: () => {
+      if (disposed) return;
+      syncUi({ preserveDock: true });
+      syncDockPlaybackControls();
+    },
+  });
+
+  const pauseAllPlayback = (pauseOpts?: { readonly silent?: boolean }): void => {
+    repairPlayer.pause(pauseOpts);
+    samplerPlayer.pause(pauseOpts);
+    drawer.pausePlayback();
   };
 
   const atlasTracker = createTt209mAtlasTracker();
@@ -723,31 +896,58 @@ export function createTt209mSpatialApp(
         ${!miniMeta || miniMeta.armId === activeCoreArm ? '' : '<span class="tt209m-dock-note">Different mini arm; live rollback off. Activate to sync.</span>'}
       `;
     } else if (state.viewId === 'repair') {
-      const hasIterTrace = state.e3aItemIdx === 0 && !!traces?.diffusionRepairTrace.e3a.items[0].byArm[state.activeArmId]?.iterativeUnmasking;
+      const hasIterTrace = hasRepairIterTrace();
+      const repairMax = getRepairMaxStep();
+      const repairPlaying = repairPlayer.isPlaying();
+      const repairLooping = repairPlayer.isLooping();
       controlDock.innerHTML = `
         <div class="tt209m-dock-group">
           <button type="button" class="tt209m-dock-btn ${state.e3aItemIdx === 0 ? 'is-active' : ''}" data-testid="tt209m-ctrl-e3a-item0" data-dock-act="e3aItem:0">Fact Reversal (#0)</button>
           <button type="button" class="tt209m-dock-btn ${state.e3aItemIdx === 1 ? 'is-active' : ''}" data-testid="tt209m-ctrl-e3a-item1" data-dock-act="e3aItem:1">Paired Tag (#100)</button>
         </div>
+        <div class="tt209m-dock-group tt209m-playback-group">
+          <button type="button" class="tt209m-dock-btn ${repairPlaying ? 'is-active' : ''}" data-testid="tt209m-ctrl-e3a-play" data-dock-act="e3aPlay" aria-pressed="${repairPlaying}" ${
+            hasIterTrace ? '' : 'disabled'
+          }>${repairPlayer.getButtonLabel()}</button>
+          <button type="button" class="tt209m-dock-btn ${repairLooping ? 'is-active' : ''}" data-testid="tt209m-ctrl-e3a-loop" data-dock-act="e3aLoop" aria-pressed="${repairLooping}" ${
+            hasIterTrace ? '' : 'disabled'
+          }>Loop</button>
+        </div>
         <label class="tt209m-dock-field ${hasIterTrace ? '' : 'is-disabled'}" ${
           hasIterTrace ? '' : !traces ? 'title="Replay not loaded"' : 'title="Item #100 has single-pass predictions — select Fact Reversal (#0) for T=16 replay"'
         }>
           <span>${hasIterTrace ? `T=16 Step <b>${state.e3aStep + 1}</b>` : !traces ? 'No replay' : 'Single-pass predictions'}</span>
-          <input type="range" min="0" max="15" value="${state.e3aStep}" data-testid="tt209m-ctrl-e3a-step" data-dock-range="e3aStep" ${
+          <input type="range" min="0" max="${repairMax}" value="${state.e3aStep}" data-testid="tt209m-ctrl-e3a-step" data-dock-range="e3aStep" ${
             hasIterTrace ? '' : 'disabled'
           } />
         </label>
       `;
     } else if (state.viewId === 'samplers') {
+      const hasSmpTrace = hasSamplerBlockTrace();
+      const samplerMax = getSamplerMaxBlock();
+      const samplerPlaying = samplerPlayer.isPlaying();
+      const samplerLooping = samplerPlayer.isLooping();
       controlDock.innerHTML = `
         <div class="tt209m-dock-group">
           <button type="button" class="tt209m-dock-btn ${state.samplerKind === 'static_t16' ? 'is-active' : ''}" data-testid="tt209m-ctrl-smp-static" data-dock-act="smp:static_t16">Static T=16</button>
           <button type="button" class="tt209m-dock-btn ${state.samplerKind === 's2d2_reject_only' ? 'is-active' : ''}" data-testid="tt209m-ctrl-smp-s2d2" data-dock-act="smp:s2d2_reject_only">S2D2 reject_only</button>
           <button type="button" class="tt209m-dock-btn ${state.samplerKind === 'edlm_k8' ? 'is-active' : ''}" data-testid="tt209m-ctrl-smp-edlm" data-dock-act="smp:edlm_k8">EDLM k=8</button>
         </div>
-        <label class="tt209m-dock-field">
-          <span>Block <b>B${state.samplerBlockIdx}</b></span>
-          <input type="range" min="0" max="15" value="${state.samplerBlockIdx}" data-testid="tt209m-ctrl-smp-block" data-dock-range="samplerBlock" />
+        <div class="tt209m-dock-group tt209m-playback-group">
+          <button type="button" class="tt209m-dock-btn ${samplerPlaying ? 'is-active' : ''}" data-testid="tt209m-ctrl-smp-play" data-dock-act="smpPlay" aria-pressed="${samplerPlaying}" ${
+            hasSmpTrace ? '' : 'disabled'
+          }>${samplerPlayer.getButtonLabel()}</button>
+          <button type="button" class="tt209m-dock-btn ${samplerLooping ? 'is-active' : ''}" data-testid="tt209m-ctrl-smp-loop" data-dock-act="smpLoop" aria-pressed="${samplerLooping}" ${
+            hasSmpTrace ? '' : 'disabled'
+          }>Loop</button>
+        </div>
+        <label class="tt209m-dock-field ${hasSmpTrace ? '' : 'is-disabled'}" ${
+          hasSmpTrace ? '' : 'title="Replay not loaded"'
+        }>
+          <span>${hasSmpTrace ? `Block <b>B${state.samplerBlockIdx}</b>` : 'No replay'}</span>
+          <input type="range" min="0" max="${samplerMax}" value="${state.samplerBlockIdx}" data-testid="tt209m-ctrl-smp-block" data-dock-range="samplerBlock" ${
+            hasSmpTrace ? '' : 'disabled'
+          } />
         </label>
         <button type="button" class="tt209m-dock-btn" data-testid="tt209m-ctrl-smp-run-mini" data-dock-act="runMiniSampler">Run T3 Mini Sampler</button>
       `;
@@ -890,15 +1090,18 @@ export function createTt209mSpatialApp(
 
   const applyViewChange = (nextView: Tt209mViewId): void => {
     const prevView = session.getState().viewId;
-    session.patchState({ viewId: nextView });
     if (prevView !== nextView) {
+      pauseAllPlayback({ silent: true });
       hoverHit = null;
     }
+    session.patchState({ viewId: nextView });
+    syncUrlFromState();
     syncUi();
     scheduleRender();
   };
 
   const applyTourBeat = (): void => {
+    pauseAllPlayback({ silent: true });
     const beat = tour.getState().currentBeat;
     const prevView = session.getState().viewId;
     session.patchState({
@@ -910,6 +1113,7 @@ export function createTt209mSpatialApp(
       ...beat.statePatch,
     });
     syncLiveMiniForArmChange();
+    syncUrlFromState();
     if (tour.getState().currentIndex === 0) resetPose();
     if (prevView !== beat.viewId) {
       hoverHit = null;
@@ -973,6 +1177,7 @@ export function createTt209mSpatialApp(
   };
 
   const onTourToggle = (): void => {
+    pauseAllPlayback({ silent: true });
     if (tour.getState().active) {
       const restore = tour.exit();
       if (restore?.workspace && restore.drawerState) {
@@ -982,6 +1187,7 @@ export function createTt209mSpatialApp(
         resetPose();
         if (restore.cameraPose) pendingPose = { pose: restore.cameraPose, key: poseKey(), generation: poseGeneration };
       }
+      syncUrlFromState();
       syncUi();
       tourBtn.focus({ preventScroll: true });
       scheduleRender();
@@ -1027,17 +1233,19 @@ export function createTt209mSpatialApp(
       syncUi({ preserveDock: true });
       scheduleRender();
     } else if (target.dataset.dockRange === 'e3aStep') {
+      repairPlayer.pause({ silent: true });
       const nextStep = Number(target.value);
       session.patchState({ e3aStep: nextStep });
-      const labelEl = target.closest('.tt209m-dock-field')?.querySelector('b');
-      if (labelEl) labelEl.textContent = String(nextStep + 1);
+      syncUrlFromState();
       syncUi({ preserveDock: true });
+      syncDockPlaybackControls();
     } else if (target.dataset.dockRange === 'samplerBlock') {
+      samplerPlayer.pause({ silent: true });
       const nextBlk = Number(target.value);
       session.patchState({ samplerBlockIdx: nextBlk });
-      const labelEl = target.closest('.tt209m-dock-field')?.querySelector('b');
-      if (labelEl) labelEl.textContent = `B${nextBlk}`;
+      syncUrlFromState();
       syncUi({ preserveDock: true });
+      syncDockPlaybackControls();
     } else if (target.dataset.dockSelect === 'compare') {
       session.patchState({ compareArmId: target.value as Tt209mArmId });
       syncUi();
@@ -1077,12 +1285,26 @@ export function createTt209mSpatialApp(
       const next = !session.getState().mbeLiveSimMode;
       session.patchState({ mbeLiveSimMode: next });
       if (next) session.runMiniMbeCheck();
+    } else if (act === 'e3aPlay') {
+      repairPlayer.togglePlay();
+      return;
+    } else if (act === 'e3aLoop') {
+      repairPlayer.toggleLoop();
+      return;
+    } else if (act === 'smpPlay') {
+      samplerPlayer.togglePlay();
+      return;
+    } else if (act === 'smpLoop') {
+      samplerPlayer.toggleLoop();
+      return;
     } else if (act === 'e3aItem:0') {
       session.patchState({ e3aItemIdx: 0 });
     } else if (act === 'e3aItem:1') {
+      repairPlayer.pause({ silent: true });
       session.patchState({ e3aItemIdx: 1 });
     } else if (act.startsWith('smp:')) {
       session.patchState({ samplerKind: act.slice(4) as 'static_t16' | 's2d2_reject_only' | 'edlm_k8' });
+      if (!hasSamplerBlockTrace()) samplerPlayer.pause({ silent: true });
     } else if (act === 'runMiniSampler') {
       session.runMiniSampler();
     }
@@ -1100,6 +1322,7 @@ export function createTt209mSpatialApp(
     ev.preventDefault();
     if (disposed || contextLost) return;
     contextLost = true;
+    pauseAllPlayback();
     releaseGestures();
     hoverPoint = null;
     invalidatePick();
@@ -1221,6 +1444,7 @@ export function createTt209mSpatialApp(
   const observer = new ResizeObserver(onResize);
   observer.observe(stage3d);
   observer.observe(telemetryCard);
+  const stopWatchingDpr = watchDevicePixelRatio(onResize);
 
   viewTablist.addEventListener('click', onViewTabClick);
   viewTablist.addEventListener('keydown', onViewTabKeydown);
@@ -1325,6 +1549,9 @@ export function createTt209mSpatialApp(
   }
 
   // Initial sync & render + lazy dynamic import of traces.json
+  if (initialQuery.hadQuery) {
+    syncUrlFromState();
+  }
   syncUi();
   scheduleRender();
   let requestId = 0;
@@ -1359,7 +1586,10 @@ export function createTt209mSpatialApp(
     if (disposed) return;
     disposed = true;
     requestId++;
+    repairPlayer.dispose();
+    samplerPlayer.dispose();
     rafScheduler.dispose();
+    stopWatchingDpr();
     viewTablist.removeEventListener('click', onViewTabClick);
     viewTablist.removeEventListener('keydown', onViewTabKeydown);
     armBar.removeEventListener('click', onArmBarClick);

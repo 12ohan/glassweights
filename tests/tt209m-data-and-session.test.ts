@@ -453,3 +453,98 @@ it('tracks EDLM batch-equivalent NFE (33) separately from actual denoise (32) an
     expect(res.towerACalls).toBe(8);
   }
 });
+
+it('executes real 4 / 16 / 32 / 40 step live mini trajectories deterministically within << 12 MiB while preserving lazy boot', async () => {
+  const {
+    TT209M_MINI_DEFAULT_STEPS,
+    TT209M_MINI_STEP_PRESETS,
+    runMiniSamplerBlock,
+    runMiniTrajectoryForArm,
+  } = await import('../src/tt209m/miniEngine');
+  const { TT209M_MINI_CONFIG } = await import('../src/tt209m/types');
+  const { createTt209mGuidedTour } = await import('../src/tt209m/story/guidedTour');
+
+  expect(TT209M_MINI_DEFAULT_STEPS).toBe(4);
+  expect(TT209M_MINI_STEP_PRESETS).toEqual([4, 16, 32, 40]);
+
+  // Lazy boot stays at 0 B
+  const s = createTt209mSession();
+  expect(s.measureMemoryBytes()).toBe(0);
+  expect(s.peekMiniTrajectory()).toBeNull();
+
+  // At 4 steps, trajectory tokens match static_t16 identically on every core arm
+  for (const arm of ['arm1_rope', 'arm2_nope', 'arm3_dilution', 'case_b'] as const) {
+    const traj4 = runMiniTrajectoryForArm(arm, 4, 7777);
+    const stat = runMiniSamplerBlock(arm, 'static_t16', 7777);
+    expect(traj4.totalSteps).toBe(4);
+    expect(traj4.totalBlocks).toBe(1);
+    expect(traj4.denoiseCalls).toBe(4);
+    expect(traj4.towerACommitCalls).toBe(0);
+    expect(traj4.generatedTokens).toEqual(stat.tokens);
+    expect(traj4.steps).toHaveLength(4);
+  }
+
+  // 32 & 40 real multi-block steps across all 4 core arms with Tower A KV commits
+  for (const steps of [32, 40] as const) {
+    for (const arm of ['arm1_rope', 'arm2_nope', 'arm3_dilution', 'case_b'] as const) {
+      const a = runMiniTrajectoryForArm(arm, steps, 12345);
+      const b = runMiniTrajectoryForArm(arm, steps, 12345);
+      expect(a).toEqual(b);
+      expect(a.steps).toHaveLength(steps);
+      expect(a.totalBlocks).toBe(steps / 4);
+      expect(a.denoiseCalls).toBe(steps);
+      expect(a.towerACommitCalls).toBe(steps / 4 - 1);
+      expect(a.finalCacheLen).toBe(steps);
+      expect(a.generatedTokens).toHaveLength(steps);
+      expect(a.byteLength).toBeLessThan(4096);
+      for (const tok of a.generatedTokens) {
+        expect(Number.isInteger(tok)).toBe(true);
+        expect(tok).toBeGreaterThanOrEqual(0);
+        expect(tok).toBeLessThan(TT209M_MINI_CONFIG.vReal);
+      }
+      for (const frame of a.steps) {
+        expect(Number.isFinite(frame.meanEntropy)).toBe(true);
+        expect(Number.isFinite(frame.minEntropy)).toBe(true);
+        expect(frame.sampledProb).toBeGreaterThan(0);
+        expect(frame.sampledProb).toBeLessThanOrEqual(1);
+      }
+    }
+  }
+
+  // Session memory stays << 12 MiB even across 3 forked 40-step branches + tour snapshot
+  const traj32 = s.runMiniTrajectory(32);
+  expect(traj32.totalSteps).toBe(32);
+  expect(s.peekMiniTrajectory()?.totalSteps).toBe(32);
+  const traj40 = s.runMiniTrajectory(40);
+  expect(traj40.totalSteps).toBe(40);
+  expect(s.measureMemoryBytes()).toBeLessThan(4 * 1024);
+  s.getActiveBranch(); // materializes 960 B forward logits alongside 1920 B trajectory = 2880 B (~2.81 KiB)
+  expect(s.measureMemoryBytes()).toBe(960 + traj40.byteLength);
+  expect(s.measureMemoryBytes()).toBeLessThan(4 * 1024);
+
+  s.forkMiniBranch();
+  s.runMiniTrajectory(40);
+  s.forkMiniBranch();
+  s.runMiniTrajectory(40);
+  expect(s.measureMemoryBytes()).toBeLessThan(12 * 1024);
+  expect(s.measureMemoryBytes()).toBeLessThan(TT209M_SESSION_RAM_CAP_BYTES);
+
+  const tour = createTt209mGuidedTour();
+  const snap = s.snapshot();
+  tour.start({
+    sessionState: s.getState(),
+    workspace: snap,
+    drawerOpen: true,
+    drawerTab: 'sim',
+    cameraPose: null,
+  });
+  expect(tour.getState().retainedLogitBytes).toBe(s.measureMemoryBytes());
+  const restored = tour.exit()!;
+  s.restore(restored.workspace!);
+  expect(s.peekMiniTrajectory()?.totalSteps).toBe(40);
+
+  // Rejects invalid step counts
+  for (const bad of [0, -4, 1.5, 65, NaN]) {
+    expect(() => runMiniTrajectoryForArm('arm3_dilution', bad)).toThrow();
+  }
+});

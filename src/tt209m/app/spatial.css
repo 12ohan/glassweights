@@ -859,6 +859,112 @@ body {
   gap: 4px;
 }
 
+.tt209m-playback-group {
+  align-items: center;
+}
+
+.tt209m-mini-traj-card {
+  margin-bottom: 8px;
+  padding: 8px;
+  border: 1px solid #CBD5E1;
+  border-radius: 6px;
+  background: #F8FAFC;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tt209m-mini-traj-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #1E293B;
+}
+
+.tt209m-mini-steps-row {
+  margin-bottom: 0;
+}
+
+.tt209m-mini-traj-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.tt209m-mini-traj-controls .tt209m-btn.is-active {
+  background: #3861BD;
+  border-color: #2A4B96;
+  color: #FFFFFF;
+}
+
+.tt209m-mini-scrubber {
+  flex: 1 1 130px;
+  min-width: 0;
+}
+
+.tt209m-mini-scrubber input[type="range"] {
+  flex: 1 1 80px;
+  min-width: 64px;
+}
+
+.tt209m-mini-traj-readout {
+  font-size: 10.5px;
+  color: #334155;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tt209m-mini-traj-empty {
+  color: #475569;
+}
+
+.tt209m-mini-traj-line {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  color: #0F172A;
+  overflow-wrap: anywhere;
+}
+
+.tt209m-mini-slot-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.tt209m-mini-slot-pill {
+  padding: 2px 5px;
+  border-radius: 4px;
+  border: 1px solid #CBD5E1;
+  background: #FFFFFF;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  color: #1E293B;
+}
+
+.tt209m-mini-slot-pill.is-new {
+  border-color: #1A8A7A;
+  background: #F0FDFA;
+  color: #0F766E;
+  font-weight: 700;
+}
+
+.tt209m-mini-slot-pill.is-masked {
+  border-style: dashed;
+  color: #64748B;
+}
+
+.tt209m-mini-traj-meta {
+  font-size: 9.5px;
+  color: #64748B;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
 @media (max-width: 900px) {
   .tt209m-2d-grid,
   .tt209m-sampler-cards {
@@ -890,7 +996,7 @@ body {
   .tt209m-landmark-sub { font-size: 10px; }
   .tt209m-landmark-title::before { margin-right: 4px; width: 5px; height: 5px; }
   .tt209m-control-dock { gap: 6px; padding: 7px 8px; }
-  .tt209m-dock-field input { width: 110px; }
+  .tt209m-dock-field input { width: 96px; }
   .tt209m-camera-tools { margin-left: 0; }
 
   .tt209m-topbar {

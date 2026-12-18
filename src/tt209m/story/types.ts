@@ -39,7 +39,12 @@ export interface Tt209mTourBeat {
 export interface Tt209mFreeExploreRestoreSnapshot {
   readonly workspace?: MiniWorkspace;
   readonly statsOpen?: boolean;
-  readonly drawerState?: { ledgerFilter: string; miniArm: import('../types').Tt209mCoreArmId | null };
+  readonly drawerState?: {
+    ledgerFilter: string;
+    miniArm: import('../types').Tt209mCoreArmId | null;
+    miniSteps?: import('../miniEngine').Tt209mMiniStepPreset;
+    miniStepIdx?: number;
+  };
   readonly sessionState: Tt209mSessionState;
   readonly drawerOpen: boolean;
   readonly drawerTab: 'inspect' | 'ledger' | 'sim';

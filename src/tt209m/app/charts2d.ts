@@ -314,6 +314,11 @@ export function buildRepairViewHtml(
   }
 
   const p3Active = spec.stageDScoreboard.arms[activeArm].phase3;
+  const e3aKpiFallback = tracesError
+    ? 'Replay unavailable'
+    : traces
+      ? 'Missing replay'
+      : 'Replay pending';
   const html = `
     <div class="tt209m-2d-grid">
       <section class="tt209m-card tt209m-card-wide">
@@ -326,8 +331,8 @@ export function buildRepairViewHtml(
         </div>
         ${replayNotice(tracesError)}${e3aMarginSvg}
         <div class="tt209m-kpi-row">
-          <div class="tt209m-kpi"><span>Active Arm Bidir Margin</span><strong>${armE3a ? formatSafeFixed(armE3a.towerBMarginNats, 3) + ' nats' : 'Not measured here'}</strong></div>
-          <div class="tt209m-kpi"><span>Causal Tower A Margin</span><strong>${armE3a ? formatSafeFixed(armE3a.towerACausalMarginNats, 3) + ' nats' : 'Not measured here'}</strong></div>
+          <div class="tt209m-kpi"><span>Active Arm Bidir Margin</span><strong>${armE3a ? formatSafeFixed(armE3a.towerBMarginNats, 3) + ' nats' : e3aKpiFallback}</strong></div>
+          <div class="tt209m-kpi"><span>Causal Tower A Margin</span><strong>${armE3a ? formatSafeFixed(armE3a.towerACausalMarginNats, 3) + ' nats' : e3aKpiFallback}</strong></div>
           <div class="tt209m-kpi"><span>Stage D Reversal Acc</span><strong>${(p3Active.e3a_reversal.tower_b_acc * 100).toFixed(1)}% (+${p3Active.e3a_reversal.bidir_gain_over_ar_pp.toFixed(1)} pp)</strong></div>
         </div>
       </section>

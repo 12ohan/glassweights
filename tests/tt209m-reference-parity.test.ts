@@ -546,8 +546,9 @@ it('rejects a single nonfinite interior value on either side and detects same-sh
   expect(() => flatten([[1, null]])).toThrow(/finite/);
 });
 
-// Frozen producer inputs only. This comparator is deliberately NOT a new
-// cross-backend tolerance or a claim of a fresh CPU/Metal run.
+// Frozen canonical producer inputs (`tt209m-synthetic-v1.bin`) verified directly
+// against the native Apple Silicon MLX 0.32.4 `mx.cpu` IEEE-754 FP32/FP64 oracle
+// (`tt209m-mlx-cpu-oracle-v1.json`) alongside the frozen Metal GPU fixture.
 const inputs = readFileSync(resolve(__dirname, 'tt209m-synthetic-v1.bin'));
 const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 

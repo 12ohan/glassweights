@@ -11,9 +11,12 @@ import {
   denoiseSingleBlock,
   prefillPromptForMiniModel,
   rollbackForMiniModel,
+  runMiniDenoiseTrajectory,
   sampleMiniWithDraws,
+  TT209M_MINI_DEFAULT_STEPS,
   type MiniMbeRollbackCheckResult,
   type MiniSamplerRunResult,
+  type MiniTrajectoryRunResult,
   type MiniTwoTowerModel,
 } from './miniEngine';
 import { DeterministicPrng } from './prng';
@@ -49,6 +52,7 @@ export interface Tt209mMiniBranchState {
   readonly lastLogitsSnapshot: Float32Array;
   readonly mbeRollback: MiniMbeRollbackCheckResult;
   readonly samplerRun: MiniSamplerRunResult;
+  readonly trajectory?: MiniTrajectoryRunResult;
 }
 
 export interface Tt209mLazyBranchRecord {
@@ -64,6 +68,7 @@ export interface Tt209mLazyBranchRecord {
   readonly lastLogitsSnapshot?: Float32Array;
   readonly mbeRollback?: MiniMbeRollbackCheckResult;
   readonly samplerRun?: MiniSamplerRunResult;
+  readonly trajectory?: MiniTrajectoryRunResult;
 }
 
 export interface Tt209mSessionState {
@@ -127,6 +132,7 @@ export interface TwoTower209mSession {
   peekActiveBranch(): Tt209mMiniBranchState | null;
   peekMbeRollback(): MiniMbeRollbackCheckResult | null;
   peekSamplerRun(): MiniSamplerRunResult | null;
+  peekMiniTrajectory(): MiniTrajectoryRunResult | null;
   getBranches(): readonly Tt209mMiniBranchState[];
   getActiveBranch(): Tt209mMiniBranchState;
   runMiniForward(armId?: Tt209mCoreArmId): Tt209mMiniBranchState;
@@ -135,6 +141,10 @@ export interface TwoTower209mSession {
     samplerKind?: 'static_t16' | 's2d2_reject_only' | 'edlm_k8',
     armId?: Tt209mCoreArmId,
   ): MiniSamplerRunResult;
+  runMiniTrajectory(
+    totalSteps?: number,
+    armId?: Tt209mCoreArmId,
+  ): MiniTrajectoryRunResult;
   forkMiniBranch(): Tt209mMiniBranchState;
   switchMiniBranch(branchId: string): Tt209mMiniBranchState;
   measureMemoryBytes(): number;
@@ -202,6 +212,7 @@ function toMaterialized(branch: Tt209mLazyBranchRecord & Tt209mMiniBranchState):
     lastLogitsSnapshot: branch.lastLogitsSnapshot,
     mbeRollback: branch.mbeRollback,
     samplerRun: branch.samplerRun,
+    ...(branch.trajectory ? { trajectory: branch.trajectory } : {}),
   };
 }
 
@@ -350,12 +361,20 @@ export function createTt209mSession(
   const measureMemoryBytes = (): number => {
     const seen = new Set<ArrayBufferLike>();
     let total = 0;
-    for (const b of branches) {
-      if (!b.lastLogitsSnapshot) continue;
-      const buf = b.lastLogitsSnapshot.buffer;
+    const addView = (view?: ArrayBufferView): void => {
+      if (!view) return;
+      const buf = view.buffer;
       if (!seen.has(buf)) {
         seen.add(buf);
-        total += b.lastLogitsSnapshot.byteLength;
+        total += view.byteLength;
+      }
+    };
+    for (const b of branches) {
+      addView(b.lastLogitsSnapshot);
+      if (b.trajectory) {
+        addView(b.trajectory.telemetryBuffer);
+        addView(b.trajectory.slotEntropies);
+        addView(b.trajectory.blockTokenHistory);
       }
     }
     return total;
@@ -420,6 +439,10 @@ export function createTt209mSession(
     peekSamplerRun: () => {
       const cur = findActiveRecord();
       return cur?.samplerRun ? structuredClone(cur.samplerRun) : null;
+    },
+    peekMiniTrajectory: () => {
+      const cur = findActiveRecord();
+      return cur?.trajectory ? structuredClone(cur.trajectory) : null;
     },
     getBranches: () => {
       if (branches.length === 0) {
@@ -522,6 +545,41 @@ export function createTt209mSession(
         upsertActiveRecord({ ...cur, stepCount: nextStep, defaultSamplerKind: kind, samplerRun: run });
       }
       return structuredClone(run);
+    },
+    runMiniTrajectory: (totalSteps = TT209M_MINI_DEFAULT_STEPS, armOverride) => {
+      const cur = findActiveRecord();
+      const targetArm = armOverride ?? toCoreArm(state.activeArmId);
+      const id = cur?.id ?? 'b0';
+      const seed = cur?.seed ?? 20261204;
+      const nextStep = (cur?.stepCount ?? 0) + 1;
+      const model = createMiniModelForArm(targetArm, seed);
+      const traj = runMiniDenoiseTrajectory(model, totalSteps, 9001 + nextStep);
+      if (!cur) {
+        upsertActiveRecord({
+          id: 'b0',
+          label: `Main (${targetArm})`,
+          armId: targetArm,
+          seed,
+          stepCount: nextStep,
+          defaultSamplerKind: state.samplerKind,
+          weightsSha256: model.weightsDigestSha256,
+          trajectory: traj,
+        });
+      } else if (targetArm !== cur.armId) {
+        upsertActiveRecord({
+          id,
+          label: `Branch ${id.slice(1)} (${targetArm})`,
+          armId: targetArm,
+          seed,
+          stepCount: nextStep,
+          defaultSamplerKind: state.samplerKind,
+          weightsSha256: model.weightsDigestSha256,
+          trajectory: traj,
+        });
+      } else {
+        upsertActiveRecord({ ...cur, stepCount: nextStep, trajectory: traj });
+      }
+      return structuredClone(traj);
     },
     forkMiniBranch: () => {
       const cur = ensureActiveMaterialized();

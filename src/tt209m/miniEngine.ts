@@ -1366,3 +1366,208 @@ export function sampleMiniWithDraws<K extends MiniSamplerRunResult['samplerKind'
     ess: essExactFp64,
   };
 }
+
+// ============================================================================
+// MULTI-STEP LIVE MINI TRAJECTORY (4 / 16 / 32 / 40 REAL DENOISING STEPS)
+// ============================================================================
+
+export const TT209M_MINI_STEP_PRESETS = Object.freeze([4, 16, 32, 40] as const);
+export type Tt209mMiniStepPreset = (typeof TT209M_MINI_STEP_PRESETS)[number];
+export const TT209M_MINI_DEFAULT_STEPS: Tt209mMiniStepPreset = 4;
+
+export interface MiniTrajectoryStep {
+  readonly stepIndex: number;
+  readonly blockIndex: number;
+  readonly localStep: number;
+  readonly unmaskedSlot: number;
+  readonly sampledTokenId: number;
+  readonly sampledProb: number;
+  readonly meanEntropy: number;
+  readonly minEntropy: number;
+  readonly cacheLen: number;
+  readonly blockCommitted: boolean;
+  readonly blockTokens: readonly number[];
+}
+
+export interface MiniTrajectoryRunResult {
+  readonly armId: Tt209mCoreArmId;
+  readonly totalSteps: number;
+  readonly totalBlocks: number;
+  readonly denoiseCalls: number;
+  readonly towerACommitCalls: number;
+  readonly finalCacheLen: number;
+  readonly generatedTokens: readonly number[];
+  readonly steps: readonly MiniTrajectoryStep[];
+  /** Packed FP32 telemetry: [meanEntropy, minEntropy, sampledProb, cacheLen] per step */
+  readonly telemetryBuffer: Float32Array;
+  /** Packed FP32 per-slot entropies before unmasking: [totalSteps * blockSize] */
+  readonly slotEntropies: Float32Array;
+  /** Packed Int32 block token snapshots after unmasking: [totalSteps * blockSize] */
+  readonly blockTokenHistory: Int32Array;
+  /** Exact byte length of retained typed arrays */
+  readonly byteLength: number;
+}
+
+/**
+ * Executes `totalSteps` real miniature TwoTower denoising steps across `ceil(totalSteps / B)`
+ * blocks (`B = 4`), committing each completed block into Tower A's frozen KV + Dilution cache
+ * via `towerACommitBlock`. At `totalSteps = 4` (1 block), matches `static_t16` token-for-token
+ * on the same seed.
+ */
+export function runMiniDenoiseTrajectory(
+  model: MiniTwoTowerModel,
+  totalSteps: number = TT209M_MINI_DEFAULT_STEPS,
+  seed = 7777,
+): MiniTrajectoryRunResult {
+  if (!Number.isSafeInteger(totalSteps) || totalSteps < 1 || totalSteps > 64) {
+    throw Error('Invalid mini trajectory step count');
+  }
+  if (!Number.isSafeInteger(seed)) {
+    throw Error('Invalid mini trajectory seed');
+  }
+
+  const { armId } = model.regime;
+  const { blockSize, maskId, vReal } = TT209M_MINI_CONFIG;
+  const promptIds = [3, 11, 27, 42];
+  const temp = 0.9;
+  const rng = new DeterministicPrng(seed);
+
+  let { cache, anchorTok } = prefillPromptForMiniModel(model, promptIds);
+  const totalBlocks = Math.ceil(totalSteps / blockSize);
+  const telemetryBuffer = new Float32Array(totalSteps * 4);
+  const slotEntropies = new Float32Array(totalSteps * blockSize);
+  const blockTokenHistory = new Int32Array(totalSteps * blockSize);
+  const steps: MiniTrajectoryStep[] = [];
+  const generatedTokens: number[] = [];
+
+  let xB = new Int32Array(blockSize).fill(maskId);
+  let denoiseCalls = 0;
+  let towerACommitCalls = 0;
+
+  for (let stepIndex = 0; stepIndex < totalSteps; stepIndex++) {
+    const blockIndex = Math.floor(stepIndex / blockSize);
+    const localStep = stepIndex % blockSize;
+    if (localStep === 0) {
+      xB = new Int32Array(blockSize).fill(maskId);
+    }
+
+    const mPos: number[] = [];
+    for (let i = 0; i < blockSize; i++) {
+      if (xB[i] === maskId) mPos.push(i);
+    }
+    const cacheLen = cache[0]!.seqLen;
+    denoiseCalls += 1;
+    const logits = denoiseSingleBlock(model, Array.from(xB), cache, {
+      blockOffset: cacheLen,
+      blockSize,
+      anchorTok,
+    });
+    const ent = exactEntropyFp32(logits, blockSize, vReal, temp, vReal);
+    slotEntropies.set(ent, stepIndex * blockSize);
+
+    let bestPos = mPos[0]!;
+    let bestH = ent[bestPos]!;
+    let maskedHSum = 0;
+    for (const p of mPos) {
+      const h = ent[p]!;
+      maskedHSum += h;
+      if (h < bestH) {
+        bestH = h;
+        bestPos = p;
+      }
+    }
+    const meanEntropy = maskedHSum / Math.max(1, mPos.length);
+
+    const { tokens, probs } = sampleCategoricalFp64(
+      logits.subarray(bestPos * vReal, (bestPos + 1) * vReal),
+      1,
+      vReal,
+      [rng.nextFloat64()],
+      temp,
+      vReal,
+    );
+    const sampledTokenId = tokens[0]!;
+    const sampledProb = probs[0]!;
+    xB[bestPos] = sampledTokenId;
+    blockTokenHistory.set(xB, stepIndex * blockSize);
+
+    const blockFinished = localStep === blockSize - 1;
+    let blockCommitted = false;
+    if (blockFinished) {
+      for (let s = 0; s < blockSize; s++) {
+        generatedTokens.push(xB[s]!);
+      }
+      if (stepIndex + 1 < totalSteps) {
+        const commitIds =
+          anchorTok !== null
+            ? [anchorTok, ...Array.from(xB.subarray(0, blockSize - 1))]
+            : Array.from(xB);
+        if (anchorTok !== null) {
+          anchorTok = xB[blockSize - 1]!;
+        }
+        const committed = towerACommitBlock(model, commitIds, cache);
+        cache = committed.newCache;
+        towerACommitCalls += 1;
+        blockCommitted = true;
+      }
+    }
+
+    const tOff = stepIndex * 4;
+    telemetryBuffer[tOff] = meanEntropy;
+    telemetryBuffer[tOff + 1] = bestH;
+    telemetryBuffer[tOff + 2] = sampledProb;
+    telemetryBuffer[tOff + 3] = cacheLen;
+
+    steps.push({
+      stepIndex,
+      blockIndex,
+      localStep,
+      unmaskedSlot: bestPos,
+      sampledTokenId,
+      sampledProb,
+      meanEntropy,
+      minEntropy: bestH,
+      cacheLen,
+      blockCommitted,
+      blockTokens: Array.from(xB),
+    });
+  }
+
+  // If totalSteps was not a multiple of blockSize, append any unmasked tokens from partial last block
+  if (totalSteps % blockSize !== 0) {
+    for (let s = 0; s < blockSize; s++) {
+      if (xB[s] !== maskId) generatedTokens.push(xB[s]!);
+    }
+  }
+
+  const byteLength =
+    telemetryBuffer.byteLength + slotEntropies.byteLength + blockTokenHistory.byteLength;
+
+  return {
+    armId,
+    totalSteps,
+    totalBlocks,
+    denoiseCalls,
+    towerACommitCalls,
+    finalCacheLen: cache[0]!.seqLen,
+    generatedTokens,
+    steps,
+    telemetryBuffer,
+    slotEntropies,
+    blockTokenHistory,
+    byteLength,
+  };
+}
+
+export function runMiniTrajectoryForArm(
+  armId: Tt209mCoreArmId,
+  totalSteps: number = TT209M_MINI_DEFAULT_STEPS,
+  seed = 7777,
+  modelSeed = 20261204,
+): MiniTrajectoryRunResult {
+  if (!Number.isSafeInteger(modelSeed)) {
+    throw Error('Invalid mini trajectory model seed');
+  }
+  const model = createMiniModelForArm(armId, modelSeed);
+  return runMiniDenoiseTrajectory(model, totalSteps, seed);
+}
