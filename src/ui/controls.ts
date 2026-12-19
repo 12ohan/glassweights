@@ -18,6 +18,7 @@ type BayKind = BayDescriptor['kind'];
 import {
   MAX_TOKENS,
   MIN_TOKENS,
+  type ArDecodeHorizon,
   type ExecutionMode,
   type GqaViewAngle,
   type SceneState,
@@ -42,6 +43,7 @@ import {
   type MoeCellRef,
 } from '../math/moeSim';
 import {
+  computeMicroRevealReadout,
   computeSubCellFraction,
   moeAccumTermBucket,
   resolveMoeAccumTermProgress,
@@ -148,6 +150,86 @@ export interface CrossBayNeighbor {
 }
 
 type Stream = HybridExecutionResult | HybridIncrementalStepResult;
+
+export function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  cls = '',
+  text?: string,
+  testId?: string,
+): HTMLElementTagNameMap[K] {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = text;
+  if (testId) n.dataset.testid = testId;
+  return n;
+}
+
+function mkBtn(
+  cls: string,
+  text: string,
+  onClick: (ev: MouseEvent) => void,
+  testId?: string,
+  title?: string,
+  disabled?: boolean,
+): HTMLButtonElement {
+  const b = el('button', cls, text, testId);
+  b.type = 'button';
+  if (title) b.title = title;
+  if (disabled) b.disabled = true;
+  b.addEventListener('click', onClick);
+  return b;
+}
+
+function mkSpecs(items: readonly string[]): HTMLUListElement {
+  const ul = el('ul', 'ed-specs');
+  for (const item of items) ul.appendChild(el('li', '', item));
+  return ul;
+}
+
+function mkHeader(titleText: string, badgeText: string, badgeCls = 'ed-badge', headerCls = 'ed-header'): HTMLDivElement {
+  const h = el('div', headerCls);
+  h.append(el('h2', 'ed-title', titleText), el('span', badgeCls, badgeText));
+  return h;
+}
+
+function buildEmbedVecGrid(X_embed: Float32Array, d: number, T: number, tok: number): { grid: HTMLDivElement; rms: number } {
+  const grid = el('div', 'ed-flow-vec-grid');
+  let sumSq = 0;
+  for (let ch = 0; ch < d; ch++) {
+    const v = X_embed[ch * T + tok];
+    sumSq += v * v;
+    const cell = el('div', 'ed-flow-vec-cell');
+    cell.append(el('span', 'ed-flow-vec-idx', `c${ch}`), el('span', 'ed-flow-vec-val', fmtSigned(v, 2)));
+    grid.appendChild(cell);
+  }
+  return { grid, rms: Math.sqrt(sumSq / d) };
+}
+
+function buildTop5PredList(
+  preds: readonly { readonly tokenId: number; readonly label: string; readonly logit: number; readonly prob: number }[],
+  probDigits: number,
+  testId?: string,
+): HTMLDivElement {
+  const maxProb = Math.max(0.05, preds[0]?.prob ?? 0.25);
+  const list = el('div', 'ed-flow-pred-list', undefined, testId);
+  for (const pred of preds) {
+    const row = el('div', 'ed-flow-pred-row');
+    const word = el('span', 'ed-flow-pred-word', pred.label);
+    word.title = `vocab #${pred.tokenId}: ${pred.label}`;
+    const track = el('div', 'ed-flow-pred-track');
+    const bar = el('div', 'ed-flow-pred-bar');
+    bar.style.width = `${Math.max(4, Math.min(100, (pred.prob / maxProb) * 100)).toFixed(1)}%`;
+    track.appendChild(bar);
+    row.append(
+      word,
+      track,
+      el('span', 'ed-flow-pred-logit', fmtSigned(pred.logit, 2)),
+      el('span', 'ed-flow-pred-prob', `${(pred.prob * 100).toFixed(probDigits)}%`),
+    );
+    list.appendChild(row);
+  }
+  return list;
+}
 
 function streamTokens(stream: Stream) {
   return 'newTokenLabels' in stream
@@ -317,6 +399,8 @@ export interface ControlsCallbacks {
   onDecodeNavStep: (stepIndex: number) => void;
   onDecodeSwitchBranch: (branchId: string) => void;
   onDecodeReset: () => void;
+  onToggleArDecodePlay?: () => void;
+  onSelectArDecodeHorizon?: (horizon: ArDecodeHorizon) => void;
   // V4 / V5 Optional Callbacks (backward-compatible prior to Wave 3 main.ts wiring)
   onTourBeatPrev?: () => void;
   onTourBeatNext?: () => void;
@@ -487,6 +571,7 @@ export interface ControlsElements {
   gqaStepPillsList?: HTMLElement | null;
   gqaStepAutoFollow: HTMLButtonElement;
   gqaStepScrub: HTMLInputElement;
+  gqaStepSubReadout?: HTMLSpanElement | null;
   editorialPanel: HTMLDivElement;
   execModeFull: HTMLButtonElement;
   execModeDecode: HTMLButtonElement;
@@ -514,25 +599,26 @@ export interface ControlsElements {
 
 export function queryControlsElements(): ControlsElements {
   const get = <T extends HTMLElement>(id: string): T => {
-    const el = document.getElementById(id);
-    if (!el) throw new Error(`Missing required DOM element #${id}`);
-    return el as T;
+    const node = document.getElementById(id);
+    if (!node) throw new Error(`Missing required DOM element #${id}`);
+    return node as T;
   };
+  const all = <T extends Element>(sel: string): T[] => Array.from(document.querySelectorAll<T>(sel));
   return {
     sidebarTop: get<HTMLElement>('sidebar-top'),
     sidebarTopBody: get<HTMLDivElement>('sidebar-top-body'),
     sidebarTocToggle: get<HTMLButtonElement>('sidebar-toc-toggle'),
     sidebarCurrentSection: get<HTMLSpanElement>('sidebar-current-section'),
-    modeButtons: Array.from(document.querySelectorAll<HTMLButtonElement>('.mode-btn[data-mode]')),
-    tocButtons: Array.from(document.querySelectorAll<HTMLButtonElement>('.toc-btn[data-section]')),
-    presetButtons: Array.from(document.querySelectorAll<HTMLButtonElement>('.pill-btn[data-preset]')),
-    mambaBayButtons: Array.from(document.querySelectorAll<HTMLButtonElement>('[data-mamba-bay]')),
-    mambaViewButtons: Array.from(document.querySelectorAll<HTMLButtonElement>('[data-mamba-view]')),
-    moeBayButtons: Array.from(document.querySelectorAll<HTMLButtonElement>('[data-moe-bay]')),
-    moeViewButtons: Array.from(document.querySelectorAll<HTMLButtonElement>('[data-moe-view]')),
-    gqaBayButtons: Array.from(document.querySelectorAll<HTMLButtonElement>('[data-gqa-bay]')),
-    gqaViewButtons: Array.from(document.querySelectorAll<HTMLButtonElement>('[data-gqa-view]')),
-    miniNodes: Array.from(document.querySelectorAll<SVGGElement>('.mini-node[data-mini-section]')),
+    modeButtons: all<HTMLButtonElement>('.mode-btn[data-mode]'),
+    tocButtons: all<HTMLButtonElement>('.toc-btn[data-section]'),
+    presetButtons: all<HTMLButtonElement>('.pill-btn[data-preset]'),
+    mambaBayButtons: all<HTMLButtonElement>('[data-mamba-bay]'),
+    mambaViewButtons: all<HTMLButtonElement>('[data-mamba-view]'),
+    moeBayButtons: all<HTMLButtonElement>('[data-moe-bay]'),
+    moeViewButtons: all<HTMLButtonElement>('[data-moe-view]'),
+    gqaBayButtons: all<HTMLButtonElement>('[data-gqa-bay]'),
+    gqaViewButtons: all<HTMLButtonElement>('[data-gqa-view]'),
+    miniNodes: all<SVGGElement>('.mini-node[data-mini-section]'),
     tourToggleBtn: get<HTMLButtonElement>('tour-toggle-btn'),
     floatingToolbar: get<HTMLDivElement>('floating-toolbar'),
     towerSubbar: get<HTMLDivElement>('tower-subbar'),
@@ -554,10 +640,11 @@ export function queryControlsElements(): ControlsElements {
     gqaStepPrev: get<HTMLButtonElement>('gqa-step-prev'),
     gqaStepPlay: get<HTMLButtonElement>('gqa-step-play'),
     gqaStepNext: get<HTMLButtonElement>('gqa-step-next'),
-    gqaStepPills: Array.from(document.querySelectorAll<HTMLButtonElement>('[data-gqa-step]')),
+    gqaStepPills: all<HTMLButtonElement>('[data-gqa-step]'),
     gqaStepPillsList: document.getElementById('gqa-step-pills'),
     gqaStepAutoFollow: get<HTMLButtonElement>('gqa-step-autofollow'),
     gqaStepScrub: get<HTMLInputElement>('gqa-step-scrub'),
+    gqaStepSubReadout: document.getElementById('gqa-step-sub-readout') as HTMLSpanElement | null,
     editorialPanel: get<HTMLDivElement>('editorial-panel'),
     execModeFull: get<HTMLButtonElement>('exec-mode-full'),
     execModeDecode: get<HTMLButtonElement>('exec-mode-decode'),
@@ -716,7 +803,7 @@ export function computeEditorialCacheKey(
     ? (() => {
         const activeBranch = getActiveDecodeBranch(decodeSession);
         const activeStep = getActiveDecodeStep(decodeSession);
-        return `${decodeSession.activeBranchId}:${decodeSession.activeStepIndex}/${activeBranch.steps.length}:${decodeSession.branches.size}:${activeStep.stepExecutionId}:${activeStep.provenance.nextStateDigest}:cand${selectedCandidateTokenId ?? 'g'}`;
+        return `${decodeSession.activeBranchId}:${decodeSession.activeStepIndex}/${activeBranch.steps.length}:${decodeSession.maxTokens}:${state.arDecodePlaying ? 'arp1' : 'arp0'}:${decodeSession.branches.size}:${activeStep.stepExecutionId}:${activeStep.provenance.nextStateDigest}:cand${selectedCandidateTokenId ?? 'g'}`;
       })()
     : 'full';
   const boundTok =
@@ -734,7 +821,9 @@ export function computeEditorialCacheKey(
         ? (state.moeStepperPlaying ? 'sp1' : 'sp0')
         : state.mode === 'cutaway_gqa'
           ? (state.gqaStepperPlaying ? 'sp1' : 'sp0')
-          : 'sp0';
+          : state.mode === 'cutaway_embedding' || state.mode === 'cutaway_output'
+            ? (state.bookendStepperPlaying ? 'sp1' : 'sp0')
+            : 'sp0';
   const moeRevealKey =
     state.mode === 'cutaway_moe'
       ? (() => {
@@ -899,74 +988,48 @@ export class MacroControls {
       }
     }
 
-    for (const btn of this.els.tocButtons) {
-      this.on(btn, 'click', () => {
-        const sec = btn.dataset.section as TocSectionId | undefined;
-        if (sec) this.cb.onSelectSection(sec);
-      });
-    }
-
-    for (const btn of this.els.presetButtons) {
-      this.on(btn, 'click', () => {
-        const preset = btn.dataset.preset as TocSectionId | undefined;
-        if (preset) this.cb.onSelectSection(preset);
-      });
-    }
-
-    for (const btn of this.els.mambaBayButtons) {
-      this.on(btn, 'click', () => {
-        const id = Number.parseInt(btn.dataset.mambaBay ?? '1', 10);
-        if (id === 1 || id === 42) this.cb.onSelectMambaBay(id);
-      });
-    }
-
-    for (const btn of this.els.mambaViewButtons) {
-      this.on(btn, 'click', () => {
-        const view = btn.dataset.mambaView as GqaViewAngle | undefined;
-        if (view === 'three_quarter' || view === 'near_plan') {
-          this.cb.onSelectMambaView(view);
-        }
-      });
-    }
-
-    for (const btn of this.els.moeBayButtons) {
-      this.on(btn, 'click', () => {
-        const id = Number.parseInt(btn.dataset.moeBay ?? '2', 10);
-        if (id === 2 || id === 52) this.cb.onSelectMoeBay(id);
-      });
-    }
-
-    for (const btn of this.els.moeViewButtons) {
-      this.on(btn, 'click', () => {
-        const view = btn.dataset.moeView as GqaViewAngle | undefined;
-        if (view === 'three_quarter' || view === 'near_plan') {
-          this.cb.onSelectMoeView(view);
-        }
-      });
-    }
-
-    for (const btn of this.els.gqaBayButtons) {
-      this.on(btn, 'click', () => {
-        const id = Number.parseInt(btn.dataset.gqaBay ?? '6', 10);
-        if (id === 6 || id === 43) this.cb.onSelectGqaBay(id);
-      });
-    }
-
-    for (const btn of this.els.gqaViewButtons) {
-      this.on(btn, 'click', () => {
-        const view = btn.dataset.gqaView as GqaViewAngle | undefined;
-        if (view === 'three_quarter' || view === 'near_plan') {
-          this.cb.onSelectGqaView(view);
-        }
-      });
-    }
-
-    for (const node of this.els.miniNodes) {
-      this.on(node, 'click', () => {
-        const sec = node.dataset.miniSection as TocSectionId | undefined;
-        if (sec) this.cb.onSelectSection(sec);
-      });
-    }
+    const bindSectionBtns = (nodes: readonly Element[], key: 'section' | 'preset' | 'miniSection') => {
+      for (const node of nodes) {
+        this.on(node, 'click', () => {
+          const sec = (node as HTMLElement).dataset[key] as TocSectionId | undefined;
+          if (sec) this.cb.onSelectSection(sec);
+        });
+      }
+    };
+    const bindBayBtns = <T extends number>(
+      btns: readonly HTMLButtonElement[],
+      key: 'mambaBay' | 'moeBay' | 'gqaBay',
+      valid: readonly [T, T],
+      cb: (id: T) => void,
+    ) => {
+      for (const btn of btns) {
+        this.on(btn, 'click', () => {
+          const id = Number.parseInt(btn.dataset[key] ?? String(valid[0]), 10);
+          if (id === valid[0] || id === valid[1]) cb(id as T);
+        });
+      }
+    };
+    const bindViewBtns = (
+      btns: readonly HTMLButtonElement[],
+      key: 'mambaView' | 'moeView' | 'gqaView',
+      cb: (v: GqaViewAngle) => void,
+    ) => {
+      for (const btn of btns) {
+        this.on(btn, 'click', () => {
+          const v = btn.dataset[key] as GqaViewAngle | undefined;
+          if (v === 'three_quarter' || v === 'near_plan') cb(v);
+        });
+      }
+    };
+    bindSectionBtns(this.els.tocButtons, 'section');
+    bindSectionBtns(this.els.presetButtons, 'preset');
+    bindSectionBtns(this.els.miniNodes, 'miniSection');
+    bindBayBtns(this.els.mambaBayButtons, 'mambaBay', [1, 42], (id) => this.cb.onSelectMambaBay(id));
+    bindViewBtns(this.els.mambaViewButtons, 'mambaView', (v) => this.cb.onSelectMambaView(v));
+    bindBayBtns(this.els.moeBayButtons, 'moeBay', [2, 52], (id) => this.cb.onSelectMoeBay(id));
+    bindViewBtns(this.els.moeViewButtons, 'moeView', (v) => this.cb.onSelectMoeView(v));
+    bindBayBtns(this.els.gqaBayButtons, 'gqaBay', [6, 43], (id) => this.cb.onSelectGqaBay(id));
+    bindViewBtns(this.els.gqaViewButtons, 'gqaView', (v) => this.cb.onSelectGqaView(v));
 
     this.on(this.els.tokenSlider, 'input', () => {
       const val = Number.parseInt(this.els.tokenSlider.value, 10);
@@ -1204,12 +1267,17 @@ export class MacroControls {
     this.syncExecution(state.executionMode);
 
     // Scrubber & precision (scrubber follows active decode sequence length in AR Decode mode)
+    const maxTok = isArDecode && decodeSession ? decodeSession.maxTokens : MAX_TOKENS;
+    const maxTokStr = String(maxTok);
+    if (this.els.tokenSlider.max !== maxTokStr) {
+      this.els.tokenSlider.max = maxTokStr;
+    }
     const tokenStr = String(state.tokens);
     if (this.els.tokenSlider.value !== tokenStr) {
       this.els.tokenSlider.value = tokenStr;
     }
     this.els.tokenValue.textContent = isArDecode
-      ? `${state.tokens} / ${MAX_TOKENS} (AR)`
+      ? `${state.tokens} / ${maxTok} (AR)`
       : `${state.tokens} / ${MAX_TOKENS}`;
     this.els.tokenSlider.disabled = isArDecode;
     this.els.tokenDec.disabled = isArDecode || state.tokens <= MIN_TOKENS;
@@ -1283,6 +1351,7 @@ export class MacroControls {
       const bytes = checkpointBytes[revision];
       const gate = macroWeightPrecision(this.spec.bays[1], state.precision).router.toUpperCase();
 
+      const e = this.els;
       this.els.memoryReadoutLines.innerHTML = '';
       const rows = [
         { text: fmt.mambaText, cls: 'readout-line readout-fixed' },
@@ -1295,11 +1364,9 @@ export class MacroControls {
         },
       ];
       for (const r of rows) {
-        const div = document.createElement('div');
-        div.className = r.cls;
-        div.textContent = r.text;
+        const div = el('div', r.cls, r.text);
         if (r.title) div.title = r.title;
-        this.els.memoryReadoutLines.appendChild(div);
+        e.memoryReadoutLines.appendChild(div);
       }
     }
 
@@ -1360,6 +1427,20 @@ export class MacroControls {
     }
   }
 
+  private syncMicroScrubber(
+    stageCount: number,
+    stageIdx: number,
+    progress01: number,
+    isGlobal: boolean,
+  ): void {
+    const micro = computeMicroRevealReadout(stageCount, stageIdx, progress01, isGlobal);
+    this.els.gqaStepScrub.setAttribute('aria-valuetext', micro.ariaText);
+    if (this.els.gqaStepSubReadout && this.els.gqaStepSubReadout.textContent !== micro.label) {
+      this.els.gqaStepSubReadout.textContent = micro.label;
+      this.els.gqaStepSubReadout.title = micro.ariaText;
+    }
+  }
+
   /**
    * Lightweight 60fps stepper progress updater (PR-13): updates ONLY the scrubber input value
    * and inline tour beat progress bar without running full DOM sync or editorial rebuilds.
@@ -1370,11 +1451,24 @@ export class MacroControls {
     if (this.els.gqaStepScrub.value !== pctNum) {
       this.els.gqaStepScrub.value = pctNum;
     }
+    const st = this.lastSyncedState;
+    if (st && st.mode !== 'tower') {
+      const isBookend = st.mode === 'cutaway_embedding' || st.mode === 'cutaway_output';
+      const stageCount = st.mode === 'cutaway_embedding' ? EMBEDDING_STEPPER_STEPS.length : 6;
+      const stageIdx = isBookend
+        ? (this.bookend?.step ?? 0)
+        : st.mode === 'cutaway_mamba'
+          ? st.mambaStepperStep
+          : st.mode === 'cutaway_moe'
+            ? st.moeStepperStep
+            : st.gqaStepperStep;
+      this.syncMicroScrubber(stageCount, stageIdx, clamped, isBookend);
+    }
     const pctWidth = `${pctNum}%`;
     if (pctWidth !== this.lastStepperProgressPct) {
       this.lastStepperProgressPct = pctWidth;
       if (
-        this.lastSyncedState?.tourActive &&
+        st?.tourActive &&
         typeof this.els.editorialPanel.querySelector === 'function'
       ) {
         const beatFill = this.els.editorialPanel.querySelector<HTMLElement>('.tour-beat-fill');
@@ -1389,81 +1483,40 @@ export class MacroControls {
     if (this.spineWaveHudNodes) return this.spineWaveHudNodes;
     hud.innerHTML = '';
 
-    const head = document.createElement('div');
-    head.className = 'spine-wave-hud-head';
-
-    const dot = document.createElement('span');
-    dot.className = 'spine-wave-hud-dot';
-    dot.dataset.testid = 'spine-wave-hud-dot';
+    const head = el('div', 'spine-wave-hud-head');
+    const dot = el('span', 'spine-wave-hud-dot', undefined, 'spine-wave-hud-dot');
     dot.setAttribute('aria-hidden', 'true');
-
-    const title = document.createElement('span');
-    title.className = 'spine-wave-hud-title';
-    title.dataset.testid = 'spine-wave-hud-title';
-
-    const rms = document.createElement('span');
-    rms.className = 'spine-wave-hud-rms';
-    rms.dataset.testid = 'spine-wave-hud-rms';
+    const title = el('span', 'spine-wave-hud-title', undefined, 'spine-wave-hud-title');
+    const rms = el('span', 'spine-wave-hud-rms', undefined, 'spine-wave-hud-rms');
     rms.hidden = true;
 
-    const actions = document.createElement('div');
-    actions.className = 'spine-wave-hud-actions';
-
-    const pauseBtn = document.createElement('button');
+    const actions = el('div', 'spine-wave-hud-actions');
+    const pauseBtn = el('button', 'spine-wave-hud-btn', undefined, 'spine-wave-hud-pause');
     pauseBtn.type = 'button';
-    pauseBtn.className = 'spine-wave-hud-btn';
-    pauseBtn.dataset.testid = 'spine-wave-hud-pause';
     pauseBtn.hidden = true;
     this.on(pauseBtn, 'click', () => this.cb.onToggleSpineWavePause?.());
 
-    const closeBtn = document.createElement('button');
+    const closeBtn = el('button', 'spine-wave-hud-btn', '×', 'spine-wave-hud-close');
     closeBtn.type = 'button';
-    closeBtn.className = 'spine-wave-hud-btn';
-    closeBtn.dataset.testid = 'spine-wave-hud-close';
     closeBtn.setAttribute('aria-label', 'Close spine replay HUD');
     closeBtn.title = 'Dismiss replay HUD and settle propagation wave';
-    closeBtn.textContent = '×';
     this.on(closeBtn, 'click', () => this.cb.onDismissSpineWaveHud?.());
 
     actions.append(pauseBtn, closeBtn);
     head.append(dot, title, rms, actions);
 
-    const detail = document.createElement('div');
-    detail.className = 'spine-wave-hud-detail';
-    detail.dataset.testid = 'spine-wave-hud-detail';
-
-    const track = document.createElement('div');
-    track.className = 'spine-wave-hud-track';
-    const fill = document.createElement('div');
-    fill.className = 'spine-wave-hud-fill';
-    fill.dataset.testid = 'spine-wave-hud-fill';
+    const detail = el('div', 'spine-wave-hud-detail', undefined, 'spine-wave-hud-detail');
+    const track = el('div', 'spine-wave-hud-track');
+    const fill = el('div', 'spine-wave-hud-fill', undefined, 'spine-wave-hud-fill');
     track.appendChild(fill);
 
-    const foot = document.createElement('div');
-    foot.className = 'spine-wave-hud-foot';
-
-    const disclaimer = document.createElement('span');
-    disclaimer.className = 'spine-wave-hud-disclaimer';
-    disclaimer.dataset.testid = 'spine-wave-hud-disclaimer';
-
-    const pct = document.createElement('span');
-    pct.className = 'spine-wave-hud-pct';
-    pct.dataset.testid = 'spine-wave-hud-pct';
-
+    const foot = el('div', 'spine-wave-hud-foot');
+    const disclaimer = el('span', 'spine-wave-hud-disclaimer', undefined, 'spine-wave-hud-disclaimer');
+    const pct = el('span', 'spine-wave-hud-pct', undefined, 'spine-wave-hud-pct');
     foot.append(disclaimer, pct);
     hud.append(head, detail, track, foot);
 
-    this.spineWaveHudNodes = {
-      dot,
-      title,
-      rms,
-      pauseBtn,
-      closeBtn,
-      detail,
-      fill,
-      disclaimer,
-      pct,
-    };
+    this.spineWaveHudNodes = { dot, title, rms, pauseBtn, closeBtn, detail, fill, disclaimer, pct };
     return this.spineWaveHudNodes;
   }
 
@@ -1552,6 +1605,9 @@ export class MacroControls {
   }
 
   private activeCutawayStepperPlaying(state: SceneState): boolean {
+    if (state.mode === 'cutaway_embedding' || state.mode === 'cutaway_output') {
+      return Boolean(state.bookendStepperPlaying);
+    }
     if (state.mode === 'cutaway_mamba') {
       return state.mambaStepperActive && state.mambaStepperPlaying;
     }
@@ -1568,6 +1624,9 @@ export class MacroControls {
     state: SceneState,
     beat = getWalkthroughBeat(state.tourBeat),
   ): number {
+    if ((state.mode === 'cutaway_embedding' || state.mode === 'cutaway_output') && this.bookend && (this.bookend.step !== null || state.bookendStepperPlaying)) {
+      return this.bookend.progress;
+    }
     if (state.mode === 'cutaway_mamba' && state.mambaStepperActive) {
       return state.mambaStepperSubProgress;
     }
@@ -1587,6 +1646,7 @@ export class MacroControls {
     decodeSession: HybridDecodeSession | null = null,
     activeExecution: HybridExecutionResult | null = null,
   ): void {
+    const e = this.els;
     const isEmbed = state.mode === 'cutaway_embedding';
     const isOutput = state.mode === 'cutaway_output';
     const isMamba = state.mode === 'cutaway_mamba';
@@ -1621,12 +1681,9 @@ export class MacroControls {
     const activeBayForTrace = isMamba ? state.mambaBayId : isMoe ? state.moeBayId : state.gqaBayId;
     const traceOriginTag =
       activeDecodeStep && !isEmbed && !isOutput
-        ? (() => {
-            const orig = activeDecodeStep.getLayerTraceOrigin(activeBayForTrace);
-            return orig === 'reconstructed_from_checkpoint'
-              ? ' · Reconstructed from checkpoint'
-              : ' · Computed this step';
-          })()
+        ? activeDecodeStep.getLayerTraceOrigin(activeBayForTrace) === 'reconstructed_from_checkpoint'
+          ? ' · Reconstructed from checkpoint'
+          : ' · Computed this step'
         : '';
     const modePrefix = activeDecodeStep
       ? `Cached AR ${activeDecodeStep.provenance.stepKind} (${activeDecodeStep.provenance.branchId}, pos ${activeDecodeStep.provenance.tokenRange[0]}..${activeDecodeStep.provenance.tokenRange[1]}${traceOriginTag})`
@@ -1640,103 +1697,75 @@ export class MacroControls {
           : isMoe
             ? `${modePrefix} MoE sim (d=8, 128E top-6, d_exp=4, d_shared=8, ×2.5, ε=1e−5; synthetic Float32, rounded) · BF16/FP8/FP32 = production metadata`
             : `${modePrefix} GQA sim (d=8, 32Q/2KV, dₕ=4, NoPE, ε=${gqaEpsLabel}; synthetic Float32, rounded) · BF16/FP8 = production metadata`;
-    this.els.gqaFormulaNote.textContent = noteText;
-    this.els.gqaFormulaNoteBtn.title = noteText;
+    e.gqaFormulaNote.textContent = noteText;
+    e.gqaFormulaNoteBtn.title = noteText;
 
     const accum = cutaway?.focusedAccumulation;
 
     if (formula) {
-      this.els.gqaFormulaTensor.textContent = formula.tensorLabel;
-      this.els.gqaFormulaCoord.textContent = formula.coordLabel;
+      e.gqaFormulaTensor.textContent = formula.tensorLabel;
+      e.gqaFormulaCoord.textContent = formula.coordLabel;
+      e.gqaFormulaValue.hidden = false;
+      e.gqaCellClear.hidden = !isPinnedCell;
       if (accum?.active) {
-        this.els.gqaFormulaHead.textContent = accum.badgeText;
-        this.els.gqaFormulaHead.hidden = false;
-        this.els.gqaFormulaHead.classList.add('is-accumulating');
-        this.els.gqaFormulaValue.textContent = accum.valueBadgeText;
-        this.els.gqaFormulaValue.classList.remove('is-masked');
-        this.els.gqaFormulaValue.classList.add('is-accumulating');
-        this.els.gqaFormulaValue.hidden = false;
-        this.els.gqaCellClear.hidden = !isPinnedCell;
-        this.els.gqaFormulaEq.textContent = accum.partialEquation;
-        this.els.gqaFormulaSub.textContent = accum.partialSubEquation;
+        e.gqaFormulaHead.textContent = accum.badgeText;
+        e.gqaFormulaHead.hidden = false;
+        e.gqaFormulaHead.classList.add('is-accumulating');
+        e.gqaFormulaValue.textContent = accum.valueBadgeText;
+        e.gqaFormulaValue.classList.remove('is-masked');
+        e.gqaFormulaValue.classList.add('is-accumulating');
+        e.gqaFormulaEq.textContent = accum.partialEquation;
+        e.gqaFormulaSub.textContent = accum.partialSubEquation;
       } else {
-        this.els.gqaFormulaHead.classList.remove('is-accumulating');
-        if (formula.headBadge) {
-          this.els.gqaFormulaHead.textContent = formula.headBadge;
-          this.els.gqaFormulaHead.hidden = false;
-        } else {
-          this.els.gqaFormulaHead.textContent = '';
-          this.els.gqaFormulaHead.hidden = true;
-        }
-        this.els.gqaFormulaValue.textContent = formula.isMasked
-          ? formula.valueText
-          : `= ${formula.valueText}`;
-        this.els.gqaFormulaValue.classList.toggle('is-masked', formula.isMasked);
-        this.els.gqaFormulaValue.classList.remove('is-accumulating');
-        this.els.gqaFormulaValue.hidden = false;
-        this.els.gqaCellClear.hidden = !isPinnedCell;
-        this.els.gqaFormulaEq.textContent = formula.equation;
-        this.els.gqaFormulaSub.textContent = formula.subEquation;
+        e.gqaFormulaHead.classList.remove('is-accumulating');
+        e.gqaFormulaHead.textContent = formula.headBadge ?? '';
+        e.gqaFormulaHead.hidden = !formula.headBadge;
+        e.gqaFormulaValue.textContent = formula.isMasked ? formula.valueText : `= ${formula.valueText}`;
+        e.gqaFormulaValue.classList.toggle('is-masked', formula.isMasked);
+        e.gqaFormulaValue.classList.remove('is-accumulating');
+        e.gqaFormulaEq.textContent = formula.equation;
+        e.gqaFormulaSub.textContent = formula.subEquation;
       }
     } else {
       // Idle state: keep head badge and numeric value badge completely empty & hidden (Part 0 #2)
-      this.els.gqaFormulaHead.textContent = '';
-      this.els.gqaFormulaHead.classList.remove('is-accumulating');
-      this.els.gqaFormulaHead.hidden = true;
-      this.els.gqaFormulaValue.textContent = '';
-      this.els.gqaFormulaValue.classList.remove('is-masked');
-      this.els.gqaFormulaValue.classList.remove('is-accumulating');
-      this.els.gqaFormulaValue.hidden = true;
-      this.els.gqaCellClear.hidden = true;
+      e.gqaFormulaHead.textContent = e.gqaFormulaValue.textContent = '';
+      e.gqaFormulaHead.classList.remove('is-accumulating');
+      e.gqaFormulaValue.classList.remove('is-masked', 'is-accumulating');
+      e.gqaFormulaHead.hidden = e.gqaFormulaValue.hidden = e.gqaCellClear.hidden = true;
 
-      if (isEmbed) {
+      if (isEmbed || isOutput) {
         const tokLabels = activeDecodeStep?.newTokenLabels ?? activeExecution?.tokenLabels ?? [];
         const totalT = tokLabels.length || state.tokens;
-        const localTok = Math.max(0, Math.min(totalT - 1, state.embeddingFocusToken));
+        const localTok = Math.max(0, Math.min(totalT - 1, isEmbed ? state.embeddingFocusToken : state.outputFocusToken));
         const absTok = (activeDecodeStep?.prefixTokens ?? 0) + localTok;
         const tokLbl = tokLabels[localTok] ?? `t${absTok}`;
-        this.els.gqaFormulaTensor.textContent = 'Miniature Embedding (NoPE)';
-        this.els.gqaFormulaCoord.textContent = `Focus: t${absTok} "${tokLbl}" · Untied 32×8 mini (131K×2,688 prod)`;
-        this.els.gqaFormulaEq.textContent =
-          'X₀[:, t] = W_embed[tokenId(t), :] — direct row lookup with zero positional embeddings (NoPE).';
-        this.els.gqaFormulaSub.textContent =
-          'Hover or click any cell in Input Tokens, W_embed, or X₀ to trace bit-exact hand-off into Bay 01 Mamba-2.';
-      } else if (isOutput) {
-        const tokLabels = activeDecodeStep?.newTokenLabels ?? activeExecution?.tokenLabels ?? [];
-        const totalT = tokLabels.length || state.tokens;
-        const localTok = Math.max(0, Math.min(totalT - 1, state.outputFocusToken));
-        const absTok = (activeDecodeStep?.prefixTokens ?? 0) + localTok;
-        const tokLbl = tokLabels[localTok] ?? `t${absTok}`;
-        this.els.gqaFormulaTensor.textContent = 'Miniature Output & Untied LM Head';
-        this.els.gqaFormulaCoord.textContent = `Focus: t${absTok} "${tokLbl}" · ε=1e−5 · V=32 mini (131K prod)`;
-        this.els.gqaFormulaEq.textContent =
-          'Bay 52 Y → Final RMSNorm (ε=1e−5) → Untied W_lm_head (≠ W_embed) → Logits → Softmax → Top-5 Next Tokens.';
-        this.els.gqaFormulaSub.textContent =
-          'Hover or click any cell in Bay 52 Y, Final Norm, W_lm_head, Logits, or Probs to inspect next-token probabilities.';
+        e.gqaFormulaTensor.textContent = isEmbed ? 'Miniature Embedding (NoPE)' : 'Miniature Output & Untied LM Head';
+        e.gqaFormulaCoord.textContent = isEmbed
+          ? `Focus: t${absTok} "${tokLbl}" · Untied 32×8 mini (131K×2,688 prod)`
+          : `Focus: t${absTok} "${tokLbl}" · ε=1e−5 · V=32 mini (131K prod)`;
+        e.gqaFormulaEq.textContent = isEmbed
+          ? 'X₀[:, t] = W_embed[tokenId(t), :] — direct row lookup with zero positional embeddings (NoPE).'
+          : 'Bay 52 Y → Final RMSNorm (ε=1e−5) → Untied W_lm_head (≠ W_embed) → Logits → Softmax → Top-5 Next Tokens.';
+        e.gqaFormulaSub.textContent = isEmbed
+          ? 'Hover or click any cell in Input Tokens, W_embed, or X₀ to trace bit-exact hand-off into Bay 01 Mamba-2.'
+          : 'Hover or click any cell in Bay 52 Y, Final Norm, W_lm_head, Logits, or Probs to inspect next-token probabilities.';
       } else if (isMamba) {
         const sim = cutaway?.mambaSim;
         const simT = sim?.tokens ?? state.tokens;
         const activeH = cutaway?.mambaStats?.activeHead ?? state.mambaActiveHead;
-        const activeG = mambaGroupForHead(activeH);
-        const activeT = Math.min(
-          simT - 1,
-          cutaway?.mambaStats?.stateTokenIndex ?? state.mambaStateToken ?? Math.max(0, simT - 1),
-        );
+        const activeT = Math.min(simT - 1, cutaway?.mambaStats?.stateTokenIndex ?? state.mambaStateToken ?? Math.max(0, simT - 1));
         const absT = (sim?.startTokenOffset ?? 0) + activeT;
         const tokLbl = sim?.tokenLabels[activeT] ?? `t${absT}`;
         const zeroPads = Math.max(0, 3 - activeT - (sim?.initialConvHistory ?? 0));
-        this.els.gqaFormulaTensor.textContent = `Miniature Mamba-2 · Bay ${formatBayId(state.mambaBayId)}`;
-        this.els.gqaFormulaCoord.textContent = `Active: ${formatMambaHeadId(activeH)} (G${activeG}) · t${absT} "${tokLbl}"`;
-        this.els.gqaFormulaEq.textContent =
-          sim?.hasInitialState
-            ? `Cached AR step at t${absT} "${tokLbl}": carried Hₜ₋₁ & 4-tap Conv1D update in place inside fixed 69 KiB mini / 47.1 MiB prod state.`
-            : zeroPads > 0
-              ? `Recurrence at t${absT} "${tokLbl}": Conv1D left-pads ${zeroPads} tap${zeroPads === 1 ? '' : 's'} with 0; Hₜ updates in place inside fixed 47.1 MiB state.`
-              : 'Hover or click any matrix cell for rounded numerical explanations, step Recurrence t in the sidebar, or press Play.';
-        const tokPreview = sim?.tokenLabels
-          ? sim.tokenLabels.map((tok, i) => `${(sim.startTokenOffset ?? 0) + i}:"${tok}"`).join(' ')
-          : '';
-        this.els.gqaFormulaSub.textContent = tokPreview
+        e.gqaFormulaTensor.textContent = `Miniature Mamba-2 · Bay ${formatBayId(state.mambaBayId)}`;
+        e.gqaFormulaCoord.textContent = `Active: ${formatMambaHeadId(activeH)} (G${mambaGroupForHead(activeH)}) · t${absT} "${tokLbl}"`;
+        e.gqaFormulaEq.textContent = sim?.hasInitialState
+          ? `Cached AR step at t${absT} "${tokLbl}": carried Hₜ₋₁ & 4-tap Conv1D update in place inside fixed 69 KiB mini / 47.1 MiB prod state.`
+          : zeroPads > 0
+            ? `Recurrence at t${absT} "${tokLbl}": Conv1D left-pads ${zeroPads} tap${zeroPads === 1 ? '' : 's'} with 0; Hₜ updates in place inside fixed 47.1 MiB state.`
+            : 'Hover or click any matrix cell for rounded numerical explanations, step Recurrence t in the sidebar, or press Play.';
+        const tokPreview = sim?.tokenLabels ? sim.tokenLabels.map((tok, i) => `${(sim.startTokenOffset ?? 0) + i}:"${tok}"`).join(' ') : '';
+        e.gqaFormulaSub.textContent = tokPreview
           ? sim?.hasInitialState
             ? `Incremental step token (S=${simT}, carried prefix P=${sim.startTokenOffset}): ${tokPreview}`
             : `Educational token labels (T=${simT}): ${tokPreview}`
@@ -1748,33 +1777,38 @@ export class MacroControls {
         const absTok = (sim?.startTokenOffset ?? 0) + fTok;
         const fExp = cutaway?.moeStats?.focusExpert ?? cutaway?.moeStats?.activeExpertIds[0] ?? 0;
         const tokLabel = sim?.tokenLabels[fTok] ?? `t${absTok}`;
-        this.els.gqaFormulaTensor.textContent = `Miniature MoE 128+1 · Bay ${formatBayId(state.moeBayId)}`;
-        this.els.gqaFormulaCoord.textContent = `Focus: t${absTok} "${tokLabel}" · ${formatExpertId(fExp)}`;
-        this.els.gqaFormulaEq.textContent =
+        e.gqaFormulaTensor.textContent = `Miniature MoE 128+1 · Bay ${formatBayId(state.moeBayId)}`;
+        e.gqaFormulaCoord.textContent = `Focus: t${absTok} "${tokLabel}" · ${formatExpertId(fExp)}`;
+        e.gqaFormulaEq.textContent =
           'Hover or click any router tile, Top-6 slot, routed ReLU² cell, or 2× shared cell, or press Play to step through parallel MoE.';
         const topList = cutaway?.moeStats?.activeExpertIds?.map(formatExpertId).join(', ') ?? '';
-        this.els.gqaFormulaSub.textContent = topList
+        e.gqaFormulaSub.textContent = topList
           ? `Top-6 active for t${absTok} "${tokLabel}": ${topList} (122 idle = 0 contrib) · 0 B token cache`
           : '';
       } else {
         const sim = cutaway?.gqaSim;
         const g0 = formatQueryHeadId(cutaway?.gqaStats?.activeGroup0Head ?? state.gqaActiveGroup0Head);
         const g1 = formatQueryHeadId(cutaway?.gqaStats?.activeGroup1Head ?? state.gqaActiveGroup1Head);
-        this.els.gqaFormulaTensor.textContent = `Miniature GQA · Bay ${formatBayId(state.gqaBayId)}`;
-        this.els.gqaFormulaCoord.textContent =
+        const winNote =
+          activeDecodeStep && activeDecodeStep.totalTokens > 16
+            ? ` · Win t${activeDecodeStep.totalTokens - 16}..t${activeDecodeStep.totalTokens - 1}/${activeDecodeStep.totalTokens}`
+            : '';
+        e.gqaFormulaTensor.textContent = `Miniature GQA · Bay ${formatBayId(state.gqaBayId)}`;
+        e.gqaFormulaCoord.textContent =
           sim && sim.prefixTokens > 0
-            ? `Rect [${sim.tokens}×${sim.keyTokens}] · ${g0}→KV₀ · ${g1}→KV₁`
+            ? `Rect [${sim.tokens}×${sim.keyTokens}]${winNote} · ${g0}→KV₀ · ${g1}→KV₁`
             : `Displayed: ${g0}→KV₀ · ${g1}→KV₁`;
-        this.els.gqaFormulaEq.textContent =
+        e.gqaFormulaEq.textContent =
           sim && sim.prefixTokens > 0
             ? `Cached AR step: ${sim.tokens} query row attends ${sim.prefixTokens} reused prefix KV slots + ${sim.tokens} new KV slot (no prefix recompute).`
             : 'Hover or click any matrix cell for rounded numerical explanations, or press Play to step through causal attention.';
+        const kBase = sim ? Math.max(0, sim.startTokenOffset - sim.prefixTokens) : 0;
         const tokPreview = sim?.keyTokenLabels
           ? sim.keyTokenLabels
-              .map((tok, i) => (sim.prefixTokens > 0 && i >= sim.prefixTokens ? `[new ${i}:"${tok}"]` : `${i}:"${tok}"`))
+              .map((tok, i) => (sim.prefixTokens > 0 && i >= sim.prefixTokens ? `[new ${kBase + i}:"${tok}"]` : `${kBase + i}:"${tok}"`))
               .join(' ')
           : '';
-        this.els.gqaFormulaSub.textContent = tokPreview
+        e.gqaFormulaSub.textContent = tokPreview
           ? sim && sim.prefixTokens > 0
             ? `KV context (${sim.prefixTokens} cached + ${sim.tokens} new): ${tokPreview}`
             : `Educational token labels (T=${state.tokens}): ${tokPreview}`
@@ -1783,28 +1817,29 @@ export class MacroControls {
     }
 
     const bookendStep = this.bookend?.step ?? null;
-    const stepperActive = isEmbed || isOutput
-      ? bookendStep !== null
+    const isBookend = isEmbed || isOutput;
+    const stepperActive = isBookend
+      ? bookendStep !== null || Boolean(state.bookendStepperPlaying)
       : isMamba
         ? state.mambaStepperActive
         : isMoe
           ? state.moeStepperActive
           : state.gqaStepperActive;
-    const stepperPlaying = isEmbed || isOutput
-      ? false
+    const stepperPlaying = isBookend
+      ? Boolean(state.bookendStepperPlaying)
       : isMamba
         ? state.mambaStepperPlaying
         : isMoe
           ? state.moeStepperPlaying
           : state.gqaStepperPlaying;
-    const stepperStep = isEmbed || isOutput
+    const stepperStep = isBookend
       ? (bookendStep ?? 0)
       : isMamba
         ? state.mambaStepperStep
         : isMoe
           ? state.moeStepperStep
           : state.gqaStepperStep;
-    const stepperSub = isEmbed || isOutput
+    const stepperSub = isBookend
       ? this.bookend?.progress ?? 0
       : isMamba
         ? state.mambaStepperSubProgress
@@ -1850,9 +1885,8 @@ export class MacroControls {
     }
 
     const pct = String(Math.round(stepperSub * 100));
-    if (this.els.gqaStepScrub.value !== pct) {
-      this.els.gqaStepScrub.value = pct;
-    }
+    if (e.gqaStepScrub.value !== pct) e.gqaStepScrub.value = pct;
+    this.syncMicroScrubber(steps.length, stepperStep, stepperSub, isBookend);
   }
 
   private renderWalkthroughPanel(
@@ -1872,141 +1906,93 @@ export class MacroControls {
     this.lastStepperProgressPct = '';
 
     // 1. Top < Act I/II/III · Beat X.Y (N / 22) > navigation bar
-    const navBar = document.createElement('div');
-    navBar.className = 'tour-nav-bar';
-
-    const prevBtn = document.createElement('button');
-    prevBtn.type = 'button';
-    prevBtn.className = 'tour-arrow-btn';
-    prevBtn.dataset.testid = 'tour-beat-prev';
+    const navBar = el('div', 'tour-nav-bar');
+    const prevBtn = mkBtn(
+      'tour-arrow-btn',
+      '‹',
+      () => (this.cb.onTourBeatPrev ? this.cb.onTourBeatPrev() : this.cb.onTourPrev()),
+      'tour-beat-prev',
+      undefined,
+      beat.index <= 0,
+    );
     prevBtn.setAttribute('aria-label', 'Previous beat');
-    prevBtn.textContent = '‹';
-    prevBtn.disabled = beat.index <= 0;
-    prevBtn.addEventListener('click', () => {
-      if (this.cb.onTourBeatPrev) this.cb.onTourBeatPrev();
-      else this.cb.onTourPrev();
-    });
 
-    const counter = document.createElement('span');
-    counter.className = 'tour-counter';
-    counter.setAttribute('data-testid', 'tour-chapter-counter');
+    const counter = el(
+      'span',
+      'tour-counter',
+      `${actRoman} · Beat ${beat.id} (${beat.index + 1} / ${WALKTHROUGH_BEAT_COUNT})`,
+      'tour-chapter-counter',
+    );
     counter.dataset.beatId = beat.id;
-    counter.textContent = `${actRoman} · Beat ${beat.id} (${beat.index + 1} / ${WALKTHROUGH_BEAT_COUNT})`;
     counter.title = `${beat.actLabel} · ${chapter.shortTitle}`;
 
-    const nextBtn = document.createElement('button');
-    nextBtn.type = 'button';
-    nextBtn.className = 'tour-arrow-btn';
-    nextBtn.dataset.testid = 'tour-beat-next';
+    const nextBtn = mkBtn(
+      'tour-arrow-btn',
+      '›',
+      () => (this.cb.onTourBeatNext ? this.cb.onTourBeatNext() : this.cb.onTourNext()),
+      'tour-beat-next',
+      undefined,
+      beat.index >= WALKTHROUGH_BEAT_COUNT - 1,
+    );
     nextBtn.setAttribute('aria-label', 'Next beat');
-    nextBtn.textContent = '›';
-    nextBtn.disabled = beat.index >= WALKTHROUGH_BEAT_COUNT - 1;
-    nextBtn.addEventListener('click', () => {
-      if (this.cb.onTourBeatNext) this.cb.onTourBeatNext();
-      else this.cb.onTourNext();
-    });
-
     navBar.append(prevBtn, counter, nextBtn);
 
     // Concise chapter subtitle (Act/Beat already shown in .toc-tour-btn and .tour-nav-bar — PR-3)
-    const subRow = document.createElement('div');
-    subRow.className = 'ed-sub';
-    subRow.dataset.testid = 'tour-chapter-subtitle';
-    subRow.textContent = chapter.shortTitle;
+    const subRow = el('div', 'ed-sub', chapter.shortTitle, 'tour-chapter-subtitle');
 
     // 2. Non-destructive "Exploring freely · Resume Beat X.Y" pill (keeps narrative intact!)
     let exploringPill: HTMLDivElement | null = null;
     if (state.tourExploring) {
-      exploringPill = document.createElement('div');
-      exploringPill.className = 'tour-exploring-pill';
-      exploringPill.dataset.testid = 'tour-exploring-pill';
-
-      const expLabel = document.createElement('span');
-      expLabel.textContent = 'Exploring freely';
-
-      const resumeBtn = document.createElement('button');
-      resumeBtn.type = 'button';
-      resumeBtn.className = 'tour-exploring-resume';
-      resumeBtn.dataset.testid = 'tour-resume-beat';
-      resumeBtn.textContent = `Resume Beat ${beat.id}`;
-      resumeBtn.title = `Restore camera and stage focus to Beat ${beat.id} (${beat.title})`;
-      resumeBtn.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        this.cb.onTourResumeBeat?.();
-      });
-
-      exploringPill.addEventListener('click', () => {
-        this.cb.onTourResumeBeat?.();
-      });
-      exploringPill.append(expLabel, resumeBtn);
+      exploringPill = el('div', 'tour-exploring-pill', undefined, 'tour-exploring-pill');
+      const resumeBtn = mkBtn(
+        'tour-exploring-resume',
+        `Resume Beat ${beat.id}`,
+        (ev) => {
+          ev.stopPropagation();
+          this.cb.onTourResumeBeat?.();
+        },
+        'tour-resume-beat',
+        `Restore camera and stage focus to Beat ${beat.id} (${beat.title})`,
+      );
+      exploringPill.addEventListener('click', () => this.cb.onTourResumeBeat?.());
+      exploringPill.append(el('span', '', 'Exploring freely'), resumeBtn);
     }
 
     // 3. Body row: slim left 22-beat progress rail + scrollable narrative column
-    const bodyRow = document.createElement('div');
-    bodyRow.style.display = 'flex';
-    bodyRow.style.alignItems = 'stretch';
-    bodyRow.style.gap = '9px';
-    bodyRow.style.flex = '1 1 auto';
-    bodyRow.style.minHeight = '0';
+    const bodyRow = el('div');
+    bodyRow.style.cssText = 'display:flex;align-items:stretch;gap:9px;flex:1 1 auto;min-height:0';
 
-    const progressRail = document.createElement('div');
-    progressRail.className = 'tour-progress-rail';
-    progressRail.dataset.testid = 'tour-progress-rail';
+    const progressRail = el('div', 'tour-progress-rail', undefined, 'tour-progress-rail');
     progressRail.setAttribute('role', 'navigation');
     progressRail.setAttribute('aria-label', '22-beat guided walkthrough progress');
 
-    const railFill = document.createElement('div');
-    railFill.className = 'tour-progress-rail-fill';
-    const fillPct =
-      WALKTHROUGH_BEAT_COUNT > 1
-        ? (beat.index / (WALKTHROUGH_BEAT_COUNT - 1)) * 100
-        : 100;
+    const railFill = el('div', 'tour-progress-rail-fill');
+    const fillPct = WALKTHROUGH_BEAT_COUNT > 1 ? (beat.index / (WALKTHROUGH_BEAT_COUNT - 1)) * 100 : 100;
     railFill.style.height = `${fillPct.toFixed(1)}%`;
     progressRail.appendChild(railFill);
 
     for (let i = 0; i < WALKTHROUGH_BEAT_COUNT; i++) {
       const b = WALKTHROUGH_BEATS[i];
-      const topPct =
-        WALKTHROUGH_BEAT_COUNT > 1 ? (i / (WALKTHROUGH_BEAT_COUNT - 1)) * 100 : 0;
-      const pip = document.createElement('button');
-      pip.type = 'button';
+      const topPct = WALKTHROUGH_BEAT_COUNT > 1 ? (i / (WALKTHROUGH_BEAT_COUNT - 1)) * 100 : 0;
+      const isCur = i === beat.index;
+      const pip = mkBtn(
+        isCur ? 'tour-progress-rail-dot' : 'tour-progress-rail-pip',
+        '',
+        () => this.cb.onTourJumpBeat?.(i),
+        undefined,
+        `Beat ${b.id} (${i + 1}/${WALKTHROUGH_BEAT_COUNT}) · ${b.title}`,
+      );
       pip.dataset.tourBeat = String(i);
       pip.setAttribute('aria-label', `Jump to Beat ${b.id}: ${b.title}`);
-      pip.title = `Beat ${b.id} (${i + 1}/${WALKTHROUGH_BEAT_COUNT}) · ${b.title}`;
-
-      if (i === beat.index) {
-        pip.className = 'tour-progress-rail-dot';
-        pip.style.top = `${topPct.toFixed(2)}%`;
-        pip.style.padding = '0';
-        pip.style.cursor = 'pointer';
+      if (isCur) {
+        pip.style.cssText = `top:${topPct.toFixed(2)}%;padding:0;cursor:pointer`;
         pip.setAttribute('aria-current', 'step');
       } else {
-        pip.className = 'tour-progress-rail-pip';
-        pip.style.position = 'absolute';
-        pip.style.left = '50%';
-        pip.style.top = `${topPct.toFixed(2)}%`;
-        pip.style.transform = 'translate(-50%, -50%)';
-        pip.style.width = '10px';
-        pip.style.height = '8px';
-        pip.style.padding = '0';
-        pip.style.border = '0';
-        pip.style.background = 'transparent';
-        pip.style.cursor = 'pointer';
-        pip.style.display = 'flex';
-        pip.style.alignItems = 'center';
-        pip.style.justifyContent = 'center';
-        const dotInner = document.createElement('span');
-        dotInner.style.display = 'block';
-        dotInner.style.width = '4px';
-        dotInner.style.height = '4px';
-        dotInner.style.borderRadius = '999px';
-        dotInner.style.backgroundColor = i < beat.index ? '#93A5F6' : '#CBD5E1';
+        pip.style.cssText = `position:absolute;left:50%;top:${topPct.toFixed(2)}%;transform:translate(-50%,-50%);width:10px;height:8px;padding:0;border:0;background:transparent;cursor:pointer;display:flex;align-items:center;justify-content:center`;
+        const dotInner = el('span');
+        dotInner.style.cssText = `display:block;width:4px;height:4px;border-radius:999px;background-color:${i < beat.index ? '#93A5F6' : '#CBD5E1'}`;
         pip.appendChild(dotInner);
       }
-
-      pip.addEventListener('click', () => {
-        this.cb.onTourJumpBeat?.(i);
-      });
       progressRail.appendChild(pip);
     }
 
@@ -2016,10 +2002,6 @@ export class MacroControls {
             const branch = getActiveDecodeBranch(decodeSession);
             const step = getActiveDecodeStep(decodeSession);
             const lastPos = Math.max(0, step.totalTokens - 1);
-            const lastLabel =
-              step.sequenceTokenLabels[lastPos] ??
-              step.newTokenLabels[step.newTokenLabels.length - 1] ??
-              `t${lastPos}`;
             return {
               stepIndex: decodeSession.activeStepIndex,
               totalSteps: branch.steps.length,
@@ -2028,180 +2010,119 @@ export class MacroControls {
               newTokens: step.tokens,
               totalTokens: step.totalTokens,
               lastTokenPos: lastPos,
-              lastTokenLabel: lastLabel,
+              lastTokenLabel:
+                step.sequenceTokenLabels[lastPos] ??
+                step.newTokenLabels[step.newTokenLabels.length - 1] ??
+                `t${lastPos}`,
               greedyNextLabel: step.greedyNextToken.label,
             };
           })()
         : null;
     const displayCopy = resolveBeatDisplayCopy(beat, liveDecodeSummary, state.precision);
 
-    const scrollBody = document.createElement('div');
-    scrollBody.className = 'tour-scroll-body';
-
-    const header = document.createElement('div');
-    header.className = 'ed-header tour-ed-header';
-
-    const title = document.createElement('h2');
-    title.className = 'ed-title';
-    title.textContent = `${beat.id} ${beat.title}`;
-
-    const badge = document.createElement('span');
-    badge.className = 'ed-badge';
-    if (state.precision === 'fp8_selective') badge.classList.add('ed-badge-gold');
-    badge.textContent = displayCopy.badge;
-
-    header.append(title, badge);
-    scrollBody.appendChild(header);
+    const scrollBody = el('div', 'tour-scroll-body');
+    scrollBody.appendChild(
+      mkHeader(
+        `${beat.id} ${beat.title}`,
+        displayCopy.badge,
+        state.precision === 'fp8_selective' ? 'ed-badge ed-badge-gold' : 'ed-badge',
+        'ed-header tour-ed-header',
+      ),
+    );
 
     // 4. Inline Beat Playback Strip on cutaway beats with stepperStep / stepperAutoPlay
-    if (
-      beat.mode !== 'tower' &&
-      (beat.stepperStep !== undefined || beat.stepperAutoPlay)
-    ) {
-      const beatBar = document.createElement('div');
-      beatBar.className = 'tour-beat-bar';
-      beatBar.dataset.testid = 'tour-beat-bar';
-
-      const refitBtn = document.createElement('button');
-      refitBtn.type = 'button';
-      refitBtn.className = 'tour-beat-btn';
-      refitBtn.dataset.testid = 'tour-beat-refit';
-      refitBtn.textContent = '↓ Refit';
-      refitBtn.title = `Refit camera onto Beat ${beat.id}'s active stage`;
-      refitBtn.addEventListener('click', () => {
-        if (this.cb.onTourRefitBeat) this.cb.onTourRefitBeat();
-        else this.cb.onFitAll();
-      });
-
+    if (beat.mode !== 'tower' && (beat.stepperStep !== undefined || beat.stepperAutoPlay)) {
+      const beatBar = el('div', 'tour-beat-bar', undefined, 'tour-beat-bar');
+      const refitBtn = mkBtn(
+        'tour-beat-btn',
+        '↓ Refit',
+        () => (this.cb.onTourRefitBeat ? this.cb.onTourRefitBeat() : this.cb.onFitAll()),
+        'tour-beat-refit',
+        `Refit camera onto Beat ${beat.id}'s active stage`,
+      );
       const isPlaying = this.activeCutawayStepperPlaying(state);
-      const playBtn = document.createElement('button');
-      playBtn.type = 'button';
-      playBtn.className = isPlaying ? 'tour-beat-btn is-playing' : 'tour-beat-btn';
-      playBtn.dataset.testid = 'tour-beat-play';
-      playBtn.textContent = isPlaying ? '❚❚ Pause' : '▶ Play';
+      const playBtn = mkBtn(
+        isPlaying ? 'tour-beat-btn is-playing' : 'tour-beat-btn',
+        isPlaying ? '❚❚ Pause' : '▶ Play',
+        () => (this.cb.onTourToggleBeatPlay ? this.cb.onTourToggleBeatPlay() : this.cb.onGqaStepTogglePlay()),
+        'tour-beat-play',
+        isPlaying ? 'Pause beat stepper animation' : 'Play beat stepper animation',
+      );
       playBtn.setAttribute('aria-pressed', String(isPlaying));
-      playBtn.title = isPlaying ? 'Pause beat stepper animation' : 'Play beat stepper animation';
-      playBtn.addEventListener('click', () => {
-        if (this.cb.onTourToggleBeatPlay) this.cb.onTourToggleBeatPlay();
-        else this.cb.onGqaStepTogglePlay();
-      });
 
-      const beatTrack = document.createElement('div');
-      beatTrack.className = 'tour-beat-track';
-      const beatFill = document.createElement('div');
-      beatFill.className = 'tour-beat-fill';
+      const beatTrack = el('div', 'tour-beat-track');
+      const beatFill = el('div', 'tour-beat-fill');
       const initSub = this.activeCutawayStepperSubProgress(state, beat);
       beatFill.style.width = `${Math.round(Math.max(0, Math.min(1, initSub)) * 100)}%`;
       beatTrack.appendChild(beatFill);
 
-      const dotsWrap = document.createElement('div');
-      dotsWrap.className = 'tour-beat-dots';
+      const dotsWrap = el('div', 'tour-beat-dots');
       dotsWrap.setAttribute('aria-label', 'Chapter beats');
       for (const chBeat of chapterBeats) {
-        const dot = document.createElement('button');
-        dot.type = 'button';
-        dot.className =
+        const dot = mkBtn(
           chBeat.index === beat.index
             ? 'tour-beat-dot is-active'
             : chBeat.index < beat.index
               ? 'tour-beat-dot is-done'
-              : 'tour-beat-dot';
+              : 'tour-beat-dot',
+          '',
+          () => this.cb.onTourJumpBeat?.(chBeat.index),
+          undefined,
+          `Beat ${chBeat.id}: ${chBeat.title}`,
+        );
         dot.dataset.tourBeat = String(chBeat.index);
-        dot.style.border = '0';
-        dot.style.padding = '0';
-        dot.style.cursor = 'pointer';
+        dot.style.cssText = 'border:0;padding:0;cursor:pointer';
         dot.setAttribute('aria-label', `Beat ${chBeat.id}: ${chBeat.title}`);
-        dot.title = `Beat ${chBeat.id}: ${chBeat.title}`;
-        dot.addEventListener('click', () => {
-          this.cb.onTourJumpBeat?.(chBeat.index);
-        });
         dotsWrap.appendChild(dot);
       }
-
       beatBar.append(refitBtn, playBtn, beatTrack, dotsWrap);
       scrollBody.appendChild(beatBar);
     }
 
-    for (const para of displayCopy.paragraphs) {
-      const p = document.createElement('p');
-      p.className = 'ed-body';
-      p.textContent = para;
-      scrollBody.appendChild(p);
-    }
-
-    const list = document.createElement('ul');
-    list.className = 'ed-specs';
-    for (const item of displayCopy.takeaways) {
-      const li = document.createElement('li');
-      li.textContent = item;
-      list.appendChild(li);
-    }
-    scrollBody.appendChild(list);
+    for (const para of displayCopy.paragraphs) scrollBody.appendChild(el('p', 'ed-body', para));
+    scrollBody.appendChild(mkSpecs(displayCopy.takeaways));
 
     // 5. Embedded live AR Decode controls inside Act III (Beats 7.2–7.4) without exiting tour
     if (beat.executionMode === 'ar_decode' && decodeSession) {
-      const arCard = this.buildArDecodeSessionCard(
-        decodeSession,
-        state.precision,
-        state.mode,
-        state.spineWaveMode,
-      );
+      const arCard = this.buildArDecodeSessionCard(decodeSession, state.precision, state.mode, state.spineWaveMode);
       arCard.style.marginTop = '7px';
       scrollBody.appendChild(arCard);
     }
 
     // 6. Interactive Space cue hint
     if (beat.interactivePrompt) {
-      const hint = document.createElement('div');
-      hint.className = 'tour-space-hint';
-      hint.dataset.testid = 'tour-space-hint';
-      hint.style.whiteSpace = 'normal';
-      hint.style.marginTop = '6px';
-      hint.textContent = beat.interactivePrompt;
+      const hint = el('div', 'tour-space-hint', beat.interactivePrompt, 'tour-space-hint');
+      hint.style.cssText = 'white-space:normal;margin-top:6px';
       scrollBody.appendChild(hint);
     }
 
     bodyRow.append(progressRail, scrollBody);
 
     // 7. Bottom Continue -> / Exit Tour bar (always pinned visible!)
-    const actions = document.createElement('div');
-    actions.className = 'ed-actions tour-actions';
-
+    const actions = el('div', 'ed-actions tour-actions');
     const isLast = beat.index >= WALKTHROUGH_BEAT_COUNT - 1;
     if (!isLast) {
-      const contBtn = document.createElement('button');
-      contBtn.type = 'button';
+      const contBtn = mkBtn(
+        'ed-cta-btn tour-continue-btn',
+        'Continue →',
+        () => (this.cb.onTourBeatNext ? this.cb.onTourBeatNext() : this.cb.onTourNext()),
+      );
       contBtn.id = 'tour-continue-btn';
-      contBtn.className = 'ed-cta-btn tour-continue-btn';
-      contBtn.textContent = 'Continue →';
-      contBtn.addEventListener('click', () => {
-        if (this.cb.onTourBeatNext) this.cb.onTourBeatNext();
-        else this.cb.onTourNext();
-      });
       actions.appendChild(contBtn);
     } else {
-      const chartBtn = document.createElement('button');
-      chartBtn.type = 'button';
+      const chartBtn = mkBtn('ed-cta-btn tour-continue-btn', 'Memory Scaling 1 → 1M ↗', () =>
+        this.cb.onToggleMemoryChart(),
+      );
       chartBtn.id = 'tour-chart-btn';
-      chartBtn.className = 'ed-cta-btn tour-continue-btn';
-      chartBtn.textContent = 'Memory Scaling 1 → 1M ↗';
-      chartBtn.addEventListener('click', () => this.cb.onToggleMemoryChart());
-      actions.appendChild(chartBtn);
-
-      const restartBtn = document.createElement('button');
-      restartBtn.type = 'button';
-      restartBtn.className = 'ed-cta-btn ed-cta-secondary';
-      restartBtn.textContent = 'Restart';
-      restartBtn.addEventListener('click', () => this.cb.onTourRestart());
-      actions.appendChild(restartBtn);
+      actions.append(
+        chartBtn,
+        mkBtn('ed-cta-btn ed-cta-secondary', 'Restart', () => this.cb.onTourRestart()),
+      );
     }
-
-    const exitBtn = document.createElement('button');
-    exitBtn.type = 'button';
+    const exitBtn = mkBtn('ed-cta-btn ed-cta-secondary', isLast ? 'Free Explore' : 'Exit Tour', () =>
+      this.cb.onTourExit(),
+    );
     exitBtn.id = 'tour-exit-btn';
-    exitBtn.className = 'ed-cta-btn ed-cta-secondary';
-    exitBtn.textContent = isLast ? 'Free Explore' : 'Exit Tour';
-    exitBtn.addEventListener('click', () => this.cb.onTourExit());
     actions.appendChild(exitBtn);
 
     const breadcrumb =
@@ -2250,59 +2171,45 @@ export class MacroControls {
     const isHistoricalStep = session.activeStepIndex < branch.steps.length - 1;
     const canStepMore = step.totalTokens < session.maxTokens;
 
-    const card = document.createElement('div');
-    card.className = 'ar-decode-card';
-    card.dataset.testid = 'ar-decode-panel';
+    const card = el('div', 'ar-decode-card', undefined, 'ar-decode-panel');
 
     // 1. Header with step kind, provenance & branch tag
-    const head = document.createElement('div');
-    head.className = 'ar-decode-head';
-    const title = document.createElement('span');
-    title.className = 'ar-decode-title';
+    const head = el('div', 'ar-decode-head');
     const rangeStr =
       prov.tokenRange[0] === prov.tokenRange[1]
         ? `t${prov.tokenRange[0]}`
         : `t${prov.tokenRange[0]}..t${prov.tokenRange[1]}`;
-    title.textContent = `AR Decode · Step ${session.activeStepIndex + 1}/${branch.steps.length} (${prov.stepKind} ${rangeStr})`;
-    const branchPill = document.createElement('span');
-    branchPill.className = 'ed-flow-tag ar-branch-tag';
-    branchPill.textContent = prov.branchId;
+    const branchPill = el('span', 'ed-flow-tag ar-branch-tag', prov.branchId);
     branchPill.title = `Step ID: ${prov.stepExecutionId}\nState digest: ${prov.nextStateDigest}`;
-    head.append(title, branchPill);
+    head.append(
+      el('span', 'ar-decode-title', `AR Decode · Step ${session.activeStepIndex + 1}/${branch.steps.length} (${prov.stepKind} ${rangeStr})`),
+      branchPill,
+    );
     card.appendChild(head);
 
     // Optional branch switcher when the user has forked alternative continuations
     if (session.branches.size > 1) {
-      const brRow = document.createElement('div');
-      brRow.className = 'ar-branch-strip';
-      brRow.dataset.testid = 'ar-branch-strip';
-      const brLbl = document.createElement('span');
-      brLbl.className = 'ar-mini-label';
-      brLbl.textContent = 'Branches:';
-      brRow.appendChild(brLbl);
+      const brRow = el('div', 'ar-branch-strip', undefined, 'ar-branch-strip');
+      brRow.appendChild(el('span', 'ar-mini-label', 'Branches:'));
       for (const [brId, brObj] of session.branches.entries()) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = `ed-flow-tok-btn${brId === session.activeBranchId ? ' is-active' : ''}`;
-        btn.dataset.decodeBranch = brId;
         const tipStep = brObj.steps[brObj.steps.length - 1];
         const tipWord = tipStep.newTokenLabels[tipStep.newTokenLabels.length - 1] ?? '';
-        btn.textContent = `${brId} (${brObj.steps.length}s · "${tipWord}")`;
-        btn.addEventListener('click', () => this.cb.onDecodeSwitchBranch(brId));
+        const btn = mkBtn(
+          `ed-flow-tok-btn${brId === session.activeBranchId ? ' is-active' : ''}`,
+          `${brId} (${brObj.steps.length}s · "${tipWord}")`,
+          () => this.cb.onDecodeSwitchBranch(brId),
+        );
+        btn.dataset.decodeBranch = brId;
         brRow.appendChild(btn);
       }
       card.appendChild(brRow);
     }
 
     // 2. Cumulative sequence strip distinguishing cached prefix vs newly processed token(s)
-    const seqStrip = document.createElement('div');
-    seqStrip.className = 'ar-seq-strip';
-    seqStrip.dataset.testid = 'ar-seq-strip';
+    const seqStrip = el('div', 'ar-seq-strip', undefined, 'ar-seq-strip');
     for (let i = 0; i < step.sequenceTokenLabels.length; i++) {
-      const chip = document.createElement('span');
       const isNew = i >= step.prefixTokens;
-      chip.className = isNew ? 'ar-seq-chip is-new' : 'ar-seq-chip is-cached';
-      chip.textContent = `t${i} ${step.sequenceTokenLabels[i]}`;
+      const chip = el('span', isNew ? 'ar-seq-chip is-new' : 'ar-seq-chip is-cached', `t${i} ${step.sequenceTokenLabels[i]}`);
       chip.title = isNew
         ? `Processed in this step (${prov.stepKind}) · vocab #${step.sequenceTokenIds[i]}`
         : `Reused from cached prefix (0 KV recompute) · vocab #${step.sequenceTokenIds[i]}`;
@@ -2311,27 +2218,13 @@ export class MacroControls {
     card.appendChild(seqStrip);
 
     // 3. 3-Kind Cache State Comparison (Growing GQA KV vs Fixed Mamba vs Stateless MoE)
-    const cacheGrid = document.createElement('div');
-    cacheGrid.className = 'ar-cache-grid';
-    cacheGrid.dataset.testid = 'ar-cache-grid';
-
+    const cacheGrid = el('div', 'ar-cache-grid', undefined, 'ar-cache-grid');
     const makeCacheCell = (label: string, val: string, sub: string, cls: string, tooltip: string) => {
-      const el = document.createElement('div');
-      el.className = `ar-cache-cell ${cls}`;
-      el.title = tooltip;
-      const l = document.createElement('span');
-      l.className = 'ar-cache-k';
-      l.textContent = label;
-      const v = document.createElement('span');
-      v.className = 'ar-cache-v';
-      v.textContent = val;
-      const s = document.createElement('span');
-      s.className = 'ar-cache-s';
-      s.textContent = sub;
-      el.append(l, v, s);
-      return el;
+      const c = el('div', `ar-cache-cell ${cls}`);
+      c.title = tooltip;
+      c.append(el('span', 'ar-cache-k', label), el('span', 'ar-cache-v', val), el('span', 'ar-cache-s', sub));
+      return c;
     };
-
     cacheGrid.append(
       makeCacheCell(
         'GQA KV (×6)',
@@ -2358,196 +2251,153 @@ export class MacroControls {
     card.appendChild(cacheGrid);
 
     // 4. History Navigation & Reset
-    const navRow = document.createElement('div');
-    navRow.className = 'ar-nav-row';
-
-    const prevBtn = document.createElement('button');
-    prevBtn.type = 'button';
-    prevBtn.className = 'mtemp-btn';
-    prevBtn.dataset.testid = 'ar-step-prev';
-    prevBtn.textContent = '◀ Prev';
-    prevBtn.disabled = session.activeStepIndex <= 0;
-    prevBtn.addEventListener('click', () => this.cb.onDecodeNavStep(session.activeStepIndex - 1));
-
-    const nextBtn = document.createElement('button');
-    nextBtn.type = 'button';
-    nextBtn.className = 'mtemp-btn';
-    nextBtn.dataset.testid = 'ar-step-next';
-    nextBtn.textContent = 'Next ▶';
-    nextBtn.disabled = session.activeStepIndex >= branch.steps.length - 1;
-    nextBtn.addEventListener('click', () => this.cb.onDecodeNavStep(session.activeStepIndex + 1));
-
-    const resetBtn = document.createElement('button');
-    resetBtn.type = 'button';
-    resetBtn.className = 'mtemp-btn ar-reset-btn';
-    resetBtn.dataset.testid = 'ar-decode-reset';
-    resetBtn.textContent = 'Reset';
-    resetBtn.title = `Reset to ${session.initialPromptTokenIds.length}-token prefill`;
-    resetBtn.addEventListener('click', () => this.cb.onDecodeReset());
-
-    const snapInfo = document.createElement('span');
-    snapInfo.className = 'ar-snap-meta';
-    snapInfo.textContent = `${(acct.totalAllocatedBytes / 1024).toFixed(0)} KiB snap · ${step.prefixTokens}P+${step.tokens}S`;
-    snapInfo.title = `Allocated miniature snapshot: ${acct.totalAllocatedBytes.toLocaleString()} B (75 KiB) · ${step.prefixTokens} reused prefix + ${step.tokens} new`;
-
-    navRow.append(prevBtn, nextBtn, resetBtn, snapInfo);
+    const navRow = el('div', 'ar-nav-row');
+    const snapKiB = (acct.totalAllocatedBytes / 1024).toFixed(0);
+    const snapInfo = el('span', 'ar-snap-meta', `${snapKiB} KiB snap · ${step.prefixTokens}P+${step.tokens}S`);
+    snapInfo.title = `Allocated miniature snapshot: ${acct.totalAllocatedBytes.toLocaleString()} B (${snapKiB} KiB) · ${step.prefixTokens} reused prefix + ${step.tokens} new`;
+    navRow.append(
+      mkBtn('mtemp-btn', '◀ Prev', () => this.cb.onDecodeNavStep(session.activeStepIndex - 1), 'ar-step-prev', undefined, session.activeStepIndex <= 0),
+      mkBtn('mtemp-btn', 'Next ▶', () => this.cb.onDecodeNavStep(session.activeStepIndex + 1), 'ar-step-next', undefined, session.activeStepIndex >= branch.steps.length - 1),
+      mkBtn('mtemp-btn ar-reset-btn', 'Reset', () => this.cb.onDecodeReset(), 'ar-decode-reset', `Reset to ${session.initialPromptTokenIds.length}-token prefill`),
+      snapInfo,
+    );
     card.appendChild(navRow);
+
+    // 4b. Non-blocking AR Play / Pause + Horizon Selector (16 / 32 / 40)
+    const arPlaying = Boolean(this.lastSyncedState?.arDecodePlaying);
+    const playRow = el('div', 'ar-play-row');
+    const arPlayBtn = mkBtn(
+      arPlaying ? 'mtemp-btn mtemp-play-btn is-playing' : 'mtemp-btn mtemp-play-btn',
+      arPlaying ? '❚❚ Pause' : '▶ Play',
+      () => this.cb.onToggleArDecodePlay?.(),
+      'ar-play-toggle',
+      arPlaying ? 'Pause non-blocking AR decode playback' : 'Stream 1 AR decode step per tick (~450 ms); auto-rewinds at horizon',
+    );
+    arPlayBtn.setAttribute('aria-pressed', String(arPlaying));
+    const horizonGroup = el('div', 'ar-horizon-group');
+    horizonGroup.setAttribute('role', 'group');
+    horizonGroup.setAttribute('aria-label', 'AR decode token horizon');
+    horizonGroup.appendChild(el('span', 'ar-mini-label', 'Max:'));
+    for (const h of [16, 32, 40] as const) {
+      const isAct = session.maxTokens === h;
+      const hBtn = mkBtn(
+        `ed-flow-tok-btn ar-horizon-btn${isAct ? ' is-active' : ''}`,
+        String(h),
+        () => this.cb.onSelectArDecodeHorizon?.(h),
+        `ar-horizon-${h}`,
+        `Set AR decode horizon to ${h} tokens`,
+      );
+      hBtn.dataset.arHorizon = String(h);
+      hBtn.setAttribute('aria-pressed', String(isAct));
+      horizonGroup.appendChild(hBtn);
+    }
+    playRow.append(arPlayBtn, horizonGroup);
+    card.appendChild(playRow);
 
     // 5. Next-Token Prediction (Explicitly Separated from Subsequent Insertion & Processing!)
     const preds = step.predictedNextTokens;
-    const stagedPred =
-      preds.find((p) => p.tokenId === this.selectedCandidateTokenId) ?? preds[0];
+    const stagedPred = preds.find((p) => p.tokenId === this.selectedCandidateTokenId) ?? preds[0];
     const maxProb = Math.max(0.05, preds[0]?.prob ?? 0.25);
 
-    const predHead = document.createElement('div');
-    predHead.className = 'ar-pred-head';
-    predHead.textContent = `Predicted Next Token at t${step.totalTokens} (Not Yet Inserted):`;
-    card.appendChild(predHead);
-
-    const candList = document.createElement('div');
-    candList.className = 'ar-cand-list';
-    candList.dataset.testid = 'ar-cand-list';
+    card.appendChild(el('div', 'ar-pred-head', `Predicted Next Token at t${step.totalTokens} (Not Yet Inserted):`));
+    const candList = el('div', 'ar-cand-list', undefined, 'ar-cand-list');
     for (let i = 0; i < preds.length; i++) {
       const pred = preds[i];
       const isSelected = pred.tokenId === stagedPred.tokenId;
-      const row = document.createElement('button');
-      row.type = 'button';
-      row.className = `ar-cand-row${isSelected ? ' is-selected' : ''}`;
-      row.disabled = !canStepMore;
+      const row = mkBtn(
+        `ar-cand-row${isSelected ? ' is-selected' : ''}`,
+        '',
+        () => this.cb.onStageCandidate?.(pred.tokenId, session),
+        undefined,
+        `Select synthetic candidate "${pred.label}" (vocab #${pred.tokenId}) for insertion`,
+        !canStepMore,
+      );
       row.dataset.decodeCandidate = String(pred.tokenId);
       row.setAttribute('aria-pressed', String(isSelected));
-      row.title = `Select synthetic candidate "${pred.label}" (vocab #${pred.tokenId}) for insertion`;
-      row.addEventListener('click', () => this.cb.onStageCandidate?.(pred.tokenId, session));
-
-      const rankEl = document.createElement('span');
-      rankEl.className = i === 0 ? 'ar-cand-rank is-greedy' : 'ar-cand-rank';
-      rankEl.textContent = i === 0 ? '★1' : `#${i + 1}`;
-
-      const word = document.createElement('span');
-      word.className = 'ed-flow-pred-word';
-      word.textContent = pred.label;
-
-      const track = document.createElement('div');
-      track.className = 'ed-flow-pred-track';
-      const bar = document.createElement('div');
-      bar.className = 'ed-flow-pred-bar';
+      const track = el('div', 'ed-flow-pred-track');
+      const bar = el('div', 'ed-flow-pred-bar');
       bar.style.width = `${Math.max(4, Math.min(100, (pred.prob / maxProb) * 100)).toFixed(1)}%`;
       track.appendChild(bar);
-
-      const prob = document.createElement('span');
-      prob.className = 'ed-flow-pred-prob';
-      prob.textContent = `${(pred.prob * 100).toFixed(1)}%`;
-
-      row.append(rankEl, word, track, prob);
+      row.append(
+        el('span', i === 0 ? 'ar-cand-rank is-greedy' : 'ar-cand-rank', i === 0 ? '★1' : `#${i + 1}`),
+        el('span', 'ed-flow-pred-word', pred.label),
+        track,
+        el('span', 'ed-flow-pred-prob', `${(pred.prob * 100).toFixed(1)}%`),
+      );
       candList.appendChild(row);
     }
     card.appendChild(candList);
 
     // Explicit Separate Insertion & Execution Buttons
-    const actRow = document.createElement('div');
-    actRow.className = 'ar-actions-row';
-
-    const insertBtn = document.createElement('button');
-    insertBtn.type = 'button';
-    insertBtn.className = 'ed-cta-btn ar-insert-btn';
-    insertBtn.dataset.testid = 'ar-insert-selected';
-    insertBtn.disabled = !canStepMore;
-    insertBtn.textContent = !canStepMore
-      ? `Max ${session.maxTokens} tokens reached`
-      : isHistoricalStep
-        ? `⑂ Branch & Step "${stagedPred.label}" →`
-        : `+ Insert & Step "${stagedPred.label}" →`;
-    insertBtn.title = isHistoricalStep
-      ? `Fork a new branch from step ${session.activeStepIndex + 1} with "${stagedPred.label}" (preserves prior branch)`
-      : `Insert "${stagedPred.label}" at position t${step.totalTokens} and run 1 cached incremental step`;
-    insertBtn.addEventListener('click', () => this.cb.onDecodeStepToken(stagedPred.tokenId, session));
-
-    const greedyBtn = document.createElement('button');
-    greedyBtn.type = 'button';
-    greedyBtn.className = 'ed-cta-btn ed-cta-secondary ar-greedy-btn';
-    greedyBtn.dataset.testid = 'ar-step-greedy';
-    greedyBtn.disabled = !canStepMore;
-    greedyBtn.textContent = `Greedy "${step.greedyNextToken.label}"`;
-    greedyBtn.title = `Insert & process Greedy argmax candidate "${step.greedyNextToken.label}"`;
-    greedyBtn.addEventListener('click', () => this.cb.onDecodeStepGreedy());
-
-    actRow.append(insertBtn, greedyBtn);
+    const actRow = el('div', 'ar-actions-row');
+    actRow.append(
+      mkBtn(
+        'ed-cta-btn ar-insert-btn',
+        !canStepMore
+          ? `Max ${session.maxTokens} tokens reached`
+          : isHistoricalStep
+            ? `⑂ Branch & Step "${stagedPred.label}" →`
+            : `+ Insert & Step "${stagedPred.label}" →`,
+        () => this.cb.onDecodeStepToken(stagedPred.tokenId, session),
+        'ar-insert-selected',
+        isHistoricalStep
+          ? `Fork a new branch from step ${session.activeStepIndex + 1} with "${stagedPred.label}" (preserves prior branch)`
+          : `Insert "${stagedPred.label}" at position t${step.totalTokens} and run 1 cached incremental step`,
+        !canStepMore,
+      ),
+      mkBtn(
+        'ed-cta-btn ed-cta-secondary ar-greedy-btn',
+        `Greedy "${step.greedyNextToken.label}"`,
+        () => this.cb.onDecodeStepGreedy(),
+        'ar-step-greedy',
+        `Insert & process Greedy argmax candidate "${step.greedyNextToken.label}"`,
+        !canStepMore,
+      ),
+    );
     card.appendChild(actRow);
 
     // Fast vs. Slow Instructional Spine Replay controls + cutaway links when viewing the 52-Layer Tower
     if (mode === 'tower') {
-      const waveControls = document.createElement('div');
-      waveControls.className = 'ar-wave-controls';
-      waveControls.dataset.testid = 'ar-wave-controls';
-
-      const fastBtn = document.createElement('button');
-      fastBtn.type = 'button';
-      fastBtn.className =
-        spineWaveMode === 'fast'
-          ? 'ed-flow-tok-btn ar-wave-speed-btn is-active'
-          : 'ed-flow-tok-btn ar-wave-speed-btn';
-      fastBtn.dataset.testid = 'ar-replay-wave';
-      fastBtn.textContent = '⟳ Fast Wave (0.9s)';
+      const waveControls = el('div', 'ar-wave-controls', undefined, 'ar-wave-controls');
+      const fastBtn = mkBtn(
+        `ed-flow-tok-btn ar-wave-speed-btn${spineWaveMode === 'fast' ? ' is-active' : ''}`,
+        '⟳ Fast Wave (0.9s)',
+        () => (this.cb.onReplaySpineWaveMode ? this.cb.onReplaySpineWaveMode('fast') : this.cb.onReplaySpineWave?.()),
+        'ar-replay-wave',
+        'Replay the 52-layer forward propagation wave at fast macro pace (~0.9s educational replay)',
+      );
       fastBtn.setAttribute('aria-pressed', String(spineWaveMode === 'fast'));
-      fastBtn.title =
-        'Replay the 52-layer forward propagation wave at fast macro pace (~0.9s educational replay)';
-      fastBtn.addEventListener('click', () => {
-        if (this.cb.onReplaySpineWaveMode) {
-          this.cb.onReplaySpineWaveMode('fast');
-        } else {
-          this.cb.onReplaySpineWave?.();
-        }
-      });
-
-      const slowBtn = document.createElement('button');
-      slowBtn.type = 'button';
-      slowBtn.className =
-        spineWaveMode === 'instructional'
-          ? 'ed-flow-tok-btn ar-wave-speed-btn is-active'
-          : 'ed-flow-tok-btn ar-wave-speed-btn';
-      slowBtn.dataset.testid = 'ar-replay-wave-slow';
-      slowBtn.textContent = '▶ Slow Replay (5.5s)';
+      const slowBtn = mkBtn(
+        `ed-flow-tok-btn ar-wave-speed-btn${spineWaveMode === 'instructional' ? ' is-active' : ''}`,
+        '▶ Slow Replay (5.5s)',
+        () => this.cb.onReplaySpineWaveMode?.('instructional'),
+        'ar-replay-wave-slow',
+        'Replay the 52-layer forward propagation wave at slow instructional pace (~5.5s educational replay with live stage HUD)',
+      );
       slowBtn.setAttribute('aria-pressed', String(spineWaveMode === 'instructional'));
-      slowBtn.title =
-        'Replay the 52-layer forward propagation wave at slow instructional pace (~5.5s educational replay with live stage HUD)';
-      slowBtn.addEventListener('click', () => {
-        this.cb.onReplaySpineWaveMode?.('instructional');
-      });
-
-      const waveNote = document.createElement('span');
-      waveNote.className = 'ar-wave-controls-label';
-      waveNote.dataset.testid = 'ar-wave-disclaimer';
-      waveNote.textContent = 'Educational replay (not measured runtime)';
-
-      waveControls.append(fastBtn, slowBtn, waveNote);
+      waveControls.append(
+        fastBtn,
+        slowBtn,
+        el('span', 'ar-wave-controls-label', 'Educational replay (not measured runtime)', 'ar-wave-disclaimer'),
+      );
       card.appendChild(waveControls);
 
-      const cutRow = document.createElement('div');
-      cutRow.className = 'ar-cutaway-links';
-      const mkCutBtn = (label: string, kind: BayKind, bayId: number, testid: string) => {
-        const b = document.createElement('button');
-        b.type = 'button';
-        b.className = 'ed-flow-tok-btn';
-        b.dataset.testid = testid;
-        b.textContent = label;
-        b.addEventListener('click', () => this.cb.onInspectInternals(kind, bayId));
-        return b;
-      };
+      const cutRow = el('div', 'ar-cutaway-links');
       cutRow.append(
-        mkCutBtn(`GQA Bay 43 [${step.tokens}×${step.totalTokens}]`, '*', 43, 'ar-inspect-gqa'),
-        mkCutBtn(`Mamba Bay 01 (Hₜ)`, 'M', 1, 'ar-inspect-mamba'),
-        mkCutBtn(`MoE Bay 02 (0 B)`, 'E', 2, 'ar-inspect-moe'),
+        mkBtn('ed-flow-tok-btn', `GQA Bay 43 [${step.tokens}×${step.totalTokens}]`, () => this.cb.onInspectInternals('*', 43), 'ar-inspect-gqa'),
+        mkBtn('ed-flow-tok-btn', 'Mamba Bay 01 (Hₜ)', () => this.cb.onInspectInternals('M', 1), 'ar-inspect-mamba'),
+        mkBtn('ed-flow-tok-btn', 'MoE Bay 02 (0 B)', () => this.cb.onInspectInternals('E', 2), 'ar-inspect-moe'),
       );
       card.appendChild(cutRow);
     }
 
-    // Explicit synthetic disclaimer
-    const disclaimer = document.createElement('div');
-    disclaimer.className = 'ed-flow-note ar-disclaimer';
-    disclaimer.textContent =
-      'Synthetic miniature AR output (d=8, V=32, Float32) · Not 31.6B checkpoint text. Timing/sizes reflect miniature demo, not production throughput.';
-    card.appendChild(disclaimer);
-
+    card.appendChild(
+      el(
+        'div',
+        'ed-flow-note ar-disclaimer',
+        'Synthetic miniature AR output (d=8, V=32, Float32) · Not 31.6B checkpoint text. Timing/sizes reflect miniature demo, not production throughput.',
+      ),
+    );
     return card;
   }
 
@@ -2556,125 +2406,45 @@ export class MacroControls {
     const { ids, labels, offset } = streamTokens(exec);
     const tok = Math.min(T - 1, this.boundaryInspectToken ?? T - 1);
     const position = `t${offset + tok} "${labels[tok]}"`;
-    const card = document.createElement('div');
-    card.className = 'ed-flow-card';
-    card.dataset.testid = embedding ? 'embedding-flow-card' : 'output-flow-card';
-    const head = document.createElement('div');
-    head.className = 'ed-flow-head';
-    const title = document.createElement('span');
-    title.className = 'ed-flow-title';
-    title.textContent = embedding
-      ? `Live Mini Embedding · ${position} (id ${ids[tok]})`
-      : `Final RMSNorm & LM Head · ${position}`;
-    const tag = document.createElement('span');
-    tag.className = 'ed-flow-tag';
-    tag.textContent = embedding ? 'NoPE · X₀' : `ε=${formatEpsLabel(exec.finalNorm.eps)}`;
-    head.append(title, tag);
-
-    const tokStrip = document.createElement('div');
-    tokStrip.className = 'ed-flow-tok-strip';
+    const card = el('div', 'ed-flow-card', undefined, embedding ? 'embedding-flow-card' : 'output-flow-card');
+    const head = el('div', 'ed-flow-head');
+    head.append(
+      el('span', 'ed-flow-title', embedding ? `Live Mini Embedding · ${position} (id ${ids[tok]})` : `Final RMSNorm & LM Head · ${position}`),
+      el('span', 'ed-flow-tag', embedding ? 'NoPE · X₀' : `ε=${formatEpsLabel(exec.finalNorm.eps)}`),
+    );
+    const tokStrip = el('div', 'ed-flow-tok-strip');
     for (let i = 0; i < T; i++) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `ed-flow-tok-btn${i === tok ? ' is-active' : ''}`;
-      btn.textContent = `t${offset + i} ${labels[i]}`;
-      btn.addEventListener('click', () => this.setBoundaryInspectToken(i));
-      tokStrip.appendChild(btn);
+      tokStrip.appendChild(
+        mkBtn(`ed-flow-tok-btn${i === tok ? ' is-active' : ''}`, `t${offset + i} ${labels[i]}`, () => this.setBoundaryInspectToken(i)),
+      );
     }
 
     if (!embedding) return this.buildOutputNumericalCard(exec, tok, card, head, tokStrip);
-    const vecGrid = document.createElement('div');
-    vecGrid.className = 'ed-flow-vec-grid';
-    let sumSq = 0;
-    for (let ch = 0; ch < exec.d; ch++) {
-      const v = exec.X_embed[ch * T + tok];
-      sumSq += v * v;
-      const cell = document.createElement('div');
-      cell.className = 'ed-flow-vec-cell';
-      const idx = document.createElement('span');
-      idx.className = 'ed-flow-vec-idx';
-      idx.textContent = `c${ch}`;
-      const val = document.createElement('span');
-      val.className = 'ed-flow-vec-val';
-      val.textContent = fmtSigned(v, 2);
-      cell.append(idx, val);
-      vecGrid.appendChild(cell);
-    }
-    const rms = Math.sqrt(sumSq / exec.d);
-
-    const meta = document.createElement('div');
-    meta.className = 'ed-flow-meta';
-    meta.textContent = `RMS(X₀[:, t${offset + tok}]) = ${rms.toFixed(3)} · → Bay 01 Mamba-2 Input X (bit-exact)`;
-
-    const note = document.createElement('div');
-    note.className = 'ed-flow-note';
-    note.textContent = 'Synthetic Float32 mini (d=8, V=32, untied W_embed ≠ W_lm_head). Order enters via Bay 01 Mamba-2.';
-
-    const actions = document.createElement('div');
-    actions.className = 'ed-actions';
-    const inspectBtn = document.createElement('button');
-    inspectBtn.type = 'button';
-    inspectBtn.className = 'ed-cta-btn';
-    inspectBtn.textContent = 'Inspect Bay 01 Mamba-2 →';
-    inspectBtn.addEventListener('click', () => this.cb.onInspectInternals('M', 1));
-    actions.appendChild(inspectBtn);
-
-    card.append(head, tokStrip, vecGrid, meta, note, actions);
+    const { grid, rms } = buildEmbedVecGrid(exec.X_embed, exec.d, T, tok);
+    const actions = el('div', 'ed-actions');
+    actions.appendChild(mkBtn('ed-cta-btn', 'Inspect Bay 01 Mamba-2 →', () => this.cb.onInspectInternals('M', 1)));
+    card.append(
+      head,
+      tokStrip,
+      grid,
+      el('div', 'ed-flow-meta', `RMS(X₀[:, t${offset + tok}]) = ${rms.toFixed(3)} · → Bay 01 Mamba-2 Input X (bit-exact)`),
+      el('div', 'ed-flow-note', 'Synthetic Float32 mini (d=8, V=32, untied W_embed ≠ W_lm_head). Order enters via Bay 01 Mamba-2.'),
+      actions,
+    );
     return card;
   }
 
   private buildOutputNumericalCard(exec: Stream, tok: number, card: HTMLDivElement, head: HTMLDivElement, tokStrip: HTMLDivElement) {
-    const fn = exec.finalNorm;
-    const preds = exec.lmHead.topKByToken[tok];
-    const maxProb = Math.max(0.05, preds[0]?.prob ?? 0.25);
-    const meta = document.createElement('div');
-    meta.className = 'ed-flow-meta';
-    meta.textContent = `← Bay 52 Final MoE Y (bit-exact) · rms_final = ${fn.rms[tok].toFixed(6)} · Top-5 Next Tokens:`;
-
-    const predList = document.createElement('div');
-    predList.className = 'ed-flow-pred-list';
-    for (const pred of preds) {
-      const row = document.createElement('div');
-      row.className = 'ed-flow-pred-row';
-
-      const word = document.createElement('span');
-      word.className = 'ed-flow-pred-word';
-      word.textContent = pred.label;
-      word.title = `vocab #${pred.tokenId}: ${pred.label}`;
-
-      const track = document.createElement('div');
-      track.className = 'ed-flow-pred-track';
-      const bar = document.createElement('div');
-      bar.className = 'ed-flow-pred-bar';
-      bar.style.width = `${Math.max(4, Math.min(100, (pred.prob / maxProb) * 100)).toFixed(1)}%`;
-      track.appendChild(bar);
-
-      const logit = document.createElement('span');
-      logit.className = 'ed-flow-pred-logit';
-      logit.textContent = fmtSigned(pred.logit, 2);
-
-      const prob = document.createElement('span');
-      prob.className = 'ed-flow-pred-prob';
-      prob.textContent = `${(pred.prob * 100).toFixed(2)}%`;
-
-      row.append(word, track, logit, prob);
-      predList.appendChild(row);
-    }
-
-    const note = document.createElement('div');
-    note.className = 'ed-flow-note';
-    note.textContent = 'Synthetic V=32 mini vocab & untied W_lm_head (Float32) — educational demo, not 31.6B checkpoint logits.';
-
-    const actions = document.createElement('div');
-    actions.className = 'ed-actions';
-    const inspectBtn = document.createElement('button');
-    inspectBtn.type = 'button';
-    inspectBtn.className = 'ed-cta-btn ed-cta-secondary';
-    inspectBtn.textContent = 'Inspect Bay 52 Final MoE →';
-    inspectBtn.addEventListener('click', () => this.cb.onInspectInternals('E', 52));
-    actions.appendChild(inspectBtn);
-
-    card.append(head, tokStrip, meta, predList, note, actions);
+    const actions = el('div', 'ed-actions');
+    actions.appendChild(mkBtn('ed-cta-btn ed-cta-secondary', 'Inspect Bay 52 Final MoE →', () => this.cb.onInspectInternals('E', 52)));
+    card.append(
+      head,
+      tokStrip,
+      el('div', 'ed-flow-meta', `← Bay 52 Final MoE Y (bit-exact) · rms_final = ${exec.finalNorm.rms[tok].toFixed(6)} · Top-5 Next Tokens:`),
+      buildTop5PredList(exec.lmHead.topKByToken[tok], 2),
+      el('div', 'ed-flow-note', 'Synthetic V=32 mini vocab & untied W_lm_head (Float32) — educational demo, not 31.6B checkpoint logits.'),
+      actions,
+    );
     return card;
   }
 
@@ -2744,95 +2514,33 @@ export class MacroControls {
           );
         }
 
-        const header = document.createElement('div');
-        header.className = 'ed-header';
-
-        const title = document.createElement('h2');
-        title.className = 'ed-title';
-        title.textContent = `Bay ${formatBayId(bay.id)} / 52 · ${bay.kind} ${bayKindLabel(bay.kind)}`;
-
-        const badge = document.createElement('span');
-        badge.className = 'ed-badge ed-badge-active';
-        badge.textContent = isPinned ? 'Pinned' : 'Hover';
-
-        header.append(title, badge);
-
-        const sub = document.createElement('div');
-        sub.className = 'ed-sub';
-        sub.textContent = formatBracketCaption(bracket);
-
-        const p = document.createElement('p');
-        p.className = 'ed-body';
-        p.textContent = narrative;
-
-        const list = document.createElement('ul');
-        list.className = 'ed-specs';
-        for (const item of [computeLine, storageLine, ...extraSpecs, PARAMETER_CAPTION]) {
-          const li = document.createElement('li');
-          li.textContent = item;
-          list.appendChild(li);
+        const actions = el('div', 'ed-actions');
+        if (hasCutaway(bay.id)) {
+          actions.appendChild(
+            mkBtn('ed-cta-btn', 'Inspect Internals →', () => this.cb.onInspectInternals(bay.kind, bay.id), 'inspect-internals-btn'),
+          );
         }
-
-        const actions = document.createElement('div');
-        actions.className = 'ed-actions';
-        const inspectBtn = document.createElement('button');
-        inspectBtn.type = 'button';
-        inspectBtn.className = 'ed-cta-btn';
-        inspectBtn.dataset.testid = 'inspect-internals-btn';
-        inspectBtn.textContent = 'Inspect Internals →';
-        inspectBtn.addEventListener('click', () => {
-          this.cb.onInspectInternals(bay.kind, bay.id);
-        });
-        if (hasCutaway(bay.id)) actions.appendChild(inspectBtn);
-
-        panel.append(header, sub, p, list, actions);
+        panel.append(
+          mkHeader(`Bay ${formatBayId(bay.id)} / 52 · ${bay.kind} ${bayKindLabel(bay.kind)}`, isPinned ? 'Pinned' : 'Hover', 'ed-badge ed-badge-active'),
+          el('div', 'ed-sub', formatBracketCaption(bracket)),
+          el('p', 'ed-body', narrative),
+          mkSpecs([computeLine, storageLine, ...extraSpecs, PARAMETER_CAPTION]),
+          actions,
+        );
         return;
       }
     }
 
     const copy = SECTION_COPY[section];
-    const header = document.createElement('div');
-    header.className = 'ed-header';
-
-    const title = document.createElement('h2');
-    title.className = 'ed-title';
-    title.textContent = copy.title;
-
-    const badge = document.createElement('span');
-    badge.className = 'ed-badge';
-    badge.textContent = copy.badge;
-
-    header.append(title, badge);
-
-    const p = document.createElement('p');
-    p.className = 'ed-body';
-    p.textContent = copy.body;
-
-    const list = document.createElement('ul');
-    list.className = 'ed-specs';
-    for (const item of copy.specs) {
-      const li = document.createElement('li');
-      li.textContent = item;
-      list.appendChild(li);
-    }
-
-    panel.append(header, p);
+    panel.append(mkHeader(copy.title, copy.badge), el('p', 'ed-body', copy.body));
     if (stream && (section === 'embedding' || section === 'output')) {
       panel.appendChild(this.buildNumericalCard(stream, section === 'embedding'));
     }
-    panel.appendChild(list);
+    panel.appendChild(mkSpecs(copy.specs));
 
     if (copy.inspectKind) {
-      const actions = document.createElement('div');
-      actions.className = 'ed-actions';
-      const inspectBtn = document.createElement('button');
-      inspectBtn.type = 'button';
-      inspectBtn.className = 'ed-cta-btn';
-      inspectBtn.textContent = 'Inspect Internals →';
-      inspectBtn.addEventListener('click', () => {
-        this.cb.onInspectInternals(copy.inspectKind!);
-      });
-      actions.appendChild(inspectBtn);
+      const actions = el('div', 'ed-actions');
+      actions.appendChild(mkBtn('ed-cta-btn', 'Inspect Internals →', () => this.cb.onInspectInternals(copy.inspectKind!)));
       panel.appendChild(actions);
     }
   }
@@ -2914,43 +2622,34 @@ export class MacroControls {
       return rms !== null ? ` (${rms.toFixed(2)})` : '';
     };
 
-    const nav = document.createElement('nav');
-    nav.className = 'cutaway-breadcrumb';
-    nav.dataset.testid = 'cutaway-breadcrumb';
+    const nav = el('nav', 'cutaway-breadcrumb', undefined, 'cutaway-breadcrumb');
     nav.setAttribute('aria-label', 'Cross-bay continuity');
 
     const appendNeighbor = (node: CrossBayNeighbor, dir: 'prev' | 'next') => {
       const label = node.shortLabel + fmtRmsSuffix(node);
       if (!hasCutaway(node.bayId)) {
-        const summary = document.createElement('span');
-        summary.textContent = label;
-        nav.appendChild(summary);
+        nav.appendChild(el('span', '', label));
         return;
       }
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'cutaway-breadcrumb-btn';
+      const btn = mkBtn(
+        'cutaway-breadcrumb-btn',
+        dir === 'prev' ? '← ' + label : label + ' →',
+        () => this.navigateToCrossBayNeighbor(node),
+        undefined,
+        node.label,
+      );
       btn.dataset.breadcrumbDir = dir;
       btn.dataset.breadcrumbBay = String(node.bayId);
-      btn.textContent = dir === 'prev' ? '← ' + label : label + ' →';
-      btn.title = node.label;
-      btn.addEventListener('click', () => this.navigateToCrossBayNeighbor(node));
       nav.appendChild(btn);
     };
     if (neighbors.prev) appendNeighbor(neighbors.prev, 'prev');
 
-    const currSpan = document.createElement('span');
-    currSpan.className = 'cutaway-breadcrumb-current';
-    currSpan.dataset.testid = 'cutaway-breadcrumb-current';
-    currSpan.textContent = neighbors.current.label;
+    const currSpan = el('span', 'cutaway-breadcrumb-current', neighbors.current.label, 'cutaway-breadcrumb-current');
     const currRms = rmsForNode(neighbors.current);
-    if (currRms !== null) {
-      currSpan.title = `${neighbors.current.label} · stream RMS = ${currRms.toFixed(3)}`;
-    }
+    if (currRms !== null) currSpan.title = `${neighbors.current.label} · stream RMS = ${currRms.toFixed(3)}`;
     nav.appendChild(currSpan);
 
     if (neighbors.next) appendNeighbor(neighbors.next, 'next');
-
     return nav;
   }
 
@@ -2967,79 +2666,35 @@ export class MacroControls {
     const tokenIds = activeDecodeStep?.newTokenIds ?? activeExecution?.tokenIds ?? null;
     const tokenLabels = activeDecodeStep?.newTokenLabels ?? activeExecution?.tokenLabels ?? null;
     const startOffset = activeDecodeStep?.prefixTokens ?? 0;
-
     if (!X_embed || !tokenIds || !tokenLabels || T <= 0) return null;
 
-    const rawFocus = this.cb.onSelectEmbeddingToken
-      ? state.embeddingFocusToken
-      : (this.boundaryInspectToken ?? state.embeddingFocusToken);
-    const tok = Math.max(0, Math.min(T - 1, rawFocus));
+    const tok = Math.max(0, Math.min(T - 1, this.cb.onSelectEmbeddingToken ? state.embeddingFocusToken : (this.boundaryInspectToken ?? state.embeddingFocusToken)));
     const absTok = startOffset + tok;
-    const tokId = tokenIds[tok];
-    const tokLabel = tokenLabels[tok] ?? `t${absTok}`;
-
-    const card = document.createElement('div');
-    card.className = 'ed-flow-card';
-    card.dataset.testid = 'embedding-cutaway-inspector';
-
-    const head = document.createElement('div');
-    head.className = 'ed-flow-head';
-    const title = document.createElement('span');
-    title.className = 'ed-flow-title';
-    title.textContent = `Active Token · t${absTok} "${tokLabel}" (id ${tokId})`;
-    const tag = document.createElement('span');
-    tag.className = 'ed-flow-tag';
-    tag.textContent = 'NoPE · X₀';
-    head.append(title, tag);
-
-    const tokStrip = document.createElement('div');
-    tokStrip.className = 'ed-flow-tok-strip';
-    tokStrip.dataset.testid = 'embedding-token-strip';
+    const card = el('div', 'ed-flow-card', undefined, 'embedding-cutaway-inspector');
+    const head = el('div', 'ed-flow-head');
+    head.append(
+      el('span', 'ed-flow-title', `Active Token · t${absTok} "${tokenLabels[tok] ?? `t${absTok}`}" (id ${tokenIds[tok]})`),
+      el('span', 'ed-flow-tag', 'NoPE · X₀'),
+    );
+    const tokStrip = el('div', 'ed-flow-tok-strip', undefined, 'embedding-token-strip');
     for (let i = 0; i < T; i++) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `ed-flow-tok-btn${i === tok ? ' is-active' : ''}`;
+      const btn = mkBtn(
+        `ed-flow-tok-btn${i === tok ? ' is-active' : ''}`,
+        `t${startOffset + i} ${tokenLabels[i] ?? ''}`.trim(),
+        () => (this.cb.onSelectEmbeddingToken ? this.cb.onSelectEmbeddingToken(i) : this.setBoundaryInspectToken(i)),
+      );
       btn.dataset.embeddingToken = String(i);
-      const absI = startOffset + i;
-      btn.textContent = `t${absI} ${tokenLabels[i] ?? ''}`.trim();
       btn.setAttribute('aria-pressed', String(i === tok));
-      btn.addEventListener('click', () => {
-        if (this.cb.onSelectEmbeddingToken) this.cb.onSelectEmbeddingToken(i);
-        else this.setBoundaryInspectToken(i);
-      });
       tokStrip.appendChild(btn);
     }
-
-    const vecGrid = document.createElement('div');
-    vecGrid.className = 'ed-flow-vec-grid';
-    let sumSq = 0;
-    for (let ch = 0; ch < d; ch++) {
-      const v = X_embed[ch * T + tok];
-      sumSq += v * v;
-      const cell = document.createElement('div');
-      cell.className = 'ed-flow-vec-cell';
-      const idx = document.createElement('span');
-      idx.className = 'ed-flow-vec-idx';
-      idx.textContent = `c${ch}`;
-      const val = document.createElement('span');
-      val.className = 'ed-flow-vec-val';
-      val.textContent = fmtSigned(v, 2);
-      cell.append(idx, val);
-      vecGrid.appendChild(cell);
-    }
-    const rms = Math.sqrt(sumSq / d);
-
-    const meta = document.createElement('div');
-    meta.className = 'ed-flow-meta';
-    meta.dataset.testid = 'embedding-rms-readout';
-    meta.textContent = `RMS(X₀[:, t${absTok}]) = ${rms.toFixed(3)} · → Bay 01 Mamba-2 Input X (bit-exact)`;
-
-    const note = document.createElement('div');
-    note.className = 'ed-flow-note';
-    note.textContent =
-      'Synthetic Float32 mini (d=8, V=32, untied W_embed ≠ W_lm_head). Zero positional embeddings (NoPE); order enters in Bay 01 Mamba-2.';
-
-    card.append(head, tokStrip, vecGrid, meta, note);
+    const { grid, rms } = buildEmbedVecGrid(X_embed, d, T, tok);
+    card.append(
+      head,
+      tokStrip,
+      grid,
+      el('div', 'ed-flow-meta', `RMS(X₀[:, t${absTok}]) = ${rms.toFixed(3)} · → Bay 01 Mamba-2 Input X (bit-exact)`, 'embedding-rms-readout'),
+      el('div', 'ed-flow-note', 'Synthetic Float32 mini (d=8, V=32, untied W_embed ≠ W_lm_head). Zero positional embeddings (NoPE); order enters in Bay 01 Mamba-2.'),
+    );
     return card;
   }
 
@@ -3055,92 +2710,34 @@ export class MacroControls {
     const lmHead = activeDecodeStep?.lmHead ?? activeExecution?.lmHead ?? null;
     const tokenLabels = activeDecodeStep?.newTokenLabels ?? activeExecution?.tokenLabels ?? null;
     const startOffset = activeDecodeStep?.prefixTokens ?? 0;
-
     if (!fn || !lmHead || !tokenLabels || T <= 0) return null;
 
-    const rawFocus = this.cb.onSelectOutputToken
-      ? state.outputFocusToken
-      : (this.boundaryInspectToken ?? state.outputFocusToken);
-    const tok = Math.max(0, Math.min(T - 1, rawFocus));
+    const tok = Math.max(0, Math.min(T - 1, this.cb.onSelectOutputToken ? state.outputFocusToken : (this.boundaryInspectToken ?? state.outputFocusToken)));
     const absTok = startOffset + tok;
-    const tokLabel = tokenLabels[tok] ?? `t${absTok}`;
-    const preds = lmHead.topKByToken[tok] ?? [];
-    const maxProb = Math.max(0.05, preds[0]?.prob ?? 0.25);
-
-    const card = document.createElement('div');
-    card.className = 'ed-flow-card';
-    card.dataset.testid = 'output-cutaway-inspector';
-
-    const head = document.createElement('div');
-    head.className = 'ed-flow-head';
-    const title = document.createElement('span');
-    title.className = 'ed-flow-title';
-    title.textContent = `Final RMSNorm & LM Head · t${absTok} "${tokLabel}"`;
-    const tag = document.createElement('span');
-    tag.className = 'ed-flow-tag';
-    tag.textContent = `ε=${formatEpsLabel(fn.eps)}`;
-    head.append(title, tag);
-
-    const tokStrip = document.createElement('div');
-    tokStrip.className = 'ed-flow-tok-strip';
-    tokStrip.dataset.testid = 'output-token-strip';
+    const card = el('div', 'ed-flow-card', undefined, 'output-cutaway-inspector');
+    const head = el('div', 'ed-flow-head');
+    head.append(
+      el('span', 'ed-flow-title', `Final RMSNorm & LM Head · t${absTok} "${tokenLabels[tok] ?? `t${absTok}`}"`),
+      el('span', 'ed-flow-tag', `ε=${formatEpsLabel(fn.eps)}`),
+    );
+    const tokStrip = el('div', 'ed-flow-tok-strip', undefined, 'output-token-strip');
     for (let i = 0; i < T; i++) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `ed-flow-tok-btn${i === tok ? ' is-active' : ''}`;
+      const btn = mkBtn(
+        `ed-flow-tok-btn${i === tok ? ' is-active' : ''}`,
+        `t${startOffset + i} ${tokenLabels[i] ?? ''}`.trim(),
+        () => (this.cb.onSelectOutputToken ? this.cb.onSelectOutputToken(i) : this.setBoundaryInspectToken(i)),
+      );
       btn.dataset.outputToken = String(i);
-      const absI = startOffset + i;
-      btn.textContent = `t${absI} ${tokenLabels[i] ?? ''}`.trim();
       btn.setAttribute('aria-pressed', String(i === tok));
-      btn.addEventListener('click', () => {
-        if (this.cb.onSelectOutputToken) this.cb.onSelectOutputToken(i);
-        else this.setBoundaryInspectToken(i);
-      });
       tokStrip.appendChild(btn);
     }
-
-    const meta = document.createElement('div');
-    meta.className = 'ed-flow-meta';
-    meta.textContent = `← Bay 52 Final MoE Y (bit-exact) · rms_final = ${fn.rms[tok].toFixed(3)} · Top-5 Next Tokens:`;
-
-    const predList = document.createElement('div');
-    predList.className = 'ed-flow-pred-list';
-    predList.dataset.testid = 'output-top5-bars';
-    for (const pred of preds) {
-      const row = document.createElement('div');
-      row.className = 'ed-flow-pred-row';
-
-      const word = document.createElement('span');
-      word.className = 'ed-flow-pred-word';
-      word.textContent = pred.label;
-      word.title = `vocab #${pred.tokenId}: ${pred.label}`;
-
-      const track = document.createElement('div');
-      track.className = 'ed-flow-pred-track';
-      const bar = document.createElement('div');
-      bar.className = 'ed-flow-pred-bar';
-      bar.style.width = `${Math.max(4, Math.min(100, (pred.prob / maxProb) * 100)).toFixed(1)}%`;
-      track.appendChild(bar);
-
-      const logit = document.createElement('span');
-      logit.className = 'ed-flow-pred-logit';
-      logit.textContent = fmtSigned(pred.logit, 2);
-
-      const prob = document.createElement('span');
-      prob.className = 'ed-flow-pred-prob';
-      prob.textContent = `${(pred.prob * 100).toFixed(1)}%`;
-
-      row.append(word, track, logit, prob);
-      predList.appendChild(row);
-    }
-
-    const note = document.createElement('div');
-    note.className = 'ed-flow-note';
-    note.dataset.testid = 'output-synthetic-disclaimer';
-    note.textContent =
-      'Synthetic miniature demo (d=8, V=32, untied W_lm_head, Float32) — educational next-token probabilities, not 31.6B checkpoint logits.';
-
-    card.append(head, tokStrip, meta, predList, note);
+    card.append(
+      head,
+      tokStrip,
+      el('div', 'ed-flow-meta', `← Bay 52 Final MoE Y (bit-exact) · rms_final = ${fn.rms[tok].toFixed(3)} · Top-5 Next Tokens:`),
+      buildTop5PredList(lmHead.topKByToken[tok] ?? [], 1, 'output-top5-bars'),
+      el('div', 'ed-flow-note', 'Synthetic miniature demo (d=8, V=32, untied W_lm_head, Float32) — educational next-token probabilities, not 31.6B checkpoint logits.', 'output-synthetic-disclaimer'),
+    );
     return card;
   }
 
@@ -3176,66 +2773,22 @@ export class MacroControls {
     const partInfo: CutawayPartInfo | undefined =
       activePart && cutaway ? cutaway.partCatalog[activePart] : undefined;
 
-    if (partInfo) {
-      const header = document.createElement('div');
-      header.className = 'ed-header';
-
-      const title = document.createElement('h2');
-      title.className = 'ed-title';
-      title.textContent = partInfo.title;
-
-      const badge = document.createElement('span');
-      badge.className = 'ed-badge ed-badge-active';
-      badge.textContent = partInfo.badge;
-      header.append(title, badge);
-
-      const p = document.createElement('p');
-      p.className = 'ed-body';
-      p.textContent = partInfo.summary;
-
-      const list = document.createElement('ul');
-      list.className = 'ed-specs';
-      for (const item of partInfo.specs) {
-        const li = document.createElement('li');
-        li.textContent = item;
-        list.appendChild(li);
-      }
-
-      const actions = document.createElement('div');
-      actions.className = 'ed-actions';
-      if (state.selectedPart !== null) {
-        const clearBtn = document.createElement('button');
-        clearBtn.type = 'button';
-        clearBtn.className = 'ed-cta-btn ed-cta-secondary';
-        clearBtn.textContent = 'All Layer Internals';
-        clearBtn.addEventListener('click', () => this.cb.onClearSelection());
-        actions.appendChild(clearBtn);
+    const makeCutawayActions = (includeClear: boolean, backLabel: string): HTMLDivElement => {
+      const actions = el('div', 'ed-actions');
+      if (includeClear && state.selectedPart !== null) {
+        actions.appendChild(mkBtn('ed-cta-btn ed-cta-secondary', 'All Layer Internals', () => this.cb.onClearSelection()));
       }
       if (state.mode === 'cutaway_embedding') {
-        const bay01Btn = document.createElement('button');
-        bay01Btn.type = 'button';
-        bay01Btn.className = 'ed-cta-btn';
-        bay01Btn.dataset.testid = 'embed-cta-bay01';
-        bay01Btn.textContent = '→ Bay 01 Mamba-2';
-        bay01Btn.addEventListener('click', () => this.cb.onInspectInternals('M', 1));
-        actions.appendChild(bay01Btn);
+        actions.appendChild(mkBtn('ed-cta-btn', '→ Bay 01 Mamba-2', () => this.cb.onInspectInternals('M', 1), 'embed-cta-bay01'));
       } else if (state.mode === 'cutaway_output') {
-        const bay52Btn = document.createElement('button');
-        bay52Btn.type = 'button';
-        bay52Btn.className = 'ed-cta-btn';
-        bay52Btn.dataset.testid = 'output-cta-bay52';
-        bay52Btn.textContent = '← Bay 52 Final MoE';
-        bay52Btn.addEventListener('click', () => this.cb.onInspectInternals('E', 52));
-        actions.appendChild(bay52Btn);
+        actions.appendChild(mkBtn('ed-cta-btn', '← Bay 52 Final MoE', () => this.cb.onInspectInternals('E', 52), 'output-cta-bay52'));
       }
-      const backBtn = document.createElement('button');
-      backBtn.type = 'button';
-      backBtn.className = 'ed-cta-btn ed-cta-secondary';
-      backBtn.textContent = '← 52-Layer Tower';
-      backBtn.addEventListener('click', () => this.cb.onSelectMode('tower'));
-      actions.appendChild(backBtn);
+      actions.appendChild(mkBtn('ed-cta-btn ed-cta-secondary', backLabel, () => this.cb.onSelectMode('tower')));
+      return actions;
+    };
 
-      panel.append(header, p, list);
+    if (partInfo) {
+      panel.append(mkHeader(partInfo.title, partInfo.badge, 'ed-badge ed-badge-active'), el('p', 'ed-body', partInfo.summary), mkSpecs(partInfo.specs));
       if (state.mode === 'cutaway_embedding') {
         const embCard = this.buildEmbeddingCutawayInspector(state, activeExecution, decodeSession);
         if (embCard) panel.appendChild(embCard);
@@ -3246,51 +2799,41 @@ export class MacroControls {
         panel.appendChild(this.buildGqaHeadSelector(state.selectedPart, cutaway?.gqaStats?.selectedQueryHead ?? parseQueryHeadPartId(state.hoveredPart)));
       } else if (state.mode === 'cutaway_mamba') {
         const effHead = cutaway?.mambaStats?.activeHead ?? state.mambaActiveHead;
-        panel.appendChild(this.buildMambaTemporalControls(state, cutaway));
-        panel.appendChild(
+        panel.append(
+          this.buildMambaTemporalControls(state, cutaway),
           this.buildMambaHeadSelector(effHead, state.selectedPart, state.hoveredPart),
         );
       } else if (state.mode === 'cutaway_moe') {
         panel.appendChild(this.buildMoeInspectorControls(state, cutaway));
       }
-      panel.appendChild(actions);
+      panel.appendChild(makeCutawayActions(true, '← 52-Layer Tower'));
       return;
     }
 
     // 2. Otherwise show the rich Cutaway Overview card
     const isFp8 = state.precision === 'fp8_selective';
-    const header = document.createElement('div');
-    header.className = 'ed-header';
-
-    const title = document.createElement('h2');
-    title.className = 'ed-title';
-
-    const badge = document.createElement('span');
-    badge.className = 'ed-badge';
-
+    let titleText = '';
+    let badgeText = '';
+    let goldBadge = false;
     let bodyText = '';
     let specs: string[] = [];
 
     if (state.mode === 'cutaway_embedding') {
-      title.textContent = 'Embedding Cutaway (NoPE)';
-      badge.textContent = '131,072 × 2,688 · Untied';
-
+      titleText = 'Embedding Cutaway (NoPE)';
+      badgeText = '131,072 × 2,688 · Untied';
       bodyText =
         'Untied token lookup gathers one 2,688-channel row of W_embed per token ID directly into X₀ with zero matrix multiply. Nemotron 3 Nano uses NoPE — no positional embeddings are added here; causal order arrives downstream in Bay 01 Mamba-2.';
-
       specs = [
         'Untied table: 131,072 vocab × 2,688 hidden (~352M params · tie_word_embeddings: false)',
         'Absent positional embeddings (NoPE): zero W_pos or RoPE — clean extrapolation toward 1M context',
         'Bit-exact hand-off: Embedding output X₀ feeds directly onto the emerald spine into Bay 01 Mamba-2',
       ];
     } else if (state.mode === 'cutaway_output') {
-      title.textContent = 'Output & Untied LM Head';
-      badge.textContent = '2,688 → 131,072 · ε=1e−5';
-      if (isFp8) badge.classList.add('ed-badge-gold');
-
+      titleText = 'Output & Untied LM Head';
+      badgeText = '2,688 → 131,072 · ε=1e−5';
+      goldBadge = isFp8;
       bodyText =
         'After Bay 52 Final MoE, the emerald residual stream Y passes through Final RMSNorm (ε = 1e−5) and an independent untied LM Head (W_lm_head ≠ W_embed) to emit 131,072 vocabulary logits and next-token probabilities.';
-
       specs = [
         'Bay 52 MoE Y → Final RMSNorm (2,688, ε=1e−5) → Untied W_lm_head (2,688 × 131,072)',
         'Untied output projection (~352M params) decouples next-token logits from input token embeddings',
@@ -3298,16 +2841,12 @@ export class MacroControls {
       ];
     } else if (state.mode === 'cutaway_mamba') {
       const isFeeder = state.mambaBayId === 42;
-      title.textContent = isFeeder
-        ? 'Mamba-2 Cutaway · Bay 42 (Feeder)'
-        : 'Mamba-2 Cutaway · Bay 01';
-      badge.textContent = isFeeder && isFp8 ? 'BF16 Preserved §4.2' : '47.1 MiB Fixed';
-      if (isFeeder && isFp8) badge.classList.add('ed-badge-gold');
-
+      titleText = isFeeder ? 'Mamba-2 Cutaway · Bay 42 (Feeder)' : 'Mamba-2 Cutaway · Bay 01';
+      badgeText = isFeeder && isFp8 ? 'BF16 Preserved §4.2' : '47.1 MiB Fixed';
+      goldBadge = isFeeder && isFp8;
       bodyText = isFeeder
         ? 'Feeder before Bay 43 GQA — preserved in BF16 (§4.2). Deterministic miniature sim (d=8, 16H/8G, dₕ=4, dₛ=4; Float32, rounded): sequence decks grow with T while Conv1D & Hₜ stay fixed.'
         : 'Deterministic miniature Mamba-2 sim (d=8, 16H/8G, dₕ=4, dₛ=4; Float32, rounded). Sequence decks grow with T while the 4-tap Conv1D buffer and Hₜ₋₁ ⇄ Hₜ pedestal stay fixed.';
-
       specs = [
         ...(activeExecution || decodeSession
           ? [
@@ -3326,16 +2865,11 @@ export class MacroControls {
       const fTok = cutaway?.moeStats?.focusToken ?? Math.max(0, state.tokens - 1);
       const absFTok = fTok + (cutaway?.moeSim?.startTokenOffset ?? 0);
       const tokLabel = cutaway?.moeSim?.tokenLabels[fTok] ?? `t${absFTok}`;
-      title.textContent =
-        state.moeBayId === 52
-          ? 'MoE 128+1 Cutaway · Bay 52 (Final)'
-          : 'MoE 128+1 Cutaway · Bay 02';
-      badge.textContent = isFp8 ? 'FP8 Experts · FP32 Router' : `6 / 128 Active · t${absFTok}`;
-      if (isFp8) badge.classList.add('ed-badge-gold');
-
+      titleText = state.moeBayId === 52 ? 'MoE 128+1 Cutaway · Bay 52 (Final)' : 'MoE 128+1 Cutaway · Bay 02';
+      badgeText = isFp8 ? 'FP8 Experts · FP32 Router' : `6 / 128 Active · t${absFTok}`;
+      goldBadge = isFp8;
       bodyText =
         `Runs a deterministic miniature MoE simulator (d=8, 128 routed top-6, d_exp=4, d_shared=8 = 2×, ×2.5; Float32 storage, rounded outputs). For token t${absFTok} "${tokLabel}", RMSNorm forks in parallel into the sparse 128-expert bank (non-gated ReLU², no gate_proj) and the always-on 2× shared expert.`;
-
       specs = [
         ...(activeExecution || decodeSession
           ? [
@@ -3351,13 +2885,11 @@ export class MacroControls {
     } else {
       const perBayKiB = ((isFp8 ? 512 : 1024) * state.tokens) / 1024;
       const gqaEps = formatEpsLabel(cutaway?.gqaSim?.rmsEps ?? 1e-5);
-      title.textContent = `GQA Cutaway · Bay ${formatBayId(state.gqaBayId)}`;
-      badge.textContent = isFp8 ? 'BF16 Compute · FP8 KV' : '32Q / 2KV · NoPE';
-      if (isFp8) badge.classList.add('ed-badge-gold');
-
+      titleText = `GQA Cutaway · Bay ${formatBayId(state.gqaBayId)}`;
+      badgeText = isFp8 ? 'BF16 Compute · FP8 KV' : '32Q / 2KV · NoPE';
+      goldBadge = isFp8;
       bodyText =
         `Thirty-two query heads (Group 0: Q00–Q15 → KV₀; Group 1: Q16–Q31 → KV₁) drive a deterministic miniature simulator with Float32 tensor storage and rounded outputs (d=8, dₕ=4, NoPE, ε=${gqaEps}). Hover or click any cell for rounded numerical explanations.`;
-
       specs = [
         ...(activeExecution || decodeSession
           ? [
@@ -3374,45 +2906,10 @@ export class MacroControls {
       ];
     }
 
-    header.append(title, badge);
-
-    const p = document.createElement('p');
-    p.className = 'ed-body';
-    p.textContent = bodyText;
-
-    const list = document.createElement('ul');
-    list.className = 'ed-specs';
-    for (const item of specs) {
-      const li = document.createElement('li');
-      li.textContent = item;
-      list.appendChild(li);
-    }
-
-    const actions = document.createElement('div');
-    actions.className = 'ed-actions';
-    if (state.mode === 'cutaway_embedding') {
-      const bay01Btn = document.createElement('button');
-      bay01Btn.type = 'button';
-      bay01Btn.className = 'ed-cta-btn';
-      bay01Btn.dataset.testid = 'embed-cta-bay01';
-      bay01Btn.textContent = '→ Bay 01 Mamba-2';
-      bay01Btn.addEventListener('click', () => this.cb.onInspectInternals('M', 1));
-      actions.appendChild(bay01Btn);
-    } else if (state.mode === 'cutaway_output') {
-      const bay52Btn = document.createElement('button');
-      bay52Btn.type = 'button';
-      bay52Btn.className = 'ed-cta-btn';
-      bay52Btn.dataset.testid = 'output-cta-bay52';
-      bay52Btn.textContent = '← Bay 52 Final MoE';
-      bay52Btn.addEventListener('click', () => this.cb.onInspectInternals('E', 52));
-      actions.appendChild(bay52Btn);
-    }
-    const backBtn = document.createElement('button');
-    backBtn.type = 'button';
-    backBtn.className = 'ed-cta-btn ed-cta-secondary';
-    backBtn.textContent = '← Back to 52-Layer Tower';
-    backBtn.addEventListener('click', () => this.cb.onSelectMode('tower'));
-    actions.appendChild(backBtn);
+    const header = mkHeader(titleText, badgeText, goldBadge ? 'ed-badge ed-badge-gold' : 'ed-badge');
+    const p = el('p', 'ed-body', bodyText);
+    const list = mkSpecs(specs);
+    const actions = makeCutawayActions(false, '← Back to 52-Layer Tower');
 
     if (state.mode === 'cutaway_embedding') {
       panel.append(header, p);
@@ -3451,189 +2948,104 @@ export class MacroControls {
     state: SceneState,
     cutaway: CutawaySceneGeometry | null,
   ): HTMLDivElement {
-    const wrap = document.createElement('div');
-    wrap.className = 'qhead-selector';
-    wrap.setAttribute('data-testid', 'moe-inspector-controls');
-
+    const wrap = el('div', 'qhead-selector', undefined, 'moe-inspector-controls');
     const sim = cutaway?.moeSim ?? null;
     const simTokens = sim?.tokens ?? state.tokens;
-    const focusTok = Math.min(
-      simTokens - 1,
-      cutaway?.moeStats?.focusToken ?? Math.max(0, simTokens - 1),
-    );
+    const focusTok = Math.min(simTokens - 1, cutaway?.moeStats?.focusToken ?? Math.max(0, simTokens - 1));
     const absFocusTok = (sim?.startTokenOffset ?? 0) + focusTok;
     const focusExp = cutaway?.moeStats?.focusExpert ?? cutaway?.moeStats?.activeExpertIds[0] ?? 0;
 
-    // 1. Focused Token Row + Lightweight Per-Token Cycling (0 B sequence cache!)
-    const tokTop = document.createElement('div');
-    tokTop.className = 'qhead-top-row';
-    const tokHeading = document.createElement('span');
-    tokHeading.className = 'qhead-heading';
-    const tokLabel = sim?.tokenLabels[focusTok] ?? `t${absFocusTok}`;
-    tokHeading.textContent = `Focused Token: t${absFocusTok} "${tokLabel}" (${focusTok + 1}/${simTokens})`;
-    tokTop.appendChild(tokHeading);
+    const tokTop = el('div', 'qhead-top-row');
+    tokTop.appendChild(el('span', 'qhead-heading', `Focused Token: t${absFocusTok} "${sim?.tokenLabels[focusTok] ?? `t${absFocusTok}`}" (${focusTok + 1}/${simTokens})`));
     wrap.appendChild(tokTop);
 
-    const cycleRow = document.createElement('div');
-    cycleRow.className = 'mtemp-controls-row';
-
-    const prevTokBtn = document.createElement('button');
-    prevTokBtn.type = 'button';
-    prevTokBtn.className = 'mtemp-btn';
-    prevTokBtn.dataset.testid = 'moe-t-prev';
-    prevTokBtn.textContent = '◀';
-    prevTokBtn.title = 'Previous token (t − 1)';
-    prevTokBtn.disabled = simTokens <= 1;
-    prevTokBtn.addEventListener('click', () => this.cb.onStepMoeFocusToken(-1));
-
-    const cycleBtn = document.createElement('button');
-    cycleBtn.type = 'button';
-    cycleBtn.className = state.moeTokenCycling
-      ? 'mtemp-btn mtemp-play-btn is-playing'
-      : 'mtemp-btn mtemp-play-btn';
-    cycleBtn.dataset.testid = 'moe-t-cycle';
-    cycleBtn.textContent = state.moeTokenCycling ? '❚❚ Pause t' : '▶ Cycle t';
-    cycleBtn.title = 'Cycle tokens t = 0 → T−1 to watch Top-6 active experts switch independently (0 B cache)';
-    cycleBtn.disabled = simTokens <= 1;
+    const cycleRow = el('div', 'mtemp-controls-row');
+    const cycleBtn = mkBtn(
+      state.moeTokenCycling ? 'mtemp-btn mtemp-play-btn is-playing' : 'mtemp-btn mtemp-play-btn',
+      state.moeTokenCycling ? '❚❚ Pause t' : '▶ Cycle t',
+      () => this.cb.onToggleMoeTokenCycle(),
+      'moe-t-cycle',
+      'Cycle tokens t = 0 → T−1 to watch Top-6 active experts switch independently (0 B cache)',
+      simTokens <= 1,
+    );
     cycleBtn.setAttribute('aria-pressed', String(state.moeTokenCycling));
-    cycleBtn.addEventListener('click', () => this.cb.onToggleMoeTokenCycle());
-
-    const nextTokBtn = document.createElement('button');
-    nextTokBtn.type = 'button';
-    nextTokBtn.className = 'mtemp-btn';
-    nextTokBtn.dataset.testid = 'moe-t-next';
-    nextTokBtn.textContent = '▶';
-    nextTokBtn.title = 'Next token (t + 1)';
-    nextTokBtn.disabled = simTokens <= 1;
-    nextTokBtn.addEventListener('click', () => this.cb.onStepMoeFocusToken(1));
-
-    cycleRow.append(prevTokBtn, cycleBtn, nextTokBtn);
+    cycleRow.append(
+      mkBtn('mtemp-btn', '◀', () => this.cb.onStepMoeFocusToken(-1), 'moe-t-prev', 'Previous token (t − 1)', simTokens <= 1),
+      cycleBtn,
+      mkBtn('mtemp-btn', '▶', () => this.cb.onStepMoeFocusToken(1), 'moe-t-next', 'Next token (t + 1)', simTokens <= 1),
+    );
     wrap.appendChild(cycleRow);
 
-    const tokGrid = document.createElement('div');
-    tokGrid.className = 'moe-token-grid';
+    const tokGrid = el('div', 'moe-token-grid');
     for (let t = 0; t < simTokens; t++) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'moe-tok-btn';
-      btn.dataset.moeToken = String(t);
       const absT = (sim?.startTokenOffset ?? 0) + t;
       const lbl = sim?.tokenLabels[t] ?? '';
-      btn.textContent = `t${absT} ${lbl}`;
-      btn.title = `Inspect routing for token t${absT} "${lbl}"`;
       const isSel = t === focusTok;
-      btn.classList.toggle('is-selected', isSel);
+      const btn = mkBtn(`moe-tok-btn${isSel ? ' is-selected' : ''}`, `t${absT} ${lbl}`, () => this.cb.onSelectMoeFocusToken(t), undefined, `Inspect routing for token t${absT} "${lbl}"`);
+      btn.dataset.moeToken = String(t);
       btn.setAttribute('aria-pressed', String(isSel));
-      btn.addEventListener('click', () => this.cb.onSelectMoeFocusToken(t));
       tokGrid.appendChild(btn);
     }
     wrap.appendChild(tokGrid);
 
-    // 2. Top-6 Active Experts Row (clickable to sync detail chain)
     if (sim) {
-      const expTop = document.createElement('div');
-      expTop.className = 'qhead-group-label';
-      expTop.textContent = `Top-6 Active Experts for t${absFocusTok} (×2.5 scaled, click to inspect):`;
-      wrap.appendChild(expTop);
-
+      wrap.appendChild(el('div', 'qhead-group-label', `Top-6 Active Experts for t${absFocusTok} (×2.5 scaled, click to inspect):`));
       const weightReveal = resolveMoeSidebarWeightReveal(state, cutaway);
-      const expGrid = document.createElement('div');
-      expGrid.className = 'moe-topk-grid';
+      const expGrid = el('div', 'moe-topk-grid');
       for (let j = 0; j < sim.topK; j++) {
         const eid = sim.topk_indices[focusTok * sim.topK + j];
         const w = sim.topk_weights[focusTok * sim.topK + j];
-        let weightText: string;
-        if (!weightReveal.masked) {
-          weightText = w.toFixed(2);
-        } else if (state.moeStepperStep < 2 || j > weightReveal.activeSlot) {
-          weightText = '—';
-        } else if (j < weightReveal.activeSlot) {
-          weightText = w.toFixed(2);
-        } else {
-          weightText = weightReveal.isActiveSlotFinal ? w.toFixed(2) : '…';
-        }
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'moe-exp-btn';
-        btn.dataset.moeExpert = String(eid);
+        const weightText = !weightReveal.masked
+          ? w.toFixed(2)
+          : state.moeStepperStep < 2 || j > weightReveal.activeSlot
+            ? '—'
+            : j < weightReveal.activeSlot || weightReveal.isActiveSlotFinal
+              ? w.toFixed(2)
+              : '…';
         const isSel = eid === focusExp;
-        btn.classList.toggle('is-selected', isSel);
+        const btn = mkBtn(`moe-exp-btn${isSel ? ' is-selected' : ''}`, '', () => this.cb.onSelectMoeExpert(eid));
+        btn.dataset.moeExpert = String(eid);
         btn.setAttribute('aria-pressed', String(isSel));
         btn.innerHTML = `<span>${formatExpertId(eid)}</span><span class="moe-exp-w">${weightText}</span>`;
-        btn.addEventListener('click', () => this.cb.onSelectMoeExpert(eid));
         expGrid.appendChild(btn);
       }
       wrap.appendChild(expGrid);
     }
-
     return wrap;
   }
 
   /** Interactive Q00..Q31 head selector grouped into 16:1 KV banks inside GQA inspector. */
   private buildGqaHeadSelector(selectedPart: string | null, head: number | null): HTMLDivElement {
-    const wrap = document.createElement('div');
-    wrap.className = 'qhead-selector';
-    wrap.setAttribute('data-testid', 'gqa-head-selector');
-
+    const wrap = el('div', 'qhead-selector', undefined, 'gqa-head-selector');
     const activeHead = head ?? parseQueryHeadPartId(selectedPart);
     const pinnedHead = parseQueryHeadPartId(selectedPart);
-
-    const topRow = document.createElement('div');
-    topRow.className = 'qhead-top-row';
-    const label = document.createElement('span');
-    label.className = 'qhead-heading';
-    label.textContent =
-      activeHead !== null
-        ? `Query Head ${formatQueryHeadId(activeHead)} → KV${activeHead < 16 ? 0 : 1}`
-        : 'Select Query Head (Q00–Q31)';
-    topRow.appendChild(label);
-
-    if (pinnedHead !== null) {
-      const resetHead = document.createElement('button');
-      resetHead.type = 'button';
-      resetHead.className = 'qhead-clear-btn';
-      resetHead.textContent = 'All 32';
-      resetHead.addEventListener('click', () => this.cb.onSelectPart(null));
-      topRow.appendChild(resetHead);
-    }
+    const topRow = el('div', 'qhead-top-row');
+    topRow.appendChild(
+      el('span', 'qhead-heading', activeHead !== null ? `Query Head ${formatQueryHeadId(activeHead)} → KV${activeHead < 16 ? 0 : 1}` : 'Select Query Head (Q00–Q31)'),
+    );
+    if (pinnedHead !== null) topRow.appendChild(mkBtn('qhead-clear-btn', 'All 32', () => this.cb.onSelectPart(null)));
     wrap.appendChild(topRow);
 
-    const groups: readonly { title: string; start: number; end: number }[] = [
+    for (const grp of [
       { title: 'Group 0 → KV₀ (Q00–Q15)', start: 0, end: 15 },
       { title: 'Group 1 → KV₁ (Q16–Q31)', start: 16, end: 31 },
-    ];
-
-    for (const grp of groups) {
-      const grpEl = document.createElement('div');
-      grpEl.className = 'qhead-group';
-
-      const grpTitle = document.createElement('div');
-      grpTitle.className = 'qhead-group-label';
-      grpTitle.textContent = grp.title;
-      grpEl.appendChild(grpTitle);
-
-      const grid = document.createElement('div');
-      grid.className = 'qhead-grid';
+    ]) {
+      const grpEl = el('div', 'qhead-group');
+      const grid = el('div', 'qhead-grid');
       for (let i = grp.start; i <= grp.end; i++) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'qhead-btn';
-        btn.dataset.qhead = String(i);
-        btn.textContent = formatQueryHeadId(i);
         const isSel = pinnedHead === i;
-        const isActive = activeHead === i;
-        btn.classList.toggle('is-selected', isSel);
-        btn.classList.toggle('is-active', isActive);
+        const btn = mkBtn(
+          `qhead-btn${isSel ? ' is-selected' : ''}${activeHead === i ? ' is-active' : ''}`,
+          formatQueryHeadId(i),
+          () => this.cb.onSelectPart(isSel ? null : `q-head-${i}`),
+        );
+        btn.dataset.qhead = String(i);
         btn.setAttribute('aria-pressed', String(isSel));
-        btn.addEventListener('click', () => {
-          this.cb.onSelectPart(isSel ? null : `q-head-${i}`);
-        });
         grid.appendChild(btn);
       }
-      grpEl.appendChild(grid);
+      grpEl.append(el('div', 'qhead-group-label', grp.title), grid);
       wrap.appendChild(grpEl);
     }
-
     return wrap;
   }
 
@@ -3642,119 +3054,69 @@ export class MacroControls {
     state: SceneState,
     cutaway: CutawaySceneGeometry | null,
   ): HTMLDivElement {
-    const wrap = document.createElement('div');
-    wrap.className = 'qhead-selector mamba-temporal-box';
-    wrap.setAttribute('data-testid', 'mamba-temporal-controls');
-
+    const wrap = el('div', 'qhead-selector mamba-temporal-box', undefined, 'mamba-temporal-controls');
     const sim = cutaway?.mambaSim ?? null;
     const simTokens = sim?.tokens ?? state.tokens;
-    const tok = Math.max(
-      0,
-      Math.min(
-        simTokens - 1,
-        cutaway?.mambaStats?.stateTokenIndex ?? state.mambaStateToken ?? simTokens - 1,
-      ),
-    );
+    const tok = Math.max(0, Math.min(simTokens - 1, cutaway?.mambaStats?.stateTokenIndex ?? state.mambaStateToken ?? simTokens - 1));
     const absTok = (sim?.startTokenOffset ?? 0) + tok;
-    const tokLabel = sim?.tokenLabels[tok] ?? `t${absTok}`;
     const zeroPads = Math.max(0, 3 - tok - (sim?.initialConvHistory ?? 0));
 
-    const topRow = document.createElement('div');
-    topRow.className = 'qhead-top-row';
-    const heading = document.createElement('span');
-    heading.className = 'qhead-heading';
-    heading.textContent = `Recurrence t${absTok} "${tokLabel}" (${tok + 1}/${simTokens})`;
-    topRow.appendChild(heading);
-
-    const padPill = document.createElement('span');
-    padPill.className = zeroPads > 0 ? 'mtemp-pad-pill is-padded' : 'mtemp-pad-pill';
-    padPill.textContent =
-      zeroPads > 0
-        ? `${zeroPads} zero-pad`
-        : sim?.hasInitialState
-          ? 'carried 4-tap'
-          : 'full 4-tap';
+    const topRow = el('div', 'qhead-top-row');
+    const padPill = el(
+      'span',
+      zeroPads > 0 ? 'mtemp-pad-pill is-padded' : 'mtemp-pad-pill',
+      zeroPads > 0 ? `${zeroPads} zero-pad` : sim?.hasInitialState ? 'carried 4-tap' : 'full 4-tap',
+    );
     padPill.title =
       zeroPads > 0
         ? `Causal Conv1D left-pads ${zeroPads} slot${zeroPads === 1 ? '' : 's'} with 0 at t=${absTok}`
         : sim?.hasInitialState
           ? '3 taps carried from prior Conv1D boundary state + 1 newly computed tap'
           : 'All 4 causal Conv1D taps hold live token inputs (t−3..t)';
-    topRow.appendChild(padPill);
+    topRow.append(
+      el('span', 'qhead-heading', `Recurrence t${absTok} "${sim?.tokenLabels[tok] ?? `t${absTok}`}" (${tok + 1}/${simTokens})`),
+      padPill,
+    );
     wrap.appendChild(topRow);
 
-    const ctrlRow = document.createElement('div');
-    ctrlRow.className = 'mtemp-controls-row';
-
-    const prevBtn = document.createElement('button');
-    prevBtn.type = 'button';
-    prevBtn.className = 'mtemp-btn';
-    prevBtn.dataset.testid = 'mamba-t-prev';
-    prevBtn.textContent = '◀';
-    prevBtn.title = 'Previous recurrence token (t − 1)';
-    prevBtn.disabled = simTokens <= 1;
-    prevBtn.addEventListener('click', () => this.cb.onStepMambaStateToken(-1));
-
-    const playBtn = document.createElement('button');
-    playBtn.type = 'button';
-    playBtn.className = state.mambaTemporalPlaying
-      ? 'mtemp-btn mtemp-play-btn is-playing'
-      : 'mtemp-btn mtemp-play-btn';
-    playBtn.dataset.testid = 'mamba-t-play';
-    playBtn.textContent = state.mambaTemporalPlaying ? '❚❚ Pause t' : '▶ Step t';
-    playBtn.title =
-      'Play token recurrence t = 0 → T−1 to watch Conv1D shift & Hₜ overwrite in place';
-    playBtn.disabled = simTokens <= 1;
+    const ctrlRow = el('div', 'mtemp-controls-row');
+    const playBtn = mkBtn(
+      state.mambaTemporalPlaying ? 'mtemp-btn mtemp-play-btn is-playing' : 'mtemp-btn mtemp-play-btn',
+      state.mambaTemporalPlaying ? '❚❚ Pause t' : '▶ Step t',
+      () => this.cb.onToggleMambaTemporalPlay(),
+      'mamba-t-play',
+      'Play token recurrence t = 0 → T−1 to watch Conv1D shift & Hₜ overwrite in place',
+      simTokens <= 1,
+    );
     playBtn.setAttribute('aria-pressed', String(state.mambaTemporalPlaying));
-    playBtn.addEventListener('click', () => this.cb.onToggleMambaTemporalPlay());
-
-    const nextBtn = document.createElement('button');
-    nextBtn.type = 'button';
-    nextBtn.className = 'mtemp-btn';
-    nextBtn.dataset.testid = 'mamba-t-next';
-    nextBtn.textContent = '▶';
-    nextBtn.title = 'Next recurrence token (t + 1)';
-    nextBtn.disabled = simTokens <= 1;
-    nextBtn.addEventListener('click', () => this.cb.onStepMambaStateToken(1));
-
-    ctrlRow.append(prevBtn, playBtn, nextBtn);
-
+    ctrlRow.append(
+      mkBtn('mtemp-btn', '◀', () => this.cb.onStepMambaStateToken(-1), 'mamba-t-prev', 'Previous recurrence token (t − 1)', simTokens <= 1),
+      playBtn,
+      mkBtn('mtemp-btn', '▶', () => this.cb.onStepMambaStateToken(1), 'mamba-t-next', 'Next recurrence token (t + 1)', simTokens <= 1),
+    );
     if (state.mambaStateToken !== null) {
-      const latestBtn = document.createElement('button');
-      latestBtn.type = 'button';
-      latestBtn.className = 'qhead-clear-btn';
-      latestBtn.dataset.testid = 'mamba-t-latest';
-      latestBtn.textContent = 'Latest';
-      latestBtn.title = 'Follow latest sequence token (T − 1)';
-      latestBtn.addEventListener('click', () => this.cb.onSelectMambaStateToken(null));
-      ctrlRow.appendChild(latestBtn);
+      ctrlRow.appendChild(
+        mkBtn('qhead-clear-btn', 'Latest', () => this.cb.onSelectMambaStateToken(null), 'mamba-t-latest', 'Follow latest sequence token (T − 1)'),
+      );
     }
     wrap.appendChild(ctrlRow);
 
-    const tokGrid = document.createElement('div');
-    tokGrid.className = 'mtemp-token-grid';
+    const tokGrid = el('div', 'mtemp-token-grid');
     for (let t = 0; t < simTokens; t++) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'mtemp-tok-btn';
-      btn.dataset.mambaToken = String(t);
       const absT = (sim?.startTokenOffset ?? 0) + t;
-      const lbl = sim?.tokenLabels[t] ?? '';
-      btn.textContent = `t${absT}`;
-      btn.title = `Inspect recurrence at t${absT} "${lbl}"`;
       const isSel = t === tok;
-      btn.classList.toggle('is-selected', isSel);
+      const btn = mkBtn(
+        `mtemp-tok-btn${isSel ? ' is-selected' : ''}`,
+        `t${absT}`,
+        () => this.cb.onSelectMambaStateToken(t),
+        undefined,
+        `Inspect recurrence at t${absT} "${sim?.tokenLabels[t] ?? ''}"`,
+      );
+      btn.dataset.mambaToken = String(t);
       btn.setAttribute('aria-pressed', String(isSel));
-      btn.addEventListener('click', () => this.cb.onSelectMambaStateToken(t));
       tokGrid.appendChild(btn);
     }
-    wrap.appendChild(tokGrid);
-
-    const note = document.createElement('div');
-    note.className = 'mtemp-note';
-    note.textContent = 'Browser-only H_history playback · Prod keeps 1 fixed buffer (47.1 MiB)';
-    wrap.appendChild(note);
-
+    wrap.append(tokGrid, el('div', 'mtemp-note', 'Browser-only H_history playback · Prod keeps 1 fixed buffer (47.1 MiB)'));
     return wrap;
   }
 
@@ -3764,66 +3126,34 @@ export class MacroControls {
     selectedPart: string | null,
     hoveredPart: string | null,
   ): HTMLDivElement {
-    const wrap = document.createElement('div');
-    wrap.className = 'qhead-selector';
-    wrap.setAttribute('data-testid', 'mamba-head-selector');
-
-    const partHead = parseMambaHeadPartId(hoveredPart ?? selectedPart);
-    const activeHead = partHead ?? activeMambaHead;
+    const wrap = el('div', 'qhead-selector', undefined, 'mamba-head-selector');
+    const activeHead = parseMambaHeadPartId(hoveredPart ?? selectedPart) ?? activeMambaHead;
     const pinnedHead = parseMambaHeadPartId(selectedPart);
 
-    const topRow = document.createElement('div');
-    topRow.className = 'qhead-top-row';
-    const label = document.createElement('span');
-    label.className = 'qhead-heading';
-    label.textContent = `SSM Head ${formatMambaHeadId(activeHead)} · Group G${mambaGroupForHead(activeHead)} (16 mini / 64 prod)`;
-    topRow.appendChild(label);
-
-    if (pinnedHead !== null) {
-      const resetHead = document.createElement('button');
-      resetHead.type = 'button';
-      resetHead.className = 'qhead-clear-btn';
-      resetHead.textContent = 'Clear';
-      resetHead.addEventListener('click', () => this.cb.onSelectPart(null));
-      topRow.appendChild(resetHead);
-    }
+    const topRow = el('div', 'qhead-top-row');
+    topRow.appendChild(el('span', 'qhead-heading', `SSM Head ${formatMambaHeadId(activeHead)} · Group G${mambaGroupForHead(activeHead)} (16 mini / 64 prod)`));
+    if (pinnedHead !== null) topRow.appendChild(mkBtn('qhead-clear-btn', 'Clear', () => this.cb.onSelectPart(null)));
     wrap.appendChild(topRow);
 
-    const groupsGrid = document.createElement('div');
-    groupsGrid.className = 'mhead-groups-grid';
-
+    const groupsGrid = el('div', 'mhead-groups-grid');
     for (let g = 0; g < 8; g++) {
-      const pair = document.createElement('div');
-      pair.className = 'mhead-pair';
-
-      const pairLabel = document.createElement('div');
-      pairLabel.className = 'mhead-pair-label';
-      pairLabel.textContent = `G${g}`;
-      pair.appendChild(pairLabel);
-
-      const row = document.createElement('div');
-      row.className = 'mhead-pair-row';
+      const pair = el('div', 'mhead-pair');
+      const row = el('div', 'mhead-pair-row');
       for (let local = 0; local < 2; local++) {
         const h = g * 2 + local;
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'qhead-btn';
-        btn.dataset.mhead = String(h);
-        btn.textContent = formatMambaHeadId(h);
         const isSel = pinnedHead === h || (pinnedHead === null && activeMambaHead === h);
-        const isActive = activeHead === h;
-        btn.classList.toggle('is-selected', isSel);
-        btn.classList.toggle('is-active', isActive);
+        const btn = mkBtn(
+          `qhead-btn${isSel ? ' is-selected' : ''}${activeHead === h ? ' is-active' : ''}`,
+          formatMambaHeadId(h),
+          () => this.cb.onSelectPart(pinnedHead === h ? null : `mamba-head-${h}`),
+        );
+        btn.dataset.mhead = String(h);
         btn.setAttribute('aria-pressed', String(isSel));
-        btn.addEventListener('click', () => {
-          this.cb.onSelectPart(pinnedHead === h ? null : `mamba-head-${h}`);
-        });
         row.appendChild(btn);
       }
-      pair.appendChild(row);
+      pair.append(el('div', 'mhead-pair-label', `G${g}`), row);
       groupsGrid.appendChild(pair);
     }
-
     wrap.appendChild(groupsGrid);
     return wrap;
   }

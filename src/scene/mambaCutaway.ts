@@ -27,6 +27,7 @@ import {
   type MambaSimResult,
   type MambaTensorKey,
 } from '../math/mambaSim';
+import { sliceMambaSimTailWindow } from '../model/rcPlayback';
 import {
   formatBayId,
   NEMOTRON_SPEC,
@@ -34,14 +35,12 @@ import {
 } from '../model/spec';
 import type { GqaViewAngle } from '../model/state';
 import type { AABB } from '../render/camera';
+import { CutawaySheetBuilder, type CutawaySheetSpecBase } from './gqaCutaway';
 import {
-  LINE_INSTANCE_FLOATS,
   LINE_STYLE_ACTIVE,
   LINE_STYLE_GUIDE,
-  pushFreeGuideLine,
 } from '../render/linePacking';
-import type { PickBox } from '../render/pick';
-import { FlowRibbonBuilder, type FlowRibbonColor } from '../render/ribbons';
+import type { FlowRibbonColor } from '../render/ribbons';
 import {
   SHEET_HL_ACTIVE,
   SHEET_HL_BF16_GOLD,
@@ -50,9 +49,6 @@ import {
   SHEET_HL_OPERAND_A,
   SHEET_HL_OPERAND_B,
   SHEET_HL_PATHWAY,
-  SHEET_INSTANCE_FLOATS,
-  SHEET_KIND_STANDARD,
-  SHEET_REVEAL_FLOATS,
   SHEET_ROLE_ACTIVATION,
   SHEET_ROLE_KV_K,
   SHEET_ROLE_KV_V,
@@ -102,9 +98,6 @@ import {
   CELL_MOE_AMBER,
   CELL_SSM_CYAN,
   CELL_WEIGHT_BLUE,
-  SOLID_INSTANCE_FLOATS,
-  type DimensionCaliper,
-  type LandmarkAnchor,
 } from './spine';
 
 export { fitSpatialMambaCamera, MAMBA_SPATIAL_FIT_BOUNDS };
@@ -143,168 +136,9 @@ export interface MambaCutawayOptions {
   readonly simOverride?: MambaSimResult;
 }
 
-interface MambaSheetSpec {
-  cx: number;
-  cy: number;
-  cz: number;
-  ex: number;
-  ey: number;
-  ez: number;
-  gridCols: number;
-  gridRows: number;
-  role: number;
-  fp8Flag: number;
-  highlight: number;
-  seed: number;
-  partId: string;
-  headIndex?: number;
-  groupIndex?: number;
+interface MambaSheetSpec extends CutawaySheetSpecBase {
   tensorKey?: MambaTensorKey;
-  tokenIndex?: number;
-  tapIndex?: number;
-  stateTokenIndex?: number;
   atlasSlice?: AtlasSlice;
-  registryKey?: string;
-  cellFamily: number;
-}
-
-class MambaSheetBuilder {
-  private readonly bayId: number;
-  private readonly sheetFloats: number[] = [];
-  private readonly revealFloats: number[] = [];
-  private readonly solidFloats: number[] = [];
-  private readonly lineFloats: number[] = [];
-  readonly pickBoxes: PickBox[] = [];
-  readonly landmarks: LandmarkAnchor[] = [];
-  readonly calipers: DimensionCaliper[] = [];
-  readonly flow = new FlowRibbonBuilder();
-  readonly sheetRegistry = new Map<string, SheetGeomRecord>();
-  readonly activeOpPartIds = new Set<string>();
-  private readonly revealParams: MambaRevealParams | null;
-  private readonly collectActiveOpParts: boolean;
-
-  constructor(
-    bayId: number,
-    revealParams: MambaRevealParams | null = null,
-    collectActiveOpParts = false,
-  ) {
-    this.bayId = bayId;
-    this.revealParams = revealParams;
-    this.collectActiveOpParts = collectActiveOpParts;
-  }
-
-  addSheet(s: MambaSheetSpec): void {
-    const rect = s.atlasSlice?.rect ?? [0, 0, 0, 0];
-    const scale = s.atlasSlice?.scale ?? 1.0;
-    const modeFlag = s.atlasSlice?.mode ?? 0;
-
-    // 1. Primary thin-sheet instance (20 floats = 80 bytes)
-    this.sheetFloats.push(
-      s.cx, s.cy, s.cz,
-      s.ex, s.ey, s.ez,
-      s.gridCols, s.gridRows,
-      SHEET_KIND_STANDARD,
-      s.role,
-      s.fp8Flag,
-      s.highlight,
-      s.seed,
-      rect[0], rect[1], rect[2], rect[3],
-      scale,
-      modeFlag, 0,
-    );
-
-    if (this.revealParams !== null) {
-      const [mode, colF, rowF, pulse] = computeMambaSheetReveal(this.revealParams, s);
-      this.revealFloats.push(mode, colF, rowF, pulse);
-    }
-
-    if (
-      this.collectActiveOpParts &&
-      s.partId !== 'seq-rail' &&
-      (s.highlight === SHEET_HL_ACTIVE ||
-        s.highlight === SHEET_HL_OPERAND_A ||
-        s.highlight === SHEET_HL_OPERAND_B)
-    ) {
-      this.activeOpPartIds.add(s.partId);
-    }
-
-    // 2. 1-to-1 mirror in solidData (12 floats: fp8Flag at +7, phase/seed at +8)
-    this.solidFloats.push(
-      s.cx, s.cy, s.cz,
-      s.ex, s.ey, s.ez,
-      s.cellFamily,
-      s.fp8Flag,
-      s.seed,
-      this.bayId,
-      0.2,
-      s.highlight === SHEET_HL_ACTIVE ? 1 : s.highlight === SHEET_HL_BF16_GOLD ? 2 : 0,
-    );
-
-    // 3. Pick AABB (slightly padded vertically so thin sheets pick effortlessly)
-    const hx = s.ex * 0.5;
-    const hy = Math.max(s.ey * 0.5, 0.06);
-    const hz = s.ez * 0.5;
-    this.pickBoxes.push({
-      bayId: this.bayId,
-      partId: s.partId,
-      headIndex: s.headIndex,
-      groupIndex: s.groupIndex,
-      tensorKey: s.tensorKey,
-      gridCols: s.tensorKey ? s.gridCols : undefined,
-      gridRows: s.tensorKey ? s.gridRows : undefined,
-      tokenIndex: s.tokenIndex,
-      tapIndex: s.tapIndex,
-      stateTokenIndex: s.stateTokenIndex,
-      min: [s.cx - hx, s.cy - hy, s.cz - hz],
-      max: [s.cx + hx, s.cy + hy, s.cz + hz],
-    });
-
-    if (s.registryKey) {
-      this.sheetRegistry.set(s.registryKey, {
-        cx: s.cx,
-        cy: s.cy,
-        cz: s.cz,
-        ex: s.ex,
-        ey: s.ey,
-        ez: s.ez,
-        gridCols: s.gridCols,
-        gridRows: s.gridRows,
-      });
-    }
-  }
-
-  addGuideLine(
-    ax: number, ay: number, az: number,
-    bx: number, by: number, bz: number,
-    cssWidth = 0.9,
-    style = LINE_STYLE_GUIDE,
-    alpha = 0.55,
-  ): void {
-    pushFreeGuideLine(this.lineFloats, ax, ay, az, bx, by, bz, cssWidth, style, alpha);
-  }
-
-  pack() {
-    const flowPacked = this.flow.pack();
-    const sheetCount = this.sheetFloats.length / SHEET_INSTANCE_FLOATS;
-    const sheetRevealData =
-      this.revealParams !== null && this.revealFloats.length === sheetCount * SHEET_REVEAL_FLOATS
-        ? new Float32Array(this.revealFloats)
-        : undefined;
-    return {
-      sheetData: new Float32Array(this.sheetFloats),
-      sheetCount,
-      ...(sheetRevealData ? { sheetRevealData } : {}),
-      solidData: new Float32Array(this.solidFloats),
-      solidCount: this.solidFloats.length / SOLID_INSTANCE_FLOATS,
-      lineData: new Float32Array(this.lineFloats),
-      lineCount: this.lineFloats.length / LINE_INSTANCE_FLOATS,
-      // Explicitly ZERO voxel-bead arrows in the rebuilt Mamba-2 cutaway
-      ribbonData: new Float32Array(0),
-      ribbonCount: 0,
-      flowVertices: flowPacked.vertices,
-      flowIndices: flowPacked.indices,
-    };
-  }
 }
 
 /** Invariant Mamba-2 cutaway bounds across T=1..16 and BF16/FP8 — prevents camera jump. */
@@ -407,214 +241,67 @@ function buildMambaPartCatalog(params: {
   const absTokIdx = sim.startTokenOffset + stateTokIdx;
   const tokLabel = sim.tokenLabels[stateTokIdx] ?? `t${absTokIdx}`;
   const zeroPads = Math.max(0, 3 - stateTokIdx - sim.initialConvHistory);
-  const partCatalog: Record<string, CutawayPartInfo> = {
-    'residual-in': {
-      id: 'residual-in',
-      title: 'Residual Stream Input (2,688)',
-      badge: 'Activation · Emerald',
-      summary:
-        'Incoming hidden state from the continuous 2,688-channel emerald residual spine (miniature d=8). Taps left into Pre-RMSNorm while the untouched residual passes straight to the final + merge.',
-      specs: [
-        'Production shape: [T, 2,688] · Miniature live sim: [T, 8] (Float32 storage)',
-        'Hover or click any cell to inspect its value and RMS magnitude.',
-      ],
-    },
-    rmsnorm: {
-      id: 'rmsnorm',
-      title: 'Pre-Layer RMSNorm (ε = 1e−5)',
-      badge: computeIsFp8 ? 'FP8 Selective (prod)' : feederPreservedBf16 ? 'BF16 Preserved §4.2' : 'BF16 (prod)',
-      summary:
-        'Normalizes each token vector by √(mean(X²) + 1e−5) and multiplies by learned non-unit scale γ_in before the fused Mamba-2 input projection.',
-      specs: [
-        'Matches NVIDIA NemotronH rms_norm_eps = 1e−5 (no bias, no mean shift)',
-        `Bay ${formatBayId(bayId)} production metadata: ${computeIsFp8 ? 'FP8 compute' : feederPreservedBf16 ? 'BF16 preserved (Feeder §4.2)' : 'BF16'}`,
-      ],
-    },
-    'in-proj': {
-      id: 'in-proj',
-      title: 'Fused Mamba-2 Input Projection (W_in)',
-      badge: computeIsFp8 ? 'FP8 Weights (prod)' : feederPreservedBf16 ? 'BF16 Preserved §4.2' : 'BF16 Weights (prod)',
-      summary:
-        'Single fused projection splitting into three parallel branches: bypass gate z (4,096), Conv1D stream xBC_pre (6,144), and per-head discretization step logits Δt_raw (64).',
-      specs: [
-        'Production: 2,688 → 4,096(z) + 6,144(xBC) + 64(Δt) = 10,304 · Miniature: 8 → 64 + 128 + 16 = 208',
-        isFeeder
-          ? 'Bay 42 Feeder (before Bay 43 GQA): preserved in BF16 under NVIDIA §4.2 (gold rim).'
-          : 'Bay 01 (ordinary Mamba-2): switches to FP8 metadata in FP8 Selective mode (live sim stays Float32).',
-      ],
-    },
-    'gate-branch': {
-      id: 'gate-branch',
-      title: 'Bypass Gate Branch (z · 4,096)',
-      badge: 'Gate FIRST (norm_before_gate=False)',
-      summary:
-        'Bypasses Conv1D and SSM recurrence completely, entering MambaRMSNormGated where y · SiLU(z) is applied FIRST before 8-group RMSNorm.',
-      specs: [
-        'Production width: 4,096 (64 × 64) · Miniature: 64 (16 × 4) × T rows',
-        'Matches NemotronH MambaRMSNormGated(norm_before_gate=False)',
-      ],
-    },
-    'xbc-pre': {
-      id: 'xbc-pre',
-      title: 'Pre-Conv xBC Stream (6,144 × T)',
-      badge: `Sequence Tensor · T=${clampedT}`,
-      summary:
-        'Sequence activation stream feeding the depthwise causal Conv1D kernel. Unlike the fixed 4-tap rolling inference buffer beside it, this sequence activation strip scales with token count T.',
-      specs: [
-        'Production channels: 4,096(x) + 1,024(B) + 1,024(C) = 6,144 · Miniature: 128',
-        'Each token column is pushed into the 4-slot rolling Conv1D buffer.',
-      ],
-    },
-    conv1d: {
-      id: 'conv1d',
-      title: 'Causal Conv1D Rolling Buffer (k = 4)',
-      badge: 'Always BF16 · ~1.08 MiB / 23 bays',
-      summary:
-        'Fixed 4-tap depthwise causal convolution buffer holding the last four token vectors (t−3, t−2, t−1, t; zero-padded for t−lag < 0) followed by SiLU. Supplies local ordering and NEVER quantizes to FP8.',
-      specs: [
-        `Active recurrence snapshot: t${absTokIdx} "${tokLabel}" (${
-          zeroPads > 0
-            ? `${zeroPads} zero-padded tap${zeroPads === 1 ? '' : 's'}`
-            : sim.hasInitialState
-              ? 'carried 4-tap Conv1D state + new token'
-              : '0 zero-padded taps'
-        })`,
-        'Persistent Conv1D storage: 6,144 × 4 × 2 B = 48 KiB/bay (~1.08 MiB BF16 across 23 bays)',
-        'Precision override: ALWAYS BF16 even on FP8 bays (NVIDIA §4.2 gold rim)',
-      ],
-    },
-    'dt-branch': {
-      id: 'dt-branch',
-      title: 'Step / Decay Branch (Δt = softplus)',
-      badge: '16 mini / 64 prod heads',
-      summary:
-        'Per-head discretization step Δt = softplus(Δt_raw + Δt_bias) > 0 controlling continuous decay A = −exp(A_log) < 0 via dA = exp(Δt · A) ∈ (0, 1).',
-      specs: [
-        'Uses numerically stable softplus: max(v, 0) + log1p(exp(−|v|))',
-        'Balances retention (dA · Hₜ₋₁) against new write energy (Δt · x · B)',
-      ],
-    },
-    'b-proj': {
-      id: 'b-proj',
-      title: 'Grouped Input Projection B (8 Groups)',
-      badge: '8 Groups · Shared across heads',
-      summary:
-        'Post-Conv1D+SiLU write keys shared across the 8 Mamba-2 groups (2 miniature heads/group; 8 production heads/group). Outer-products with Δt · x to write into Hₜ.',
-      specs: [
-        'Production: 8 groups × 128 state dim = 1,024 · Miniature: 8 × 4 = 32',
-        `Active head ${headTag} reads group G${activeGroup} columns.`,
-      ],
-    },
-    'c-proj': {
-      id: 'c-proj',
-      title: 'Grouped Readout Projection C (8 Groups)',
-      badge: '8 Groups · Shared across heads',
-      summary:
-        'Post-Conv1D+SiLU readout queries shared across the 8 Mamba-2 groups. Contracts the updated SSM state Hₜ along state dimension n to produce y_ssm.',
-      specs: [
-        'Production: 8 groups × 128 state dim = 1,024 · Miniature: 8 × 4 = 32',
-        `Active head ${headTag} contracts Hₜ with C[G${activeGroup}].`,
-      ],
-    },
-    'ssm-state-prev': {
-      id: 'ssm-state-prev',
-      title: `Prior SSM State Hₜ₋₁ (${headTag} · G${activeGroup})`,
-      badge: sim.hasInitialState ? 'Carried FP32 Cache' : 'Fixed Size · FP32',
-      summary:
-        sim.hasInitialState
-          ? 'Externally carried FP32 SSM state H_{t−1} from the prior cached decode step (strictly fixed size — zero token-history allocation).'
-          : 'State matrix carried from the previous token (all zeros at t = 0). In production inference only the single active state buffer is kept and overwritten in place; H_history is browser-only playback history.',
-      specs: [
-        `Active miniature head: ${headTag} (4×4) at t${absTokIdx} "${tokLabel}" · Production head: 64×128 FP32`,
-        'Decays elementwise by dA = exp(Δt · A) ∈ (0, 1) into Hₜ.',
-      ],
-    },
-    'ssm-state-curr': {
-      id: 'ssm-state-curr',
-      title: `SSM State Hₜ (${headTag} · G${activeGroup})`,
-      badge: 'Fixed Size · 46.0 MiB FP32 / 23 bays',
-      summary:
-        'Updated recurrent state Hₜ = dA · Hₜ₋₁ + Δt · x · B. Stepping t = 0 → T−1 or scrubbing T = 1 → 16 refreshes values inside this exact fixed-size matrix without allocating a single extra byte of SSM memory.',
-      specs: [
-        'Persistent SSM state: 64×64×128×4 B = 2.00 MiB/bay (46.0 MiB FP32 across 23 bays)',
-        'Combined persistent Mamba state: 46.0 MiB SSM + ~1.08 MiB Conv1D ≈ 47.1 MiB fixed (T=1 → 1M)',
-        'H_history is browser-only educational playback history (NOT stored in production inference).',
-      ],
-    },
-    'ssm-state': {
-      id: 'ssm-state',
-      title: '64-Head Production SSM State Bank (FP32)',
-      badge: '46.0 MiB SSM + 1.08 MiB Conv1D',
-      summary:
-        'All 64 production SSM heads (8 groups × 8 heads, each 64×128 FP32) remain strictly fixed in size from 1 to 1M tokens. Click any tile to inspect its mapped miniature head H00–H15 in Hₜ₋₁ ⇄ Hₜ.',
-      specs: [
-        'Persistent SSM storage: 2.00 MiB/layer × 23 = 46.0 MiB FP32 (NEVER FP8)',
-        'Persistent Conv1D storage: 48 KiB/layer × 23 = ~1.08 MiB BF16 → ~47.1 MiB total fixed',
-        'H_history is browser-only educational playback history.',
-      ],
-    },
-    'ssm-readout': {
-      id: 'ssm-readout',
-      title: 'SSM State Readout + Skip (y = Hₜ·C + D·x)',
-      badge: 'State Readout + Per-Head D',
-      summary:
-        'Contracts each head’s updated state Hₜ with its group’s C vector and adds the learned per-head skip connection D[h] · x.',
-      specs: [
-        'Equation: y[h, p, t] = Σₙ Hₜ[h, p, n] · C[g, n, t] + D[h] · x[h, p, t]',
-        'Feeds directly into MambaRMSNormGated.',
-      ],
-    },
-    'group-norm': {
-      id: 'group-norm',
-      title: 'MambaRMSNormGated (Gate FIRST → 8-Group Norm)',
-      badge: 'norm_before_gate = False · ε = 1e−5',
-      summary:
-        'Applies multiplicative SiLU(z) gating FIRST (gated = y · SiLU(z)), then normalizes independently across 8 groups with ε = 1e−5, and scales by learned γ_gate.',
-      specs: [
-        'Production: 8 groups × 512 channels = 4,096 · Miniature: 8 groups × 8 channels = 64',
-        'Verified against NVIDIA NemotronH MambaRMSNormGated(norm_before_gate=False).',
-      ],
-    },
-    'out-proj': {
-      id: 'out-proj',
-      title: 'Mamba-2 Output Projection (W_out)',
-      badge: computeIsFp8 ? 'FP8 Weights (prod)' : feederPreservedBf16 ? 'BF16 Preserved §4.2' : 'BF16 Weights (prod)',
-      summary:
-        'Projects the gated-and-normalized 4,096-channel vector back to the 2,688-channel residual stream width (miniature 64 → 8).',
-      specs: [
-        'Production matrix: 4,096 × 2,688 (~11.0M params) · Miniature: 64 × 8',
-        isFeeder
-          ? 'Bay 42 Feeder: preserved in BF16 alongside Bay 43 GQA (NVIDIA §4.2).'
-          : 'Bay 01: FP8 production metadata in FP8 Selective mode (live sim stays Float32).',
-      ],
-    },
-    'residual-out': {
-      id: 'residual-out',
-      title: 'Residual Stream Merge (+ 2,688)',
-      badge: 'Activation · Emerald',
-      summary:
-        'Adds the Mamba-2 output delta back into the untouched emerald residual stream: Y = X + Mamba2(RMSNorm(X)).',
-      specs: [
-        'Hover or click any cell to see exact X + Mamba_out = Y values.',
-      ],
-    },
+  const partCatalog: Record<string, CutawayPartInfo> = {};
+  const addPart = (id: string, title: string, badge: string, summary: string, specs: string[]) => {
+    partCatalog[id] = { id, title, badge, summary, specs };
   };
-
+  const wtBadge = computeIsFp8 ? 'FP8 Weights (prod)' : feederPreservedBf16 ? 'BF16 Preserved §4.2' : 'BF16 Weights (prod)';
+  addPart('residual-in', 'Residual Stream Input (2,688)', 'Activation · Emerald',
+    'Incoming hidden state from the continuous 2,688-channel emerald residual spine (miniature d=8). Taps left into Pre-RMSNorm while the untouched residual passes straight to the final + merge.',
+    ['Production shape: [T, 2,688] · Miniature live sim: [T, 8] (Float32 storage)', 'Hover or click any cell to inspect its value and RMS magnitude.']);
+  addPart('rmsnorm', 'Pre-Layer RMSNorm (ε = 1e−5)', computeIsFp8 ? 'FP8 Selective (prod)' : feederPreservedBf16 ? 'BF16 Preserved §4.2' : 'BF16 (prod)',
+    'Normalizes each token vector by √(mean(X²) + 1e−5) and multiplies by learned non-unit scale γ_in before the fused Mamba-2 input projection.',
+    ['Matches NVIDIA NemotronH rms_norm_eps = 1e−5 (no bias, no mean shift)', `Bay ${formatBayId(bayId)} production metadata: ${computeIsFp8 ? 'FP8 compute' : feederPreservedBf16 ? 'BF16 preserved (Feeder §4.2)' : 'BF16'}`]);
+  addPart('in-proj', 'Fused Mamba-2 Input Projection (W_in)', wtBadge,
+    'Single fused projection splitting into three parallel branches: bypass gate z (4,096), Conv1D stream xBC_pre (6,144), and per-head discretization step logits Δt_raw (64).',
+    ['Production: 2,688 → 4,096(z) + 6,144(xBC) + 64(Δt) = 10,304 · Miniature: 8 → 64 + 128 + 16 = 208', isFeeder ? 'Bay 42 Feeder (before Bay 43 GQA): preserved in BF16 under NVIDIA §4.2 (gold rim).' : 'Bay 01 (ordinary Mamba-2): switches to FP8 metadata in FP8 Selective mode (live sim stays Float32).']);
+  addPart('gate-branch', 'Bypass Gate Branch (z · 4,096)', 'Gate FIRST (norm_before_gate=False)',
+    'Bypasses Conv1D and SSM recurrence completely, entering MambaRMSNormGated where y · SiLU(z) is applied FIRST before 8-group RMSNorm.',
+    ['Production width: 4,096 (64 × 64) · Miniature: 64 (16 × 4) × T rows', 'Matches NemotronH MambaRMSNormGated(norm_before_gate=False)']);
+  addPart('xbc-pre', 'Pre-Conv xBC Stream (6,144 × T)', `Sequence Tensor · T=${clampedT}`,
+    'Sequence activation stream feeding the depthwise causal Conv1D kernel. Unlike the fixed 4-tap rolling inference buffer beside it, this sequence activation strip scales with token count T.',
+    ['Production channels: 4,096(x) + 1,024(B) + 1,024(C) = 6,144 · Miniature: 128', 'Each token column is pushed into the 4-slot rolling Conv1D buffer.']);
+  addPart('conv1d', 'Causal Conv1D Rolling Buffer (k = 4)', 'Always BF16 · ~1.08 MiB / 23 bays',
+    'Fixed 4-tap depthwise causal convolution buffer holding the last four token vectors (t−3, t−2, t−1, t; zero-padded for t−lag < 0) followed by SiLU. Supplies local ordering and NEVER quantizes to FP8.',
+    [`Active recurrence snapshot: t${absTokIdx} "${tokLabel}" (${zeroPads > 0 ? `${zeroPads} zero-padded tap${zeroPads === 1 ? '' : 's'}` : sim.hasInitialState ? 'carried 4-tap Conv1D state + new token' : '0 zero-padded taps'})`, 'Persistent Conv1D storage: 6,144 × 4 × 2 B = 48 KiB/bay (~1.08 MiB BF16 across 23 bays)', 'Precision override: ALWAYS BF16 even on FP8 bays (NVIDIA §4.2 gold rim)']);
+  addPart('dt-branch', 'Step / Decay Branch (Δt = softplus)', '16 mini / 64 prod heads',
+    'Per-head discretization step Δt = softplus(Δt_raw + Δt_bias) > 0 controlling continuous decay A = −exp(A_log) < 0 via dA = exp(Δt · A) ∈ (0, 1).',
+    ['Uses numerically stable softplus: max(v, 0) + log1p(exp(−|v|))', 'Balances retention (dA · Hₜ₋₁) against new write energy (Δt · x · B)']);
+  addPart('b-proj', 'Grouped Input Projection B (8 Groups)', '8 Groups · Shared across heads',
+    'Post-Conv1D+SiLU write keys shared across the 8 Mamba-2 groups (2 miniature heads/group; 8 production heads/group). Outer-products with Δt · x to write into Hₜ.',
+    ['Production: 8 groups × 128 state dim = 1,024 · Miniature: 8 × 4 = 32', `Active head ${headTag} reads group G${activeGroup} columns.`]);
+  addPart('c-proj', 'Grouped Readout Projection C (8 Groups)', '8 Groups · Shared across heads',
+    'Post-Conv1D+SiLU readout queries shared across the 8 Mamba-2 groups. Contracts the updated SSM state Hₜ along state dimension n to produce y_ssm.',
+    ['Production: 8 groups × 128 state dim = 1,024 · Miniature: 8 × 4 = 32', `Active head ${headTag} contracts Hₜ with C[G${activeGroup}].`]);
+  addPart('ssm-state-prev', `Prior SSM State Hₜ₋₁ (${headTag} · G${activeGroup})`, sim.hasInitialState ? 'Carried FP32 Cache' : 'Fixed Size · FP32',
+    sim.hasInitialState
+      ? 'Externally carried FP32 SSM state H_{t−1} from the prior cached decode step (strictly fixed size — zero token-history allocation).'
+      : 'State matrix carried from the previous token (all zeros at t = 0). In production inference only the single active state buffer is kept and overwritten in place; H_history is browser-only playback history.',
+    [`Active miniature head: ${headTag} (4×4) at t${absTokIdx} "${tokLabel}" · Production head: 64×128 FP32`, 'Decays elementwise by dA = exp(Δt · A) ∈ (0, 1) into Hₜ.']);
+  addPart('ssm-state-curr', `SSM State Hₜ (${headTag} · G${activeGroup})`, 'Fixed Size · 46.0 MiB FP32 / 23 bays',
+    'Updated recurrent state Hₜ = dA · Hₜ₋₁ + Δt · x · B. Stepping t = 0 → T−1 or scrubbing T = 1 → 16 refreshes values inside this exact fixed-size matrix without allocating a single extra byte of SSM memory.',
+    ['Persistent SSM state: 64×64×128×4 B = 2.00 MiB/bay (46.0 MiB FP32 across 23 bays)', 'Combined persistent Mamba state: 46.0 MiB SSM + ~1.08 MiB Conv1D ≈ 47.1 MiB fixed (T=1 → 1M)', 'H_history is browser-only educational playback history (NOT stored in production inference).']);
+  addPart('ssm-state', '64-Head Production SSM State Bank (FP32)', '46.0 MiB SSM + 1.08 MiB Conv1D',
+    'All 64 production SSM heads (8 groups × 8 heads, each 64×128 FP32) remain strictly fixed in size from 1 to 1M tokens. Click any tile to inspect its mapped miniature head H00–H15 in Hₜ₋₁ ⇄ Hₜ.',
+    ['Persistent SSM storage: 2.00 MiB/layer × 23 = 46.0 MiB FP32 (NEVER FP8)', 'Persistent Conv1D storage: 48 KiB/layer × 23 = ~1.08 MiB BF16 → ~47.1 MiB total fixed', 'H_history is browser-only educational playback history.']);
+  addPart('ssm-readout', 'SSM State Readout + Skip (y = Hₜ·C + D·x)', 'State Readout + Per-Head D',
+    'Contracts each head’s updated state Hₜ with its group’s C vector and adds the learned per-head skip connection D[h] · x.',
+    ['Equation: y[h, p, t] = Σₙ Hₜ[h, p, n] · C[g, n, t] + D[h] · x[h, p, t]', 'Feeds directly into MambaRMSNormGated.']);
+  addPart('group-norm', 'MambaRMSNormGated (Gate FIRST → 8-Group Norm)', 'norm_before_gate = False · ε = 1e−5',
+    'Applies multiplicative SiLU(z) gating FIRST (gated = y · SiLU(z)), then normalizes independently across 8 groups with ε = 1e−5, and scales by learned γ_gate.',
+    ['Production: 8 groups × 512 channels = 4,096 · Miniature: 8 groups × 8 channels = 64', 'Verified against NVIDIA NemotronH MambaRMSNormGated(norm_before_gate=False).']);
+  addPart('out-proj', 'Mamba-2 Output Projection (W_out)', wtBadge,
+    'Projects the gated-and-normalized 4,096-channel vector back to the 2,688-channel residual stream width (miniature 64 → 8).',
+    ['Production matrix: 4,096 × 2,688 (~11.0M params) · Miniature: 64 × 8', isFeeder ? 'Bay 42 Feeder: preserved in BF16 alongside Bay 43 GQA (NVIDIA §4.2).' : 'Bay 01: FP8 production metadata in FP8 Selective mode (live sim stays Float32).']);
+  addPart('residual-out', 'Residual Stream Merge (+ 2,688)', 'Activation · Emerald',
+    'Adds the Mamba-2 output delta back into the untouched emerald residual stream: Y = X + Mamba2(RMSNorm(X)).',
+    ['Hover or click any cell to see exact X + Mamba_out = Y values.']);
   for (let h = 0; h < sim.nHeads; h++) {
     const g = mambaGroupForHead(h);
     const hId = formatMambaHeadId(h);
-    partCatalog[`mamba-head-${h}`] = {
-      id: `mamba-head-${h}`,
-      title: `Mamba-2 Head ${hId} (Group G${g})`,
-      badge: `A = ${sim.A[h].toFixed(2)} · D = ${sim.D[h].toFixed(2)}`,
-      summary:
-        `Miniature head ${hId} shares B/C group G${g} with ${formatMambaHeadId(g * 2)}–${formatMambaHeadId(g * 2 + 1)} (mirroring 8 production heads per group across 64 heads). Selecting ${hId} updates the live Hₜ₋₁ ⇄ Hₜ state sheets.`,
-      specs: [
-        `Continuous decay A[${hId}] = −exp(${sim.A_log[h].toFixed(2)}) = ${sim.A[h].toFixed(3)} · t${absTokIdx} dA = ${sim.dA[h * clampedT + stateTokIdx].toFixed(3)}`,
-        `Per-head skip D[${hId}] = ${sim.D[h].toFixed(3)} · t${absTokIdx} Δt = ${sim.dt[h * clampedT + stateTokIdx].toFixed(3)}`,
-        'Persistent storage: 46.0 MiB SSM (FP32) + ~1.08 MiB Conv1D (BF16) across 23 bays.',
-      ],
-    };
+    addPart(`mamba-head-${h}`, `Mamba-2 Head ${hId} (Group G${g})`, `A = ${sim.A[h].toFixed(2)} · D = ${sim.D[h].toFixed(2)}`,
+      `Miniature head ${hId} shares B/C group G${g} with ${formatMambaHeadId(g * 2)}–${formatMambaHeadId(g * 2 + 1)} (mirroring 8 production heads per group across 64 heads). Selecting ${hId} updates the live Hₜ₋₁ ⇄ Hₜ state sheets.`,
+      [`Continuous decay A[${hId}] = −exp(${sim.A_log[h].toFixed(2)}) = ${sim.A[h].toFixed(3)} · t${absTokIdx} dA = ${sim.dA[h * clampedT + stateTokIdx].toFixed(3)}`, `Per-head skip D[${hId}] = ${sim.D[h].toFixed(3)} · t${absTokIdx} Δt = ${sim.dt[h * clampedT + stateTokIdx].toFixed(3)}`, 'Persistent storage: 46.0 MiB SSM (FP32) + ~1.08 MiB Conv1D (BF16) across 23 bays.']);
   }
 
   return partCatalog;
@@ -629,9 +316,9 @@ let lastMambaAtlas: { sim: MambaSimResult; head: number; tok: number; atlas: Mam
 
 export function buildMambaCutaway(opts: MambaCutawayOptions): CutawaySceneGeometry {
   const { bayId, precision, selectedPart, hoveredPart } = opts;
-  const clampedT = opts.simOverride
-    ? opts.simOverride.tokens
-    : Math.max(1, Math.min(16, Math.round(opts.tokens)));
+  const fallbackT = Math.max(1, Math.min(16, Math.round(opts.tokens)));
+  const sim = opts.simOverride ? sliceMambaSimTailWindow(opts.simOverride) : runMambaSim(fallbackT);
+  const clampedT = sim.tokens;
   const bay = NEMOTRON_SPEC.bays[bayId - 1];
   const isFeeder = bay.feeder;
   const isFp8Mode = precision === 'fp8_selective';
@@ -652,8 +339,6 @@ export function buildMambaCutaway(opts: MambaCutawayOptions): CutawaySceneGeomet
     ),
   );
   const activeGroup = mambaGroupForHead(activeHead);
-
-  const sim = opts.simOverride ?? runMambaSim(clampedT);
   const cellTokIdx = inferMambaCellToken(opts.activeCell, clampedT);
   const explicitTokIdx =
     opts.stateTokenIndex !== undefined && opts.stateTokenIndex !== null
@@ -737,7 +422,14 @@ export function buildMambaCutaway(opts: MambaCutawayOptions): CutawaySceneGeomet
     termProgress: opts.termProgress,
   });
 
-  const b = new MambaSheetBuilder(bayId, revealParams, focusSet.active);
+  const b = new CutawaySheetBuilder<MambaSheetSpec>(
+    bayId,
+    revealParams ? (s) => computeMambaSheetReveal(revealParams, s) : null,
+    focusSet.active,
+    (s, set) => {
+      if (s.partId !== 'seq-rail') set.add(s.partId);
+    },
+  );
   const hasCellTrace = focusSet.active;
   const hasFocus = activePart !== null || hasCellTrace;
   // Part-only head selection (no cell trace) highlights only that head's SSM recurrence pathway
@@ -746,7 +438,6 @@ export function buildMambaCutaway(opts: MambaCutawayOptions): CutawaySceneGeomet
   const BASE_Y = 0.035;
   const OPERAND_LIFT_Y = 0.052;
   const LIFT_Y = 0.068;
-  const SHEET_THICK = 0.070;
   const RIBBON_Y_BG = 0.022;
   const RIBBON_Y_ACT = 0.052;
 
@@ -812,25 +503,7 @@ export function buildMambaCutaway(opts: MambaCutawayOptions): CutawaySceneGeomet
           ? SHEET_HL_DIMMED
           : SHEET_HL_NORMAL,
   );
-  b.addSheet({
-    cx: resX,
-    cy: sheetY(resInHl),
-    cz: zRow0,
-    ex: 0.72,
-    ey: SHEET_THICK,
-    ez: 1.04,
-    gridCols: sim.d,
-    gridRows: clampedT,
-    role: SHEET_ROLE_RESIDUAL,
-    fp8Flag: 0,
-    highlight: resInHl,
-    seed: 1.1 + clampedT * 0.1,
-    partId: 'residual-in',
-    tensorKey: 'input',
-    atlasSlice: atlas.input,
-    registryKey: 'input',
-    cellFamily: CELL_ACTIVATION_GREEN,
-  });
+  b.sheet(resX, sheetY(resInHl), zRow0, 0.72, 1.04, sim.d, clampedT, SHEET_ROLE_RESIDUAL, resInHl, 1.1 + clampedT * 0.1, 'residual-in', CELL_ACTIVATION_GREEN, { tensorKey: 'input', atlasSlice: atlas.input, registryKey: 'input' });
 
   const resOutHl = resolveSheetHighlight(
     focusSet,
@@ -843,25 +516,7 @@ export function buildMambaCutaway(opts: MambaCutawayOptions): CutawaySceneGeomet
           ? SHEET_HL_DIMMED
           : SHEET_HL_NORMAL,
   );
-  b.addSheet({
-    cx: resX,
-    cy: sheetY(resOutHl),
-    cz: zOut,
-    ex: 0.72,
-    ey: SHEET_THICK,
-    ez: 1.04,
-    gridCols: sim.d,
-    gridRows: clampedT,
-    role: SHEET_ROLE_RESIDUAL,
-    fp8Flag: 0,
-    highlight: resOutHl,
-    seed: 2.3 + clampedT * 0.1,
-    partId: 'residual-out',
-    tensorKey: 'residual',
-    atlasSlice: atlas.residual,
-    registryKey: 'residual',
-    cellFamily: CELL_ACTIVATION_GREEN,
-  });
+  b.sheet(resX, sheetY(resOutHl), zOut, 0.72, 1.04, sim.d, clampedT, SHEET_ROLE_RESIDUAL, resOutHl, 2.3 + clampedT * 0.1, 'residual-out', CELL_ACTIVATION_GREEN, { tensorKey: 'residual', atlasSlice: atlas.residual, registryKey: 'residual' });
 
   const resRibbonCol = hasCellTrace
     ? resOutHl === SHEET_HL_ACTIVE || resInHl === SHEET_HL_ACTIVE
@@ -897,25 +552,7 @@ export function buildMambaCutaway(opts: MambaCutawayOptions): CutawaySceneGeomet
     activePart === 'in-proj',
     feederPreservedBf16,
   );
-  b.addSheet({
-    cx: rmsX,
-    cy: sheetY(rmsHl),
-    cz: zRow0,
-    ex: rmsW,
-    ey: SHEET_THICK,
-    ez: rmsD,
-    gridCols: sim.d,
-    gridRows: clampedT,
-    role: SHEET_ROLE_NORM,
-    fp8Flag: computeIsFp8 ? 1 : 0,
-    highlight: rmsHl,
-    seed: 3.7,
-    partId: 'rmsnorm',
-    tensorKey: 'rmsnorm',
-    atlasSlice: atlas.rmsnorm,
-    registryKey: 'rmsnorm',
-    cellFamily: CELL_MOE_AMBER,
-  });
+  b.sheet(rmsX, sheetY(rmsHl), zRow0, rmsW, rmsD, sim.d, clampedT, SHEET_ROLE_NORM, rmsHl, 3.7, 'rmsnorm', CELL_MOE_AMBER, { fp8Flag: computeIsFp8 ? 1 : 0, tensorKey: 'rmsnorm', atlasSlice: atlas.rmsnorm, registryKey: 'rmsnorm' });
 
   const inToRmsActive = !hasCellTrace && (rmsHl === SHEET_HL_ACTIVE || activePart === 'residual-in');
   b.flow.addPolylineXZ(
@@ -936,25 +573,7 @@ export function buildMambaCutaway(opts: MambaCutawayOptions): CutawaySceneGeomet
   const winW = 6.20;
   const winD = 0.78;
   const winHl = stageHighlight('w_in', 'in-proj', false, feederPreservedBf16);
-  b.addSheet({
-    cx: winX,
-    cy: sheetY(winHl),
-    cz: zRow1,
-    ex: winW,
-    ey: SHEET_THICK,
-    ez: winD,
-    gridCols: sim.inProjDim,
-    gridRows: sim.d,
-    role: SHEET_ROLE_WEIGHT,
-    fp8Flag: computeIsFp8 ? 1 : 0,
-    highlight: winHl,
-    seed: 5.1 + bayId * 0.3,
-    partId: 'in-proj',
-    tensorKey: 'w_in',
-    atlasSlice: atlas.wIn,
-    registryKey: 'w_in',
-    cellFamily: CELL_WEIGHT_BLUE,
-  });
+  b.sheet(winX, sheetY(winHl), zRow1, winW, winD, sim.inProjDim, sim.d, SHEET_ROLE_WEIGHT, winHl, 5.1 + bayId * 0.3, 'in-proj', CELL_WEIGHT_BLUE, { fp8Flag: computeIsFp8 ? 1 : 0, tensorKey: 'w_in', atlasSlice: atlas.wIn, registryKey: 'w_in' });
 
   b.flow.addCubicXZ(
     { x: rmsX, z: zRow0 + rmsD * 0.5 + 0.02 },
@@ -980,25 +599,7 @@ export function buildMambaCutaway(opts: MambaCutawayOptions): CutawaySceneGeomet
   const gateD = seqDepthTall;
   const gateOnPath = activePart === 'gate-branch' || activePart === 'group-norm';
   const gateHl = stageHighlight('z', 'gate-branch', gateOnPath, feederPreservedBf16);
-  b.addSheet({
-    cx: gateX,
-    cy: sheetY(gateHl),
-    cz: gateZ,
-    ex: gateW,
-    ey: SHEET_THICK,
-    ez: gateD,
-    gridCols: sim.dInner,
-    gridRows: clampedT,
-    role: SHEET_ROLE_ACTIVATION,
-    fp8Flag: 0,
-    highlight: gateHl,
-    seed: 8.3 + clampedT * 0.15,
-    partId: 'gate-branch',
-    tensorKey: 'z',
-    atlasSlice: atlas.z,
-    registryKey: 'z',
-    cellFamily: CELL_ACTIVATION_GREEN,
-  });
+  b.sheet(gateX, sheetY(gateHl), gateZ, gateW, gateD, sim.dInner, clampedT, SHEET_ROLE_ACTIVATION, gateHl, 8.3 + clampedT * 0.15, 'gate-branch', CELL_ACTIVATION_GREEN, { tensorKey: 'z', atlasSlice: atlas.z, registryKey: 'z' });
 
   // W_in (left third) -> Gate z
   b.flow.addCubicXZ(
@@ -1021,25 +622,7 @@ export function buildMambaCutaway(opts: MambaCutawayOptions): CutawaySceneGeomet
     activePart === 'conv1d' || activePart === 'in-proj',
     feederPreservedBf16,
   );
-  b.addSheet({
-    cx: convX,
-    cy: sheetY(xbcPreHl),
-    cz: zXbcPre,
-    ex: convW,
-    ey: SHEET_THICK,
-    ez: seqDepthSmall,
-    gridCols: sim.convDim,
-    gridRows: clampedT,
-    role: SHEET_ROLE_ACTIVATION,
-    fp8Flag: 0,
-    highlight: xbcPreHl,
-    seed: 10.2 + clampedT * 0.12,
-    partId: 'xbc-pre',
-    tensorKey: 'xbc_pre',
-    atlasSlice: atlas.xbcPre,
-    registryKey: 'xbc_pre',
-    cellFamily: CELL_ACTIVATION_GREEN,
-  });
+  b.sheet(convX, sheetY(xbcPreHl), zXbcPre, convW, seqDepthSmall, sim.convDim, clampedT, SHEET_ROLE_ACTIVATION, xbcPreHl, 10.2 + clampedT * 0.12, 'xbc-pre', CELL_ACTIVATION_GREEN, { tensorKey: 'xbc_pre', atlasSlice: atlas.xbcPre, registryKey: 'xbc_pre' });
 
   // W_in (center) -> xBC_pre
   b.flow.addPolylineXZ(
@@ -1070,28 +653,7 @@ export function buildMambaCutaway(opts: MambaCutawayOptions): CutawaySceneGeomet
       !hasFocus && readMambaConvTapValue(sim, 0, stateTokIdx, slot).sourceKind === 'zero_pad'
         ? SHEET_HL_DIMMED : convFallbackHl,
     );
-    b.addSheet({
-      cx: convX,
-      cy: sheetY(tapHl),
-      cz,
-      ex: convW,
-      ey: 0.062,
-      ez: convTapDepth,
-      gridCols: sim.convDim,
-      gridRows: 1,
-      role: SHEET_ROLE_KV_K,
-      fp8Flag: 0, // NEVER switches to FP8 (NVIDIA §4.2)
-      highlight: tapHl,
-      seed: 12.0 + slot * 0.7 + clampedT * 0.35,
-      partId: 'conv1d',
-      tensorKey: 'conv_buf',
-      tokenIndex: slot,
-      tapIndex: slot,
-      stateTokenIndex: stateTokIdx,
-      atlasSlice: atlas.convBufTaps[slot],
-      registryKey: `conv_buf:${slot}`,
-      cellFamily: CELL_ACTIVATION_GREEN,
-    });
+    b.sheet(convX, sheetY(tapHl), cz, convW, convTapDepth, sim.convDim, 1, SHEET_ROLE_KV_K, tapHl, 12.0 + slot * 0.7 + clampedT * 0.35, 'conv1d', CELL_ACTIVATION_GREEN, { ey: 0.062, tensorKey: 'conv_buf', tokenIndex: slot, tapIndex: slot, stateTokenIndex: stateTokIdx, atlasSlice: atlas.convBufTaps[slot], registryKey: `conv_buf:${slot}` });
   }
 
   // xBC_pre -> Conv1D taps
@@ -1113,25 +675,7 @@ export function buildMambaCutaway(opts: MambaCutawayOptions): CutawaySceneGeomet
   const dtD = seqDepthMed;
   const dtOnPath = activePart === 'dt-branch' || activePart === 'ssm-state-curr' || partHeadFocus;
   const dtHl = stageHighlight('dt', 'dt-branch', dtOnPath, feederPreservedBf16);
-  b.addSheet({
-    cx: dtX,
-    cy: sheetY(dtHl),
-    cz: dtZ,
-    ex: dtW,
-    ey: SHEET_THICK,
-    ez: dtD,
-    gridCols: sim.nHeads,
-    gridRows: clampedT,
-    role: SHEET_ROLE_SOFTMAX, // positive softplus intensity
-    fp8Flag: computeIsFp8 ? 1 : 0,
-    highlight: dtHl,
-    seed: 15.1 + clampedT * 0.2,
-    partId: 'dt-branch',
-    tensorKey: 'dt',
-    atlasSlice: atlas.dt,
-    registryKey: 'dt',
-    cellFamily: CELL_MOE_AMBER,
-  });
+  b.sheet(dtX, sheetY(dtHl), dtZ, dtW, dtD, sim.nHeads, clampedT, SHEET_ROLE_SOFTMAX, dtHl, 15.1 + clampedT * 0.2, 'dt-branch', CELL_MOE_AMBER, { fp8Flag: computeIsFp8 ? 1 : 0, tensorKey: 'dt', atlasSlice: atlas.dt, registryKey: 'dt' });
 
   // W_in (right) -> Δt
   b.flow.addCubicXZ(
@@ -1178,27 +722,7 @@ export function buildMambaCutaway(opts: MambaCutawayOptions): CutawaySceneGeomet
       fallbackHl,
     );
 
-    b.addSheet({
-      cx: hx,
-      cy: sheetY(hl),
-      cz: zSplit,
-      ex: headWidth,
-      ey: SHEET_THICK,
-      ez: splitDepth,
-      gridCols: sim.dHead,
-      gridRows: clampedT,
-      role: SHEET_ROLE_ACTIVATION,
-      fp8Flag: 0,
-      highlight: hl,
-      seed: 19.0 + h * 0.57 + clampedT * 0.11,
-      partId: `mamba-head-${h}`,
-      headIndex: h,
-      groupIndex: g,
-      tensorKey: 'x',
-      atlasSlice: atlas.xHeads[h],
-      registryKey: `x:${h}`,
-      cellFamily: CELL_ACTIVATION_GREEN,
-    });
+    b.sheet(hx, sheetY(hl), zSplit, headWidth, splitDepth, sim.dHead, clampedT, SHEET_ROLE_ACTIVATION, hl, 19.0 + h * 0.57 + clampedT * 0.11, `mamba-head-${h}`, CELL_ACTIVATION_GREEN, { headIndex: h, groupIndex: g, tensorKey: 'x', atlasSlice: atlas.xHeads[h], registryKey: `x:${h}` });
   }
 
   // Quiet 8-group pairing brackets behind x heads (G0..G7)
@@ -1223,47 +747,11 @@ export function buildMambaCutaway(opts: MambaCutawayOptions): CutawaySceneGeomet
   const bcW = 1.46;
   const bOnPath = activePart === 'b-proj' || activePart === 'ssm-state-curr' || partHeadFocus;
   const bHl = stageHighlight('b', 'b-proj', bOnPath, feederPreservedBf16);
-  b.addSheet({
-    cx: bX,
-    cy: sheetY(bHl),
-    cz: zSplit,
-    ex: bcW,
-    ey: SHEET_THICK,
-    ez: splitDepth,
-    gridCols: sim.nGroups * sim.dState,
-    gridRows: clampedT,
-    role: SHEET_ROLE_KV_K,
-    fp8Flag: 0,
-    highlight: bHl,
-    seed: 24.3 + clampedT * 0.1,
-    partId: 'b-proj',
-    tensorKey: 'b',
-    atlasSlice: atlas.bGroups,
-    registryKey: 'b',
-    cellFamily: CELL_ACTIVATION_GREEN,
-  });
+  b.sheet(bX, sheetY(bHl), zSplit, bcW, splitDepth, sim.nGroups * sim.dState, clampedT, SHEET_ROLE_KV_K, bHl, 24.3 + clampedT * 0.1, 'b-proj', CELL_ACTIVATION_GREEN, { tensorKey: 'b', atlasSlice: atlas.bGroups, registryKey: 'b' });
 
   const cOnPath = activePart === 'c-proj' || activePart === 'ssm-readout' || partHeadFocus;
   const cHl = stageHighlight('c', 'c-proj', cOnPath, feederPreservedBf16);
-  b.addSheet({
-    cx: cX,
-    cy: sheetY(cHl),
-    cz: zSplit,
-    ex: bcW,
-    ey: SHEET_THICK,
-    ez: splitDepth,
-    gridCols: sim.nGroups * sim.dState,
-    gridRows: clampedT,
-    role: SHEET_ROLE_KV_V,
-    fp8Flag: 0,
-    highlight: cHl,
-    seed: 25.9 + clampedT * 0.1,
-    partId: 'c-proj',
-    tensorKey: 'c',
-    atlasSlice: atlas.cGroups,
-    registryKey: 'c',
-    cellFamily: CELL_SSM_CYAN,
-  });
+  b.sheet(cX, sheetY(cHl), zSplit, bcW, splitDepth, sim.nGroups * sim.dState, clampedT, SHEET_ROLE_KV_V, cHl, 25.9 + clampedT * 0.1, 'c-proj', CELL_SSM_CYAN, { tensorKey: 'c', atlasSlice: atlas.cGroups, registryKey: 'c' });
 
   // Conv1D + SiLU -> x, B, C fan-out ribbons
   const xTargetX = partHeadFocus || hasCellTrace ? headCenterX(activeHead) : xBankCenterX;
@@ -1318,28 +806,7 @@ export function buildMambaCutaway(opts: MambaCutawayOptions): CutawaySceneGeomet
     { tensor: 'h_prev', headIndex: activeHead, groupIndex: activeGroup, tokenIndex: stateTokIdx, isAggregate: false },
     hPrevFallback,
   );
-  b.addSheet({
-    cx: hPrevX,
-    cy: sheetY(hPrevHl),
-    cz: zSsm,
-    ex: hSize,
-    ey: SHEET_THICK,
-    ez: hSize,
-    gridCols: sim.dState,
-    gridRows: sim.dHead,
-    role: SHEET_ROLE_SCORES,
-    fp8Flag: 0, // ALWAYS FP32
-    highlight: hPrevHl,
-    seed: 31.1 + activeHead * 0.4 + clampedT * 0.6,
-    partId: 'ssm-state-prev',
-    headIndex: activeHead,
-    groupIndex: activeGroup,
-    tensorKey: 'h_prev',
-    tokenIndex: stateTokIdx,
-    atlasSlice: atlas.hPrev,
-    registryKey: 'h_prev',
-    cellFamily: CELL_SSM_CYAN,
-  });
+  b.sheet(hPrevX, sheetY(hPrevHl), zSsm, hSize, hSize, sim.dState, sim.dHead, SHEET_ROLE_SCORES, hPrevHl, 31.1 + activeHead * 0.4 + clampedT * 0.6, 'ssm-state-prev', CELL_SSM_CYAN, { headIndex: activeHead, groupIndex: activeGroup, tensorKey: 'h_prev', tokenIndex: stateTokIdx, atlasSlice: atlas.hPrev, registryKey: 'h_prev' });
 
   const hCurrFallback =
     activePart === 'ssm-state-curr'
@@ -1354,28 +821,7 @@ export function buildMambaCutaway(opts: MambaCutawayOptions): CutawaySceneGeomet
     { tensor: 'h_curr', headIndex: activeHead, groupIndex: activeGroup, tokenIndex: stateTokIdx, isAggregate: false },
     hCurrFallback,
   );
-  b.addSheet({
-    cx: hCurrX,
-    cy: sheetY(hCurrHl) === BASE_Y && hCurrHl === SHEET_HL_PATHWAY ? LIFT_Y : sheetY(hCurrHl),
-    cz: zSsm,
-    ex: hSize,
-    ey: SHEET_THICK,
-    ez: hSize,
-    gridCols: sim.dState,
-    gridRows: sim.dHead,
-    role: SHEET_ROLE_KV_V,
-    fp8Flag: 0, // ALWAYS FP32
-    highlight: hCurrHl,
-    seed: 33.7 + activeHead * 0.4 + clampedT * 0.9,
-    partId: 'ssm-state-curr',
-    headIndex: activeHead,
-    groupIndex: activeGroup,
-    tensorKey: 'h_curr',
-    tokenIndex: stateTokIdx,
-    atlasSlice: atlas.hCurr,
-    registryKey: 'h_curr',
-    cellFamily: CELL_SSM_CYAN,
-  });
+  b.sheet(hCurrX, sheetY(hCurrHl) === BASE_Y && hCurrHl === SHEET_HL_PATHWAY ? LIFT_Y : sheetY(hCurrHl), zSsm, hSize, hSize, sim.dState, sim.dHead, SHEET_ROLE_KV_V, hCurrHl, 33.7 + activeHead * 0.4 + clampedT * 0.9, 'ssm-state-curr', CELL_SSM_CYAN, { headIndex: activeHead, groupIndex: activeGroup, tensorKey: 'h_curr', tokenIndex: stateTokIdx, atlasSlice: atlas.hCurr, registryKey: 'h_curr' });
 
   // Forward recurrence arrow: H_{t-1} --(dA·H_{t-1} + Δt·x·B)--> H_t
   b.flow.addPolylineXZ(
@@ -1486,26 +932,7 @@ export function buildMambaCutaway(opts: MambaCutawayOptions): CutawaySceneGeomet
             : SHEET_HL_NORMAL;
       }
 
-      b.addSheet({
-        cx: bankStartX + g * bankPitchX,
-        cy: tileHl === SHEET_HL_ACTIVE ? LIFT_Y : BASE_Y,
-        cz: bankStartZ + r * bankPitchZ,
-        ex: 0.18,
-        ey: 0.055,
-        ez: 0.135,
-        gridCols: 1,
-        gridRows: 1,
-        role: SHEET_ROLE_KV_V,
-        fp8Flag: 0, // ALWAYS FP32!
-        highlight: tileHl,
-        // Live token-dependent phase updates IN PLACE as T or temporal playback t steps while geometry stays fixed
-        seed: clampedT * 1.73 + stateTokIdx * 0.41 + tileIdx * 0.29 + bayId * 0.11,
-        partId: 'ssm-state',
-        headIndex: miniHead,
-        groupIndex: g,
-        atlasSlice: atlas.ssmBankTiles[tileIdx],
-        cellFamily: CELL_SSM_CYAN,
-      });
+      b.sheet(bankStartX + g * bankPitchX, tileHl === SHEET_HL_ACTIVE ? LIFT_Y : BASE_Y, bankStartZ + r * bankPitchZ, 0.18, 0.135, 1, 1, SHEET_ROLE_KV_V, tileHl, clampedT * 1.73 + stateTokIdx * 0.41 + tileIdx * 0.29 + bayId * 0.11, 'ssm-state', CELL_SSM_CYAN, { ey: 0.055, headIndex: miniHead, groupIndex: g, atlasSlice: atlas.ssmBankTiles[tileIdx] });
     }
   }
 
@@ -1526,25 +953,7 @@ export function buildMambaCutaway(opts: MambaCutawayOptions): CutawaySceneGeomet
   const yD = 0.44;
   const yOnPath = activePart === 'ssm-readout' || activePart === 'group-norm' || partHeadFocus;
   const yHl = stageHighlight('y', 'ssm-readout', yOnPath, feederPreservedBf16);
-  b.addSheet({
-    cx: yX,
-    cy: sheetY(yHl),
-    cz: zY,
-    ex: yW,
-    ey: SHEET_THICK,
-    ez: yD,
-    gridCols: sim.dInner,
-    gridRows: clampedT,
-    role: SHEET_ROLE_ACTIVATION,
-    fp8Flag: 0,
-    highlight: yHl,
-    seed: 41.2 + clampedT * 0.1,
-    partId: 'ssm-readout',
-    tensorKey: 'y',
-    atlasSlice: atlas.y,
-    registryKey: 'y',
-    cellFamily: CELL_ACTIVATION_GREEN,
-  });
+  b.sheet(yX, sheetY(yHl), zY, yW, yD, sim.dInner, clampedT, SHEET_ROLE_ACTIVATION, yHl, 41.2 + clampedT * 0.1, 'ssm-readout', CELL_ACTIVATION_GREEN, { tensorKey: 'y', atlasSlice: atlas.y, registryKey: 'y' });
 
   // H_t -> y readout ribbon
   b.flow.addPolylineXZ(
@@ -1581,25 +990,7 @@ export function buildMambaCutaway(opts: MambaCutawayOptions): CutawaySceneGeomet
   const normD = 0.48;
   const normOnPath = activePart === 'group-norm' || activePart === 'out-proj';
   const normHl = stageHighlight('y_norm', 'group-norm', normOnPath, feederPreservedBf16);
-  b.addSheet({
-    cx: normX,
-    cy: sheetY(normHl),
-    cz: zNorm,
-    ex: normW,
-    ey: SHEET_THICK,
-    ez: normD,
-    gridCols: sim.dInner,
-    gridRows: clampedT,
-    role: SHEET_ROLE_NORM,
-    fp8Flag: computeIsFp8 ? 1 : 0,
-    highlight: normHl,
-    seed: 44.6 + clampedT * 0.1,
-    partId: 'group-norm',
-    tensorKey: 'y_norm',
-    atlasSlice: atlas.yNorm,
-    registryKey: 'y_norm',
-    cellFamily: CELL_MOE_AMBER,
-  });
+  b.sheet(normX, sheetY(normHl), zNorm, normW, normD, sim.dInner, clampedT, SHEET_ROLE_NORM, normHl, 44.6 + clampedT * 0.1, 'group-norm', CELL_MOE_AMBER, { fp8Flag: computeIsFp8 ? 1 : 0, tensorKey: 'y_norm', atlasSlice: atlas.yNorm, registryKey: 'y_norm' });
 
   // y -> Gate→8-Group Norm
   b.flow.addCubicXZ(
@@ -1635,25 +1026,7 @@ export function buildMambaCutaway(opts: MambaCutawayOptions): CutawaySceneGeomet
   const woutD = 0.78;
   const woutOnPath = activePart === 'out-proj' || activePart === 'residual-out';
   const woutHl = stageHighlight('w_out', 'out-proj', woutOnPath, feederPreservedBf16);
-  b.addSheet({
-    cx: woutX,
-    cy: sheetY(woutHl),
-    cz: zOut,
-    ex: woutW,
-    ey: SHEET_THICK,
-    ez: woutD,
-    gridCols: sim.dInner,
-    gridRows: sim.d,
-    role: SHEET_ROLE_WEIGHT,
-    fp8Flag: computeIsFp8 ? 1 : 0,
-    highlight: woutHl,
-    seed: 51.3 + bayId * 0.4,
-    partId: 'out-proj',
-    tensorKey: 'w_out',
-    atlasSlice: atlas.wOut,
-    registryKey: 'w_out',
-    cellFamily: CELL_WEIGHT_BLUE,
-  });
+  b.sheet(woutX, sheetY(woutHl), zOut, woutW, woutD, sim.dInner, sim.d, SHEET_ROLE_WEIGHT, woutHl, 51.3 + bayId * 0.4, 'out-proj', CELL_WEIGHT_BLUE, { fp8Flag: computeIsFp8 ? 1 : 0, tensorKey: 'w_out', atlasSlice: atlas.wOut, registryKey: 'w_out' });
 
   // Gate→8-Group Norm -> W_out
   b.flow.addCubicXZ(
@@ -1738,93 +1111,26 @@ export function buildMambaCutaway(opts: MambaCutawayOptions): CutawaySceneGeomet
   const headTag = formatMambaHeadId(activeHead);
   const histTokTag =
     stateTokIdx < clampedT - 1 || explicitTokenPlayback ? ` · t${sim.startTokenOffset + stateTokIdx}` : '';
-  b.landmarks.push(
-    { id: 'm-res-in', label: 'Input (2,688)', world: [resX, 0.08, zRow0 - 0.66], partId: 'residual-in', align: 'top', tier: 'primary' },
-    { id: 'm-rmsnorm', label: 'RMSNorm', world: [rmsX, 0.08, zRow0 - 0.36], partId: 'rmsnorm', align: 'top', tier: 'primary', tone: feederPreservedBf16 ? 'gold' : 'default' },
-    {
-      id: 'm-in-proj',
-      label: computeIsFp8 ? 'W_in · FP8' : 'W_in (10,304)',
-      world: [winX - winW * 0.5 - 0.22, 0.08, zRow1],
-      partId: 'in-proj',
-      align: 'left',
-      tier: 'primary',
-      tone: feederPreservedBf16 ? 'gold' : 'default',
-    },
-    { id: 'm-gate', label: `Gate z (T=${clampedT})`, world: [gateX, 0.08, gateZ - gateD * 0.5 - 0.18], partId: 'gate-branch', align: 'top', tier: 'primary' },
-    {
-      id: 'm-conv1d',
-      label: isFp8Mode ? `Conv1D (k=4) · BF16${histTokTag}` : `Conv1D (k=4)${histTokTag}`,
-      world: [convX + convW * 0.5 + 0.14, 0.08, (zConvTop + zConvBottom) * 0.5],
-      partId: 'conv1d',
-      align: 'right',
-      tier: 'primary',
-      tone: isFp8Mode ? 'gold' : 'default',
-    },
-    { id: 'm-dt', label: 'Δt = softplus', world: [dtX, 0.08, dtZ - dtD * 0.5 - 0.18], partId: 'dt-branch', align: 'top', tier: 'primary' },
-    {
-      id: 'm-x-heads',
-      label: `x: H00–H15 (${headTag}·G${activeGroup})`,
-      world: [xBankCenterX, 0.08, zSplit - splitDepth * 0.5 - 0.20],
-      partId: `mamba-head-${activeHead}`,
-      align: 'top',
-      tier: 'primary',
-    },
-    { id: 'm-b', label: 'B (8 grps)', world: [bX, 0.08, zSplit - splitDepth * 0.5 - 0.18], partId: 'b-proj', align: 'top', tier: 'primary' },
-    { id: 'm-c', label: 'C (8 grps)', world: [cX, 0.08, zSplit - splitDepth * 0.5 - 0.18], partId: 'c-proj', align: 'top', tier: 'primary' },
-    {
-      id: 'm-hprev',
-      label: `Hₜ₋₁ (${headTag}${histTokTag})`,
-      world: [hPrevX, 0.08, zSsm - hSize * 0.5 - 0.18],
-      partId: 'ssm-state-prev',
-      align: 'top',
-      tier: 'primary',
-      tone: 'cyan',
-    },
-    {
-      id: 'm-hcurr',
-      label: `Hₜ (${headTag}${histTokTag} · Fixed)`,
-      world: [hCurrX, 0.08, zSsm - hSize * 0.5 - 0.18],
-      partId: 'ssm-state-curr',
-      align: 'top',
-      tier: 'primary',
-      tone: 'cyan',
-    },
-    {
-      id: 'm-ssm-bank',
-      label: '64-Head Bank (46.0 MiB FP32)',
-      world: [bankCenterX, 0.08, zSsm - 0.90],
-      partId: 'ssm-state',
-      align: 'top',
-      tier: 'primary',
-      tone: 'cyan',
-    },
-    { id: 'm-y', label: 'y = Hₜ·C + D·x', world: [yX - yW * 0.5 - 0.18, 0.08, zY], partId: 'ssm-readout', align: 'left', tier: 'primary' },
-    { id: 'm-gnorm', label: 'Gate→8-Grp Norm', world: [normX - normW * 0.5 - 0.22, 0.08, zNorm], partId: 'group-norm', align: 'left', tier: 'primary' },
-    {
-      id: 'm-out-proj',
-      label: computeIsFp8 ? 'W_out · FP8' : 'W_out (4,096→2,688)',
-      world: [woutX - woutW * 0.5 - 0.20, 0.08, zOut],
-      partId: 'out-proj',
-      align: 'left',
-      tier: 'primary',
-      tone: feederPreservedBf16 ? 'gold' : 'default',
-    },
-    { id: 'm-res-out', label: '+ Residual', world: [resX, 0.08, zOut + 0.66], partId: 'residual-out', align: 'bottom', tier: 'primary' },
-    // Detail zoom-revealed callouts
-    { id: 'm-xbc-pre-sec', label: `xBC_pre (T=${clampedT})`, world: [convX + convW * 0.5 + 0.18, 0.08, zXbcPre], partId: 'xbc-pre', align: 'right', tier: 'detail', tone: 'muted' },
-    { id: 'm-loop-sec', label: 'In-place update: Hₜ = dA·Hₜ₋₁ + Δt·x·B', world: [(hPrevX + hCurrX) * 0.5, 0.08, zSsm + hSize * 0.5 + 0.62], partId: 'ssm-state-curr', align: 'bottom', tier: 'detail', tone: 'cyan' },
-  );
-
-  if (isFeeder) {
-    b.landmarks.push({
-      id: 'm-feeder-note',
-      label: 'Bay 42 Feeder · Preserved in BF16 (NVIDIA §4.2)',
-      world: [-4.65, 0.08, zRow0 - 0.12],
-      align: 'top',
-      tier: 'primary',
-      tone: 'gold',
-    });
-  }
+  const feederTone = feederPreservedBf16 ? 'gold' : 'default';
+  b.addLandmark('m-res-in', 'Input (2,688)', [resX, 0.08, zRow0 - 0.66], 'residual-in', 'top');
+  b.addLandmark('m-rmsnorm', 'RMSNorm', [rmsX, 0.08, zRow0 - 0.36], 'rmsnorm', 'top', 'primary', feederTone);
+  b.addLandmark('m-in-proj', computeIsFp8 ? 'W_in · FP8' : 'W_in (10,304)', [winX - winW * 0.5 - 0.22, 0.08, zRow1], 'in-proj', 'left', 'primary', feederTone);
+  b.addLandmark('m-gate', `Gate z (T=${clampedT})`, [gateX, 0.08, gateZ - gateD * 0.5 - 0.18], 'gate-branch', 'top');
+  b.addLandmark('m-conv1d', isFp8Mode ? `Conv1D (k=4) · BF16${histTokTag}` : `Conv1D (k=4)${histTokTag}`, [convX + convW * 0.5 + 0.14, 0.08, (zConvTop + zConvBottom) * 0.5], 'conv1d', 'right', 'primary', isFp8Mode ? 'gold' : 'default');
+  b.addLandmark('m-dt', 'Δt = softplus', [dtX, 0.08, dtZ - dtD * 0.5 - 0.18], 'dt-branch', 'top');
+  b.addLandmark('m-x-heads', `x: H00–H15 (${headTag}·G${activeGroup})`, [xBankCenterX, 0.08, zSplit - splitDepth * 0.5 - 0.20], `mamba-head-${activeHead}`, 'top');
+  b.addLandmark('m-b', 'B (8 grps)', [bX, 0.08, zSplit - splitDepth * 0.5 - 0.18], 'b-proj', 'top');
+  b.addLandmark('m-c', 'C (8 grps)', [cX, 0.08, zSplit - splitDepth * 0.5 - 0.18], 'c-proj', 'top');
+  b.addLandmark('m-hprev', `Hₜ₋₁ (${headTag}${histTokTag})`, [hPrevX, 0.08, zSsm - hSize * 0.5 - 0.18], 'ssm-state-prev', 'top', 'primary', 'cyan');
+  b.addLandmark('m-hcurr', `Hₜ (${headTag}${histTokTag} · Fixed)`, [hCurrX, 0.08, zSsm - hSize * 0.5 - 0.18], 'ssm-state-curr', 'top', 'primary', 'cyan');
+  b.addLandmark('m-ssm-bank', '64-Head Bank (46.0 MiB FP32)', [bankCenterX, 0.08, zSsm - 0.90], 'ssm-state', 'top', 'primary', 'cyan');
+  b.addLandmark('m-y', 'y = Hₜ·C + D·x', [yX - yW * 0.5 - 0.18, 0.08, zY], 'ssm-readout', 'left');
+  b.addLandmark('m-gnorm', 'Gate→8-Grp Norm', [normX - normW * 0.5 - 0.22, 0.08, zNorm], 'group-norm', 'left');
+  b.addLandmark('m-out-proj', computeIsFp8 ? 'W_out · FP8' : 'W_out (4,096→2,688)', [woutX - woutW * 0.5 - 0.20, 0.08, zOut], 'out-proj', 'left', 'primary', feederTone);
+  b.addLandmark('m-res-out', '+ Residual', [resX, 0.08, zOut + 0.66], 'residual-out', 'bottom');
+  b.addLandmark('m-xbc-pre-sec', `xBC_pre (T=${clampedT})`, [convX + convW * 0.5 + 0.18, 0.08, zXbcPre], 'xbc-pre', 'right', 'detail', 'muted');
+  b.addLandmark('m-loop-sec', 'In-place update: Hₜ = dA·Hₜ₋₁ + Δt·x·B', [(hPrevX + hCurrX) * 0.5, 0.08, zSsm + hSize * 0.5 + 0.62], 'ssm-state-curr', 'bottom', 'detail', 'cyan');
+  if (isFeeder) b.addLandmark('m-feeder-note', 'Bay 42 Feeder · Preserved in BF16 (NVIDIA §4.2)', [-4.65, 0.08, zRow0 - 0.12], undefined, 'top', 'primary', 'gold');
 
   // Calipers highlighting fixed SSM state vs growing T sequence stream
   b.calipers.push(

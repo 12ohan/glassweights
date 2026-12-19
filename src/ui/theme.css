@@ -2199,7 +2199,7 @@ kbd {
 .gqa-step-pills {
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
   flex-wrap: wrap;
   overflow: visible;
   flex: 1 1 auto;
@@ -2209,13 +2209,13 @@ kbd {
 .gqa-step-pill {
   appearance: none;
   height: 23px;
-  padding: 0 6px;
+  padding: 0 5px;
   border: 1px solid #CBD5E1;
   border-radius: 4px;
   background-color: #FFFFFF;
   color: #334155;
   font-family: var(--font-mono);
-  font-size: 9.8px;
+  font-size: 9.4px;
   font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
@@ -2236,22 +2236,34 @@ kbd {
 .gqa-stepper-tail {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   flex: 0 0 auto;
   margin-left: auto;
 }
 
 .gqa-step-scrub-wrap {
-  flex: 0 0 82px;
-  display: flex;
+  flex: 0 0 auto;
+  display: inline-flex;
   align-items: center;
+  gap: 4px;
 }
 
 .gqa-step-scrub {
-  width: 100%;
+  width: 54px;
   margin: 0;
   accent-color: #DC4C34;
   cursor: pointer;
+}
+
+.gqa-step-sub-readout {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  color: #475569;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  min-width: 44px;
+  text-align: right;
 }
 
 /* Focus rings */
@@ -2613,6 +2625,8 @@ input:focus-visible {
   display: flex;
   flex-wrap: wrap;
   gap: 3px;
+  max-height: 76px;
+  overflow-y: auto;
 }
 
 .ar-seq-chip {
@@ -2705,6 +2719,26 @@ input:focus-visible {
   align-items: center;
   gap: 4px;
   flex-wrap: wrap;
+}
+
+.ar-play-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.ar-horizon-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+}
+
+.ar-horizon-btn {
+  padding: 1.5px 5.5px;
+  min-width: 24px;
+  font-size: 9.5px;
 }
 
 .ar-reset-btn {
@@ -3142,13 +3176,6 @@ input:focus-visible {
   background-color: var(--navy-bar);
   color: #FFFFFF;
   font-weight: 700;
-}
-
-.cutaway-breadcrumb-sep {
-  flex: 0 0 auto;
-  color: #64748B;
-  font-weight: 700;
-  user-select: none;
 }
 
 .editorial-panel.is-tour-mode .cutaway-breadcrumb {
@@ -3743,7 +3770,13 @@ input:focus-visible {
   }
 
   .gqa-step-scrub-wrap {
-    flex: 1 1 90px;
+    flex: 1 1 120px;
+  }
+
+  .gqa-step-scrub {
+    flex: 1 1 56px;
+    width: auto;
+    min-width: 56px;
   }
 
   .sidebar {

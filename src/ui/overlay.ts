@@ -106,6 +106,11 @@ interface PlacedRect {
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const OVERLAY_V3_STYLE_ID = 'nemotron-overlay-v3-defaults';
 const MAX_OPERAND_DOTS = 4;
+const SYS_FONT = 'system-ui, -apple-system, sans-serif';
+const MONO_FONT = 'ui-monospace, SFMono-Regular, Menlo, monospace';
+const PILL_FONT = `600 11px ${SYS_FONT}`;
+const MONO_105_FONT = `500 10.5px ${MONO_FONT}`;
+const MONO_95_FONT = `600 9.5px ${MONO_FONT}`;
 
 const OPERAND_SWATCH_HEX: Readonly<Record<'indigo' | 'teal' | 'red', string>> = {
   indigo: '#3861BD',
@@ -232,162 +237,79 @@ export class MacroOverlay {
     const scratch = document.createElement('canvas');
     this.measureCtx = typeof scratch.getContext === 'function' ? scratch.getContext('2d') : null;
 
+    const setAttrs = (node: Element, attrs: Record<string, string>) => {
+      for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+      return node;
+    };
+    const mkPoolDiv = (cls: string, noPtr = false) => {
+      const d = document.createElement('div');
+      d.className = cls;
+      d.style.display = 'none';
+      if (noPtr) d.style.pointerEvents = 'none';
+      this.labelLayer.appendChild(d);
+      return d;
+    };
+    const mkSpan = (cls: string, hidden = false) => {
+      const s = document.createElement('span');
+      s.className = cls;
+      if (hidden) s.style.display = 'none';
+      return s;
+    };
+
     this.phaseBracketPath = this.createSvgPath('overlay-phase-bracket');
     this.caliperPath = this.createSvgPath('overlay-caliper');
     this.leaderPath = this.createSvgPath('overlay-leader');
-    this.popoverSourceIndigoPath = this.createSvgPath(
-      'overlay-popover-source overlay-popover-source-indigo',
-    );
-    this.popoverSourceIndigoPath.setAttribute('fill', 'none');
-    this.popoverSourceIndigoPath.setAttribute('stroke', OPERAND_SWATCH_HEX.indigo);
-    this.popoverSourceIndigoPath.setAttribute('stroke-width', '1.25');
-    this.popoverSourceIndigoPath.setAttribute('stroke-dasharray', '3 2.5');
-    this.popoverSourceIndigoPath.setAttribute('stroke-opacity', '0.68');
-
-    this.popoverSourceTealPath = this.createSvgPath(
-      'overlay-popover-source overlay-popover-source-teal',
-    );
-    this.popoverSourceTealPath.setAttribute('fill', 'none');
-    this.popoverSourceTealPath.setAttribute('stroke', OPERAND_SWATCH_HEX.teal);
-    this.popoverSourceTealPath.setAttribute('stroke-width', '1.25');
-    this.popoverSourceTealPath.setAttribute('stroke-dasharray', '3 2.5');
-    this.popoverSourceTealPath.setAttribute('stroke-opacity', '0.68');
-
-    this.popoverLeaderPath = this.createSvgPath('overlay-popover-leader');
-    this.popoverLeaderPath.setAttribute('fill', 'none');
-    this.popoverLeaderPath.setAttribute('stroke', '#14181F');
-    this.popoverLeaderPath.setAttribute('stroke-width', '1.5');
-    this.popoverLeaderPath.setAttribute('stroke-linecap', 'round');
-
-    this.popoverAnchorDot = document.createElementNS(SVG_NS, 'circle');
-    this.popoverAnchorDot.setAttribute('class', 'overlay-popover-dot');
-    this.popoverAnchorDot.setAttribute('r', '3');
-    this.popoverAnchorDot.setAttribute('fill', '#DC4C34');
-    this.popoverAnchorDot.setAttribute('stroke', '#FFFFFF');
-    this.popoverAnchorDot.setAttribute('stroke-width', '1.4');
+    const mkSrcPath = (name: string, stroke: string) =>
+      setAttrs(this.createSvgPath(`overlay-popover-source overlay-popover-source-${name}`), {
+        fill: 'none', stroke, 'stroke-width': '1.25', 'stroke-dasharray': '3 2.5', 'stroke-opacity': '0.68',
+      }) as SVGPathElement;
+    this.popoverSourceIndigoPath = mkSrcPath('indigo', OPERAND_SWATCH_HEX.indigo);
+    this.popoverSourceTealPath = mkSrcPath('teal', OPERAND_SWATCH_HEX.teal);
+    this.popoverLeaderPath = setAttrs(this.createSvgPath('overlay-popover-leader'), {
+      fill: 'none', stroke: '#14181F', 'stroke-width': '1.5', 'stroke-linecap': 'round',
+    }) as SVGPathElement;
+    this.popoverAnchorDot = setAttrs(document.createElementNS(SVG_NS, 'circle'), {
+      class: 'overlay-popover-dot', r: '3', fill: '#DC4C34', stroke: '#FFFFFF', 'stroke-width': '1.4',
+    }) as SVGCircleElement;
     this.popoverAnchorDot.style.display = 'none';
 
     this.svg.append(
-      this.phaseBracketPath,
-      this.caliperPath,
-      this.leaderPath,
-      this.popoverSourceIndigoPath,
-      this.popoverSourceTealPath,
-      this.popoverLeaderPath,
-      this.popoverAnchorDot,
+      this.phaseBracketPath, this.caliperPath, this.leaderPath,
+      this.popoverSourceIndigoPath, this.popoverSourceTealPath, this.popoverLeaderPath, this.popoverAnchorDot,
     );
 
-    // Pre-allocate dark landmark pills for tower
-    const landmarkIds = [
-      'embed',
-      'gqa-6',
-      'gqa-13',
-      'gqa-20',
-      'gqa-27',
-      'gqa-34',
-      'gqa-43',
-      'final-norm',
-      'output',
-    ];
-    for (const id of landmarkIds) {
-      const el = document.createElement('div');
-      el.className = 'ov-pill';
-      el.style.display = 'none';
-      this.labelLayer.appendChild(el);
-      this.landmarkNodes.set(id, el);
+    for (const id of ['embed', 'gqa-6', 'gqa-13', 'gqa-20', 'gqa-27', 'gqa-34', 'gqa-43', 'final-norm', 'output']) {
+      this.landmarkNodes.set(id, mkPoolDiv('ov-pill'));
     }
+    for (let i = 0; i < 4; i++) this.phaseNodes.push(mkPoolDiv('ov-phase-tag'));
+    for (let id = 1; id <= 52; id++) this.bayMiniNodes.set(id, mkPoolDiv('ov-bay-mini'));
+    for (let t = 1; t <= 16; t++) this.kvTickNodes.set(t, mkPoolDiv('ov-kv-tick'));
+    this.activePill = mkPoolDiv('ov-pill ov-pill-active');
+    for (let i = 0; i < MAX_OVERLAY_CELL_NUM_NODES; i++) this.cellNumNodes.push(mkPoolDiv('ov-cell-num', true));
+    for (let i = 0; i < MAX_OVERLAY_AXIS_HEADER_NODES; i++) this.axisHeaderNodes.push(mkPoolDiv('ov-axis-header', true));
 
-    // Pre-allocate 4 Figure-2 phase section tags
-    for (let i = 0; i < 4; i++) {
-      const el = document.createElement('div');
-      el.className = 'ov-phase-tag';
-      el.style.display = 'none';
-      this.labelLayer.appendChild(el);
-      this.phaseNodes.push(el);
-    }
-
-    // Pre-allocate subtle progressive-zoom bay pills (1..52)
-    for (let id = 1; id <= 52; id++) {
-      const el = document.createElement('div');
-      el.className = 'ov-bay-mini';
-      el.style.display = 'none';
-      this.labelLayer.appendChild(el);
-      this.bayMiniNodes.set(id, el);
-    }
-
-    // Pre-allocate KV depth ticks (1..16)
-    for (let t = 1; t <= 16; t++) {
-      const el = document.createElement('div');
-      el.className = 'ov-kv-tick';
-      el.style.display = 'none';
-      this.labelLayer.appendChild(el);
-      this.kvTickNodes.set(t, el);
-    }
-
-    // Active hovered / selected bay pill
-    this.activePill = document.createElement('div');
-    this.activePill.className = 'ov-pill ov-pill-active';
-    this.activePill.style.display = 'none';
-    this.labelLayer.appendChild(this.activePill);
-
-    // V3: Pre-allocate fixed pool of 64 reusable on-cell numeric readout nodes
-    for (let i = 0; i < MAX_OVERLAY_CELL_NUM_NODES; i++) {
-      const el = document.createElement('div');
-      el.className = 'ov-cell-num';
-      el.style.display = 'none';
-      el.style.pointerEvents = 'none';
-      this.labelLayer.appendChild(el);
-      this.cellNumNodes.push(el);
-    }
-
-    // V3: Pre-allocate fixed pool of 24 reusable exterior axis header nodes
-    for (let i = 0; i < MAX_OVERLAY_AXIS_HEADER_NODES; i++) {
-      const el = document.createElement('div');
-      el.className = 'ov-axis-header';
-      el.style.display = 'none';
-      el.style.pointerEvents = 'none';
-      this.labelLayer.appendChild(el);
-      this.axisHeaderNodes.push(el);
-    }
-
-    // V3: Pre-allocate single reusable Bycroft-grade floating cell popover node
-    this.cellPopover = document.createElement('div');
-    this.cellPopover.className = 'ov-cell-popover';
-    this.cellPopover.style.display = 'none';
-    this.cellPopover.style.pointerEvents = 'none';
+    this.cellPopover = mkPoolDiv('ov-cell-popover', true);
     this.cellPopover.style.zIndex = '8';
 
     const headRow = document.createElement('div');
     headRow.className = 'ov-cell-popover-head';
-    this.popoverTensorEl = document.createElement('span');
-    this.popoverTensorEl.className = 'ov-cell-popover-tensor';
-    this.popoverCoordEl = document.createElement('span');
-    this.popoverCoordEl.className = 'ov-cell-popover-coord';
-    this.popoverBadgeEl = document.createElement('span');
-    this.popoverBadgeEl.className = 'ov-cell-popover-badge';
-    this.popoverBadgeEl.style.display = 'none';
+    this.popoverTensorEl = mkSpan('ov-cell-popover-tensor');
+    this.popoverCoordEl = mkSpan('ov-cell-popover-coord');
+    this.popoverBadgeEl = mkSpan('ov-cell-popover-badge', true);
     headRow.append(this.popoverTensorEl, this.popoverCoordEl, this.popoverBadgeEl);
 
     const bodyRow = document.createElement('div');
     bodyRow.className = 'ov-cell-popover-body';
-    this.popoverDotsWrap = document.createElement('span');
-    this.popoverDotsWrap.className = 'ov-cell-popover-dots';
-    this.popoverDotsWrap.style.display = 'none';
+    this.popoverDotsWrap = mkSpan('ov-cell-popover-dots', true);
     for (let i = 0; i < MAX_OPERAND_DOTS; i++) {
-      const dot = document.createElement('span');
-      dot.className = 'ov-operand-dot';
-      dot.style.display = 'none';
+      const dot = mkSpan('ov-operand-dot', true);
       this.popoverDotsWrap.appendChild(dot);
       this.popoverDotEls.push(dot);
     }
-    this.popoverEqEl = document.createElement('span');
-    this.popoverEqEl.className = 'ov-cell-popover-eq';
-    this.popoverValEl = document.createElement('span');
-    this.popoverValEl.className = 'ov-cell-popover-val';
+    this.popoverEqEl = mkSpan('ov-cell-popover-eq');
+    this.popoverValEl = mkSpan('ov-cell-popover-val');
     bodyRow.append(this.popoverDotsWrap, this.popoverEqEl, this.popoverValEl);
-
     this.cellPopover.append(headRow, bodyRow);
-    this.labelLayer.appendChild(this.cellPopover);
   }
 
   private createSvgPath(className: string): SVGPathElement {
@@ -396,26 +318,57 @@ export class MacroOverlay {
     return p;
   }
 
-  private getOrCreateCutawayNode(id: string): HTMLDivElement {
-    let el = this.cutawayNodes.get(id);
-    if (!el) {
-      el = document.createElement('div');
-      el.className = 'ov-pill';
-      el.style.display = 'none';
-      this.labelLayer.appendChild(el);
-      this.cutawayNodes.set(id, el);
+  private renderKvTicks(
+    ticks: readonly { readonly token: number; readonly world: readonly [number, number, number] }[],
+    tokens: number,
+    snapshot: CameraSnapshot,
+    occupied: PlacedRect[],
+    minY: number,
+    maxY: number,
+    monoFont: string,
+    minX: number,
+    rightPad: number,
+    placeX: (px: number, w: number) => number,
+    placeY: (py: number, h: number) => number,
+  ): void {
+    const { hostWidth } = snapshot.metrics;
+    const orderedTicks = [...ticks].sort((a, b) =>
+      a.token === tokens ? -1 : b.token === tokens ? 1 : a.token - b.token,
+    );
+    for (const tick of orderedTicks) {
+      const pt = projectWorldToHostCss(tick.world, snapshot);
+      if (!pt.visible || pt.x < minX || pt.x > hostWidth - rightPad || pt.y < minY || pt.y > maxY) {
+        continue;
+      }
+      const isCur = tick.token === tokens;
+      const text = isCur ? `T=${tick.token}` : `${tick.token}`;
+      const w = this.measureText(text, monoFont) + 8;
+      const h = 15;
+      const lx = clamp(placeX(pt.x, w), 8, hostWidth - w - 8);
+      const ly = clamp(placeY(pt.y, h), minY, maxY - h);
+      if (!isCur && overlapsAny(occupied, lx, ly, lx + w, ly + h)) continue;
+      const el = this.kvTickNodes.get(tick.token);
+      if (!el) continue;
+      el.classList.toggle('is-current', isCur);
+      this.showAt(el, text, lx, ly);
+      occupied.push({ x0: lx, y0: ly, x1: lx + w, y1: ly + h });
     }
-    return el;
   }
 
-  private getOrCreateCaliperNode(id: string): HTMLDivElement {
-    let el = this.caliperNodes.get(id);
+  private showAt(el: HTMLElement, text: string, x: number, y: number): void {
+    el.textContent = text;
+    el.style.display = 'inline-flex';
+    el.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
+  }
+
+  private getOrCreateNode(map: Map<string, HTMLDivElement>, id: string, cls: string): HTMLDivElement {
+    let el = map.get(id);
     if (!el) {
       el = document.createElement('div');
-      el.className = 'ov-caliper-label';
+      el.className = cls;
       el.style.display = 'none';
       this.labelLayer.appendChild(el);
-      this.caliperNodes.set(id, el);
+      map.set(id, el);
     }
     return el;
   }
@@ -491,8 +444,8 @@ export class MacroOverlay {
     const minY = Math.max(8, input.topInsetPx ?? (hostWidth <= 900 || hostHeight <= 440 ? 12 : 84));
     const maxY = Math.max(minY + 40, hostHeight - Math.max(8, input.bottomInsetPx ?? 30));
 
-    const pillFont = '600 11px system-ui, -apple-system, sans-serif';
-    const monoFont = '500 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+    const pillFont = PILL_FONT;
+    const monoFont = MONO_105_FONT;
 
     // --- 1. Hovered / Pinned Bay Active Black Pill (highest priority) ---
     const activeBayId = hoveredBay ?? selectedBay;
@@ -504,13 +457,11 @@ export class MacroOverlay {
         if (pt.visible && pt.x > -40 && pt.x < hostWidth + 40 && pt.y > 0 && pt.y < hostHeight) {
           const role = bay.feeder ? ' · Feeder' : bay.kind === '*' ? ' · 2 KV' : '';
           const text = `${formatBayId(bay.id)} · ${bayKindLabel(bay.kind)}${role}`;
-          this.activePill.textContent = text;
           const w = this.measureText(text, pillFont) + 18;
           const h = 22;
           const lx = clamp(pt.x + 14, 10, hostWidth - w - 10);
           const ly = clamp(pt.y - h * 0.5, minY, maxY - h);
-          this.activePill.style.display = 'inline-flex';
-          this.activePill.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
+          this.showAt(this.activePill, text, lx, ly);
           occupied.push({ x0: lx, y0: ly, x1: lx + w, y1: ly + h });
 
           const anchorX = clamp(pt.x, 4, hostWidth - 4);
@@ -551,9 +502,7 @@ export class MacroOverlay {
         }
       }
 
-      el.textContent = lm.label;
-      el.style.display = 'inline-flex';
-      el.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
+      this.showAt(el, lm.label, lx, ly);
       occupied.push({ x0: lx, y0: ly, x1: lx + w, y1: ly + h });
 
       const edgeX = lx > pt.x ? lx : lx + w;
@@ -585,10 +534,8 @@ export class MacroOverlay {
 
         const el = this.bayMiniNodes.get(bay.id);
         if (!el) continue;
-        el.textContent = text;
         el.classList.toggle('is-feeder', bay.feeder);
-        el.style.display = 'inline-flex';
-        el.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
+        this.showAt(el, text, lx, ly);
         occupied.push({ x0: lx, y0: ly, x1: lx + w, y1: ly + h });
       }
     }
@@ -619,10 +566,7 @@ export class MacroOverlay {
         }
       }
 
-      const el = this.phaseNodes[i];
-      el.textContent = caption;
-      el.style.display = 'inline-flex';
-      el.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
+      this.showAt(this.phaseNodes[i], caption, lx, ly);
       occupied.push({ x0: lx, y0: ly, x1: lx + w, y1: ly + h });
 
       if (topPt.visible && botPt.visible) {
@@ -640,31 +584,7 @@ export class MacroOverlay {
     // --- 5. KV Depth Scale Ticks (1, 8, 16, active T) — hidden in Full Overview (Part A #2) ---
     const showKvTicks = section !== 'overview' && screenBayPitch >= 20;
     if (showKvTicks) {
-      const orderedTicks = [...scene.kvDepthTicks].sort((a, b) =>
-        a.token === tokens ? -1 : b.token === tokens ? 1 : a.token - b.token,
-      );
-      for (const tick of orderedTicks) {
-        const pt = projectWorldToHostCss(tick.world, snapshot);
-        if (!pt.visible || pt.x < 12 || pt.x > hostWidth - 34 || pt.y < minY || pt.y > maxY) {
-          continue;
-        }
-        const isCur = tick.token === tokens;
-        const text = isCur ? `T=${tick.token}` : `${tick.token}`;
-        const w = this.measureText(text, monoFont) + 8;
-        const h = 15;
-        const lx = clamp(pt.x + 6, 8, hostWidth - w - 8);
-        const ly = clamp(pt.y + 6, minY, maxY - h);
-        if (!isCur && overlapsAny(occupied, lx, ly, lx + w, ly + h)) {
-          continue;
-        }
-        const el = this.kvTickNodes.get(tick.token);
-        if (!el) continue;
-        el.textContent = text;
-        el.classList.toggle('is-current', isCur);
-        el.style.display = 'inline-flex';
-        el.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
-        occupied.push({ x0: lx, y0: ly, x1: lx + w, y1: ly + h });
-      }
+      this.renderKvTicks(scene.kvDepthTicks, tokens, snapshot, occupied, minY, maxY, monoFont, 12, 34, (x) => x + 6, (y) => y + 6);
     }
 
     this.leaderPath.setAttribute('d', leaderSegs.join(''));
@@ -685,8 +605,8 @@ export class MacroOverlay {
     const maxY = hostHeight - (input.bottomInsetPx ?? 30);
     if (maxY - minY < 20) return;
 
-    const pillFont = '600 11px system-ui, -apple-system, sans-serif';
-    const monoFont = '500 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+    const pillFont = PILL_FONT;
+    const monoFont = MONO_105_FONT;
     const activePart = hoveredPart ?? selectedPart;
 
     // Thin-sheet drafting-table cutaways (GQA / Mamba-2 / MoE / Embedding / Output):
@@ -745,7 +665,7 @@ export class MacroOverlay {
         if (!placed) continue;
       }
 
-      const el = this.getOrCreateCutawayNode(lm.id);
+      const el = this.getOrCreateNode(this.cutawayNodes, lm.id, 'ov-pill');
       const isAct = lm.partId !== undefined && lm.partId === activePart;
       const isParticipating =
         !hasActiveOpFocus ||
@@ -761,9 +681,7 @@ export class MacroOverlay {
       el.classList.toggle('is-dimmed', !isParticipating);
       el.style.opacity = isParticipating ? '1' : DIMMED_LABEL_OPACITY;
 
-      el.textContent = lm.label;
-      el.style.display = 'inline-flex';
-      el.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
+      this.showAt(el, lm.label, lx, ly);
       occupied.push({ x0: lx, y0: ly, x1: lx + w, y1: ly + h });
 
       // Crisp short vertical/diagonal leader connecting pill edge to slab anchor
@@ -788,31 +706,7 @@ export class MacroOverlay {
 
     // KV depth ticks (1, 8, 16, T=N) in GQA Cutaway
     if (scene.kvDepthTicks.length > 0) {
-      const orderedTicks = [...scene.kvDepthTicks].sort((a, b) =>
-        a.token === tokens ? -1 : b.token === tokens ? 1 : a.token - b.token,
-      );
-      for (const tick of orderedTicks) {
-        const pt = projectWorldToHostCss(tick.world, snapshot);
-        if (!pt.visible || pt.x < 10 || pt.x > hostWidth - 28 || pt.y < minY || pt.y > maxY) {
-          continue;
-        }
-        const isCur = tick.token === tokens;
-        const text = isCur ? `T=${tick.token}` : `${tick.token}`;
-        const w = this.measureText(text, monoFont) + 8;
-        const h = 15;
-        const lx = clamp(pt.x - w - 4, 8, hostWidth - w - 8);
-        const ly = clamp(pt.y - h * 0.5, minY, maxY - h);
-        if (!isCur && overlapsAny(occupied, lx, ly, lx + w, ly + h)) {
-          continue;
-        }
-        const el = this.kvTickNodes.get(tick.token);
-        if (!el) continue;
-        el.textContent = text;
-        el.classList.toggle('is-current', isCur);
-        el.style.display = 'inline-flex';
-        el.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
-        occupied.push({ x0: lx, y0: ly, x1: lx + w, y1: ly + h });
-      }
+      this.renderKvTicks(scene.kvDepthTicks, tokens, snapshot, occupied, minY, maxY, monoFont, 10, 28, (x, w) => x - w - 4, (y, h) => y - h * 0.5);
     }
 
     this.renderActiveCellGrids(input.activeCellGrids, snapshot, occupied, popoverRect, minY, maxY);
@@ -832,8 +726,8 @@ export class MacroOverlay {
   ): void {
     const { scene, snapshot, tokens, activeOpPartIds } = input;
     const { hostWidth } = snapshot.metrics;
-    const sheetFont = '600 10.5px system-ui, -apple-system, sans-serif';
-    const monoFont = '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+    const sheetFont = `600 10.5px ${SYS_FONT}`;
+    const monoFont = MONO_95_FONT;
     const caliperSegs: string[] = [];
 
     // Estimate zoom level from screen-space width of a 1-unit horizontal span at origin
@@ -925,7 +819,7 @@ export class MacroOverlay {
         if (!placed) continue;
       }
 
-      const el = this.getOrCreateCutawayNode(lm.id);
+      const el = this.getOrCreateNode(this.cutawayNodes, lm.id, 'ov-pill');
       el.className = isDetail ? 'ov-sheet-label ov-sheet-detail' : 'ov-sheet-label';
       if (isAct) el.classList.add('is-active');
       else if (lm.tone === 'gold') el.classList.add('is-gold');
@@ -936,9 +830,7 @@ export class MacroOverlay {
       el.classList.toggle('is-dimmed', !isParticipating);
       el.style.opacity = isParticipating ? '1' : DIMMED_LABEL_OPACITY;
 
-      el.textContent = lm.label;
-      el.style.display = 'inline-flex';
-      el.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
+      this.showAt(el, lm.label, lx, ly);
 
       const placedRect: PlacedRect = { x0: lx, y0: ly, x1: lx + w, y1: ly + h };
       occupied.push(placedRect);
@@ -972,31 +864,7 @@ export class MacroOverlay {
 
     // Subtle KV depth ticks along right side of KV1
     if (scene.kvDepthTicks.length > 0 && pxPerWorldUnit >= 36) {
-      const orderedTicks = [...scene.kvDepthTicks].sort((a, b) =>
-        a.token === tokens ? -1 : b.token === tokens ? 1 : a.token - b.token,
-      );
-      for (const tick of orderedTicks) {
-        const pt = projectWorldToHostCss(tick.world, snapshot);
-        if (!pt.visible || pt.x < 8 || pt.x > hostWidth - 28 || pt.y < minY || pt.y > maxY) {
-          continue;
-        }
-        const isCur = tick.token === tokens;
-        const text = isCur ? `T=${tick.token}` : `${tick.token}`;
-        const w = this.measureText(text, monoFont) + 8;
-        const h = 15;
-        const lx = clamp(pt.x + 2, 8, hostWidth - w - 8);
-        const ly = clamp(pt.y - h * 0.5, minY, maxY - h);
-        if (!isCur && overlapsAny(occupied, lx, ly, lx + w, ly + h)) {
-          continue;
-        }
-        const el = this.kvTickNodes.get(tick.token);
-        if (!el) continue;
-        el.textContent = text;
-        el.classList.toggle('is-current', isCur);
-        el.style.display = 'inline-flex';
-        el.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
-        occupied.push({ x0: lx, y0: ly, x1: lx + w, y1: ly + h });
-      }
+      this.renderKvTicks(scene.kvDepthTicks, tokens, snapshot, occupied, minY, maxY, monoFont, 8, 28, (x) => x + 2, (y, h) => y - h * 0.5);
     }
 
     // Subtle SVG dimension calipers (revealed on related hover/selection or close zoom)
@@ -1033,10 +901,7 @@ export class MacroOverlay {
         const mx = clamp((ax + bx) * 0.5 - w * 0.5, 8, hostWidth - w - 8);
         const my = clamp((ay + by) * 0.5 + 4, minY, maxY - h);
         if (!overlapsAny(occupied, mx, my, mx + w, my + h)) {
-          const el = this.getOrCreateCaliperNode(cal.id);
-          el.textContent = cal.label;
-          el.style.display = 'inline-flex';
-          el.style.transform = `translate3d(${mx.toFixed(1)}px, ${my.toFixed(1)}px, 0)`;
+          this.showAt(this.getOrCreateNode(this.caliperNodes, cal.id, 'ov-caliper-label'), cal.label, mx, my);
           occupied.push({ x0: mx, y0: my, x1: mx + w, y1: my + h });
         }
       }
@@ -1069,11 +934,11 @@ export class MacroOverlay {
       return null;
     }
 
-    const headFont = '700 10px system-ui, -apple-system, sans-serif';
-    const coordFont = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
-    const badgeFont = '600 9px ui-monospace, SFMono-Regular, Menlo, monospace';
-    const eqFont = '500 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
-    const valFont = '700 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+    const headFont = `700 10px ${SYS_FONT}`;
+    const coordFont = `600 10px ${MONO_FONT}`;
+    const badgeFont = `600 9px ${MONO_FONT}`;
+    const eqFont = MONO_105_FONT;
+    const valFont = `700 10.5px ${MONO_FONT}`;
 
     this.popoverTensorEl.textContent = spec.tensorLabel;
     this.popoverCoordEl.textContent = spec.coordLabel;
@@ -1314,8 +1179,8 @@ export class MacroOverlay {
     if (!grids || grids.length === 0) return;
 
     const { hostWidth } = snapshot.metrics;
-    const cellNumFont = '600 9px ui-monospace, SFMono-Regular, Menlo, monospace';
-    const headerFont = '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+    const cellNumFont = `600 9px ${MONO_FONT}`;
+    const headerFont = MONO_95_FONT;
 
     interface PreparedGrid {
       readonly grid: ActiveSheetCellGrid;
@@ -1404,12 +1269,10 @@ export class MacroOverlay {
       const ly = pt.y - h * 0.5;
 
       const el = this.cellNumNodes[cellNumCursor++];
-      el.textContent = text;
       el.classList.toggle('is-active', isActive);
       el.classList.toggle('is-accumulating', isAccumulating);
       el.classList.toggle('is-masked', isMasked);
-      el.style.display = 'inline-flex';
-      el.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
+      this.showAt(el, text, lx, ly);
       cellNumRects.push({ x0: lx, y0: ly, x1: lx + w, y1: ly + h });
       return true;
     };
@@ -1510,11 +1373,9 @@ export class MacroOverlay {
       if (overlapsAny(cellNumRects, lx, ly, lx + w, ly + h)) return;
 
       const el = this.axisHeaderNodes[headerCursor++];
-      el.textContent = text;
       el.classList.toggle('is-active', isActive);
       el.classList.toggle('is-dim', isDim);
-      el.style.display = 'inline-flex';
-      el.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
+      this.showAt(el, text, lx, ly);
       occupied.push({ x0: lx, y0: ly, x1: lx + w, y1: ly + h });
     };
 

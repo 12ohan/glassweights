@@ -9,6 +9,7 @@ import {
   type GqaSimResult,
   type GqaTensorKey,
 } from '../math/gqaSim';
+import { sliceGqaSimTailWindow } from '../model/rcPlayback';
 import {
   formatBayId,
   type PrecisionMode,
@@ -135,7 +136,7 @@ export interface GqaCutawayOptions {
   readonly simOverride?: GqaSimResult;
 }
 
-interface SheetSpec {
+export interface CutawaySheetSpecBase {
   cx: number;
   cy: number;
   cz: number;
@@ -144,7 +145,7 @@ interface SheetSpec {
   ez: number;
   gridCols: number;
   gridRows: number;
-  sheetKind: number;
+  sheetKind?: number;
   role: number;
   fp8Flag: number;
   highlight: number;
@@ -152,17 +153,27 @@ interface SheetSpec {
   partId: string;
   headIndex?: number;
   kvHeadIndex?: 0 | 1;
-  tensorKey?: GqaTensorKey;
+  groupIndex?: number;
+  tensorKey?: string;
   tokenIndex?: number;
-  atlasSlice?: GqaAtlasSlice;
+  tapIndex?: number;
+  stateTokenIndex?: number;
+  atlasSlice?: { readonly rect: readonly [number, number, number, number]; readonly scale: number; readonly mode: number };
   registryKey?: string;
   cellFamily: number;
 }
 
-class GqaSheetBuilder {
+interface SheetSpec extends CutawaySheetSpecBase {
+  sheetKind: number;
+  tensorKey?: GqaTensorKey;
+  atlasSlice?: GqaAtlasSlice;
+}
+
+export class CutawaySheetBuilder<S extends CutawaySheetSpecBase> {
   private readonly bayId: number;
-  private readonly revealCtx: GqaRevealContext;
+  private readonly computeReveal: ((s: S) => readonly [number, number, number, number]) | null;
   private readonly collectActiveOpParts: boolean;
+  private readonly onActiveOp?: (s: S, set: Set<string>) => void;
   private readonly sheetFloats: number[] = [];
   private readonly revealFloats: number[] = [];
   private readonly solidFloats: number[] = [];
@@ -175,131 +186,121 @@ class GqaSheetBuilder {
   readonly sheetRegistry = new Map<string, SheetGeomRecord>();
   readonly activeOpPartIds = new Set<string>();
 
-  constructor(bayId: number, revealCtx: GqaRevealContext, collectActiveOpParts: boolean) {
+  constructor(
+    bayId: number,
+    computeReveal: ((s: S) => readonly [number, number, number, number]) | null,
+    collectActiveOpParts: boolean,
+    onActiveOp?: (s: S, set: Set<string>) => void,
+  ) {
     this.bayId = bayId;
-    this.revealCtx = revealCtx;
+    this.computeReveal = computeReveal;
     this.collectActiveOpParts = collectActiveOpParts;
+    this.onActiveOp = onActiveOp;
   }
 
-  addSheet(s: SheetSpec): void {
-    const rect = s.atlasSlice?.rect ?? [0, 0, 0, 0];
-    const scale = s.atlasSlice?.scale ?? 1.0;
-    const modeFlag = s.atlasSlice?.mode ?? 0;
+  sheet(
+    cx: number, cy: number, cz: number,
+    ex: number, ez: number,
+    gridCols: number, gridRows: number,
+    role: number, highlight: number, seed: number,
+    partId: string, cellFamily: number,
+    extra?: Partial<S>,
+  ): void {
+    this.addSheet({
+      cx, cy, cz, ex, ey: 0.07, ez, gridCols, gridRows,
+      sheetKind: SHEET_KIND_STANDARD, role, fp8Flag: 0, highlight, seed, partId, cellFamily,
+      ...extra,
+    } as S);
+  }
 
-    // 1. Primary thin-sheet instance (20 floats = 80 bytes)
+  addSheet(s: S): void {
+    const rect = s.atlasSlice?.rect ?? [0, 0, 0, 0];
+    const kind = s.sheetKind ?? SHEET_KIND_STANDARD;
     this.sheetFloats.push(
       s.cx, s.cy, s.cz,
       s.ex, s.ey, s.ez,
       s.gridCols, s.gridRows,
-      s.sheetKind,
-      s.role,
-      s.fp8Flag,
-      s.highlight,
-      s.seed,
-      rect[0], rect[1], rect[2], rect[3], // iTexRect in RG32F value atlas
-      scale,                              // iValueScale
-      modeFlag, 0,                        // iFlags (x: 0=signed, 1=prob)
+      kind, s.role, s.fp8Flag, s.highlight, s.seed,
+      rect[0], rect[1], rect[2], rect[3],
+      s.atlasSlice?.scale ?? 1.0,
+      s.atlasSlice?.mode ?? 0, 0,
     );
-
-    // 1b. Optional parallel V2 progressive reveal buffer (4 floats: mode, colFrontier, rowFrontier, pulsePhase)
-    if (this.revealCtx.enabled) {
-      const [revMode, revCol, revRow, revPulse] = computeGqaSheetReveal(this.revealCtx, s);
-      this.revealFloats.push(revMode, revCol, revRow, revPulse);
+    if (this.computeReveal) {
+      const [m, c, r, p] = this.computeReveal(s);
+      this.revealFloats.push(m, c, r, p);
     }
-
-    // 1c. Track active-op partIds for V1/V3 secondary label dimming in MacroOverlay
     if (
       this.collectActiveOpParts &&
-      (s.highlight === SHEET_HL_ACTIVE ||
-        s.highlight === SHEET_HL_OPERAND_A ||
-        s.highlight === SHEET_HL_OPERAND_B)
+      (s.highlight === SHEET_HL_ACTIVE || s.highlight === SHEET_HL_OPERAND_A || s.highlight === SHEET_HL_OPERAND_B)
     ) {
-      this.activeOpPartIds.add(s.partId);
-      if (s.tensorKey === 'q' && s.headIndex !== undefined) {
-        this.activeOpPartIds.add(`q-head-${s.headIndex}`);
-      }
+      if (this.onActiveOp) this.onActiveOp(s, this.activeOpPartIds);
+      else this.activeOpPartIds.add(s.partId);
     }
-
-    // 2. 1-to-1 mirror in solidData (12 floats, fp8Flag at +7) for test & picking contract parity
     this.solidFloats.push(
-      s.cx, s.cy, s.cz,
-      s.ex, s.ey, s.ez,
-      s.cellFamily,
-      s.fp8Flag,
-      s.seed,
-      this.bayId,
-      0.2,
+      s.cx, s.cy, s.cz, s.ex, s.ey, s.ez,
+      s.cellFamily, s.fp8Flag, s.seed, this.bayId, 0.2,
       s.highlight === SHEET_HL_ACTIVE ? 1 : s.highlight === SHEET_HL_BF16_GOLD ? 2 : 0,
     );
-
-    // 3. Pick AABB (slightly padded vertically so thin sheets are effortlessly hoverable/clickable)
     const hx = s.ex * 0.5;
     const hy = Math.max(s.ey * 0.5, 0.06);
     const hz = s.ez * 0.5;
     this.pickBoxes.push({
-      nonInteractive: s.sheetKind === SHEET_KIND_GHOST_RAIL,
+      ...(kind === SHEET_KIND_GHOST_RAIL ? { nonInteractive: true } : {}),
       bayId: this.bayId,
       partId: s.partId,
       headIndex: s.headIndex,
       kvHeadIndex: s.kvHeadIndex,
+      groupIndex: s.groupIndex,
       tensorKey: s.tensorKey,
       gridCols: s.tensorKey ? s.gridCols : undefined,
       gridRows: s.tensorKey ? s.gridRows : undefined,
       tokenIndex: s.tokenIndex,
+      tapIndex: s.tapIndex,
+      stateTokenIndex: s.stateTokenIndex,
       min: [s.cx - hx, s.cy - hy, s.cz - hz],
       max: [s.cx + hx, s.cy + hy, s.cz + hz],
     });
-
     if (s.registryKey) {
       this.sheetRegistry.set(s.registryKey, {
-        cx: s.cx,
-        cy: s.cy,
-        cz: s.cz,
-        ex: s.ex,
-        ey: s.ey,
-        ez: s.ez,
-        gridCols: s.gridCols,
-        gridRows: s.gridRows,
+        cx: s.cx, cy: s.cy, cz: s.cz, ex: s.ex, ey: s.ey, ez: s.ez,
+        gridCols: s.gridCols, gridRows: s.gridRows,
       });
     }
+  }
+
+  addLandmark(
+    id: string,
+    label: string,
+    world: [number, number, number],
+    partId?: string,
+    align: LandmarkAnchor['align'] = 'top',
+    tier: LandmarkAnchor['tier'] = 'primary',
+    tone?: LandmarkAnchor['tone'],
+  ): void {
+    this.landmarks.push({ id, label, world, ...(partId ? { partId } : {}), align, tier, ...(tone ? { tone } : {}) });
   }
 
   addGuideLine(
     ax: number, ay: number, az: number,
     bx: number, by: number, bz: number,
-    cssWidth = 0.9,
-    style = LINE_STYLE_GUIDE,
-    alpha = 0.55,
+    cssWidth = 0.9, style = LINE_STYLE_GUIDE, alpha = 0.55,
   ): void {
     pushFreeGuideLine(this.lineFloats, ax, ay, az, bx, by, bz, cssWidth, style, alpha);
   }
 
-  pack(): {
-    sheetData: Float32Array;
-    sheetCount: number;
-    sheetRevealData?: Float32Array;
-    solidData: Float32Array;
-    solidCount: number;
-    lineData: Float32Array;
-    lineCount: number;
-    ribbonData: Float32Array;
-    ribbonCount: number;
-    flowVertices: Float32Array;
-    flowIndices: Uint32Array;
-  } {
+  pack() {
     const flowPacked = this.flow.pack();
     const sheetCount = this.sheetFloats.length / SHEET_INSTANCE_FLOATS;
     return {
       sheetData: new Float32Array(this.sheetFloats),
       sheetCount,
-      ...(this.revealCtx.enabled && this.revealFloats.length === sheetCount * SHEET_REVEAL_FLOATS
+      ...(this.computeReveal && this.revealFloats.length === sheetCount * SHEET_REVEAL_FLOATS
         ? { sheetRevealData: new Float32Array(this.revealFloats) }
         : {}),
       solidData: new Float32Array(this.solidFloats),
       solidCount: this.solidFloats.length / SOLID_INSTANCE_FLOATS,
       lineData: new Float32Array(this.lineFloats),
       lineCount: this.lineFloats.length / LINE_INSTANCE_FLOATS,
-      // Explicitly ZERO voxel-bead / cube-chain arrows in GQA!
       ribbonData: new Float32Array(0),
       ribbonCount: 0,
       flowVertices: flowPacked.vertices,
@@ -391,9 +392,10 @@ let lastGqaAtlas: { sim: GqaSimResult; g0: number; g1: number; atlas: GqaValueAt
 
 export function buildGqaCutaway(opts: GqaCutawayOptions): CutawaySceneGeometry {
   const { bayId, precision, selectedPart, hoveredPart } = opts;
-  const clampedT = opts.simOverride
-    ? opts.simOverride.tokens
-    : Math.max(1, Math.min(16, Math.round(opts.tokens)));
+  const fallbackT = Math.max(1, Math.min(16, Math.round(opts.tokens)));
+  // Use authoritative unified execution trace when supplied (tail-windowed to <=16 for 128×64 atlas safety)
+  const sim = opts.simOverride ? sliceGqaSimTailWindow(opts.simOverride) : runGqaSim(fallbackT);
+  const clampedT = sim.tokens;
   const isFp8Mode = precision === 'fp8_selective';
   // Production precision metadata (NVIDIA §4.2): GQA compute bodies stay BF16; KV cache stores FP8.
   const computeFp8 = false;
@@ -417,8 +419,6 @@ export function buildGqaCutaway(opts: GqaCutawayOptions): CutawaySceneGeometry {
       : Math.max(16, Math.min(31, opts.activeGroup1Head ?? 16));
   const displayedHeads: readonly [number, number] = [group0Head, group1Head];
 
-  // Use authoritative unified execution trace when supplied, or standalone miniature simulator
-  const sim = opts.simOverride ?? runGqaSim(clampedT);
   const g0 = Math.round(group0Head);
   const g1 = Math.round(group1Head);
   const atlas =
@@ -508,13 +508,20 @@ export function buildGqaCutaway(opts: GqaCutawayOptions): CutawaySceneGeometry {
     opts.termProgress,
   );
 
-  const b = new GqaSheetBuilder(bayId, revealCtx, hasCellTrace);
+  const b = new CutawaySheetBuilder<SheetSpec>(
+    bayId,
+    revealCtx.enabled ? (s) => computeGqaSheetReveal(revealCtx, s) : null,
+    hasCellTrace,
+    (s, set) => {
+      set.add(s.partId);
+      if (s.tensorKey === 'q' && s.headIndex !== undefined) set.add(`q-head-${s.headIndex}`);
+    },
+  );
 
   // Sheet elevation: thin flat sheets (thickness 0.07) lying cleanly on the XZ drafting plane
   const BASE_Y = 0.035;
   const OPERAND_LIFT_Y = 0.052;
   const LIFT_Y = 0.068;
-  const SHEET_THICK = 0.070;
   const RIBBON_Y_BG = 0.022;
   const RIBBON_Y_ACT = 0.052;
 
@@ -614,26 +621,7 @@ export function buildGqaCutaway(opts: GqaCutawayOptions): CutawaySceneGeometry {
           ? SHEET_HL_DIMMED
           : SHEET_HL_NORMAL,
   );
-  b.addSheet({
-    cx: resX,
-    cy: sheetY(resInHl),
-    cz: zRow0,
-    ex: 0.72,
-    ey: SHEET_THICK,
-    ez: 1.08,
-    gridCols: sim.d,
-    gridRows: clampedT,
-    sheetKind: SHEET_KIND_STANDARD,
-    role: SHEET_ROLE_RESIDUAL,
-    fp8Flag: 0,
-    highlight: resInHl,
-    seed: 1.1 + clampedT * 0.1,
-    partId: 'residual-in',
-    tensorKey: 'input',
-    atlasSlice: atlas.input,
-    registryKey: 'input',
-    cellFamily: CELL_ACTIVATION_GREEN,
-  });
+  b.sheet(resX, sheetY(resInHl), zRow0, 0.72, 1.08, sim.d, clampedT, SHEET_ROLE_RESIDUAL, resInHl, 1.1 + clampedT * 0.1, 'residual-in', CELL_ACTIVATION_GREEN, { tensorKey: 'input', atlasSlice: atlas.input, registryKey: 'input' });
 
   const resOutHl = resolveSheetHighlight(
     focusSet,
@@ -646,26 +634,7 @@ export function buildGqaCutaway(opts: GqaCutawayOptions): CutawaySceneGeometry {
           ? SHEET_HL_DIMMED
           : SHEET_HL_NORMAL,
   );
-  b.addSheet({
-    cx: resX,
-    cy: sheetY(resOutHl),
-    cz: zWO,
-    ex: 0.72,
-    ey: SHEET_THICK,
-    ez: 1.08,
-    gridCols: sim.d,
-    gridRows: clampedT,
-    sheetKind: SHEET_KIND_STANDARD,
-    role: SHEET_ROLE_RESIDUAL,
-    fp8Flag: 0,
-    highlight: resOutHl,
-    seed: 2.3 + clampedT * 0.1,
-    partId: 'residual-out',
-    tensorKey: 'residual',
-    atlasSlice: atlas.residual,
-    registryKey: 'residual',
-    cellFamily: CELL_ACTIVATION_GREEN,
-  });
+  b.sheet(resX, sheetY(resOutHl), zWO, 0.72, 1.08, sim.d, clampedT, SHEET_ROLE_RESIDUAL, resOutHl, 2.3 + clampedT * 0.1, 'residual-out', CELL_ACTIVATION_GREEN, { tensorKey: 'residual', atlasSlice: atlas.residual, registryKey: 'residual' });
 
   // Smooth continuous emerald residual bypass ribbon
   const resRibbonCol = hasCellTrace
@@ -701,26 +670,7 @@ export function buildGqaCutaway(opts: GqaCutawayOptions): CutawaySceneGeometry {
     'rmsnorm',
     activeHeadIdx !== null || activePart === 'w-q' || activePart === 'k-proj' || activePart === 'v-proj',
   );
-  b.addSheet({
-    cx: rmsX,
-    cy: sheetY(rmsHl),
-    cz: zRow0,
-    ex: rmsW,
-    ey: SHEET_THICK,
-    ez: rmsD,
-    gridCols: sim.d,
-    gridRows: clampedT,
-    sheetKind: SHEET_KIND_STANDARD,
-    role: SHEET_ROLE_NORM,
-    fp8Flag: 0,
-    highlight: rmsHl,
-    seed: 3.7,
-    partId: 'rmsnorm',
-    tensorKey: 'rmsnorm',
-    atlasSlice: atlas.rmsnorm,
-    registryKey: 'rmsnorm',
-    cellFamily: CELL_MOE_AMBER,
-  });
+  b.sheet(rmsX, sheetY(rmsHl), zRow0, rmsW, rmsD, sim.d, clampedT, SHEET_ROLE_NORM, rmsHl, 3.7, 'rmsnorm', CELL_MOE_AMBER, { tensorKey: 'rmsnorm', atlasSlice: atlas.rmsnorm, registryKey: 'rmsnorm' });
 
   // Flow Input -> RMSNorm
   const in2RmsActive = !hasCellTrace && (rmsHl === SHEET_HL_ACTIVE || activePart === 'residual-in');
@@ -743,26 +693,7 @@ export function buildGqaCutaway(opts: GqaCutawayOptions): CutawaySceneGeometry {
   const wqD = 0.86;
   const wqOnPath = activeHeadIdx !== null || activePart === 'w-q';
   const wqHl = stageHighlight('w_q', 'w-q', wqOnPath);
-  b.addSheet({
-    cx: wqX,
-    cy: sheetY(wqHl),
-    cz: zRow1,
-    ex: wqW,
-    ey: SHEET_THICK,
-    ez: wqD,
-    gridCols: sim.qConcatDim,
-    gridRows: sim.d,
-    sheetKind: SHEET_KIND_STANDARD,
-    role: SHEET_ROLE_WEIGHT,
-    fp8Flag: 0,
-    highlight: wqHl,
-    seed: 5.1 + bayId * 0.3,
-    partId: 'w-q',
-    tensorKey: 'w_q',
-    atlasSlice: atlas.wQ,
-    registryKey: 'w_q',
-    cellFamily: CELL_WEIGHT_BLUE,
-  });
+  b.sheet(wqX, sheetY(wqHl), zRow1, wqW, wqD, sim.qConcatDim, sim.d, SHEET_ROLE_WEIGHT, wqHl, 5.1 + bayId * 0.3, 'w-q', CELL_WEIGHT_BLUE, { tensorKey: 'w_q', atlasSlice: atlas.wQ, registryKey: 'w_q' });
 
   const wkX = 1.65;
   const wvX = 2.65;
@@ -771,49 +702,11 @@ export function buildGqaCutaway(opts: GqaCutawayOptions): CutawaySceneGeometry {
 
   const wkOnPath = activeHeadIdx !== null || activeKvGroup !== null || activePart === 'k-proj';
   const wkHl = stageHighlight('w_k', 'k-proj', wkOnPath);
-  b.addSheet({
-    cx: wkX,
-    cy: sheetY(wkHl),
-    cz: zRow1,
-    ex: wkvW,
-    ey: SHEET_THICK,
-    ez: wkvD,
-    gridCols: sim.nKv * sim.dHead,
-    gridRows: sim.d,
-    sheetKind: SHEET_KIND_STANDARD,
-    role: SHEET_ROLE_WEIGHT,
-    fp8Flag: 0,
-    highlight: wkHl,
-    seed: 6.4 + bayId * 0.2,
-    partId: 'k-proj',
-    tensorKey: 'w_k',
-    atlasSlice: atlas.wK,
-    registryKey: 'w_k',
-    cellFamily: CELL_WEIGHT_BLUE,
-  });
+  b.sheet(wkX, sheetY(wkHl), zRow1, wkvW, wkvD, sim.nKv * sim.dHead, sim.d, SHEET_ROLE_WEIGHT, wkHl, 6.4 + bayId * 0.2, 'k-proj', CELL_WEIGHT_BLUE, { tensorKey: 'w_k', atlasSlice: atlas.wK, registryKey: 'w_k' });
 
   const wvOnPath = activeHeadIdx !== null || activeKvGroup !== null || activePart === 'v-proj';
   const wvHl = stageHighlight('w_v', 'v-proj', wvOnPath);
-  b.addSheet({
-    cx: wvX,
-    cy: sheetY(wvHl),
-    cz: zRow1,
-    ex: wkvW,
-    ey: SHEET_THICK,
-    ez: wkvD,
-    gridCols: sim.nKv * sim.dHead,
-    gridRows: sim.d,
-    sheetKind: SHEET_KIND_STANDARD,
-    role: SHEET_ROLE_WEIGHT,
-    fp8Flag: 0,
-    highlight: wvHl,
-    seed: 7.9 + bayId * 0.2,
-    partId: 'v-proj',
-    tensorKey: 'w_v',
-    atlasSlice: atlas.wV,
-    registryKey: 'w_v',
-    cellFamily: CELL_WEIGHT_BLUE,
-  });
+  b.sheet(wvX, sheetY(wvHl), zRow1, wkvW, wkvD, sim.nKv * sim.dHead, sim.d, SHEET_ROLE_WEIGHT, wvHl, 7.9 + bayId * 0.2, 'v-proj', CELL_WEIGHT_BLUE, { tensorKey: 'w_v', atlasSlice: atlas.wV, registryKey: 'w_v' });
 
   // Smooth curves RMSNorm -> W_Q, W_K, W_V
   const projFanColor = (onPath: boolean): FlowRibbonColor =>
@@ -875,28 +768,7 @@ export function buildGqaCutaway(opts: GqaCutawayOptions): CutawaySceneGeometry {
       fallbackHl,
     );
 
-    b.addSheet({
-      cx: hx,
-      cy: sheetY(hl),
-      cz: zQComb,
-      ex: qWidth,
-      ey: SHEET_THICK,
-      ez: qDepth,
-      gridCols: sim.dHead,
-      gridRows: clampedT,
-      sheetKind: SHEET_KIND_STANDARD,
-      role: SHEET_ROLE_ACTIVATION,
-      fp8Flag: 0,
-      highlight: hl,
-      seed: bayId * 0.5 + qIdx * 0.73 + clampedT * 0.15,
-      partId: 'q-proj',
-      headIndex: qIdx,
-      kvHeadIndex: grp,
-      tensorKey: 'q',
-      atlasSlice: atlas.qHeads[qIdx],
-      registryKey: `q:${qIdx}`,
-      cellFamily: CELL_WEIGHT_BLUE,
-    });
+    b.sheet(hx, sheetY(hl), zQComb, qWidth, qDepth, sim.dHead, clampedT, SHEET_ROLE_ACTIVATION, hl, bayId * 0.5 + qIdx * 0.73 + clampedT * 0.15, 'q-proj', CELL_WEIGHT_BLUE, { headIndex: qIdx, kvHeadIndex: grp, tensorKey: 'q', atlasSlice: atlas.qHeads[qIdx], registryKey: `q:${qIdx}` });
   }
 
   // Quiet bank bracket lines behind Group 0 (Q0..Q15) and Group 1 (Q16..Q31)
@@ -968,24 +840,7 @@ export function buildGqaCutaway(opts: GqaCutawayOptions): CutawaySceneGeometry {
           ? SHEET_HL_NORMAL
           : SHEET_HL_DIMMED
         : railFallbackHl;
-      b.addSheet({
-        cx: trackX,
-        cy: 0.012,
-        cz: kvStartZ + kvTrackLen * 0.5,
-        ex: kvSliceWidth + 0.04,
-        ey: 0.024,
-        ez: kvTrackLen + 0.04,
-        gridCols: 1,
-        gridRows: 16,
-        sheetKind: SHEET_KIND_GHOST_RAIL,
-        role: SHEET_ROLE_NORM,
-        fp8Flag: 0,
-        highlight: railHl,
-        seed: kh * 2.1,
-        partId: kvPartId,
-        kvHeadIndex: khTyped,
-        cellFamily: CELL_NEUTRAL,
-      });
+      b.sheet(trackX, 0.012, kvStartZ + kvTrackLen * 0.5, kvSliceWidth + 0.04, kvTrackLen + 0.04, 1, 16, SHEET_ROLE_NORM, railHl, kh * 2.1, kvPartId, CELL_NEUTRAL, { ey: 0.024, sheetKind: SHEET_KIND_GHOST_RAIL, kvHeadIndex: khTyped });
     }
 
     // Live token slices k = 1..K (0..P-1 reused prefix + P..K-1 newly computed)
@@ -1019,53 +874,8 @@ export function buildGqaCutaway(opts: GqaCutawayOptions): CutawaySceneGeometry {
             ? OPERAND_LIFT_Y + 0.008
             : BASE_Y + 0.014;
 
-      // K slice
-      b.addSheet({
-        cx: kvKCenterX[kh],
-        cy: kvSliceY(kSliceHl),
-        cz: sz,
-        ex: kvSliceWidth,
-        ey: 0.062,
-        ez: kvSliceDepth,
-        gridCols: sim.dHead,
-        gridRows: 1,
-        sheetKind: SHEET_KIND_STANDARD,
-        role: SHEET_ROLE_KV_K,
-        fp8Flag: kvCacheFp8 ? 1 : 0,
-        highlight: kSliceHl,
-        seed: t * 1.13 + kh * 4.3 + bayId * 0.1,
-        partId: kvPartId,
-        kvHeadIndex: khTyped,
-        tensorKey: 'kv_k',
-        tokenIndex: tokIdx,
-        atlasSlice: atlas.kvK[kh][tokIdx],
-        registryKey: `kv_k:${kh}:${tokIdx}`,
-        cellFamily: CELL_ACTIVATION_GREEN,
-      });
-
-      // V slice
-      b.addSheet({
-        cx: kvVCenterX[kh],
-        cy: kvSliceY(vSliceHl),
-        cz: sz,
-        ex: kvSliceWidth,
-        ey: 0.062,
-        ez: kvSliceDepth,
-        gridCols: sim.dHead,
-        gridRows: 1,
-        sheetKind: SHEET_KIND_STANDARD,
-        role: SHEET_ROLE_KV_V,
-        fp8Flag: kvCacheFp8 ? 1 : 0,
-        highlight: vSliceHl,
-        seed: t * 1.37 + kh * 6.7 + bayId * 0.15,
-        partId: kvPartId,
-        kvHeadIndex: khTyped,
-        tensorKey: 'kv_v',
-        tokenIndex: tokIdx,
-        atlasSlice: atlas.kvV[kh][tokIdx],
-        registryKey: `kv_v:${kh}:${tokIdx}`,
-        cellFamily: CELL_SSM_CYAN,
-      });
+      b.sheet(kvKCenterX[kh], kvSliceY(kSliceHl), sz, kvSliceWidth, kvSliceDepth, sim.dHead, 1, SHEET_ROLE_KV_K, kSliceHl, t * 1.13 + kh * 4.3 + bayId * 0.1, kvPartId, CELL_ACTIVATION_GREEN, { ey: 0.062, fp8Flag: kvCacheFp8 ? 1 : 0, kvHeadIndex: khTyped, tensorKey: 'kv_k', tokenIndex: tokIdx, atlasSlice: atlas.kvK[kh][tokIdx], registryKey: `kv_k:${kh}:${tokIdx}` });
+      b.sheet(kvVCenterX[kh], kvSliceY(vSliceHl), sz, kvSliceWidth, kvSliceDepth, sim.dHead, 1, SHEET_ROLE_KV_V, vSliceHl, t * 1.37 + kh * 6.7 + bayId * 0.15, kvPartId, CELL_SSM_CYAN, { ey: 0.062, fp8Flag: kvCacheFp8 ? 1 : 0, kvHeadIndex: khTyped, tensorKey: 'kv_v', tokenIndex: tokIdx, atlasSlice: atlas.kvV[kh][tokIdx], registryKey: `kv_v:${kh}:${tokIdx}` });
     }
 
     // Smooth write ribbons W_K -> K_kh and W_V -> V_kh
@@ -1138,28 +948,7 @@ export function buildGqaCutaway(opts: GqaCutawayOptions): CutawaySceneGeometry {
       scoresFallbackHl,
     );
 
-    b.addSheet({
-      cx: scoresX[grp],
-      cy: sheetY(scoresHl, true),
-      cz: zScores,
-      ex: scoreWidthX,
-      ey: SHEET_THICK,
-      ez: scoreDepthZ,
-      gridCols: keyCount,
-      gridRows: clampedT,
-      sheetKind: SHEET_KIND_CAUSAL_SCORES,
-      role: SHEET_ROLE_SCORES,
-      fp8Flag: 0,
-      highlight: scoresHl,
-      seed: 11.3 + grp * 3.7 + keyCount * 0.4,
-      partId: 'attn-scores',
-      headIndex: grpHead,
-      kvHeadIndex: grpTyped,
-      tensorKey: 'scores',
-      atlasSlice: atlas.scores[grp],
-      registryKey: `scores:${grp}`,
-      cellFamily: CELL_ACTIVATION_GREEN,
-    });
+    b.sheet(scoresX[grp], sheetY(scoresHl, true), zScores, scoreWidthX, scoreDepthZ, keyCount, clampedT, SHEET_ROLE_SCORES, scoresHl, 11.3 + grp * 3.7 + keyCount * 0.4, 'attn-scores', CELL_ACTIVATION_GREEN, { sheetKind: SHEET_KIND_CAUSAL_SCORES, headIndex: grpHead, kvHeadIndex: grpTyped, tensorKey: 'scores', atlasSlice: atlas.scores[grp], registryKey: `scores:${grp}` });
 
     const softmaxFallbackHl =
       activePart === 'softmax'
@@ -1177,28 +966,7 @@ export function buildGqaCutaway(opts: GqaCutawayOptions): CutawaySceneGeometry {
       softmaxFallbackHl,
     );
 
-    b.addSheet({
-      cx: softmaxX[grp],
-      cy: sheetY(softmaxHl, true),
-      cz: zScores,
-      ex: scoreWidthX,
-      ey: SHEET_THICK,
-      ez: scoreDepthZ,
-      gridCols: keyCount,
-      gridRows: clampedT,
-      sheetKind: SHEET_KIND_CAUSAL_SOFTMAX,
-      role: SHEET_ROLE_SOFTMAX,
-      fp8Flag: 0,
-      highlight: softmaxHl,
-      seed: 17.5 + grp * 5.1 + keyCount * 0.3,
-      partId: 'softmax',
-      headIndex: grpHead,
-      kvHeadIndex: grpTyped,
-      tensorKey: 'softmax',
-      atlasSlice: atlas.softmax[grp],
-      registryKey: `softmax:${grp}`,
-      cellFamily: CELL_MOE_AMBER,
-    });
+    b.sheet(softmaxX[grp], sheetY(softmaxHl, true), zScores, scoreWidthX, scoreDepthZ, keyCount, clampedT, SHEET_ROLE_SOFTMAX, softmaxHl, 17.5 + grp * 5.1 + keyCount * 0.3, 'softmax', CELL_MOE_AMBER, { sheetKind: SHEET_KIND_CAUSAL_SOFTMAX, headIndex: grpHead, kvHeadIndex: grpTyped, tensorKey: 'softmax', atlasSlice: atlas.softmax[grp], registryKey: `softmax:${grp}` });
 
     // Smooth curve Q_comb (or specific selected Q_i!) -> Scores_grp
     const qSourceX =
@@ -1272,27 +1040,7 @@ export function buildGqaCutaway(opts: GqaCutawayOptions): CutawaySceneGeometry {
       vOutFallbackHl,
     );
 
-    b.addSheet({
-      cx: vOutX[grp],
-      cy: sheetY(vOutHl, true),
-      cz: zVOut,
-      ex: vOutW,
-      ey: SHEET_THICK,
-      ez: 0.54,
-      gridCols: 16 * sim.dHead,
-      gridRows: clampedT,
-      sheetKind: SHEET_KIND_STANDARD,
-      role: SHEET_ROLE_ACTIVATION,
-      fp8Flag: 0,
-      highlight: vOutHl,
-      seed: 23.1 + grp * 2.9 + clampedT * 0.2,
-      partId: 'weighted-v',
-      kvHeadIndex: grpTyped,
-      tensorKey: 'v_out',
-      atlasSlice: atlas.vOut[grp],
-      registryKey: `v_out:${grp}`,
-      cellFamily: CELL_ACTIVATION_GREEN,
-    });
+    b.sheet(vOutX[grp], sheetY(vOutHl, true), zVOut, vOutW, 0.54, 16 * sim.dHead, clampedT, SHEET_ROLE_ACTIVATION, vOutHl, 23.1 + grp * 2.9 + clampedT * 0.2, 'weighted-v', CELL_ACTIVATION_GREEN, { kvHeadIndex: grpTyped, tensorKey: 'v_out', atlasSlice: atlas.vOut[grp], registryKey: `v_out:${grp}` });
 
     // Ribbon Softmax_grp -> V Out_grp
     const sm2vActive = !hasCellTrace && (isGrpActive || activePart === 'softmax' || activePart === 'weighted-v');
@@ -1333,26 +1081,7 @@ export function buildGqaCutaway(opts: GqaCutawayOptions): CutawaySceneGeometry {
   const concatD = 0.50;
   const concatOnPath = activeHeadIdx !== null || activeKvGroup !== null || activePart === 'weighted-v' || activePart === 'o-proj';
   const concatHl = stageHighlight('concat', 'concat', concatOnPath);
-  b.addSheet({
-    cx: concatX,
-    cy: sheetY(concatHl, true),
-    cz: zConcat,
-    ex: concatW,
-    ey: SHEET_THICK,
-    ez: concatD,
-    gridCols: sim.qConcatDim,
-    gridRows: clampedT,
-    sheetKind: SHEET_KIND_STANDARD,
-    role: SHEET_ROLE_ACTIVATION,
-    fp8Flag: 0,
-    highlight: concatHl,
-    seed: 29.4 + clampedT * 0.2,
-    partId: 'concat',
-    tensorKey: 'concat',
-    atlasSlice: atlas.concat,
-    registryKey: 'concat',
-    cellFamily: CELL_ACTIVATION_GREEN,
-  });
+  b.sheet(concatX, sheetY(concatHl, true), zConcat, concatW, concatD, sim.qConcatDim, clampedT, SHEET_ROLE_ACTIVATION, concatHl, 29.4 + clampedT * 0.2, 'concat', CELL_ACTIVATION_GREEN, { tensorKey: 'concat', atlasSlice: atlas.concat, registryKey: 'concat' });
 
   for (let grp = 0; grp < 2; grp++) {
     const laneOn = !hasCellTrace && (activeKvGroup === grp || activePart === 'weighted-v' || activePart === 'concat');
@@ -1377,26 +1106,7 @@ export function buildGqaCutaway(opts: GqaCutawayOptions): CutawaySceneGeometry {
   const woD = 0.84;
   const woOnPath = activeHeadIdx !== null || activeKvGroup !== null || activePart === 'concat' || activePart === 'residual-out';
   const woHl = stageHighlight('w_o', 'o-proj', woOnPath);
-  b.addSheet({
-    cx: woX,
-    cy: sheetY(woHl, true),
-    cz: zWO,
-    ex: woW,
-    ey: SHEET_THICK,
-    ez: woD,
-    gridCols: sim.qConcatDim,
-    gridRows: sim.d,
-    sheetKind: SHEET_KIND_STANDARD,
-    role: SHEET_ROLE_WEIGHT,
-    fp8Flag: 0,
-    highlight: woHl,
-    seed: 37.2 + bayId * 0.4,
-    partId: 'o-proj',
-    tensorKey: 'w_o',
-    atlasSlice: atlas.wO,
-    registryKey: 'w_o',
-    cellFamily: CELL_WEIGHT_BLUE,
-  });
+  b.sheet(woX, sheetY(woHl, true), zWO, woW, woD, sim.qConcatDim, sim.d, SHEET_ROLE_WEIGHT, woHl, 37.2 + bayId * 0.4, 'o-proj', CELL_WEIGHT_BLUE, { tensorKey: 'w_o', atlasSlice: atlas.wO, registryKey: 'w_o' });
 
   const c2oActive = !hasCellTrace && (woOnPath || activePart === 'o-proj');
   b.flow.addCubicXZ(
@@ -1482,137 +1192,32 @@ export function buildGqaCutaway(opts: GqaCutawayOptions): CutawaySceneGeometry {
   const g0Tag = formatQueryHeadId(group0Head);
   const g1Tag = formatQueryHeadId(group1Head);
 
-  b.landmarks.push(
-    // Primary exterior labels (1-3 words, strictly outside sheet edges, zero face occlusion)
-    { id: 'g-res-in', label: 'Input (2,688)', world: [resX, 0.08, zRow0 - 0.68], partId: 'residual-in', align: 'top', tier: 'primary' },
-    { id: 'g-rmsnorm', label: 'RMSNorm', world: [rmsX, 0.08, zRow0 - 0.40], partId: 'rmsnorm', align: 'top', tier: 'primary', tone: isFp8Mode ? 'gold' : 'default' },
-    { id: 'g-wq', label: 'W_Q', world: [wqX - wqW * 0.5 - 0.18, 0.08, zRow1], partId: 'w-q', align: 'left', tier: 'primary', tone: isFp8Mode ? 'gold' : 'default' },
-    { id: 'g-wk', label: 'W_K', world: [wkX, 0.08, zRow1 - 0.48], partId: 'k-proj', align: 'top', tier: 'primary', tone: isFp8Mode ? 'gold' : 'default' },
-    { id: 'g-wv', label: 'W_V', world: [wvX, 0.08, zRow1 - 0.48], partId: 'v-proj', align: 'top', tier: 'primary', tone: isFp8Mode ? 'gold' : 'default' },
-
-    {
-      id: 'g-q0',
-      label: grp0Selected ? `Q₀..Q₁₅ · ${selectedHeadLabel}` : 'Q₀..Q₁₅ (×16)',
-      world: [qGroupCenterX[0], 0.08, zQComb - qDepth * 0.5 - 0.24],
-      partId: grp0Selected ? activePart ?? 'q-proj' : 'q-proj',
-      align: 'top',
-      tier: 'primary',
-    },
-    {
-      id: 'g-q1',
-      label: grp1Selected ? `Q₁₆..Q₃₁ · ${selectedHeadLabel}` : 'Q₁₆..Q₃₁ (×16)',
-      world: [qGroupCenterX[1], 0.08, zQComb - qDepth * 0.5 - 0.24],
-      partId: grp1Selected ? activePart ?? 'q-proj' : 'q-proj',
-      align: 'top',
-      tier: 'primary',
-    },
-
-    {
-      id: 'g-kv0',
-      label: isIncremental
-        ? kvCacheFp8
-          ? `KV₀ · FP8 (${prefixCount}+${clampedT})`
-          : `KV₀ (${prefixCount} cached + ${clampedT})`
-        : kvCacheFp8
-          ? `KV₀ · FP8 (T=${clampedT})`
-          : `KV₀ (T=${clampedT})`,
-      world: [kvPairCenterX[0], 0.08, kvStartZ - 0.18],
-      partId: 'kv-head-0',
-      align: 'top',
-      tier: 'primary',
-      tone: kvCacheFp8 ? 'muted' : 'cyan',
-    },
-    {
-      id: 'g-kv1',
-      label: isIncremental
-        ? kvCacheFp8
-          ? `KV₁ · FP8 (${prefixCount}+${clampedT})`
-          : `KV₁ (${prefixCount} cached + ${clampedT})`
-        : kvCacheFp8
-          ? `KV₁ · FP8 (T=${clampedT})`
-          : `KV₁ (T=${clampedT})`,
-      world: [kvPairCenterX[1], 0.08, kvStartZ - 0.18],
-      partId: 'kv-head-1',
-      align: 'top',
-      tier: 'primary',
-      tone: kvCacheFp8 ? 'muted' : 'cyan',
-    },
-
-    // Active head tags on Scores & Softmax (rectangular S×K in incremental decode)
-    {
-      id: 'g-scores',
-      label: grp0Selected
-        ? `Scores · ${g0Tag} (${clampedT}×${keyCount})`
-        : `Scores (${clampedT}×${keyCount})`,
-      world: [scoresX[0] - scoreWidthX * 0.5 - 0.16, 0.08, zScores],
-      partId: 'attn-scores',
-      align: 'left',
-      tier: 'primary',
-    },
-    {
-      id: 'g-softmax',
-      label: grp1Selected ? `Softmax · ${g1Tag}` : 'Softmax',
-      world: [5.62, 0.08, zScores],
-      partId: 'softmax',
-      align: 'right',
-      tier: 'primary',
-    },
-
-    { id: 'g-vout', label: 'V Out', world: [vOutX[0] - vOutW * 0.5 - 0.16, 0.08, zVOut], partId: 'weighted-v', align: 'left', tier: 'primary' },
-    { id: 'g-concat', label: 'Concat [4,096]', world: [concatX - concatW * 0.5 - 0.16, 0.08, zConcat], partId: 'concat', align: 'left', tier: 'primary' },
-    { id: 'g-oproj', label: 'W_O', world: [woX - woW * 0.5 - 0.16, 0.08, zWO], partId: 'o-proj', align: 'left', tier: 'primary', tone: isFp8Mode ? 'gold' : 'default' },
-    { id: 'g-res-out', label: '+ Residual', world: [resX, 0.08, zWO + 0.68], partId: 'residual-out', align: 'bottom', tier: 'primary' },
-
-    // Progressive detail labels (revealed on hover, selection, or close zoom!)
-    {
-      id: 'g-nope',
-      label: 'NoPE · order from Mamba-2',
-      world: [rmsX + rmsW * 0.5 + 0.25, 0.08, zRow0 - 0.45],
-      partId: 'rmsnorm',
-      align: 'right',
-      tier: 'detail',
-      tone: 'cyan',
-    },
-    {
-      id: 'g-wq-shape',
-      label: isFp8Mode ? '2,688 → 4,096 · BF16' : '2,688 → 4,096',
-      world: [wqX, 0.08, zRow1 - wqD * 0.5 - 0.16],
-      partId: 'w-q',
-      align: 'top',
-      tier: 'detail',
-      tone: isFp8Mode ? 'gold' : 'default',
-    },
-    {
-      id: 'g-wo-shape',
-      label: isFp8Mode ? '4,096 → 2,688 · BF16' : '4,096 → 2,688',
-      world: [woX, 0.08, zWO + woD * 0.5 + 0.18],
-      partId: 'o-proj',
-      align: 'bottom',
-      tier: 'detail',
-      tone: isFp8Mode ? 'gold' : 'default',
-    },
-  );
-
-  // Additional concise active-group head tag beside the focused group's Scores / Softmax sheet
-  if (grp0Selected) {
-    b.landmarks.push({
-      id: 'g-softmax-active',
-      label: `Softmax · ${g0Tag}`,
-      world: [softmaxX[0], 0.08, zScores - scoreDepthZ * 0.5 - 0.14],
-      partId: 'softmax',
-      align: 'top',
-      tier: 'primary',
-    });
-  } else if (grp1Selected) {
-    b.landmarks.push({
-      id: 'g-scores-active',
-      label: `Scores · ${g1Tag} (${clampedT}×${keyCount})`,
-      world: [scoresX[1], 0.08, zScores - scoreDepthZ * 0.5 - 0.14],
-      partId: 'attn-scores',
-      align: 'top',
-      tier: 'primary',
-    });
-  }
+  const goldOrDef = isFp8Mode ? 'gold' : 'default';
+  const kvTone = kvCacheFp8 ? 'muted' : 'cyan';
+  const kvLbl = (k: '₀' | '₁') =>
+    isIncremental
+      ? kvCacheFp8 ? `KV${k} · FP8 (${prefixCount}+${clampedT})` : `KV${k} (${prefixCount} cached + ${clampedT})`
+      : kvCacheFp8 ? `KV${k} · FP8 (T=${clampedT})` : `KV${k} (T=${clampedT})`;
+  b.addLandmark('g-res-in', 'Input (2,688)', [resX, 0.08, zRow0 - 0.68], 'residual-in', 'top');
+  b.addLandmark('g-rmsnorm', 'RMSNorm', [rmsX, 0.08, zRow0 - 0.40], 'rmsnorm', 'top', 'primary', goldOrDef);
+  b.addLandmark('g-wq', 'W_Q', [wqX - wqW * 0.5 - 0.18, 0.08, zRow1], 'w-q', 'left', 'primary', goldOrDef);
+  b.addLandmark('g-wk', 'W_K', [wkX, 0.08, zRow1 - 0.48], 'k-proj', 'top', 'primary', goldOrDef);
+  b.addLandmark('g-wv', 'W_V', [wvX, 0.08, zRow1 - 0.48], 'v-proj', 'top', 'primary', goldOrDef);
+  b.addLandmark('g-q0', grp0Selected ? `Q₀..Q₁₅ · ${selectedHeadLabel}` : 'Q₀..Q₁₅ (×16)', [qGroupCenterX[0], 0.08, zQComb - qDepth * 0.5 - 0.24], grp0Selected ? activePart ?? 'q-proj' : 'q-proj', 'top');
+  b.addLandmark('g-q1', grp1Selected ? `Q₁₆..Q₃₁ · ${selectedHeadLabel}` : 'Q₁₆..Q₃₁ (×16)', [qGroupCenterX[1], 0.08, zQComb - qDepth * 0.5 - 0.24], grp1Selected ? activePart ?? 'q-proj' : 'q-proj', 'top');
+  b.addLandmark('g-kv0', kvLbl('₀'), [kvPairCenterX[0], 0.08, kvStartZ - 0.18], 'kv-head-0', 'top', 'primary', kvTone);
+  b.addLandmark('g-kv1', kvLbl('₁'), [kvPairCenterX[1], 0.08, kvStartZ - 0.18], 'kv-head-1', 'top', 'primary', kvTone);
+  b.addLandmark('g-scores', grp0Selected ? `Scores · ${g0Tag} (${clampedT}×${keyCount})` : `Scores (${clampedT}×${keyCount})`, [scoresX[0] - scoreWidthX * 0.5 - 0.16, 0.08, zScores], 'attn-scores', 'left');
+  b.addLandmark('g-softmax', grp1Selected ? `Softmax · ${g1Tag}` : 'Softmax', [5.62, 0.08, zScores], 'softmax', 'right');
+  b.addLandmark('g-vout', 'V Out', [vOutX[0] - vOutW * 0.5 - 0.16, 0.08, zVOut], 'weighted-v', 'left');
+  b.addLandmark('g-concat', 'Concat [4,096]', [concatX - concatW * 0.5 - 0.16, 0.08, zConcat], 'concat', 'left');
+  b.addLandmark('g-oproj', 'W_O', [woX - woW * 0.5 - 0.16, 0.08, zWO], 'o-proj', 'left', 'primary', goldOrDef);
+  b.addLandmark('g-res-out', '+ Residual', [resX, 0.08, zWO + 0.68], 'residual-out', 'bottom');
+  b.addLandmark('g-nope', 'NoPE · order from Mamba-2', [rmsX + rmsW * 0.5 + 0.25, 0.08, zRow0 - 0.45], 'rmsnorm', 'right', 'detail', 'cyan');
+  b.addLandmark('g-wq-shape', isFp8Mode ? '2,688 → 4,096 · BF16' : '2,688 → 4,096', [wqX, 0.08, zRow1 - wqD * 0.5 - 0.16], 'w-q', 'top', 'detail', goldOrDef);
+  b.addLandmark('g-wo-shape', isFp8Mode ? '4,096 → 2,688 · BF16' : '4,096 → 2,688', [woX, 0.08, zWO + woD * 0.5 + 0.18], 'o-proj', 'bottom', 'detail', goldOrDef);
+  if (grp0Selected) b.addLandmark('g-softmax-active', `Softmax · ${g0Tag}`, [softmaxX[0], 0.08, zScores - scoreDepthZ * 0.5 - 0.14], 'softmax', 'top');
+  else if (grp1Selected) b.addLandmark('g-scores-active', `Scores · ${g1Tag} (${clampedT}×${keyCount})`, [scoresX[1], 0.08, zScores - scoreDepthZ * 0.5 - 0.14], 'attn-scores', 'top');
 
   // Subtle architectural dimension calipers (dynamically attached to active KV group when focused)
   const calGrp: 0 | 1 = activeKvGroup ?? 0;
@@ -1734,192 +1339,64 @@ function buildGqaPartCatalog(
     ? 'Production precision metadata (§4.2): GQA compute BF16, KV storage FP8 · Live cells: miniature Float32 sim (d=8, 32Q/2KV, d_h=4)'
     : 'Production precision metadata: BF16 weights, activations & KV · Live cells: miniature Float32 sim (d=8, 32Q/2KV, d_h=4)';
 
-  const partCatalog: Record<string, CutawayPartInfo> = {
-    'residual-in': {
-      id: 'residual-in',
-      title: 'Residual Input (2,688)',
-      badge: `Bay ${formatBayId(bayId)} · GQA`,
-      summary:
-        'Incoming 2,688-channel residual stream (d=8 in miniature Float32 simulator) already carrying sequential order from the preceding Mamba-2 feeder layer.',
-      specs: [
-        `Preceding BF16 feeder: Bay ${formatBayId(bayId - 1)} (Mamba-2)`,
-        'NoPE: no RoPE or learned positional embedding added',
-        precisionMetaLine,
-      ],
-    },
-    rmsnorm: {
-      id: 'rmsnorm',
-      title: `Pre-Attention RMSNorm (ε = ${epsText}) · NoPE`,
-      badge: isFp8Mode ? 'BF16 (§4.2)' : 'BF16',
-      summary:
-        `Normalizes each token vector by √(mean(X²) + ${epsText}) (X_norm) then multiplies by non-unit learned scale γ → U before Q/K/V projections. Hover any cell to inspect exact Float32 math.`,
-      specs: [
-        `Production width: 2,688 · Miniature live sim: d = 8 · Effective ε = ${epsText}`,
-        precisionMetaLine,
-      ],
-    },
-    'w-q': {
-      id: 'w-q',
-      title: 'Query Projection Matrix W_Q',
-      badge: isFp8Mode ? 'BF16 (§4.2)' : 'BF16 Weights',
-      summary:
-        'Projects the normalized hidden state into 32 query heads (production 2,688 → 4,096; miniature Float32 sim 8 → 128), split across Group 0 (Q00–Q15) and Group 1 (Q16–Q31).',
-      specs: [
-        '16× wider output than W_K or W_V (exact 16:1 GQA ratio)',
-        precisionMetaLine,
-      ],
-    },
-    'q-proj': {
-      id: 'q-proj',
-      title: 'Query Heads Q₀₀..Q₃₁ (2 Groups × 16)',
-      badge: '32 Heads · 16:1 GQA',
-      summary:
-        'Thirty-two individually addressable query heads. Click any head or cell to update its group’s live Float32 Scores & Softmax textures and inspect exact dot-product equations.',
-      specs: [
-        'Group 0 (Q00–Q15) shares KV Head 0 · Group 1 (Q16–Q31) shares KV Head 1',
-        precisionMetaLine,
-      ],
-    },
-    'k-proj': {
-      id: 'k-proj',
-      title: 'Key Projection Matrix W_K (16× Narrower)',
-      badge: isFp8Mode ? 'Compute BF16 · KV FP8' : 'BF16 Weights',
-      summary:
-        'Projects hidden state down to just 2 key heads (production 2,688 → 256; miniature sim 8 → 8) — 16× narrower than W_Q — writing one shared key slice per token.',
-      specs: [
-        'Shape: production 2,688 → 256 (2 KV × 128) · live sim 8 → 8 (2 KV × 4)',
-        precisionMetaLine,
-      ],
-    },
-    'v-proj': {
-      id: 'v-proj',
-      title: 'Value Projection Matrix W_V (16× Narrower)',
-      badge: isFp8Mode ? 'Compute BF16 · KV FP8' : 'BF16 Weights',
-      summary:
-        'Projects hidden state down to 2 value heads (production 2,688 → 256; miniature sim 8 → 8), appending one shared value slice per token onto KV₀ and KV₁.',
-      specs: [
-        'Shape: production 2,688 → 256 (2 KV × 128) · live sim 8 → 8 (2 KV × 4)',
-        precisionMetaLine,
-      ],
-    },
-    'kv-head-0': {
-      id: 'kv-head-0',
-      title: `Shared KV Head 0 (${kvRangeLabel})`,
-      badge: kvCacheFp8 ? 'FP8 KV Metadata' : 'BF16 KV Metadata',
-      summary:
-        isIncremental
-          ? `Shared Key (K₀) and Value (V₀) track reusing ${prefixTokens} cached prefix slots (0 compute) plus ${clampedT} newly appended slot(s), attended by all 16 query heads in Group 0 (Q00–Q15).`
-          : 'Shared Key (K₀) and Value (V₀) history track attended by all 16 query heads in Group 0 (Q00–Q15). Hover any token slice cell to inspect its exact Float32 projection.',
-      specs: [
-        `Shared by 16 query heads: Q00–Q15 (16:1 GQA sharing)`,
-        `This GQA bay (KV₀ + KV₁): ${perBayKiB} KiB at K=${keyTokens} (${perBaySlope})`,
-        precisionMetaLine,
-      ],
-    },
-    'kv-head-1': {
-      id: 'kv-head-1',
-      title: `Shared KV Head 1 (${kvRangeLabel})`,
-      badge: kvCacheFp8 ? 'FP8 KV Metadata' : 'BF16 KV Metadata',
-      summary:
-        isIncremental
-          ? `Shared Key (K₁) and Value (V₁) track reusing ${prefixTokens} cached prefix slots (0 compute) plus ${clampedT} newly appended slot(s), attended by all 16 query heads in Group 1 (Q16–Q31).`
-          : 'Shared Key (K₁) and Value (V₁) history track attended by all 16 query heads in Group 1 (Q16–Q31). Hover any token slice cell to inspect its exact Float32 projection.',
-      specs: [
-        `Shared by 16 query heads: Q16–Q31 (16:1 GQA sharing)`,
-        `This GQA bay (KV₀ + KV₁): ${perBayKiB} KiB at K=${keyTokens} (${perBaySlope})`,
-        precisionMetaLine,
-      ],
-    },
-    'attn-scores': {
-      id: 'attn-scores',
-      title: `Causal Attention Scores QKᵀ / √d (${attnShapeLabel})`,
-      badge: `${g0Tag} | ${g1Tag}`,
-      summary:
-        isIncremental
-          ? `Live rectangular [${clampedT}×${keyTokens}] Float32 score matrix: ${clampedT} newly computed query row(s) attending across ${prefixTokens} reused prefix keys + ${clampedT} new key(s).`
-          : 'Live Float32 scaled dot-product score matrices for the active head in each group. Hover or click any cell (q, k) to trace Q[:, q] · K[:, k] / √d or inspect masked −∞ upper-triangle cells.',
-      specs: [
-        `Showing live matrices for Group 0: ${g0Tag} and Group 1: ${g1Tag}`,
-        isIncremental
-          ? `Cached incremental attention: ${clampedT} query row(s) × ${keyTokens} keys (no recomputed prefix rows)`
-          : 'Causal mask strictly sets col > row (future tokens) to −∞',
-        precisionMetaLine,
-      ],
-    },
-    softmax: {
-      id: 'softmax',
-      title: `Causal Mask & Row-Wise Softmax (${attnShapeLabel})`,
-      badge: `${g0Tag} | ${g1Tag}`,
-      summary:
-        'Live numerically stable row-wise Softmax over causal keys 0..q so each row sums to 1.000 (upper triangle strictly 0.000). Hover any cell to inspect exact exponential weights.',
-      specs: [
-        `Showing live probabilities for Group 0: ${g0Tag} and Group 1: ${g1Tag}`,
-        precisionMetaLine,
-      ],
-    },
-    'weighted-v': {
-      id: 'weighted-v',
-      title: 'Weighted Value Output (2 Banks × 16 Heads)',
-      badge: isFp8Mode ? 'BF16 (§4.2)' : 'BF16',
-      summary:
-        'Multiplies each head’s Softmax weights by its group’s shared cached V track (V₀ for Q00–Q15, V₁ for Q16–Q31). Hover any cell to trace the weighted sum across cached tokens 0..q.',
-      specs: [
-        'Production: 16 × 128 = 2,048/bank · Live sim: 16 × 4 = 64/bank',
-        precisionMetaLine,
-      ],
-    },
-    concat: {
-      id: 'concat',
-      title: 'Concatenate 32 Heads [4,096]',
-      badge: '32 Heads Concat',
-      summary:
-        'Concatenates all 32 per-head weighted value outputs side-by-side (production 32×128 = 4,096 ≠ 2,688; live sim 32×4 = 128 ≠ 8) before down-projecting through W_O.',
-      specs: [
-        'Explicitly wider than model residual width until W_O restores d',
-        precisionMetaLine,
-      ],
-    },
-    'o-proj': {
-      id: 'o-proj',
-      title: 'Output Projection W_O (4,096 → 2,688)',
-      badge: isFp8Mode ? 'BF16 (§4.2)' : 'BF16 Weights',
-      summary:
-        'Projects the concatenated 32-head output back to model residual width (production 4,096 → 2,688; live sim 128 → 8) before merging onto Input X.',
-      specs: [
-        'Production shape: 4,096 × 2,688 (~11.0M params) · Live sim: 8 × 128',
-        precisionMetaLine,
-      ],
-    },
-    'residual-out': {
-      id: 'residual-out',
-      title: '+ Residual Stream Merge (Y = X + Attn_out)',
-      badge: 'Y = X + Attn',
-      summary:
-        'Adds the projected GQA update back onto the continuous residual highway. Hover any cell (ch, t) to see exact X[ch,t] + Attn_out[ch,t] = Y[ch,t] Float32 values.',
-      specs: [
-        'Operation: Y = X + W_O(Concat(Attn(RMSNorm(X))))',
-        precisionMetaLine,
-      ],
-    },
+  const partCatalog: Record<string, CutawayPartInfo> = {};
+  const addPart = (id: string, title: string, badge: string, summary: string, specs: string[]) => {
+    partCatalog[id] = { id, title, badge, summary, specs };
   };
-
+  addPart('residual-in', 'Residual Input (2,688)', `Bay ${formatBayId(bayId)} · GQA`,
+    'Incoming 2,688-channel residual stream (d=8 in miniature Float32 simulator) already carrying sequential order from the preceding Mamba-2 feeder layer.',
+    [`Preceding BF16 feeder: Bay ${formatBayId(bayId - 1)} (Mamba-2)`, 'NoPE: no RoPE or learned positional embedding added', precisionMetaLine]);
+  addPart('rmsnorm', `Pre-Attention RMSNorm (ε = ${epsText}) · NoPE`, isFp8Mode ? 'BF16 (§4.2)' : 'BF16',
+    `Normalizes each token vector by √(mean(X²) + ${epsText}) (X_norm) then multiplies by non-unit learned scale γ → U before Q/K/V projections. Hover any cell to inspect exact Float32 math.`,
+    [`Production width: 2,688 · Miniature live sim: d = 8 · Effective ε = ${epsText}`, precisionMetaLine]);
+  addPart('w-q', 'Query Projection Matrix W_Q', isFp8Mode ? 'BF16 (§4.2)' : 'BF16 Weights',
+    'Projects the normalized hidden state into 32 query heads (production 2,688 → 4,096; miniature Float32 sim 8 → 128), split across Group 0 (Q00–Q15) and Group 1 (Q16–Q31).',
+    ['16× wider output than W_K or W_V (exact 16:1 GQA ratio)', precisionMetaLine]);
+  addPart('q-proj', 'Query Heads Q₀₀..Q₃₁ (2 Groups × 16)', '32 Heads · 16:1 GQA',
+    'Thirty-two individually addressable query heads. Click any head or cell to update its group’s live Float32 Scores & Softmax textures and inspect exact dot-product equations.',
+    ['Group 0 (Q00–Q15) shares KV Head 0 · Group 1 (Q16–Q31) shares KV Head 1', precisionMetaLine]);
+  addPart('k-proj', 'Key Projection Matrix W_K (16× Narrower)', isFp8Mode ? 'Compute BF16 · KV FP8' : 'BF16 Weights',
+    'Projects hidden state down to just 2 key heads (production 2,688 → 256; miniature sim 8 → 8) — 16× narrower than W_Q — writing one shared key slice per token.',
+    ['Shape: production 2,688 → 256 (2 KV × 128) · live sim 8 → 8 (2 KV × 4)', precisionMetaLine]);
+  addPart('v-proj', 'Value Projection Matrix W_V (16× Narrower)', isFp8Mode ? 'Compute BF16 · KV FP8' : 'BF16 Weights',
+    'Projects hidden state down to 2 value heads (production 2,688 → 256; miniature sim 8 → 8), appending one shared value slice per token onto KV₀ and KV₁.',
+    ['Shape: production 2,688 → 256 (2 KV × 128) · live sim 8 → 8 (2 KV × 4)', precisionMetaLine]);
+  for (const kh of [0, 1] as const) {
+    const sub = kh === 0 ? '₀' : '₁';
+    const range = kh === 0 ? 'Q00–Q15' : 'Q16–Q31';
+    addPart(`kv-head-${kh}`, `Shared KV Head ${kh} (${kvRangeLabel})`, kvCacheFp8 ? 'FP8 KV Metadata' : 'BF16 KV Metadata',
+      isIncremental
+        ? `Shared Key (K${sub}) and Value (V${sub}) track reusing ${prefixTokens} cached prefix slots (0 compute) plus ${clampedT} newly appended slot(s), attended by all 16 query heads in Group ${kh} (${range}).`
+        : `Shared Key (K${sub}) and Value (V${sub}) history track attended by all 16 query heads in Group ${kh} (${range}). Hover any token slice cell to inspect its exact Float32 projection.`,
+      [`Shared by 16 query heads: ${range} (16:1 GQA sharing)`, `This GQA bay (KV₀ + KV₁): ${perBayKiB} KiB at K=${keyTokens} (${perBaySlope})`, precisionMetaLine]);
+  }
+  addPart('attn-scores', `Causal Attention Scores QKᵀ / √d (${attnShapeLabel})`, `${g0Tag} | ${g1Tag}`,
+    isIncremental
+      ? `Live rectangular [${clampedT}×${keyTokens}] Float32 score matrix: ${clampedT} newly computed query row(s) attending across ${prefixTokens} reused prefix keys + ${clampedT} new key(s).`
+      : 'Live Float32 scaled dot-product score matrices for the active head in each group. Hover or click any cell (q, k) to trace Q[:, q] · K[:, k] / √d or inspect masked −∞ upper-triangle cells.',
+    [`Showing live matrices for Group 0: ${g0Tag} and Group 1: ${g1Tag}`, isIncremental ? `Cached incremental attention: ${clampedT} query row(s) × ${keyTokens} keys (no recomputed prefix rows)` : 'Causal mask strictly sets col > row (future tokens) to −∞', precisionMetaLine]);
+  addPart('softmax', `Causal Mask & Row-Wise Softmax (${attnShapeLabel})`, `${g0Tag} | ${g1Tag}`,
+    'Live numerically stable row-wise Softmax over causal keys 0..q so each row sums to 1.000 (upper triangle strictly 0.000). Hover any cell to inspect exact exponential weights.',
+    [`Showing live probabilities for Group 0: ${g0Tag} and Group 1: ${g1Tag}`, precisionMetaLine]);
+  addPart('weighted-v', 'Weighted Value Output (2 Banks × 16 Heads)', isFp8Mode ? 'BF16 (§4.2)' : 'BF16',
+    'Multiplies each head’s Softmax weights by its group’s shared cached V track (V₀ for Q00–Q15, V₁ for Q16–Q31). Hover any cell to trace the weighted sum across cached tokens 0..q.',
+    ['Production: 16 × 128 = 2,048/bank · Live sim: 16 × 4 = 64/bank', precisionMetaLine]);
+  addPart('concat', 'Concatenate 32 Heads [4,096]', '32 Heads Concat',
+    'Concatenates all 32 per-head weighted value outputs side-by-side (production 32×128 = 4,096 ≠ 2,688; live sim 32×4 = 128 ≠ 8) before down-projecting through W_O.',
+    ['Explicitly wider than model residual width until W_O restores d', precisionMetaLine]);
+  addPart('o-proj', 'Output Projection W_O (4,096 → 2,688)', isFp8Mode ? 'BF16 (§4.2)' : 'BF16 Weights',
+    'Projects the concatenated 32-head output back to model residual width (production 4,096 → 2,688; live sim 128 → 8) before merging onto Input X.',
+    ['Production shape: 4,096 × 2,688 (~11.0M params) · Live sim: 8 × 128', precisionMetaLine]);
+  addPart('residual-out', '+ Residual Stream Merge (Y = X + Attn_out)', 'Y = X + Attn',
+    'Adds the projected GQA update back onto the continuous residual highway. Hover any cell (ch, t) to see exact X[ch,t] + Attn_out[ch,t] = Y[ch,t] Float32 values.',
+    ['Operation: Y = X + W_O(Concat(Attn(RMSNorm(X))))', precisionMetaLine]);
   for (let i = 0; i < 32; i++) {
     const kv = kvHeadForQueryHead(i);
     const label = formatQueryHeadId(i);
     const groupRange = kv === 0 ? 'Q00–Q15' : 'Q16–Q31';
-    partCatalog[`q-head-${i}`] = {
-      id: `q-head-${i}`,
-      title: `Query Head ${label} → Shared KV Head ${kv}`,
-      badge: `Group ${kv} · 16:1 GQA`,
-      summary:
-        `Query head ${label} attends across all ${keyTokens} cached tokens in Shared KV Head ${kv} (shared with ${groupRange}). Group ${kv}’s Scores & Softmax sheets now display ${label}’s live Float32 matrices.`,
-      specs: [
-        `Mapping: ${label} → KV Head ${kv} (K${kv}, V${kv} · ${keyTokens} live slices, ${kvCacheFp8 ? 'FP8 metadata' : 'BF16 metadata'})`,
-        `Live Scores & Softmax: ${attnShapeLabel} ${isIncremental ? 'rectangular cached' : 'lower-triangular'} Float32 attention`,
-        `Output slice: production [${i * 128}..${(i + 1) * 128 - 1}] · live sim [${i * 4}..${(i + 1) * 4 - 1}]`,
-        precisionMetaLine,
-      ],
-    };
+    addPart(`q-head-${i}`, `Query Head ${label} → Shared KV Head ${kv}`, `Group ${kv} · 16:1 GQA`,
+      `Query head ${label} attends across all ${keyTokens} cached tokens in Shared KV Head ${kv} (shared with ${groupRange}). Group ${kv}’s Scores & Softmax sheets now display ${label}’s live Float32 matrices.`,
+      [`Mapping: ${label} → KV Head ${kv} (K${kv}, V${kv} · ${keyTokens} live slices, ${kvCacheFp8 ? 'FP8 metadata' : 'BF16 metadata'})`, `Live Scores & Softmax: ${attnShapeLabel} ${isIncremental ? 'rectangular cached' : 'lower-triangular'} Float32 attention`, `Output slice: production [${i * 128}..${(i + 1) * 128 - 1}] · live sim [${i * 4}..${(i + 1) * 4 - 1}]`, precisionMetaLine]);
   }
 
   return partCatalog;

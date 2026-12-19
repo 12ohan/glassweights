@@ -26,18 +26,15 @@ import { HYBRID_OVERRIDE_PATTERN, NEMOTRON_SPEC, type Kind, type PrecisionMode }
 import {
   GQA_SIM_CONFIG,
   runGqaSim,
-  type GqaSimFixture,
   type GqaSimResult,
 } from './gqaSim';
 import {
   MAMBA_SIM_CONFIG,
   runMambaSim,
-  type MambaSimFixture,
   type MambaSimResult,
 } from './mambaSim';
 import {
   runMoeSim,
-  type MoeSimFixture,
   type MoeSimResult,
 } from './moeSim';
 import {
@@ -71,7 +68,11 @@ import type {
   MambaLayerBoundaryState,
 } from './cacheContracts';
 
-const DEFAULT_DECODE_MAX_TOKENS = 16 as const;
+export const DEFAULT_DECODE_MAX_TOKENS = 16 as const;
+/** Upper configurable AR decode horizon supported for Nano extended decode sessions. */
+export const MAX_DECODE_MAX_TOKENS = 48 as const;
+/** Stride-4 checkpoint compaction cadence engaged when `maxTokens > 16`. */
+export const DECODE_COMPACTION_STRIDE = 4 as const;
 /** Maximum number of newly arrived tokens `S` accepted by a single incremental decode step. */
 export const MAX_INCREMENTAL_STEP_TOKENS = 16 as const;
 const DEFAULT_DECODE_PRECISION_METADATA: PrecisionMode = 'fp8_selective';
@@ -420,63 +421,52 @@ export function validateDecodeCacheState(
 
   const expectedConvLen = MAMBA_SIM_CONFIG.convDim * MAMBA_SIM_CONFIG.convKernel;
   const expectedSsmLen = MAMBA_SIM_CONFIG.nHeads * MAMBA_SIM_CONFIG.dHead * MAMBA_SIM_CONFIG.dState;
-
-  for (let bayId = 1; bayId <= pattern.length; bayId++) {
-    if (pattern[bayId - 1] === 'E' && !moeSet.has(bayId)) {
-      throw new RangeError(`Missing MoE bay ${bayId}`);
-    }
-    if (pattern[bayId - 1] !== 'M') continue;
-    const m = state.mambaStates.get(bayId);
-    if (!m) {
-      throw new RangeError(`Decode cache missing Mamba-2 state for bay ${bayId}`);
-    }
-    if (m.bayId !== bayId || m.kind !== 'M' ||
-      m.storageDtypeMetadata.conv1d !== 'bf16' || m.storageDtypeMetadata.ssm !== 'fp32') {
-      throw new TypeError(`Mamba state metadata mismatch at bay ${bayId}`);
-    }
-    if (
-      m.convDim !== MAMBA_SIM_CONFIG.convDim ||
-      m.convKernel !== MAMBA_SIM_CONFIG.convKernel ||
-      m.nHeads !== MAMBA_SIM_CONFIG.nHeads ||
-      m.dHead !== MAMBA_SIM_CONFIG.dHead ||
-      m.dState !== MAMBA_SIM_CONFIG.dState
-    ) {
-      throw new RangeError(`Mamba state dimension mismatch at bay ${bayId}`);
-    }
-    check(m.convState.length, expectedConvLen, `Mamba bay ${bayId} convState length`);
-    check(m.ssmState.length, expectedSsmLen, `Mamba bay ${bayId} ssmState length`);
-    check(m.processedTokens, state.processedTokens, `Mamba bay ${bayId} processedTokens`);
-    checkMambaBuffers(m, state.processedTokens, bayId);
-    registerUniqueBuffer(m.convState, `mamba[${bayId}].convState`);
-    registerUniqueBuffer(m.ssmState, `mamba[${bayId}].ssmState`);
-  }
-
   const kvRows = GQA_SIM_CONFIG.nKv * GQA_SIM_CONFIG.dHead;
   const expectedKvLen = kvRows * state.maxTokens;
+
   for (let bayId = 1; bayId <= pattern.length; bayId++) {
-    if (pattern[bayId - 1] !== '*') continue;
-    const g = state.gqaCaches.get(bayId);
-    if (!g) {
-      throw new RangeError(`Decode cache missing GQA KV cache for bay ${bayId}`);
-    }
-    if (g.bayId !== bayId || g.kind !== '*' || g.storageDtypeMetadata !== kvDtype ||
-      !(g.K instanceof Float32Array && g.V instanceof Float32Array)) {
-      throw new TypeError(`GQA KV cache metadata mismatch at bay ${bayId}`);
-    }
-    if (g.nKv !== GQA_SIM_CONFIG.nKv || g.dHead !== GQA_SIM_CONFIG.dHead) {
-      throw new RangeError(`GQA KV cache head dimension mismatch at bay ${bayId}`);
-    }
-    check(g.seqLen, state.processedTokens, `GQA bay ${bayId} seqLen`);
-    check(g.maxTokens, state.maxTokens, `GQA bay ${bayId} maxTokens`);
-    check(g.K.length, expectedKvLen, `GQA bay ${bayId} K length`);
-    check(g.V.length, expectedKvLen, `GQA bay ${bayId} V length`);
-    registerUniqueBuffer(g.K, `gqa[${bayId}].K`);
-    registerUniqueBuffer(g.V, `gqa[${bayId}].V`);
-    for (let row = 0; row < kvRows; row++) {
-      const off = row * g.maxTokens;
-      for (let k = 0; k < g.seqLen; k++) {
-        if (!Number.isFinite(g.K[off + k]) || !Number.isFinite(g.V[off + k])) {
-          throw new RangeError(`Non-finite GQA KV at bay ${bayId}[${row},${k}]`);
+    const ch = pattern[bayId - 1];
+    if (ch === 'E') {
+      if (!moeSet.has(bayId)) throw new RangeError(`Missing MoE bay ${bayId}`);
+    } else if (ch === 'M') {
+      const m = state.mambaStates.get(bayId);
+      if (!m) throw new RangeError(`Missing Mamba bay ${bayId}`);
+      if (m.bayId !== bayId || m.kind !== 'M' ||
+        m.storageDtypeMetadata.conv1d !== 'bf16' || m.storageDtypeMetadata.ssm !== 'fp32') {
+        throw new TypeError(`Mamba metadata mismatch at bay ${bayId}`);
+      }
+      if (m.convDim !== MAMBA_SIM_CONFIG.convDim || m.convKernel !== MAMBA_SIM_CONFIG.convKernel ||
+        m.nHeads !== MAMBA_SIM_CONFIG.nHeads || m.dHead !== MAMBA_SIM_CONFIG.dHead || m.dState !== MAMBA_SIM_CONFIG.dState) {
+        throw new RangeError(`Mamba dimension mismatch at bay ${bayId}`);
+      }
+      check(m.convState.length, expectedConvLen, `Mamba bay ${bayId} convState length`);
+      check(m.ssmState.length, expectedSsmLen, `Mamba bay ${bayId} ssmState length`);
+      check(m.processedTokens, state.processedTokens, `Mamba bay ${bayId} processedTokens`);
+      checkMambaBuffers(m, state.processedTokens, bayId);
+      registerUniqueBuffer(m.convState, `mamba[${bayId}].convState`);
+      registerUniqueBuffer(m.ssmState, `mamba[${bayId}].ssmState`);
+    } else {
+      const g = state.gqaCaches.get(bayId);
+      if (!g) throw new RangeError(`Missing GQA bay ${bayId}`);
+      if (g.bayId !== bayId || g.kind !== '*' || g.storageDtypeMetadata !== kvDtype ||
+        !(g.K instanceof Float32Array && g.V instanceof Float32Array)) {
+        throw new TypeError(`GQA metadata mismatch at bay ${bayId}`);
+      }
+      if (g.nKv !== GQA_SIM_CONFIG.nKv || g.dHead !== GQA_SIM_CONFIG.dHead) {
+        throw new RangeError(`GQA dimension mismatch at bay ${bayId}`);
+      }
+      check(g.seqLen, state.processedTokens, `GQA bay ${bayId} seqLen`);
+      check(g.maxTokens, state.maxTokens, `GQA bay ${bayId} maxTokens`);
+      check(g.K.length, expectedKvLen, `GQA bay ${bayId} K length`);
+      check(g.V.length, expectedKvLen, `GQA bay ${bayId} V length`);
+      registerUniqueBuffer(g.K, `gqa[${bayId}].K`);
+      registerUniqueBuffer(g.V, `gqa[${bayId}].V`);
+      for (let row = 0; row < kvRows; row++) {
+        const off = row * g.maxTokens;
+        for (let k = 0; k < g.seqLen; k++) {
+          if (!Number.isFinite(g.K[off + k]) || !Number.isFinite(g.V[off + k])) {
+            throw new RangeError(`Non-finite GQA KV at bay ${bayId}[${row},${k}]`);
+          }
         }
       }
     }
@@ -493,6 +483,85 @@ export function validateDecodeCacheState(
 // ============================================================================
 // IMMUTABLE CACHE SNAPSHOT CONSTRUCTORS (Zero, External Seed, Deep Clone)
 // ============================================================================
+
+const MAMBA_DTYPE_META = Object.freeze({ conv1d: 'bf16' as const, ssm: 'fp32' as const });
+
+function makeMambaBoundary(
+  bayId: number,
+  convState: Float32Array,
+  ssmState: Float32Array,
+  processedTokens: number,
+): MambaLayerBoundaryState {
+  return Object.freeze({
+    bayId,
+    kind: 'M' as const,
+    convDim: MAMBA_SIM_CONFIG.convDim,
+    convKernel: MAMBA_SIM_CONFIG.convKernel,
+    convState,
+    nHeads: MAMBA_SIM_CONFIG.nHeads,
+    dHead: MAMBA_SIM_CONFIG.dHead,
+    dState: MAMBA_SIM_CONFIG.dState,
+    ssmState,
+    processedTokens,
+    storageDtypeMetadata: MAMBA_DTYPE_META,
+  });
+}
+
+function makeGqaCache(
+  bayId: number,
+  seqLen: number,
+  maxTokens: number,
+  K: Float32Array,
+  V: Float32Array,
+  storageDtypeMetadata: 'bf16' | 'fp8',
+): GqaLayerKvCache {
+  return Object.freeze({
+    bayId,
+    kind: '*' as const,
+    nKv: GQA_SIM_CONFIG.nKv,
+    dHead: GQA_SIM_CONFIG.dHead,
+    seqLen,
+    maxTokens,
+    K,
+    V,
+    storageDtypeMetadata,
+  });
+}
+
+function finalizeCacheState(
+  model: HybridModelParameters,
+  precisionMetadata: PrecisionMode,
+  processedTokens: number,
+  maxTokens: number,
+  prefixTokenIds: Int32Array,
+  prefixTokenLabels: readonly string[],
+  gqaCaches: ReadonlyMap<number, GqaLayerKvCache>,
+  mambaStates: ReadonlyMap<number, MambaLayerBoundaryState>,
+  moeLayerIds: readonly number[],
+): HybridDecodeCacheState {
+  const stateDigest = computeDecodeStateDigest({
+    parameterFingerprint: model.parameterFingerprint,
+    processedTokens,
+    maxTokens,
+    prefixTokenIds,
+    prefixTokenLabels,
+    gqaCaches,
+    mambaStates,
+  });
+  return Object.freeze({
+    modelId: model.modelId,
+    parameterFingerprint: model.parameterFingerprint,
+    stateDigest,
+    precisionMetadata,
+    processedTokens,
+    maxTokens,
+    prefixTokenIds,
+    prefixTokenLabels,
+    gqaCaches,
+    mambaStates,
+    moeLayerIds,
+  });
+}
 
 /** Create a freshly allocated, zero-initialized `HybridDecodeCacheState` for `model`. */
 export function createZeroDecodeCacheState(
@@ -519,67 +588,19 @@ export function createZeroDecodeCacheState(
     const bayId = i + 1;
     const ch = pattern[i] as Kind;
     if (ch === 'M') {
-      mambaStates.set(
-        bayId,
-        Object.freeze({
-          bayId,
-          kind: 'M' as const,
-          convDim: MAMBA_SIM_CONFIG.convDim,
-          convKernel: MAMBA_SIM_CONFIG.convKernel,
-          convState: new Float32Array(convLen),
-          nHeads: MAMBA_SIM_CONFIG.nHeads,
-          dHead: MAMBA_SIM_CONFIG.dHead,
-          dState: MAMBA_SIM_CONFIG.dState,
-          ssmState: new Float32Array(ssmLen),
-          processedTokens: 0,
-          storageDtypeMetadata: Object.freeze({ conv1d: 'bf16' as const, ssm: 'fp32' as const }),
-        }),
-      );
+      mambaStates.set(bayId, makeMambaBoundary(bayId, new Float32Array(convLen), new Float32Array(ssmLen), 0));
     } else if (ch === '*') {
-      gqaCaches.set(
-        bayId,
-        Object.freeze({
-          bayId,
-          kind: '*' as const,
-          nKv: GQA_SIM_CONFIG.nKv,
-          dHead: GQA_SIM_CONFIG.dHead,
-          seqLen: 0,
-          maxTokens,
-          K: new Float32Array(kvLen),
-          V: new Float32Array(kvLen),
-          storageDtypeMetadata: kvDtype,
-        }),
-      );
+      gqaCaches.set(bayId, makeGqaCache(bayId, 0, maxTokens, new Float32Array(kvLen), new Float32Array(kvLen), kvDtype));
     } else {
       moeLayerIds.push(bayId);
     }
   }
 
-  const prefixTokenIds = new Int32Array(0);
-  const prefixTokenLabels = Object.freeze([] as string[]);
-  const stateDigest = computeDecodeStateDigest({
-    parameterFingerprint: model.parameterFingerprint,
-    processedTokens: 0,
-    maxTokens,
-    prefixTokenIds,
-    prefixTokenLabels,
-    gqaCaches,
-    mambaStates,
-  });
-
-  return Object.freeze({
-    modelId: model.modelId,
-    parameterFingerprint: model.parameterFingerprint,
-    stateDigest,
-    precisionMetadata,
-    processedTokens: 0,
-    maxTokens,
-    prefixTokenIds,
-    prefixTokenLabels,
-    gqaCaches,
-    mambaStates,
-    moeLayerIds: Object.freeze(moeLayerIds),
-  });
+  return finalizeCacheState(
+    model, precisionMetadata, 0, maxTokens,
+    new Int32Array(0), Object.freeze([] as string[]),
+    gqaCaches, mambaStates, Object.freeze(moeLayerIds),
+  );
 }
 
 /**
@@ -596,25 +617,11 @@ export function createExternalDecodeCacheState(
     throw new TypeError('External seed model mismatch');
   }
   const P = seed.processedTokens;
-  if (!Number.isInteger(P) || P < 0) {
-    throw new RangeError(`External decode seed processedTokens must be integer >= 0, got ${P}`);
-  }
-  let maxTokens: number;
-  if (seed.maxTokens !== undefined) {
-    if (!Number.isInteger(seed.maxTokens) || seed.maxTokens < 1) {
-      throw new RangeError(
-        `External decode seed maxTokens must be integer >= 1, got ${seed.maxTokens}`,
-      );
-    }
-    if (seed.maxTokens < P) {
-      throw new RangeError(
-        `External decode seed maxTokens (${seed.maxTokens}) < processedTokens (${P})`,
-      );
-    }
-    maxTokens = seed.maxTokens;
-  } else {
-    maxTokens = Math.max(DEFAULT_DECODE_MAX_TOKENS, P);
-  }
+  if (!Number.isInteger(P) || P < 0) throw new RangeError(`Invalid processedTokens: ${P}`);
+  const maxTokens = seed.maxTokens !== undefined
+    ? positiveInt(seed.maxTokens, 'maxTokens')
+    : Math.max(DEFAULT_DECODE_MAX_TOKENS, P);
+  if (maxTokens < P) throw new RangeError(`maxTokens (${maxTokens}) < processedTokens (${P})`);
   const precisionMetadata = seed.precisionMetadata ?? DEFAULT_DECODE_PRECISION_METADATA;
   const kvDtype = kvStorage(precisionMetadata);
   positiveInt(maxTokens, 'maxTokens');
@@ -645,85 +652,31 @@ export function createExternalDecodeCacheState(
     const ch = pattern[i] as Kind;
     if (ch === 'M') {
       const src = seed.mambaStates.get(bayId);
-      if (!src) {
-        throw new RangeError(`External decode seed missing Mamba-2 state for bay ${bayId}`);
-      }
-      if (src.processedTokens !== undefined && src.processedTokens !== P) {
-        throw new RangeError(
-          `External Mamba bay ${bayId} processedTokens (${src.processedTokens}) !== seed (${P})`,
-        );
-      }
+      if (!src) throw new RangeError(`Missing Mamba bay ${bayId}`);
+      if (src.processedTokens !== undefined && src.processedTokens !== P) throw new RangeError(`Mamba bay ${bayId} processedTokens mismatch`);
       const dtype = src.storageDtypeMetadata;
-      if (dtype !== undefined && (dtype.conv1d !== 'bf16' || dtype.ssm !== 'fp32')) {
-        throw new TypeError('External Mamba dtype mismatch');
-      }
+      if (dtype !== undefined && (dtype.conv1d !== 'bf16' || dtype.ssm !== 'fp32')) throw new TypeError('External Mamba dtype mismatch');
       checkMambaBuffers(src, P, bayId);
-      if (src.convState.length !== convLen) {
-        throw new RangeError(
-          `External Mamba bay ${bayId} convState length (${src.convState.length}) !== ${convLen}`,
-        );
-      }
-      if (src.ssmState.length !== ssmLen) {
-        throw new RangeError(
-          `External Mamba bay ${bayId} ssmState length (${src.ssmState.length}) !== ${ssmLen}`,
-        );
-      }
-      mambaStates.set(
-        bayId,
-        Object.freeze({
-          bayId,
-          kind: 'M' as const,
-          convDim: MAMBA_SIM_CONFIG.convDim,
-          convKernel: MAMBA_SIM_CONFIG.convKernel,
-          convState: new Float32Array(src.convState), // defensive clone
-          nHeads: MAMBA_SIM_CONFIG.nHeads,
-          dHead: MAMBA_SIM_CONFIG.dHead,
-          dState: MAMBA_SIM_CONFIG.dState,
-          ssmState: new Float32Array(src.ssmState), // defensive clone
-          processedTokens: P,
-          storageDtypeMetadata: Object.freeze({ conv1d: 'bf16' as const, ssm: 'fp32' as const }),
-        }),
-      );
+      if (src.convState.length !== convLen) throw new RangeError(`Mamba bay ${bayId} convState length mismatch`);
+      if (src.ssmState.length !== ssmLen) throw new RangeError(`Mamba bay ${bayId} ssmState length mismatch`);
+      mambaStates.set(bayId, makeMambaBoundary(bayId, new Float32Array(src.convState), new Float32Array(src.ssmState), P));
     } else if (ch === '*') {
       const src = seed.gqaCaches.get(bayId);
-      if (!src) {
-        throw new RangeError(`External decode seed missing GQA KV cache for bay ${bayId}`);
-      }
-      if (!(src.K instanceof Float32Array && src.V instanceof Float32Array)) {
-        throw new TypeError('Expected Float32 GQA cache');
-      }
-      if (src.storageDtypeMetadata !== undefined && src.storageDtypeMetadata !== kvDtype) {
-        throw new TypeError('External GQA dtype mismatch');
-      }
-      const srcSeqLen = src.seqLen ?? P;
-      if (srcSeqLen !== P) {
-        throw new RangeError(`External GQA bay ${bayId} seqLen (${srcSeqLen}) !== seed (${P})`);
-      }
+      if (!src) throw new RangeError(`Missing GQA bay ${bayId}`);
+      if (!(src.K instanceof Float32Array && src.V instanceof Float32Array)) throw new TypeError('Expected Float32 GQA cache');
+      if (src.storageDtypeMetadata !== undefined && src.storageDtypeMetadata !== kvDtype) throw new TypeError('External GQA dtype mismatch');
+      if ((src.seqLen ?? P) !== P) throw new RangeError(`GQA bay ${bayId} seqLen mismatch`);
       let srcStride: number;
       if (src.maxTokens !== undefined) {
-        if (!Number.isInteger(src.maxTokens) || src.maxTokens < P) {
-          throw new RangeError(
-            `External GQA bay ${bayId} maxTokens (${src.maxTokens}) invalid for seqLen (${P})`,
-          );
-        }
+        if (!Number.isInteger(src.maxTokens) || src.maxTokens < P) throw new RangeError(`GQA bay ${bayId} maxTokens invalid`);
         srcStride = src.maxTokens;
       } else {
-        if (src.V.length !== src.K.length) {
-          throw new RangeError(
-            `External GQA bay ${bayId} K/V length mismatch (${src.K.length} !== ${src.V.length}) when inferring stride without explicit maxTokens`,
-          );
-        }
+        if (src.V.length !== src.K.length) throw new RangeError(`GQA bay ${bayId} K/V length mismatch`);
         srcStride = src.K.length % kvRows === 0 ? src.K.length / kvRows : -1;
-        if (!Number.isInteger(srcStride) || srcStride < P) {
-          throw new RangeError(
-            `External GQA bay ${bayId} K/V stride (${srcStride}) invalid for seqLen (${P})`,
-          );
-        }
+        if (!Number.isInteger(srcStride) || srcStride < P) throw new RangeError(`GQA bay ${bayId} stride invalid`);
       }
       if (src.K.length !== kvRows * srcStride || src.V.length !== kvRows * srcStride) {
-        throw new RangeError(
-          `External GQA bay ${bayId} K/V lengths (${src.K.length}/${src.V.length}) !== ${kvRows * srcStride}`,
-        );
+        throw new RangeError(`GQA bay ${bayId} K/V length mismatch`);
       }
       const K = new Float32Array(kvRows * maxTokens);
       const V = new Float32Array(kvRows * maxTokens);
@@ -735,62 +688,20 @@ export function createExternalDecodeCacheState(
           V[dstOff + k] = src.V[srcOff + k];
         }
       }
-      gqaCaches.set(
-        bayId,
-        Object.freeze({
-          bayId,
-          kind: '*' as const,
-          nKv: GQA_SIM_CONFIG.nKv,
-          dHead: GQA_SIM_CONFIG.dHead,
-          seqLen: P,
-          maxTokens,
-          K,
-          V,
-          storageDtypeMetadata: kvDtype,
-        }),
-      );
+      gqaCaches.set(bayId, makeGqaCache(bayId, P, maxTokens, K, V, kvDtype));
     } else {
       moeLayerIds.push(bayId);
     }
   }
 
-  // Reject extraneous bays not in the model pattern
-  if (seed.mambaStates.size !== mambaStates.size) {
-    throw new RangeError(
-      `External decode seed contains unexpected extra Mamba bays (${seed.mambaStates.size} vs ${mambaStates.size})`,
-    );
-  }
-  if (seed.gqaCaches.size !== gqaCaches.size) {
-    throw new RangeError(
-      `External decode seed contains unexpected extra GQA bays (${seed.gqaCaches.size} vs ${gqaCaches.size})`,
-    );
-  }
+  if (seed.mambaStates.size !== mambaStates.size) throw new RangeError('Extra Mamba bays');
+  if (seed.gqaCaches.size !== gqaCaches.size) throw new RangeError('Extra GQA bays');
 
-  const frozenLabels = Object.freeze(prefixTokenLabels);
-  const stateDigest = computeDecodeStateDigest({
-    parameterFingerprint: model.parameterFingerprint,
-    processedTokens: P,
-    maxTokens,
-    prefixTokenIds,
-    prefixTokenLabels: frozenLabels,
-    gqaCaches,
-    mambaStates,
-  });
-
-  const snapshot: HybridDecodeCacheState = Object.freeze({
-    modelId: model.modelId,
-    parameterFingerprint: model.parameterFingerprint,
-    stateDigest,
-    precisionMetadata,
-    processedTokens: P,
-    maxTokens,
-    prefixTokenIds,
-    prefixTokenLabels: frozenLabels,
-    gqaCaches,
-    mambaStates,
-    moeLayerIds: Object.freeze(moeLayerIds),
-  });
-
+  const snapshot = finalizeCacheState(
+    model, precisionMetadata, P, maxTokens,
+    prefixTokenIds, Object.freeze(prefixTokenLabels),
+    gqaCaches, mambaStates, Object.freeze(moeLayerIds),
+  );
   validateDecodeCacheState(model, snapshot);
   return snapshot;
 }
@@ -869,15 +780,228 @@ function getOrCreatePrivateBoundarySnapshot(
   return cloned;
 }
 
-const stepByteCollectors = new WeakMap<
-  HybridIncrementalStepResult,
-  (seen: Set<ArrayBufferLike>) => number
+interface StepPublicFields {
+  readonly modelId: string;
+  readonly parameterFingerprint: string;
+  readonly executionId: string;
+  readonly stepExecutionId: string;
+  readonly provenance: IncrementalStepProvenance;
+  readonly logits: Float32Array;
+  readonly probs: Float32Array;
+  readonly tokens: number;
+  readonly prefixTokens: number;
+  readonly totalTokens: number;
+  readonly d: 8;
+  readonly vocabSize: number;
+  readonly vocab: readonly string[];
+  readonly newTokenIds: Int32Array;
+  readonly newTokenLabels: readonly string[];
+  readonly sequenceTokenIds: Int32Array;
+  readonly sequenceTokenLabels: readonly string[];
+  readonly X_embed: Float32Array;
+  readonly residualStreams: readonly Float32Array[];
+  readonly baySummaries: readonly HybridBaySummary[];
+  readonly finalNorm: HybridFinalNormResult;
+  readonly lmHead: HybridLmHeadResult;
+  readonly predictedNextTokens: readonly HybridPrediction[];
+  readonly greedyNextToken: HybridPrediction;
+  readonly cacheAccounting: DecodeCacheMemoryAccounting;
+}
+
+interface CompactableStepMeta {
+  readonly pub: StepPublicFields;
+  readonly model: HybridModelParameters;
+  readonly privateNewTokenIds: Int32Array;
+  readonly privateResidualStreams: readonly Float32Array[];
+  readonly policy: ReturnType<typeof tracePolicy>;
+  readonly numLayers: number;
+}
+
+interface CompactReplayEntry {
+  readonly newTokenIds: Int32Array;
+  readonly newTokenLabels: readonly string[];
+}
+
+interface StepInternalRecord {
+  readonly meta: CompactableStepMeta;
+  readonly directNext: HybridDecodeCacheState | null;
+  readonly compacted: boolean;
+  readonly collectBytes: (seen: Set<ArrayBufferLike>) => number;
+  readonly prune: () => HybridIncrementalStepResult;
+}
+
+const stepInternal = new WeakMap<HybridIncrementalStepResult, StepInternalRecord>();
+const COMPACT_REPLAY_LRU_MAX = 4;
+const compactReplayLru = new Map<
+  string,
+  { readonly prevState: HybridDecodeCacheState; readonly nextState: HybridDecodeCacheState }
 >();
 
-const stepTracePruners = new WeakMap<
-  HybridIncrementalStepResult,
-  () => HybridIncrementalStepResult
->();
+function collectLightweightMetaBytes(
+  seen: Set<ArrayBufferLike>,
+  meta: CompactableStepMeta,
+): number {
+  const { pub } = meta;
+  let bytes =
+    addUniqueBytes(seen, pub.newTokenIds) +
+    addUniqueBytes(seen, meta.privateNewTokenIds) +
+    addUniqueBytes(seen, pub.sequenceTokenIds) +
+    addUniqueBytes(seen, pub.X_embed) +
+    addUniqueBytes(seen, pub.finalNorm.rms) +
+    addUniqueBytes(seen, pub.finalNorm.X_norm) +
+    addUniqueBytes(seen, pub.finalNorm.U_final) +
+    addUniqueBytes(seen, pub.lmHead.logits) +
+    addUniqueBytes(seen, pub.lmHead.probs);
+  for (const s of pub.residualStreams) bytes += addUniqueBytes(seen, s);
+  for (const s of meta.privateResidualStreams) bytes += addUniqueBytes(seen, s);
+  for (const b of pub.baySummaries) {
+    bytes +=
+      addUniqueBytes(seen, b.rmsIn) +
+      addUniqueBytes(seen, b.rmsDelta) +
+      addUniqueBytes(seen, b.rmsOut) +
+      addUniqueBytes(seen, b.moeTopkIndices);
+  }
+  return bytes;
+}
+
+type StepViewStorage =
+  | {
+      readonly compacted: false;
+      readonly prevState: HybridDecodeCacheState;
+      readonly privatePrevState: HybridDecodeCacheState;
+      readonly nextState: HybridDecodeCacheState;
+    }
+  | {
+      readonly compacted: true;
+      readonly retainedNextState: HybridDecodeCacheState | null;
+      readonly anchorNextState: HybridDecodeCacheState;
+      readonly replayChain: readonly CompactReplayEntry[];
+    };
+
+/**
+ * Unified top-level step view constructor for both full and stride-4 compacted historical steps.
+ * Lives outside `runIncrementalDecodeStep` so compacted closures hold ZERO references to dropped snapshots.
+ */
+function makeStepView(
+  meta: CompactableStepMeta,
+  storage: StepViewStorage,
+  retainedTraces: Map<number, HybridIncrementalLayerTrace>,
+): HybridIncrementalStepResult {
+  const { pub } = meta;
+  const resolveBoundary = (): {
+    readonly prevState: HybridDecodeCacheState;
+    readonly nextState: HybridDecodeCacheState;
+  } => {
+    if (!storage.compacted) {
+      return { prevState: storage.privatePrevState, nextState: storage.nextState };
+    }
+    const lruKey = `${pub.stepExecutionId}|${storage.anchorNextState.precisionMetadata}|${storage.anchorNextState.maxTokens}|${meta.model.parameterFingerprint}`;
+    const cached = compactReplayLru.get(lruKey);
+    if (cached) {
+      compactReplayLru.delete(lruKey);
+      compactReplayLru.set(lruKey, cached);
+      return cached;
+    }
+    let cur = storage.anchorNextState;
+    let resolvedPrev = cur;
+    let resolvedNext = storage.retainedNextState;
+    for (let r = 0; r < storage.replayChain.length; r++) {
+      const entry = storage.replayChain[r];
+      const isLast = r === storage.replayChain.length - 1;
+      if (isLast && storage.retainedNextState !== null) {
+        resolvedPrev = cur;
+        break;
+      }
+      const replayed = runIncrementalDecodeStep(meta.model, {
+        newTokenIds: Array.from(entry.newTokenIds),
+        newTokenLabels: entry.newTokenLabels,
+        prevState: cur,
+        retainedTraceBays: [],
+      });
+      if (isLast) {
+        resolvedPrev = cur;
+        resolvedNext = replayed.nextState;
+      } else {
+        cur = replayed.nextState;
+      }
+    }
+    const result = { prevState: resolvedPrev, nextState: resolvedNext ?? cur };
+    compactReplayLru.set(lruKey, result);
+    if (compactReplayLru.size > COMPACT_REPLAY_LRU_MAX) {
+      const oldest = compactReplayLru.keys().next().value;
+      if (oldest !== undefined) compactReplayLru.delete(oldest);
+    }
+    return result;
+  };
+
+  const getLayerTrace = (bayId: number): HybridIncrementalLayerTrace => {
+    if (!Number.isInteger(bayId) || bayId < 1 || bayId > meta.numLayers) {
+      throw new RangeError(`Bay ID ${bayId} out of bounds [1..${meta.numLayers}]`);
+    }
+    const existing = retainedTraces.get(bayId);
+    if (existing) {
+      retainedTraces.delete(bayId);
+      retainedTraces.set(bayId, existing);
+      return existing;
+    }
+    const rebuilt = runSingleIncrementalBay(
+      meta.model,
+      pub.stepExecutionId,
+      pub.provenance,
+      'reconstructed_from_checkpoint',
+      bayId,
+      meta.privateResidualStreams[bayId - 1],
+      pub.tokens,
+      meta.privateNewTokenIds,
+      pub.newTokenLabels,
+      resolveBoundary().prevState,
+    );
+    return retainTrace(retainedTraces, meta.policy, bayId, rebuilt);
+  };
+
+  const getTyped = <K extends HybridIncrementalLayerTrace['kind']>(bayId: number, kind: K) => {
+    const tr = getLayerTrace(bayId);
+    if (tr.kind !== kind) throw new TypeError(`Bay ${bayId} has kind "${tr.kind}", expected "${kind}"`);
+    return tr as Extract<HybridIncrementalLayerTrace, { readonly kind: K }>;
+  };
+
+  const collectBytes = (seen: Set<ArrayBufferLike>): number => {
+    let bytes = collectLightweightMetaBytes(seen, meta);
+    if (!storage.compacted) {
+      bytes += collectCacheStateUniqueBytes(seen, storage.nextState) + collectCacheStateUniqueBytes(seen, storage.privatePrevState);
+    } else if (storage.retainedNextState) {
+      bytes += collectCacheStateUniqueBytes(seen, storage.retainedNextState);
+    }
+    for (const tr of retainedTraces.values()) bytes += collectTraceUniqueBytes(seen, tr);
+    return bytes;
+  };
+
+  const view: HybridIncrementalStepResult = Object.freeze({
+    ...pub,
+    get prevState(): HybridDecodeCacheState {
+      return storage.compacted ? resolveBoundary().prevState : storage.prevState;
+    },
+    get nextState(): HybridDecodeCacheState {
+      return storage.compacted ? (storage.retainedNextState ?? resolveBoundary().nextState) : storage.nextState;
+    },
+    getLayerTrace,
+    getMambaTrace: (bayId: number): MambaSimResult => getTyped(bayId, 'M').sim,
+    getMoeTrace: (bayId: number): MoeSimResult => getTyped(bayId, 'E').sim,
+    getGqaTrace: (bayId: number): GqaSimResult => getTyped(bayId, '*').sim,
+    getLayerTraceOrigin: (bayId: number) => retainedTraces.get(bayId)?.traceOrigin ?? null,
+    retainedTraceBayIds: () => Array.from(retainedTraces.keys()).sort((a, b) => a - b),
+    retainedTypedArrayBytes: () => collectBytes(new Set<ArrayBufferLike>()),
+  });
+
+  stepInternal.set(view, {
+    meta,
+    directNext: storage.compacted ? storage.retainedNextState : storage.nextState,
+    compacted: storage.compacted,
+    collectBytes,
+    prune: () => (retainedTraces.size === 0 ? view : makeStepView(meta, storage, new Map())),
+  });
+  return view;
+}
 
 function runSingleIncrementalBay(
   model: HybridModelParameters,
@@ -895,97 +1019,61 @@ function runSingleIncrementalBay(
   const eps = model.config.rmsNormEps;
   const P = prevState.processedTokens;
 
+  const base = { stepExecutionId, provenance, traceOrigin, bayId };
   if (weights.kind === 'M') {
     const prevM = P > 0 ? prevState.mambaStates.get(bayId) : undefined;
-    const fixture: MambaSimFixture = {
+    return {
+      ...base,
+      kind: 'M',
+      sim: runMambaSim(S, {
+        ...weights,
+        X: X_in,
+        eps,
+        tokenIds: newTokenIds,
+        tokenLabels: newTokenLabels,
+        ...(P > 0 && prevM ? { initialConvState: prevM.convState, initialSsmState: prevM.ssmState } : {}),
+        startTokenOffset: P,
+      }),
+    };
+  }
+  if (weights.kind === 'E') {
+    return {
+      ...base,
+      kind: 'E',
+      sim: runMoeSim(S, {
+        ...weights,
+        X: X_in,
+        rmsNormEps: eps,
+        routerPrecisionPolicy: model.config.routerPrecisionPolicy,
+        tokenIds: newTokenIds,
+        tokenLabels: newTokenLabels,
+        startTokenOffset: P,
+      }),
+    };
+  }
+  const prevG = P > 0 ? prevState.gqaCaches.get(bayId) : undefined;
+  return {
+    ...base,
+    kind: '*',
+    sim: runGqaSim(S, {
+      ...weights,
       X: X_in,
-      gamma_in: weights.gamma_in,
-      W_in: weights.W_in,
-      w_conv: weights.w_conv,
-      b_conv: weights.b_conv,
-      A_log: weights.A_log,
-      dt_bias: weights.dt_bias,
-      D: weights.D,
-      gamma_gate: weights.gamma_gate,
-      W_out: weights.W_out,
-      eps,
+      rmsEps: eps,
       tokenIds: newTokenIds,
       tokenLabels: newTokenLabels,
-      ...(P > 0 && prevM
+      ...(P > 0 && prevG
         ? {
-            initialConvState: prevM.convState,
-            initialSsmState: prevM.ssmState,
+            kvCacheIn: {
+              seqLen: prevG.seqLen,
+              maxTokens: prevG.maxTokens,
+              K: prevG.K,
+              V: prevG.V,
+              prefixTokenIds: prevState.prefixTokenIds,
+              prefixTokenLabels: prevState.prefixTokenLabels,
+            },
           }
         : {}),
-      startTokenOffset: P,
-    };
-    return {
-      stepExecutionId,
-      provenance,
-      traceOrigin,
-      bayId,
-      kind: 'M',
-      sim: runMambaSim(S, fixture),
-    };
-  }
-
-  if (weights.kind === 'E') {
-    const fixture: MoeSimFixture = {
-      X: X_in,
-      gamma_in: weights.gamma_in,
-      W_router: weights.W_router,
-      e_score_correction_bias: weights.e_score_correction_bias,
-      W_up: weights.W_up,
-      W_down: weights.W_down,
-      W_up_s: weights.W_up_s,
-      W_down_s: weights.W_down_s,
-      rmsNormEps: eps,
-      routerPrecisionPolicy: model.config.routerPrecisionPolicy,
-      tokenIds: newTokenIds,
-      tokenLabels: newTokenLabels,
-      startTokenOffset: P,
-    };
-    return {
-      stepExecutionId,
-      provenance,
-      traceOrigin,
-      bayId,
-      kind: 'E',
-      sim: runMoeSim(S, fixture),
-    };
-  }
-
-  const prevG = P > 0 ? prevState.gqaCaches.get(bayId) : undefined;
-  const fixture: GqaSimFixture = {
-    X: X_in,
-    gamma: weights.gamma,
-    W_Q: weights.W_Q,
-    W_K: weights.W_K,
-    W_V: weights.W_V,
-    W_O: weights.W_O,
-    rmsEps: eps,
-    tokenIds: newTokenIds,
-    tokenLabels: newTokenLabels,
-    ...(P > 0 && prevG
-      ? {
-          kvCacheIn: {
-            seqLen: prevG.seqLen,
-            maxTokens: prevG.maxTokens,
-            K: prevG.K,
-            V: prevG.V,
-            prefixTokenIds: prevState.prefixTokenIds,
-            prefixTokenLabels: prevState.prefixTokenLabels,
-          },
-        }
-      : {}),
-  };
-  return {
-    stepExecutionId,
-    provenance,
-    traceOrigin,
-    bayId,
-    kind: '*',
-    sim: runGqaSim(S, fixture),
+    }),
   };
 }
 
@@ -1122,19 +1210,7 @@ export function runIncrementalDecodeStep(
     if (trace.kind === 'M') {
       nextMambaStates.set(
         bayId,
-        Object.freeze({
-          bayId,
-          kind: 'M' as const,
-          convDim: MAMBA_SIM_CONFIG.convDim,
-          convKernel: MAMBA_SIM_CONFIG.convKernel,
-          convState: new Float32Array(trace.sim.conv_buf), // fresh owned snapshot
-          nHeads: MAMBA_SIM_CONFIG.nHeads,
-          dHead: MAMBA_SIM_CONFIG.dHead,
-          dState: MAMBA_SIM_CONFIG.dState,
-          ssmState: new Float32Array(trace.sim.H), // fresh owned snapshot
-          processedTokens: totalTokens,
-          storageDtypeMetadata: Object.freeze({ conv1d: 'bf16' as const, ssm: 'fp32' as const }),
-        }),
+        makeMambaBoundary(bayId, new Float32Array(trace.sim.conv_buf), new Float32Array(trace.sim.H), totalTokens),
       );
     } else if (trace.kind === '*') {
       const nextK = new Float32Array(kvRows * prevState.maxTokens);
@@ -1147,20 +1223,7 @@ export function runIncrementalDecodeStep(
           nextV[dstOff + k] = trace.sim.V[srcOff + k];
         }
       }
-      nextGqaCaches.set(
-        bayId,
-        Object.freeze({
-          bayId,
-          kind: '*' as const,
-          nKv: GQA_SIM_CONFIG.nKv,
-          dHead: GQA_SIM_CONFIG.dHead,
-          seqLen: totalTokens,
-          maxTokens: prevState.maxTokens,
-          K: nextK,
-          V: nextV,
-          storageDtypeMetadata: kvDtype,
-        }),
-      );
+      nextGqaCaches.set(bayId, makeGqaCache(bayId, totalTokens, prevState.maxTokens, nextK, nextV, kvDtype));
     }
 
     const nextX = trace.sim.Y;
@@ -1211,30 +1274,12 @@ export function runIncrementalDecodeStep(
   const frozenResidualStreams = Object.freeze(residualStreams);
   const frozenBaySummaries = Object.freeze(baySummaries);
 
-  // Finalize immutable nextState snapshot + digest + final provenance
-  const nextStateDigest = computeDecodeStateDigest({
-    parameterFingerprint: model.parameterFingerprint,
-    processedTokens: totalTokens,
-    maxTokens: prevState.maxTokens,
-    prefixTokenIds: sequenceTokenIds,
-    prefixTokenLabels: sequenceTokenLabels,
-    gqaCaches: nextGqaCaches,
-    mambaStates: nextMambaStates,
-  });
-
-  const nextState: HybridDecodeCacheState = Object.freeze({
-    modelId: model.modelId,
-    parameterFingerprint: model.parameterFingerprint,
-    stateDigest: nextStateDigest,
-    precisionMetadata: prevState.precisionMetadata,
-    processedTokens: totalTokens,
-    maxTokens: prevState.maxTokens,
-    prefixTokenIds: sequenceTokenIds.slice(),
-    prefixTokenLabels: sequenceTokenLabels,
-    gqaCaches: nextGqaCaches,
-    mambaStates: nextMambaStates,
-    moeLayerIds: prevState.moeLayerIds,
-  });
+  const nextState = finalizeCacheState(
+    model, prevState.precisionMetadata, totalTokens, prevState.maxTokens,
+    sequenceTokenIds.slice(), sequenceTokenLabels,
+    nextGqaCaches, nextMambaStates, prevState.moeLayerIds,
+  );
+  const nextStateDigest = nextState.stateDigest;
 
   const provenance: IncrementalStepProvenance = Object.freeze({
     initialStateDigest,
@@ -1276,105 +1321,13 @@ export function runIncrementalDecodeStep(
     U_final: finalU,
   });
 
-  const createStepView = (
-    retainedTraces: Map<number, HybridIncrementalLayerTrace>,
-  ): HybridIncrementalStepResult => {
-    const getLayerTrace = (bayId: number): HybridIncrementalLayerTrace => {
-      if (!Number.isInteger(bayId) || bayId < 1 || bayId > numLayers) {
-        throw new RangeError(`Bay ID ${bayId} out of bounds [1..${numLayers}]`);
-      }
-      const existing = retainedTraces.get(bayId);
-      if (existing) {
-        retainedTraces.delete(bayId);
-        retainedTraces.set(bayId, existing);
-        return existing;
-      }
-      // Lazy deterministic reconstruction strictly from private isolated
-      // `(privatePrevState, privateResidualStreams[bayId - 1], privateNewTokenIds)`.
-      const rebuilt = runSingleIncrementalBay(
-        model,
-        stepExecutionId,
-        provenance,
-        'reconstructed_from_checkpoint',
-        bayId,
-        privateResidualStreams[bayId - 1],
-        S,
-        privateNewTokenIds,
-        newTokenLabels,
-        privatePrevState,
-      );
-      return retainTrace(retainedTraces, policy, bayId, rebuilt);
-    };
-
-    const getMambaTrace = (bayId: number): MambaSimResult => {
-      const tr = getLayerTrace(bayId);
-      if (tr.kind !== 'M') {
-        throw new TypeError(`Bay ${bayId} has kind "${tr.kind}", expected Mamba-2 ("M")`);
-      }
-      return tr.sim;
-    };
-
-    const getMoeTrace = (bayId: number): MoeSimResult => {
-      const tr = getLayerTrace(bayId);
-      if (tr.kind !== 'E') {
-        throw new TypeError(`Bay ${bayId} has kind "${tr.kind}", expected MoE ("E")`);
-      }
-      return tr.sim;
-    };
-
-    const getGqaTrace = (bayId: number): GqaSimResult => {
-      const tr = getLayerTrace(bayId);
-      if (tr.kind !== '*') {
-        throw new TypeError(`Bay ${bayId} has kind "${tr.kind}", expected GQA ("*")`);
-      }
-      return tr.sim;
-    };
-
-    const getLayerTraceOrigin = (bayId: number): IncrementalTraceOrigin | null =>
-      retainedTraces.get(bayId)?.traceOrigin ?? null;
-
-    const retainedTraceBayIds = (): readonly number[] =>
-      Array.from(retainedTraces.keys()).sort((a, b) => a - b);
-
-    const collectOwnBytes = (seen: Set<ArrayBufferLike>): number => {
-      let bytes =
-        addUniqueBytes(seen, newTokenIds) +
-        addUniqueBytes(seen, privateNewTokenIds) +
-        addUniqueBytes(seen, sequenceTokenIds) +
-        addUniqueBytes(seen, X_embed) +
-        addUniqueBytes(seen, finalRms) +
-        addUniqueBytes(seen, finalXNorm) +
-        addUniqueBytes(seen, finalU) +
-        addUniqueBytes(seen, lmHead.logits) +
-        addUniqueBytes(seen, lmHead.probs);
-      bytes += collectCacheStateUniqueBytes(seen, nextState);
-      bytes += collectCacheStateUniqueBytes(seen, privatePrevState);
-      for (const s of frozenResidualStreams) bytes += addUniqueBytes(seen, s);
-      for (const s of privateResidualStreams) bytes += addUniqueBytes(seen, s);
-      for (const b of frozenBaySummaries) {
-        bytes +=
-          addUniqueBytes(seen, b.rmsIn) +
-          addUniqueBytes(seen, b.rmsDelta) +
-          addUniqueBytes(seen, b.rmsOut) +
-          addUniqueBytes(seen, b.moeTopkIndices);
-      }
-      for (const tr of retainedTraces.values()) {
-        bytes += collectTraceUniqueBytes(seen, tr);
-      }
-      return bytes;
-    };
-
-    const retainedTypedArrayBytes = (): number =>
-      collectOwnBytes(new Set<ArrayBufferLike>());
-
-    const view: HybridIncrementalStepResult = Object.freeze({
+  const lightMeta: CompactableStepMeta = {
+    pub: {
       modelId: model.modelId,
       parameterFingerprint: model.parameterFingerprint,
       executionId: stepExecutionId,
       stepExecutionId,
       provenance,
-      prevState,
-      nextState,
       logits: lmHead.logits,
       probs: lmHead.probs,
       tokens: S,
@@ -1395,23 +1348,19 @@ export function runIncrementalDecodeStep(
       predictedNextTokens,
       greedyNextToken,
       cacheAccounting,
-      getLayerTrace,
-      getMambaTrace,
-      getMoeTrace,
-      getGqaTrace,
-      getLayerTraceOrigin,
-      retainedTraceBayIds,
-      retainedTypedArrayBytes,
-    });
-
-    stepByteCollectors.set(view, collectOwnBytes);
-    stepTracePruners.set(view, () =>
-      retainedTraces.size === 0 ? view : createStepView(new Map()),
-    );
-    return view;
+    },
+    model,
+    privateNewTokenIds,
+    privateResidualStreams,
+    policy,
+    numLayers,
   };
 
-  return createStepView(initialRetainedTraces);
+  return makeStepView(
+    lightMeta,
+    { compacted: false, prevState, privatePrevState, nextState },
+    initialRetainedTraces,
+  );
 }
 
 // ============================================================================
@@ -1578,7 +1527,7 @@ export function pruneInactiveStepTraces(session: HybridDecodeSession): HybridDec
         if (cached !== step) branchChanged = true;
         return cached;
       }
-      const pruner = stepTracePruners.get(step);
+      const pruner = stepInternal.get(step)?.prune;
       const pruned = pruner ? pruner() : step;
       prunedCache.set(step.stepExecutionId, pruned);
       if (pruned !== step) branchChanged = true;
@@ -1685,7 +1634,122 @@ export function pruneDecodeSessionBranches(
   if (dropInactiveTraces) {
     resultSession = pruneInactiveStepTraces(resultSession);
   }
+  if (resultSession.maxTokens > DEFAULT_DECODE_MAX_TOKENS) {
+    resultSession = compactDecodeSessionSteps(resultSession);
+  }
   return resultSession;
+}
+
+/**
+ * Stride-4 checkpoint compaction for extended AR decode sessions (`maxTokens > 16`).
+ * Retains full cache snapshots on stride-4 anchor steps (`i % 4 === 0`) and the active step,
+ * dropping intermediate `prevState` / `nextState` snapshots and reconstructing any historical
+ * step deterministically in `<= 3` single-token replay steps on demand.
+ */
+function compactDecodeSessionSteps(session: HybridDecodeSession): HybridDecodeSession {
+  const activeStepId = getActiveDecodeStep(session).stepExecutionId;
+  const compactedById = new Map<string, HybridIncrementalStepResult>();
+  let anyChanged = false;
+  const nextBranches = new Map<string, HybridDecodeBranch>();
+
+  for (const [branchId, branch] of session.branches.entries()) {
+    let branchChanged = false;
+    const nextSteps: HybridIncrementalStepResult[] = new Array(branch.steps.length);
+    let prevAnchorIdx = 0;
+
+    for (let i = 0; i < branch.steps.length; i++) {
+      const step = branch.steps[i];
+      if (i === 0 || step.stepExecutionId === activeStepId) {
+        nextSteps[i] = step;
+        if (i % DECODE_COMPACTION_STRIDE === 0) prevAnchorIdx = i;
+        continue;
+      }
+
+      const cached = compactedById.get(step.stepExecutionId);
+      if (cached) {
+        if (cached !== step) branchChanged = true;
+        nextSteps[i] = cached;
+        if (i % DECODE_COMPACTION_STRIDE === 0) prevAnchorIdx = i;
+        continue;
+      }
+
+      const rec = stepInternal.get(step);
+      if (rec?.compacted) {
+        compactedById.set(step.stepExecutionId, step);
+        nextSteps[i] = step;
+        if (i % DECODE_COMPACTION_STRIDE === 0) prevAnchorIdx = i;
+        continue;
+      }
+
+      const anchorStep = nextSteps[prevAnchorIdx];
+      const anchorNext = anchorStep ? (stepInternal.get(anchorStep)?.directNext ?? anchorStep.nextState) : null;
+      if (!rec || !anchorNext) {
+        nextSteps[i] = step;
+        if (i % DECODE_COMPACTION_STRIDE === 0) prevAnchorIdx = i;
+        continue;
+      }
+
+      const isAnchor = i % DECODE_COMPACTION_STRIDE === 0;
+      const retainedNext = isAnchor ? (rec.directNext ?? step.nextState) : null;
+      if (retainedNext) privateBoundarySnapshots.delete(retainedNext);
+      const replayChain: CompactReplayEntry[] = [];
+      for (let r = prevAnchorIdx + 1; r <= i; r++) {
+        const rs = branch.steps[r];
+        const rMeta = stepInternal.get(rs)?.meta;
+        replayChain.push({
+          newTokenIds: rMeta ? rMeta.privateNewTokenIds : rs.newTokenIds,
+          newTokenLabels: rs.newTokenLabels,
+        });
+      }
+
+      const compact = makeStepView(
+        rec.meta,
+        { compacted: true, retainedNextState: retainedNext, anchorNextState: anchorNext, replayChain },
+        new Map(),
+      );
+      compactedById.set(step.stepExecutionId, compact);
+      nextSteps[i] = compact;
+      branchChanged = true;
+      if (isAnchor) prevAnchorIdx = i;
+    }
+
+    if (branchChanged) {
+      anyChanged = true;
+      nextBranches.set(branchId, { ...branch, steps: Object.freeze(nextSteps) });
+    } else {
+      nextBranches.set(branchId, branch);
+    }
+  }
+
+  return anyChanged ? { ...session, branches: nextBranches } : session;
+}
+
+/**
+ * Resize an interactive decode session's `maxTokens` horizon cleanly (e.g. `16 / 32 / 40`),
+ * deterministically preserving the active branch's token sequence up to `min(totalTokens, maxTokens)`.
+ */
+export function resizeDecodeSessionHorizon(
+  session: HybridDecodeSession,
+  nextMaxTokens: number,
+): HybridDecodeSession {
+  const targetMax = positiveInt(nextMaxTokens, 'maxTokens');
+  if (targetMax === session.maxTokens) return session;
+  const active = getActiveDecodeStep(session);
+  const promptLen = Math.min(session.initialPromptTokenIds.length, targetMax);
+  const seq = active.sequenceTokenIds;
+  const limit = Math.min(seq.length, targetMax);
+  let next = createDecodeSession(session.model, {
+    promptTokenIds: Array.from(seq.subarray(0, promptLen)),
+    maxTokens: targetMax,
+    precisionMetadata: session.precisionMetadata,
+    maxBranches: session.maxBranches,
+    maxUniqueSteps: session.maxUniqueSteps,
+    pruneInactiveStepTraces: session.pruneInactiveStepTraces,
+  });
+  for (let i = promptLen; i < limit; i++) {
+    next = stepDecodeSession(next, seq[i]);
+  }
+  return next;
 }
 
 /**
@@ -1814,7 +1878,7 @@ export function measureDecodeSessionRetainedBytes(session: HybridDecodeSession):
   const seenBuffers = new Set<ArrayBufferLike>();
   let stepOwnedBytes = 0;
   for (const step of uniqueStepsList) {
-    const collector = stepByteCollectors.get(step);
+    const collector = stepInternal.get(step)?.collectBytes;
     if (collector) {
       stepOwnedBytes += collector(seenBuffers);
     } else {
@@ -1824,10 +1888,12 @@ export function measureDecodeSessionRetainedBytes(session: HybridDecodeSession):
   }
 
   // Pass 2: account for `prevState` buffers not already owned as any surviving step's `nextState`
-  // (e.g., `rootStep.prevState` zero or external seed snapshot).
+  // (e.g., `rootStep.prevState` zero or external seed snapshot). Skip compacted steps whose `prevState` was dropped.
   let rootPrevStateBytes = 0;
   for (const step of uniqueStepsList) {
-    rootPrevStateBytes += collectCacheStateUniqueBytes(seenBuffers, step.prevState);
+    if (!stepInternal.get(step)?.compacted) {
+      rootPrevStateBytes += collectCacheStateUniqueBytes(seenBuffers, step.prevState);
+    }
   }
 
   return {

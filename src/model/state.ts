@@ -40,6 +40,8 @@ export type ExecutionMode = 'full_sequence' | 'ar_decode';
 
 export type SpineWaveMode = 'fast' | 'instructional';
 
+export type ArDecodeHorizon = 16 | 32 | 40;
+
 export type TocSectionId =
   | 'overview'
   | 'embedding'
@@ -102,6 +104,9 @@ export interface SceneState {
   outputFocusToken: number;
   embeddingActiveCell: EmbeddingCellRef | null;
   outputActiveCell: OutputCellRef | null;
+  bookendStepperPlaying: boolean;
+  arDecodeHorizon: ArDecodeHorizon;
+  arDecodePlaying: boolean;
   /** 0..1 progress during animated 52-layer AR propagation wave; null when idle. */
   spineWaveProgress: number | null;
   spineWaveMode: SpineWaveMode;
@@ -199,6 +204,9 @@ export function createInitialState(defaultPose: CameraPose, reducedMotion = fals
     outputFocusToken: 7,
     embeddingActiveCell: null,
     outputActiveCell: null,
+    bookendStepperPlaying: false,
+    arDecodeHorizon: 16,
+    arDecodePlaying: false,
     spineWaveProgress: null,
     spineWaveMode: 'fast',
     spineWavePaused: false,

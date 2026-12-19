@@ -9,7 +9,7 @@ import {
   tokensFromLogPosition,
 } from '../model/memory';
 import type { NemotronSpec, PrecisionMode } from '../model/spec';
-import { bindRadios, bindRange, handleModalTabTrap, restoreFocusIfConnected } from './controls';
+import { bindRadios, bindRange, el, handleModalTabTrap, restoreFocusIfConnected } from './controls';
 
 export interface MemoryChartCallbacks {
   onClose: () => void;
@@ -18,6 +18,7 @@ export interface MemoryChartCallbacks {
 }
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
+const MONO_FONT = 'ui-monospace, SFMono-Regular, Menlo, monospace';
 const QUICK_JUMPS: readonly { label: string; tokens: number }[] = [
   { label: '1K', tokens: 1024 },
   { label: '8K', tokens: 8192 },
@@ -101,142 +102,94 @@ export class MemoryScalingDrawer {
 
     this.host.innerHTML = '';
 
-    const backdrop = document.createElement('div');
-    backdrop.className = 'mem-drawer-backdrop';
+    const backdrop = el('div', 'mem-drawer-backdrop');
     this.on(backdrop, 'click', () => this.cb.onClose());
 
-    const card = document.createElement('section');
-    card.className = 'mem-drawer-card';
+    const card = el('section', 'mem-drawer-card');
     card.setAttribute('role', 'dialog');
     card.setAttribute('aria-modal', 'true');
     card.setAttribute('aria-labelledby', 'mem-drawer-title');
     card.tabIndex = -1;
     this.card = card;
     this.on(this.card, 'keydown', (ev) => {
-      if (!this.isOpen) return;
-      handleModalTabTrap(this.card, ev);
+      if (this.isOpen) handleModalTabTrap(this.card, ev);
     });
     if (typeof document !== 'undefined') {
       const onDocKeydown = (ev: KeyboardEvent) => {
-        if (!this.isOpen || ev.defaultPrevented) return;
-        handleModalTabTrap(this.card, ev);
+        if (this.isOpen && !ev.defaultPrevented) handleModalTabTrap(this.card, ev);
       };
       document.addEventListener('keydown', onDocKeydown);
       this.cleanupFns.push(() => document.removeEventListener('keydown', onDocKeydown));
     }
 
-    // --- Header ---
-    const header = document.createElement('div');
-    header.className = 'mem-drawer-header';
-
-    const titleWrap = document.createElement('div');
-    titleWrap.className = 'mem-drawer-title-wrap';
-
-    const title = document.createElement('h2');
+    const header = el('div', 'mem-drawer-header');
+    const titleWrap = el('div', 'mem-drawer-title-wrap');
+    const title = el('h2', 'mem-drawer-title', 'Sequence State Memory Scaling (1 → 1M Tokens)');
     title.id = 'mem-drawer-title';
-    title.className = 'mem-drawer-title';
-    title.textContent = 'Sequence State Memory Scaling (1 → 1M Tokens)';
+    titleWrap.append(
+      title,
+      el('p', 'mem-drawer-subtitle', 'Log-log comparison of Nemotron 3 Nano (47.1 MiB Mamba-2 fixed + 6 GQA KV layers) vs. a 52-layer pure GQA Transformer.'),
+    );
 
-    const subtitle = document.createElement('p');
-    subtitle.className = 'mem-drawer-subtitle';
-    subtitle.textContent =
-      'Log-log comparison of Nemotron 3 Nano (47.1 MiB Mamba-2 fixed + 6 GQA KV layers) vs. a 52-layer pure GQA Transformer.';
-
-    titleWrap.append(title, subtitle);
-
-    const headerActions = document.createElement('div');
-    headerActions.className = 'mem-drawer-actions';
-
-    const seg = document.createElement('div');
-    seg.className = 'segmented-control mem-drawer-seg';
+    const headerActions = el('div', 'mem-drawer-actions');
+    const seg = el('div', 'segmented-control mem-drawer-seg');
     seg.setAttribute('role', 'radiogroup');
     seg.setAttribute('aria-label', 'Chart precision mode');
 
-    this.precisionBf16Btn = document.createElement('button');
-    this.precisionBf16Btn.type = 'button';
-    this.precisionBf16Btn.className = 'seg-btn';
-    this.precisionBf16Btn.setAttribute('role', 'radio');
-    this.precisionBf16Btn.textContent = 'BF16';
-
-    this.precisionFp8Btn = document.createElement('button');
-    this.precisionFp8Btn.type = 'button';
-    this.precisionFp8Btn.className = 'seg-btn';
-    this.precisionFp8Btn.setAttribute('role', 'radio');
-    this.precisionFp8Btn.textContent = 'FP8 Selective';
-
+    const mkRadio = (label: string) => {
+      const b = el('button', 'seg-btn', label);
+      b.type = 'button';
+      b.setAttribute('role', 'radio');
+      return b;
+    };
+    this.precisionBf16Btn = mkRadio('BF16');
+    this.precisionFp8Btn = mkRadio('FP8 Selective');
     this.syncPrecision = bindRadios([this.precisionBf16Btn, this.precisionFp8Btn],
       ['bf16', 'fp8_selective'], this.cb.onPrecisionChange, this.cleanupFns);
     seg.append(this.precisionBf16Btn, this.precisionFp8Btn);
 
-    this.closeBtn = document.createElement('button');
+    this.closeBtn = el('button', 'mem-close-btn', '×');
     this.closeBtn.type = 'button';
-    this.closeBtn.className = 'mem-close-btn';
     this.closeBtn.setAttribute('aria-label', 'Close Memory Scaling chart');
-    this.closeBtn.textContent = '×';
     this.on(this.closeBtn, 'click', () => this.cb.onClose());
 
     headerActions.append(seg, this.closeBtn);
     header.append(titleWrap, headerActions);
 
-    // --- Chart SVG container ---
-    this.chartHost = document.createElement('div');
-    this.chartHost.className = 'mem-chart-svg-wrap';
+    this.chartHost = el('div', 'mem-chart-svg-wrap');
 
-    // --- Interactive Probe Controls ---
-    const probeBox = document.createElement('div');
-    probeBox.className = 'mem-probe-box';
-
-    const probeTop = document.createElement('div');
-    probeTop.className = 'mem-probe-top';
-
-    const probeLabel = document.createElement('label');
-    probeLabel.className = 'mem-probe-label';
+    const probeBox = el('div', 'mem-probe-box');
+    const probeTop = el('div', 'mem-probe-top');
+    const probeLabel = el('label', 'mem-probe-label', 'Context length probe (log scale)');
     probeLabel.htmlFor = 'mem-probe-slider';
-    probeLabel.textContent = 'Context length probe (log scale)';
-
-    this.probeOutput = document.createElement('output');
-    this.probeOutput.className = 'mem-probe-output';
+    this.probeOutput = el('output', 'mem-probe-output');
     this.probeOutput.setAttribute('for', 'mem-probe-slider');
-
     probeTop.append(probeLabel, this.probeOutput);
 
-    this.probeSlider = document.createElement('input');
+    this.probeSlider = el('input', 'mem-probe-slider');
     this.probeSlider.id = 'mem-probe-slider';
     this.probeSlider.type = 'range';
     this.probeSlider.min = '0';
     this.probeSlider.max = '1000';
     this.probeSlider.step = '1';
-    this.probeSlider.className = 'mem-probe-slider';
     this.probeSlider.setAttribute('aria-label', 'Context length from 1 to 1,048,576 tokens');
     bindRange(this.probeSlider, value => this.cb.onProbeTokensChange(tokensFromLogPosition(value / 1000)), this.cleanupFns);
 
-    const jumpRow = document.createElement('div');
-    jumpRow.className = 'mem-jump-row';
-    const jumpLabel = document.createElement('span');
-    jumpLabel.className = 'mem-jump-label';
-    jumpLabel.textContent = 'Quick jump:';
-    jumpRow.appendChild(jumpLabel);
-
+    const jumpRow = el('div', 'mem-jump-row');
+    jumpRow.appendChild(el('span', 'mem-jump-label', 'Quick jump:'));
     for (const j of QUICK_JUMPS) {
-      const btn = document.createElement('button');
+      const btn = el('button', 'mem-jump-btn', j.label);
       btn.type = 'button';
-      btn.className = 'mem-jump-btn';
       btn.dataset.tokens = String(j.tokens);
-      btn.textContent = j.label;
       this.on(btn, 'click', () => this.cb.onProbeTokensChange(j.tokens));
       this.jumpButtons.push(btn);
       jumpRow.appendChild(btn);
     }
 
-    this.statsGrid = document.createElement('div');
-    this.statsGrid.className = 'mem-stats-grid';
-    this.statsGrid.setAttribute('data-testid', 'memory-probe-stats');
-
+    this.statsGrid = el('div', 'mem-stats-grid', undefined, 'memory-probe-stats');
     probeBox.append(probeTop, this.probeSlider, jumpRow, this.statsGrid);
 
-    // --- Paper Footnote ---
-    const footnote = document.createElement('footer');
-    footnote.className = 'mem-footnote';
+    const footnote = el('footer', 'mem-footnote');
     footnote.innerHTML =
       '<strong>Benchmark context</strong> (NVIDIA Technical Report, <a href="https://arxiv.org/abs/2512.20848" target="_blank" rel="noopener noreferrer">arXiv:2512.20848v1</a>): ' +
       'RULER-100 @ 1M = <strong>86.34</strong> (reasoning-off, Table 3); up to <strong>3.3× throughput</strong> vs. Qwen3-30B-A3B-Thinking &amp; <strong>2.2×</strong> vs. GPT-OSS-20B on a single H200 at 8K input / 16K output (Figure 1, noting cross-model precision differences across published baselines).';
@@ -361,7 +314,7 @@ export class MemoryScalingDrawer {
             'text-anchor': 'middle',
             fill: '#475569',
             'font-size': 10,
-            'font-family': 'ui-monospace, SFMono-Regular, Menlo, monospace',
+            'font-family': MONO_FONT,
           },
           tick.label,
         ),
@@ -417,7 +370,7 @@ export class MemoryScalingDrawer {
             fill: tick.isMambaBase ? '#0284C7' : '#475569',
             'font-size': 10,
             'font-weight': tick.isMambaBase ? 700 : 500,
-            'font-family': 'ui-monospace, SFMono-Regular, Menlo, monospace',
+            'font-family': MONO_FONT,
           },
           tick.label,
         ),
@@ -502,232 +455,44 @@ export class MemoryScalingDrawer {
       ),
     );
 
-    // --- Milestone Dot 1: Beats 52-layer GQA ---
-    const beatsMem = memoryFor(this.spec, cross.beatsGqaTokens, precision);
+    // --- Milestone Dots 1 & 2 ---
+    const addMilestone = (
+      x: number, y: number, x2: number, y2: number,
+      tagX: number, tagY: number, tagW: number,
+      stroke: string, titleFill: string, title: string, subtitle: string,
+    ) => {
+      svg.append(
+        svgEl('line', { x1: x.toFixed(1), y1: y.toFixed(1), x2: x2.toFixed(1), y2: y2.toFixed(1), stroke, 'stroke-width': 1.1 }),
+        svgEl('circle', { cx: x.toFixed(1), cy: y.toFixed(1), r: 4.5, fill: stroke, stroke: '#FFFFFF', 'stroke-width': 1.6 }),
+        svgEl('rect', { x: tagX.toFixed(1), y: tagY.toFixed(1), width: tagW, height: 28, rx: 4, fill: '#FFFFFF', stroke, 'stroke-width': 1 }),
+        svgEl('text', { x: (tagX + 6).toFixed(1), y: (tagY + 12).toFixed(1), fill: titleFill, 'font-size': 9.2, 'font-weight': 700 }, title),
+        svgEl('text', { x: (tagX + 6).toFixed(1), y: (tagY + 23).toFixed(1), fill: '#1E2430', 'font-size': 9.2, 'font-family': MONO_FONT }, subtitle),
+      );
+    };
     const bx = mapX(cross.beatsGqaTokens);
-    const by = mapY(beatsMem.hybridTotalBytes);
+    const by = mapY(memoryFor(this.spec, cross.beatsGqaTokens, precision).hybridTotalBytes);
+    addMilestone(bx, by, bx - 16, by - 28, Math.max(PAD_L + 4, bx - 134), by - 50, 128, '#16A34A', '#15803D', 'Beats 52-layer GQA', `${cross.beatsGqaTokens.toLocaleString('en-US')} tokens`);
 
-    svg.appendChild(
-      svgEl('line', {
-        x1: bx.toFixed(1),
-        y1: by.toFixed(1),
-        x2: (bx - 16).toFixed(1),
-        y2: (by - 28).toFixed(1),
-        stroke: '#16A34A',
-        'stroke-width': 1.1,
-      }),
-    );
-    svg.appendChild(
-      svgEl('circle', {
-        cx: bx.toFixed(1),
-        cy: by.toFixed(1),
-        r: 4.5,
-        fill: '#16A34A',
-        stroke: '#FFFFFF',
-        'stroke-width': 1.6,
-      }),
-    );
-    const tag1X = Math.max(PAD_L + 4, bx - 134);
-    const tag1Y = by - 50;
-    svg.appendChild(
-      svgEl('rect', {
-        x: tag1X.toFixed(1),
-        y: tag1Y.toFixed(1),
-        width: 128,
-        height: 28,
-        rx: 4,
-        fill: '#FFFFFF',
-        stroke: '#16A34A',
-        'stroke-width': 1,
-      }),
-    );
-    svg.appendChild(
-      svgEl(
-        'text',
-        {
-          x: (tag1X + 6).toFixed(1),
-          y: (tag1Y + 12).toFixed(1),
-          fill: '#15803D',
-          'font-size': 9.2,
-          'font-weight': 700,
-        },
-        'Beats 52-layer GQA',
-      ),
-    );
-    svg.appendChild(
-      svgEl(
-        'text',
-        {
-          x: (tag1X + 6).toFixed(1),
-          y: (tag1Y + 23).toFixed(1),
-          fill: '#1E2430',
-          'font-size': 9.2,
-          'font-family': 'ui-monospace, SFMono-Regular, Menlo, monospace',
-        },
-        `${cross.beatsGqaTokens.toLocaleString('en-US')} tokens`,
-      ),
-    );
-
-    // --- Milestone Dot 2: KV exceeds fixed Mamba state ---
-    const kvMem = memoryFor(this.spec, cross.kvExceedsMambaTokens, precision);
     const kx = mapX(cross.kvExceedsMambaTokens);
-    const ky = mapY(kvMem.hybridTotalBytes);
-
-    svg.appendChild(
-      svgEl('line', {
-        x1: kx.toFixed(1),
-        y1: ky.toFixed(1),
-        x2: (kx + 12).toFixed(1),
-        y2: (ky + 32).toFixed(1),
-        stroke: '#D97706',
-        'stroke-width': 1.1,
-      }),
-    );
-    svg.appendChild(
-      svgEl('circle', {
-        cx: kx.toFixed(1),
-        cy: ky.toFixed(1),
-        r: 4.5,
-        fill: '#D97706',
-        stroke: '#FFFFFF',
-        'stroke-width': 1.6,
-      }),
-    );
-    const tag2X = Math.min(PAD_L + PLOT_W - 134, kx + 4);
-    const tag2Y = ky + 32;
-    svg.appendChild(
-      svgEl('rect', {
-        x: tag2X.toFixed(1),
-        y: tag2Y.toFixed(1),
-        width: 132,
-        height: 28,
-        rx: 4,
-        fill: '#FFFFFF',
-        stroke: '#D97706',
-        'stroke-width': 1,
-      }),
-    );
-    svg.appendChild(
-      svgEl(
-        'text',
-        {
-          x: (tag2X + 6).toFixed(1),
-          y: (tag2Y + 12).toFixed(1),
-          fill: '#B45309',
-          'font-size': 9.2,
-          'font-weight': 700,
-        },
-        'KV > Mamba fixed',
-      ),
-    );
-    svg.appendChild(
-      svgEl(
-        'text',
-        {
-          x: (tag2X + 6).toFixed(1),
-          y: (tag2Y + 23).toFixed(1),
-          fill: '#1E2430',
-          'font-size': 9.2,
-          'font-family': 'ui-monospace, SFMono-Regular, Menlo, monospace',
-        },
-        `${cross.kvExceedsMambaTokens.toLocaleString('en-US')} tokens`,
-      ),
-    );
+    const ky = mapY(memoryFor(this.spec, cross.kvExceedsMambaTokens, precision).hybridTotalBytes);
+    addMilestone(kx, ky, kx + 12, ky + 32, Math.min(PAD_L + PLOT_W - 134, kx + 4), ky + 32, 132, '#D97706', '#B45309', 'KV > Mamba fixed', `${cross.kvExceedsMambaTokens.toLocaleString('en-US')} tokens`);
 
     // --- 1M Endpoint Callouts in right gutter ---
     const endX = mapX(MAX_SCALING_TOKENS);
     const endYGqa = mapY(cross.at1M.referenceBytes);
     const endYNem = mapY(cross.at1M.hybridTotalBytes);
+    const addEndTag = (y: number, r: number, fill: string, labelFill: string, top: string, val: string) => {
+      svg.append(
+        svgEl('circle', { cx: endX.toFixed(1), cy: y.toFixed(1), r, fill, stroke: '#FFFFFF', 'stroke-width': 1.5 }),
+        svgEl('text', { x: endX + 10, y: (y - 2).toFixed(1), fill: labelFill, 'font-size': 9.5, 'font-weight': 700 }, top),
+        svgEl('text', { x: endX + 10, y: (y + 10).toFixed(1), fill: labelFill, 'font-size': 10.5, 'font-weight': 700, 'font-family': MONO_FONT }, val),
+      );
+    };
+    addEndTag(endYGqa, 4, '#64748B', '#475569', '52-Layer GQA @ 1M', formatBytesAdaptive(cross.at1M.referenceBytes));
+    addEndTag(endYNem, 4.5, '#1B2340', '#1B2340', 'Nemotron 3 Nano @ 1M', `${formatBytesAdaptive(cross.at1M.hybridTotalBytes)} (~${cross.savingsRatioAt1M.toFixed(1)}× less)`);
 
     svg.appendChild(
-      svgEl('circle', {
-        cx: endX.toFixed(1),
-        cy: endYGqa.toFixed(1),
-        r: 4,
-        fill: '#64748B',
-        stroke: '#FFFFFF',
-        'stroke-width': 1.5,
-      }),
-    );
-    svg.appendChild(
-      svgEl('circle', {
-        cx: endX.toFixed(1),
-        cy: endYNem.toFixed(1),
-        r: 4.5,
-        fill: '#1B2340',
-        stroke: '#FFFFFF',
-        'stroke-width': 1.5,
-      }),
-    );
-
-    // Right gutter labels for 1M endpoints
-    svg.appendChild(
-      svgEl(
-        'text',
-        {
-          x: endX + 10,
-          y: (endYGqa - 2).toFixed(1),
-          fill: '#475569',
-          'font-size': 9.5,
-          'font-weight': 700,
-        },
-        '52-Layer GQA @ 1M',
-      ),
-    );
-    svg.appendChild(
-      svgEl(
-        'text',
-        {
-          x: endX + 10,
-          y: (endYGqa + 10).toFixed(1),
-          fill: '#475569',
-          'font-size': 10.5,
-          'font-weight': 700,
-          'font-family': 'ui-monospace, SFMono-Regular, Menlo, monospace',
-        },
-        formatBytesAdaptive(cross.at1M.referenceBytes),
-      ),
-    );
-
-    svg.appendChild(
-      svgEl(
-        'text',
-        {
-          x: endX + 10,
-          y: (endYNem - 2).toFixed(1),
-          fill: '#1B2340',
-          'font-size': 9.5,
-          'font-weight': 700,
-        },
-        'Nemotron 3 Nano @ 1M',
-      ),
-    );
-    svg.appendChild(
-      svgEl(
-        'text',
-        {
-          x: endX + 10,
-          y: (endYNem + 10).toFixed(1),
-          fill: '#1B2340',
-          'font-size': 10.5,
-          'font-weight': 700,
-          'font-family': 'ui-monospace, SFMono-Regular, Menlo, monospace',
-        },
-        `${formatBytesAdaptive(cross.at1M.hybridTotalBytes)} (~${cross.savingsRatioAt1M.toFixed(1)}× less)`,
-      ),
-    );
-
-    // Savings bracket connecting 1M endpoints
-    const brX = endX + 4;
-    svg.appendChild(
-      svgEl('line', {
-        x1: brX,
-        y1: (endYGqa + 6).toFixed(1),
-        x2: brX,
-        y2: (endYNem - 6).toFixed(1),
-        stroke: '#16A34A',
-        'stroke-width': 2,
-      }),
+      svgEl('line', { x1: endX + 4, y1: (endYGqa + 6).toFixed(1), x2: endX + 4, y2: (endYNem - 6).toFixed(1), stroke: '#16A34A', 'stroke-width': 2 }),
     );
 
     // --- Interactive Probe Vertical Line & Dots ---

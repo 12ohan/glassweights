@@ -7,22 +7,28 @@ import {
   getActiveDecodeBranch,
   getActiveDecodeStep,
   navigateDecodeSession,
+  resizeDecodeSessionHorizon,
   stepDecodeSession,
   stepDecodeSessionGreedy,
   switchDecodeSessionBranch,
   type HybridDecodeSession,
 } from '../math/incrementalDecode';
-import type { MambaSimResult } from '../math/mambaSim';
-import type { MoeSimResult } from '../math/moeSim';
+import {
+  readMambaConvTapValue,
+  runMambaSim,
+  type MambaSimResult,
+} from '../math/mambaSim';
+import { runMoeSim, type MoeSimResult } from '../math/moeSim';
 import { MOE_STEP3_SUM_SPLIT, MOE_STEP5_RESIDUAL_SPLIT } from './moePlayback';
 export { resolveMoeStepperCellForAccum } from './moePlayback';
+import { readViewQueryParams } from '../shared/playback';
 import {
   getWalkthroughBeat,
   TOUR_PREFILL_TOKEN_IDS,
   TOUR_PREFILL_TOKENS,
 } from '../story/walkthrough';
 import type { PrecisionMode } from './spec';
-import type { SpineWaveMode } from './state';
+import type { ArDecodeHorizon, SpineWaveMode, ViewMode } from './state';
 
 // ============================================================================
 // RC1 · SUB-CELL FOCUSED ACCUMULATION & PLAYBACK PACING
@@ -264,6 +270,7 @@ export type DecodeSessionAction =
   | { readonly type: 'step_greedy' }
   | { readonly type: 'nav_step'; readonly stepIndex: number }
   | { readonly type: 'switch_branch'; readonly branchId: string }
+  | { readonly type: 'set_horizon'; readonly maxTokens: ArDecodeHorizon }
   | { readonly type: 'reset' };
 
 /** True when the Guided Tour is currently positioned on an Act III AR Decode beat (`7.2`–`7.4`). */
@@ -380,11 +387,15 @@ export function applyDecodeActionToActiveSession(
     case 'switch_branch':
       nextSession = switchDecodeSessionBranch(nextSession, action.branchId);
       break;
+    case 'set_horizon':
+      nextSession = resizeDecodeSessionHorizon(nextSession, action.maxTokens);
+      break;
     case 'reset':
       nextSession = createDecodeSession(model, {
         promptTokenIds: resolved.isTour
           ? TOUR_PREFILL_TOKEN_IDS
           : FREE_EXPLORE_DEFAULT_PROMPT_IDS,
+        maxTokens: nextSession.maxTokens,
         precisionMetadata: precision,
       });
       break;
@@ -519,4 +530,223 @@ export function advanceSpineWavePlayback(
     finished: false,
     animating: true,
   };
+}
+
+// ============================================================================
+// BOOKEND CONTINUOUS PLAYBACK (BUG-3), AXIS B MICRO-REVEAL & URL DEEP-LINKING
+// ============================================================================
+
+export const BOOKEND_STAGE_DURATION_MS = 1100;
+export const AR_PLAY_TICK_MS = 450;
+export const MICRO_SUBSTEPS_PER_STAGE = 6;
+export const CUTAWAY_MAX_WINDOW = 16;
+
+const VALID_NANO_VIEWS = new Set<ViewMode>([
+  'tower',
+  'cutaway_embedding',
+  'cutaway_mamba',
+  'cutaway_moe',
+  'cutaway_gqa',
+  'cutaway_output',
+]);
+
+/** Parse Nano `?view=&step=` URL params safely; returns `view: null` when absent or invalid. */
+export function parseNanoViewQuery(search?: string): {
+  readonly view: ViewMode | null;
+  readonly step: number | null;
+} {
+  const { view, step } = readViewQueryParams(search);
+  return {
+    view: view && VALID_NANO_VIEWS.has(view as ViewMode) ? (view as ViewMode) : null,
+    step,
+  };
+}
+
+/** Advance continuous Embedding (4-stage) or Output (6-stage) bookend playback (~1100 ms/stage). */
+export function advanceBookendPlayback(
+  currentStep: number,
+  currentProgress: number,
+  stageCount: number,
+  dtMs: number,
+): {
+  readonly step: number;
+  readonly progress: number;
+  readonly stageChanged: boolean;
+  readonly wrapped: boolean;
+} {
+  const count = Math.max(1, Math.trunc(stageCount));
+  const clampedStep = Math.max(0, Math.min(count - 1, Math.trunc(currentStep)));
+  const safeProg = Number.isFinite(currentProgress) ? Math.max(0, Math.min(1, currentProgress)) : clampedStep / count;
+  const dt = Number.isFinite(dtMs) ? Math.max(0, Math.min(100, dtMs)) : 0;
+  const rawNext = safeProg + dt / (count * BOOKEND_STAGE_DURATION_MS);
+  const wrapped = rawNext >= 1;
+  const nextProgress = wrapped ? rawNext % 1 : rawNext;
+  const nextStep = Math.min(count - 1, Math.floor(nextProgress * count));
+  return {
+    step: nextStep,
+    progress: nextProgress,
+    stageChanged: nextStep !== clampedStep || wrapped,
+    wrapped,
+  };
+}
+
+/** Compute Axis B fine micro-reveal sub-step readout (`Sub 1/24..24/24` or `Sub 1/36..36/36`). */
+export function computeMicroRevealReadout(
+  stageCount: number,
+  stageIndex: number,
+  progress01: number,
+  isGlobalProgress: boolean,
+): {
+  readonly subIndex: number;
+  readonly totalSubs: number;
+  readonly stageNumber: number;
+  readonly subInStage: number;
+  readonly label: string;
+  readonly ariaText: string;
+} {
+  const stages = Math.max(1, Math.trunc(stageCount));
+  const totalSubs = stages * MICRO_SUBSTEPS_PER_STAGE;
+  const p = Number.isFinite(progress01) ? Math.max(0, Math.min(1, progress01)) : 0;
+  const pSafe = Math.min(0.999999, p);
+  let subIndex: number;
+  let stageIdx: number;
+  let subInStage: number;
+  if (isGlobalProgress) {
+    subIndex = Math.min(totalSubs, Math.max(1, Math.floor(pSafe * totalSubs) + 1));
+    stageIdx = Math.floor((subIndex - 1) / MICRO_SUBSTEPS_PER_STAGE);
+    subInStage = ((subIndex - 1) % MICRO_SUBSTEPS_PER_STAGE) + 1;
+  } else {
+    stageIdx = Math.max(0, Math.min(stages - 1, Math.trunc(stageIndex)));
+    subInStage = Math.min(MICRO_SUBSTEPS_PER_STAGE, Math.floor(pSafe * MICRO_SUBSTEPS_PER_STAGE) + 1);
+    subIndex = stageIdx * MICRO_SUBSTEPS_PER_STAGE + subInStage;
+  }
+  return {
+    subIndex,
+    totalSubs,
+    stageNumber: stageIdx + 1,
+    subInStage,
+    label: `Sub ${subIndex}/${totalSubs}`,
+    ariaText: `Step ${stageIdx + 1}/${stages} · sub ${subInStage}/${MICRO_SUBSTEPS_PER_STAGE} (${subIndex}/${totalSubs})`,
+  };
+}
+
+// ============================================================================
+// AXIS A · TAIL-ALIGNED 16-TOKEN CUTAWAY INSPECTION WINDOWS (T > 16)
+// ============================================================================
+
+function sliceColsF32(
+  src: Float32Array,
+  rows: number,
+  totalCols: number,
+  start: number,
+  len: number,
+): Float32Array {
+  const out = new Float32Array(rows * len);
+  for (let r = 0; r < rows; r++) {
+    out.set(src.subarray(r * totalCols + start, r * totalCols + start + len), r * len);
+  }
+  return out;
+}
+
+/**
+ * Slice a `GqaSimResult` to a tail-aligned `<= 16`-token inspection window so the `128×64`
+ * RG32F GQA atlas never throws or overflows at AR decode lengths `T = 17..48`, preserving
+ * exact full-context `Scores`, `Softmax`, `K`, `V`, and `Y` values verbatim.
+ */
+export function sliceGqaSimTailWindow(
+  sim: GqaSimResult,
+  maxWindow = CUTAWAY_MAX_WINDOW,
+): GqaSimResult {
+  if (sim.tokens <= maxWindow && sim.keyTokens <= maxWindow) return sim;
+  const winT = Math.min(sim.tokens, maxWindow);
+  const qStart = sim.tokens - winT;
+  const winK = Math.min(sim.keyTokens, maxWindow);
+  const kStart = sim.keyTokens - winK;
+  const kvRows = sim.nKv * sim.dHead;
+  const Scores = new Float32Array(sim.nQ * winT * winK);
+  const Softmax = new Float32Array(sim.nQ * winT * winK);
+  for (let h = 0; h < sim.nQ; h++) {
+    for (let q = 0; q < winT; q++) {
+      const sOff = (h * sim.tokens + qStart + q) * sim.keyTokens + kStart;
+      const dOff = (h * winT + q) * winK;
+      Scores.set(sim.Scores.subarray(sOff, sOff + winK), dOff);
+      Softmax.set(sim.Softmax.subarray(sOff, sOff + winK), dOff);
+    }
+  }
+  const sameQ = winT === sim.tokens;
+  const qCol = (a: Float32Array, rows: number) =>
+    sameQ ? a : sliceColsF32(a, rows, sim.tokens, qStart, winT);
+  return {
+    ...sim,
+    tokens: winT,
+    prefixTokens: Math.max(0, winK - winT),
+    keyTokens: winK,
+    startTokenOffset: sim.startTokenOffset + qStart,
+    tokenIds: sameQ ? sim.tokenIds : sim.tokenIds.slice(qStart, qStart + winT),
+    tokenLabels: sameQ ? sim.tokenLabels : sim.tokenLabels.slice(qStart, qStart + winT),
+    keyTokenIds: sim.keyTokenIds.slice(kStart, kStart + winK),
+    keyTokenLabels: sim.keyTokenLabels.slice(kStart, kStart + winK),
+    X: qCol(sim.X, sim.d),
+    X_mod: sim.X_mod ? qCol(sim.X_mod, sim.d) : undefined,
+    X_norm: qCol(sim.X_norm, sim.d),
+    rms: sameQ ? sim.rms : sim.rms.slice(qStart, qStart + winT),
+    U: qCol(sim.U, sim.d),
+    Q: qCol(sim.Q, sim.qConcatDim),
+    K: sliceColsF32(sim.K, kvRows, sim.keyTokens, kStart, winK),
+    V: sliceColsF32(sim.V, kvRows, sim.keyTokens, kStart, winK),
+    Scores,
+    Softmax,
+    V_out: qCol(sim.V_out, sim.qConcatDim),
+    Concat: qCol(sim.Concat, sim.qConcatDim),
+    Attn_out: qCol(sim.Attn_out, sim.d),
+    Y: qCol(sim.Y, sim.d),
+  };
+}
+
+/**
+ * Slice a `MambaSimResult` with `tokens > 16` to a tail-aligned 16-token window carrying exact
+ * `initialConvState` and `initialSsmState` at `start - 1` so the `256×64` RG32F atlas never overwrites rows.
+ */
+export function sliceMambaSimTailWindow(
+  sim: MambaSimResult,
+  maxWindow = CUTAWAY_MAX_WINDOW,
+): MambaSimResult {
+  if (sim.tokens <= maxWindow) return sim;
+  const start = sim.tokens - maxWindow;
+  const stateStride = sim.nHeads * sim.dHead * sim.dState;
+  const initialConvState = new Float32Array(sim.convDim * sim.convKernel);
+  for (let c = 0; c < sim.convDim; c++) {
+    for (let s = 0; s < sim.convKernel; s++) {
+      initialConvState[c * sim.convKernel + s] = readMambaConvTapValue(sim, c, start - 1, s).value;
+    }
+  }
+  return runMambaSim(maxWindow, {
+    ...sim,
+    X: sliceColsF32(sim.X, sim.d, sim.tokens, start, maxWindow),
+    tokenIds: sim.tokenIds.slice(start, start + maxWindow),
+    tokenLabels: sim.tokenLabels.slice(start, start + maxWindow),
+    initialConvState,
+    initialSsmState: sim.H_history.slice((start - 1) * stateStride, start * stateStride),
+    startTokenOffset: sim.startTokenOffset + start,
+  });
+}
+
+/**
+ * Slice a `MoeSimResult` with `tokens > 16` to a tail-aligned 16-token window so the `128×160`
+ * RG32F MoE atlas never overwrites rows beyond `y = 0..15`.
+ */
+export function sliceMoeSimTailWindow(
+  sim: MoeSimResult,
+  maxWindow = CUTAWAY_MAX_WINDOW,
+): MoeSimResult {
+  if (sim.tokens <= maxWindow) return sim;
+  const start = sim.tokens - maxWindow;
+  return runMoeSim(maxWindow, {
+    ...sim,
+    X: sliceColsF32(sim.X, sim.d, sim.tokens, start, maxWindow),
+    rmsNormEps: sim.eps,
+    tokenIds: sim.tokenIds.slice(start, start + maxWindow),
+    tokenLabels: sim.tokenLabels.slice(start, start + maxWindow),
+    startTokenOffset: sim.startTokenOffset + start,
+  });
 }
