@@ -757,7 +757,7 @@ export function createTt209mSpatialApp(
     if (frameTime) rafScheduler.requestOneShot();
 
     const err = device.gl.getError();
-    if (err !== device.gl.NO_ERROR) {
+    if (err !== device.gl.NO_ERROR && err !== device.gl.CONTEXT_LOST_WEBGL) {
       glErrorCount += 1;
     }
     frameCount += 1;
