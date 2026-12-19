@@ -314,6 +314,7 @@ export async function waitForAppSettled(page: Page, appId: ModelEntryId): Promis
       await waitFrames(page, 1);
       return;
     case 'dory':
+      await waitFrames(page, 2);
       await expect
         .poll(
           () =>
@@ -326,7 +327,7 @@ export async function waitForAppSettled(page: Page, appId: ModelEntryId): Promis
           { timeout: 6000 },
         )
         .toBe(true);
-      await waitFrames(page, 1);
+      await waitFrames(page, 2);
       return;
     case 'sigma':
       await expect

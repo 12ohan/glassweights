@@ -1232,6 +1232,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   // --------------------------------------------------------------------------
 
   let lastCameraFrameMs: number | null = null;
+  let lastPlaybackFrameMs: number | null = null;
   const scheduler = createIdleRafScheduler({
     onFrame: (nowMs, dtMs) => {
       // Playback caps long frames. The analytic camera spring can integrate
@@ -1244,11 +1245,14 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
         lastCameraFrameMs = null;
       }
 
+      const rawWallDtMs =
+        lastPlaybackFrameMs === null ? dtMs : Math.max(dtMs, nowMs - lastPlaybackFrameMs);
+
       if (timelinePlayer.isPlaying()) {
         if (locked()) {
           timelinePlayer.stop();
         } else {
-          timelinePlayer.tick(dtMs);
+          timelinePlayer.tick(Math.min(rawWallDtMs, PLAYBACK_STEP_INTERVAL_MS));
         }
       }
 
@@ -1256,7 +1260,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
         if (locked()) {
           stopStreamingRun();
         } else {
-          streamAccumMs += dtMs;
+          streamAccumMs += Math.min(rawWallDtMs, STREAM_STEP_INTERVAL_MS);
           if (streamAccumMs >= STREAM_STEP_INTERVAL_MS) {
             streamAccumMs = 0;
             advanceStreamStep();
@@ -1268,9 +1272,13 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
         if (tour.isActive() || viewMode !== 'ball_tree') {
           ballTreeStagePlayer.stop();
         } else {
-          ballTreeStagePlayer.tick(dtMs);
+          ballTreeStagePlayer.tick(Math.min(rawWallDtMs, BALL_TREE_STAGE_INTERVAL_MS));
         }
       }
+
+      const stillDiscretePlaying =
+        timelinePlayer.isPlaying() || isStreamingRun || ballTreeStagePlayer.isPlaying();
+      lastPlaybackFrameMs = stillDiscretePlaying ? nowMs : null;
 
       renderFrameNow();
     },

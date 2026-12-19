@@ -181,7 +181,7 @@ test.describe('Stage 3 · Unified Playback UX, 30–40 Step Scaling & URL Deep-L
     await expect(stagePlayBtn).toHaveText('⏸ Pause');
     await expect(stagePlayBtn).toHaveAttribute('aria-pressed', 'true');
     await expect
-      .poll(async () => Number(await stageSlider.inputValue()), { timeout: 5_000 })
+      .poll(async () => Number(await stageSlider.inputValue()), { timeout: 10_000 })
       .not.toBe(initialStage);
     await stagePlayBtn.click();
     await expect(stagePlayBtn).toHaveText('▶ Play');

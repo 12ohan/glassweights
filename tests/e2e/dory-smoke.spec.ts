@@ -830,12 +830,14 @@ for (const base of [ROOT_BASE_URL + '/', PAGES_BASE_URL]) {
     expect(focusPopStats.text).not.toContain('stage=');
     expect((await getDoryDebug(page)).atlasUploadCount).toBe(uploadsBeforeFocusHover);
     await page.mouse.move(4, 4);
+    await expect(focusPopover).toBeHidden();
     await page.getByTestId('dory-view-tab-gqa_rope').click();
     await waitForDorySettled(page);
     const before = (await getDoryDebug(page)).atlasUploadCount;
     await restore(page);
     expect((await getDoryDebug(page)).atlasUploadCount).toBe(before + 1);
     await page.getByTestId('dory-view-tab-hypersphere').click();
+    await expect(page.getByTestId('dory-view-tab-hypersphere')).toHaveAttribute('aria-selected', 'true');
     await waitForDorySettled(page);
     expect((await canvas.screenshot()).equals(full)).toBe(true);
     await restore(page, true);
