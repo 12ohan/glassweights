@@ -2,7 +2,13 @@ import { createDorySession } from '../../src/dory/session';
 import { DORY_PROMPT_PRESETS } from '../../src/dory/app/types';
 import { buildDorySpatialScene } from '../../src/dory/scene/index';
 import { expect, test, type Page } from '@playwright/test';
-import { PAGES_BASE_PATH, PAGES_BASE_URL, ROOT_BASE_URL } from '../../playwright.config';
+import {
+  PAGES_BASE_PATH,
+  PAGES_BASE_URL as DEFAULT_PAGES_BASE_URL,
+  ROOT_BASE_URL as DEFAULT_ROOT_BASE_URL,
+} from '../../playwright.config';
+const ROOT_BASE_URL = process.env.PLAYWRIGHT_ROOT_BASE_URL ?? DEFAULT_ROOT_BASE_URL;
+const PAGES_BASE_URL = process.env.PLAYWRIGHT_PAGES_BASE_URL ?? DEFAULT_PAGES_BASE_URL;
 import type { DorySpatialDebugHandle, DorySpatialDebugSnapshot } from '../../src/dory/app/types';
 import type { DorySpatialViewMode } from '../../src/dory/scene/types';
 import {
@@ -778,6 +784,7 @@ for (const base of [ROOT_BASE_URL + '/', PAGES_BASE_URL]) {
   test('B1: first entry, focused and deferred glass restoration with retry ' + base, async ({ page }) => {
     const guards = attachRuntimeGuards(page);
     await page.emulateMedia({ reducedMotion: 'reduce' });
+    await captureView(page);
     await page.goto(base + 'dory/', { waitUntil: 'networkidle' });
     const canvas = page.getByTestId('dory-webgl-canvas');
     const fallback = page.getByTestId('dory-webgl-fallback');
@@ -792,6 +799,37 @@ for (const base of [ROOT_BASE_URL + '/', PAGES_BASE_URL]) {
     expect(detail.equals(full)).toBe(false);
     await restore(page);
     expect((await canvas.screenshot()).equals(detail)).toBe(true);
+    // Hover a sphere landmark while `Focus sphere` is active -> live popover visible, unclipped, 0 extra atlas uploads
+    const focusSession = createDorySession({ initialBranch: { promptTokens: DORY_PROMPT_PRESETS[0].tokens } });
+    focusSession.step();
+    const spanBox = buildDorySpatialScene(focusSession, 'hypersphere', {}).pickBoxes.find(
+      (pb) => pb.partId === 'span_vec_a',
+    )!;
+    const spanPt = [...spanBox.min.map((v, j) => (v + spanBox.max[j]) / 2), 1];
+    const canvasRect = await canvas.evaluate((c: HTMLCanvasElement) => {
+      const r = c.getBoundingClientRect();
+      return { x: r.left, y: r.top, w: r.width, h: r.height };
+    });
+    const focusMat = await viewMatrix(page);
+    const spanClip = [0, 1, 2, 3].map((j) =>
+      spanPt.reduce((acc, n, k) => acc + n * focusMat[4 * k + j], 0),
+    );
+    const uploadsBeforeFocusHover = (await getDoryDebug(page)).atlasUploadCount;
+    await page.mouse.move(
+      canvasRect.x + ((1 + spanClip[0] / spanClip[3]) * canvasRect.w) / 2,
+      canvasRect.y + ((1 - spanClip[1] / spanClip[3]) * canvasRect.h) / 2,
+    );
+    await expect(page.getByTestId('dory-inspector-cell-slot')).toContainText('span_vec_a');
+    const focusPopover = page.getByTestId('dory-cell-popover');
+    await expect(focusPopover).toBeVisible();
+    const focusPopStats = await focusPopover.evaluate((el: HTMLElement) => ({
+      overflowX: el.scrollWidth - el.clientWidth,
+      text: el.textContent ?? '',
+    }));
+    expect(focusPopStats.overflowX).toBeLessThanOrEqual(1);
+    expect(focusPopStats.text).not.toContain('stage=');
+    expect((await getDoryDebug(page)).atlasUploadCount).toBe(uploadsBeforeFocusHover);
+    await page.mouse.move(4, 4);
     await page.getByTestId('dory-view-tab-gqa_rope').click();
     await waitForDorySettled(page);
     const before = (await getDoryDebug(page)).atlasUploadCount;
