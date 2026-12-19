@@ -77,16 +77,15 @@ export async function waitFrames(page: Page, count = 4): Promise<void> {
   );
 }
 
-/** Pure-Node PNG RGBA pixel variance inspector (zero external image deps). */
-export function analyzePngColorVariety(
-  png: Buffer,
-  bgTolerance = 20,
-): {
-  width: number;
-  height: number;
-  distinctBuckets: number;
-  nonBackgroundRatio: number;
-} {
+interface DecodedPng {
+  readonly width: number;
+  readonly height: number;
+  readonly bpp: number;
+  readonly stride: number;
+  readonly recon: Buffer;
+}
+
+function decodePngPixels(png: Buffer): DecodedPng {
   const PNG_SIG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
   if (png.length < 33 || !png.subarray(0, 8).equals(PNG_SIG)) {
     throw new Error('Invalid PNG buffer');
@@ -153,6 +152,83 @@ export function analyzePngColorVariety(
       recon[dstRow + x] = out;
     }
   }
+
+  return { width, height, bpp, stride, recon };
+}
+
+export interface PngPixelDiff {
+  readonly sameDimensions: boolean;
+  readonly width: number;
+  readonly height: number;
+  readonly diffPixels: number;
+  readonly diffRatio: number;
+  readonly maxChannelDiff: number;
+}
+
+/** Pure-Node RGB pixel comparator for two Playwright PNG buffers (fast-paths byte equality). */
+export function diffPngBuffers(actual: Buffer, expected: Buffer): PngPixelDiff {
+  if (actual.equals(expected)) {
+    return {
+      sameDimensions: true,
+      width: 0,
+      height: 0,
+      diffPixels: 0,
+      diffRatio: 0,
+      maxChannelDiff: 0,
+    };
+  }
+  const a = decodePngPixels(actual);
+  const b = decodePngPixels(expected);
+  if (a.width !== b.width || a.height !== b.height) {
+    return {
+      sameDimensions: false,
+      width: a.width,
+      height: a.height,
+      diffPixels: Math.max(a.width * a.height, b.width * b.height),
+      diffRatio: 1,
+      maxChannelDiff: 255,
+    };
+  }
+  const total = a.width * a.height;
+  let diffPixels = 0;
+  let maxChannelDiff = 0;
+  for (let y = 0; y < a.height; y++) {
+    const rowA = y * a.stride;
+    const rowB = y * b.stride;
+    for (let x = 0; x < a.width; x++) {
+      const ia = rowA + x * a.bpp;
+      const ib = rowB + x * b.bpp;
+      const dr = Math.abs(a.recon[ia] - b.recon[ib]);
+      const dg = Math.abs(a.recon[ia + 1] - b.recon[ib + 1]);
+      const db = Math.abs(a.recon[ia + 2] - b.recon[ib + 2]);
+      const m = dr > dg ? (dr > db ? dr : db) : dg > db ? dg : db;
+      if (m > 0) {
+        diffPixels += 1;
+        if (m > maxChannelDiff) maxChannelDiff = m;
+      }
+    }
+  }
+  return {
+    sameDimensions: true,
+    width: a.width,
+    height: a.height,
+    diffPixels,
+    diffRatio: total > 0 ? diffPixels / total : 0,
+    maxChannelDiff,
+  };
+}
+
+/** Pure-Node PNG RGBA pixel variance inspector (zero external image deps). */
+export function analyzePngColorVariety(
+  png: Buffer,
+  bgTolerance = 20,
+): {
+  width: number;
+  height: number;
+  distinctBuckets: number;
+  nonBackgroundRatio: number;
+} {
+  const { width, height, bpp, stride, recon } = decodePngPixels(png);
 
   const buckets = new Set<number>();
   let sampled = 0;

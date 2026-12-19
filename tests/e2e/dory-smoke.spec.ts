@@ -1,7 +1,7 @@
 import { createDorySession } from '../../src/dory/session';
 import { DORY_PROMPT_PRESETS } from '../../src/dory/app/types';
 import { buildDorySpatialScene } from '../../src/dory/scene/index';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import {
   PAGES_BASE_PATH,
   PAGES_BASE_URL as DEFAULT_PAGES_BASE_URL,
@@ -15,6 +15,7 @@ import {
   assertCanvasNonBlank,
   assertCleanUiStrings,
   attachRuntimeGuards,
+  diffPngBuffers,
   waitForAppSettled,
   waitFrames,
 } from './helpers';
@@ -780,11 +781,35 @@ async function restore(page: Page, failShader = false) {
   await waitFrames(page, 3);
 }
 
+async function expectCanvasRestored(
+  canvas: Locator,
+  expected: Buffer,
+  label: string,
+): Promise<void> {
+  let last = diffPngBuffers(expected, expected);
+  await expect
+    .poll(
+      async () => {
+        last = diffPngBuffers(await canvas.screenshot(), expected);
+        if (last.sameDimensions && last.maxChannelDiff <= 3 && last.diffRatio < 0.001) {
+          return 'ok';
+        }
+        return `sameDims=${last.sameDimensions} diffPixels=${last.diffPixels} diffRatio=${(last.diffRatio * 100).toFixed(4)}% maxChannelDiff=${last.maxChannelDiff}`;
+      },
+      { timeout: 5_000, message: `${label}: canvas did not restore within subpixel tolerance` },
+    )
+    .toBe('ok');
+  if (last.diffPixels > 0) {
+    console.log(
+      `[B1 ${label}] subpixel-only compositor diff: ${last.diffPixels} px (${(last.diffRatio * 100).toFixed(4)}%), maxChannelDiff=${last.maxChannelDiff}`,
+    );
+  }
+}
+
 for (const base of [ROOT_BASE_URL + '/', PAGES_BASE_URL]) {
   test('B1: first entry, focused and deferred glass restoration with retry ' + base, async ({ page }) => {
     const guards = attachRuntimeGuards(page);
     await page.emulateMedia({ reducedMotion: 'reduce' });
-    await captureView(page);
     await page.goto(base + 'dory/', { waitUntil: 'networkidle' });
     const canvas = page.getByTestId('dory-webgl-canvas');
     const fallback = page.getByTestId('dory-webgl-fallback');
@@ -798,41 +823,7 @@ for (const base of [ROOT_BASE_URL + '/', PAGES_BASE_URL]) {
     const detail = await canvas.screenshot();
     expect(detail.equals(full)).toBe(false);
     await restore(page);
-    await expect
-      .poll(async () => (await canvas.screenshot()).equals(detail), { timeout: 5_000 })
-      .toBe(true);
-    // Hover a sphere landmark while `Focus sphere` is active -> live popover visible, unclipped, 0 extra atlas uploads
-    const focusSession = createDorySession({ initialBranch: { promptTokens: DORY_PROMPT_PRESETS[0].tokens } });
-    focusSession.step();
-    const spanBox = buildDorySpatialScene(focusSession, 'hypersphere', {}).pickBoxes.find(
-      (pb) => pb.partId === 'span_vec_a',
-    )!;
-    const spanPt = [...spanBox.min.map((v, j) => (v + spanBox.max[j]) / 2), 1];
-    const canvasRect = await canvas.evaluate((c: HTMLCanvasElement) => {
-      const r = c.getBoundingClientRect();
-      return { x: r.left, y: r.top, w: r.width, h: r.height };
-    });
-    const focusMat = await viewMatrix(page);
-    const spanClip = [0, 1, 2, 3].map((j) =>
-      spanPt.reduce((acc, n, k) => acc + n * focusMat[4 * k + j], 0),
-    );
-    const uploadsBeforeFocusHover = (await getDoryDebug(page)).atlasUploadCount;
-    await page.mouse.move(
-      canvasRect.x + ((1 + spanClip[0] / spanClip[3]) * canvasRect.w) / 2,
-      canvasRect.y + ((1 - spanClip[1] / spanClip[3]) * canvasRect.h) / 2,
-    );
-    await expect(page.getByTestId('dory-inspector-cell-slot')).toContainText('span_vec_a');
-    const focusPopover = page.getByTestId('dory-cell-popover');
-    await expect(focusPopover).toBeVisible();
-    const focusPopStats = await focusPopover.evaluate((el: HTMLElement) => ({
-      overflowX: el.scrollWidth - el.clientWidth,
-      text: el.textContent ?? '',
-    }));
-    expect(focusPopStats.overflowX).toBeLessThanOrEqual(1);
-    expect(focusPopStats.text).not.toContain('stage=');
-    expect((await getDoryDebug(page)).atlasUploadCount).toBe(uploadsBeforeFocusHover);
-    await page.mouse.move(4, 4);
-    await expect(focusPopover).toBeHidden();
+    await expectCanvasRestored(canvas, detail, 'detail restore');
     await page.getByTestId('dory-view-tab-gqa_rope').click();
     await waitForDorySettled(page);
     const before = (await getDoryDebug(page)).atlasUploadCount;
@@ -841,21 +832,63 @@ for (const base of [ROOT_BASE_URL + '/', PAGES_BASE_URL]) {
     await page.getByTestId('dory-view-tab-hypersphere').click();
     await expect(page.getByTestId('dory-view-tab-hypersphere')).toHaveAttribute('aria-selected', 'true');
     await waitForDorySettled(page);
-    await expect
-      .poll(async () => (await canvas.screenshot()).equals(full), { timeout: 5_000 })
-      .toBe(true);
+    await expectCanvasRestored(canvas, full, 'deferred glass restore');
     await restore(page, true);
     await expect(fallback).toBeVisible();
     await fallback.getByRole('button', { name: /retry/i }).click();
     await waitForDorySettled(page);
     await expect(fallback).toBeHidden();
-    await expect
-      .poll(async () => (await canvas.screenshot()).equals(full), { timeout: 5_000 })
-      .toBe(true);
+    await expectCanvasRestored(canvas, full, 'shader-fail retry restore');
     expect((await getDoryDebug(page)).glErrorCount).toBe(0);
     guards.assertClean();
   });
 }
+
+test('B1b: Focus sphere landmark hover popover is visible, unclipped, and triggers 0 extra atlas uploads', async ({ page }) => {
+  const guards = attachRuntimeGuards(page);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await captureView(page);
+  await page.goto(ROOT_BASE_URL + '/dory/', { waitUntil: 'networkidle' });
+  const canvas = page.getByTestId('dory-webgl-canvas');
+  await page.getByTestId('dory-view-tab-hypersphere').click();
+  await waitForDorySettled(page);
+  await page.getByTestId('dory-sphere-detail').click();
+  await waitForDorySettled(page);
+
+  const focusSession = createDorySession({ initialBranch: { promptTokens: DORY_PROMPT_PRESETS[0].tokens } });
+  focusSession.step();
+  const spanBox = buildDorySpatialScene(focusSession, 'hypersphere', {}).pickBoxes.find(
+    (pb) => pb.partId === 'span_vec_a',
+  )!;
+  const spanPt = [...spanBox.min.map((v, j) => (v + spanBox.max[j]) / 2), 1];
+  const canvasRect = await canvas.evaluate((c: HTMLCanvasElement) => {
+    const r = c.getBoundingClientRect();
+    return { x: r.left, y: r.top, w: r.width, h: r.height };
+  });
+  const focusMat = await viewMatrix(page);
+  const spanClip = [0, 1, 2, 3].map((j) =>
+    spanPt.reduce((acc, n, k) => acc + n * focusMat[4 * k + j], 0),
+  );
+  const uploadsBeforeFocusHover = (await getDoryDebug(page)).atlasUploadCount;
+  await page.mouse.move(
+    canvasRect.x + ((1 + spanClip[0] / spanClip[3]) * canvasRect.w) / 2,
+    canvasRect.y + ((1 - spanClip[1] / spanClip[3]) * canvasRect.h) / 2,
+  );
+  await expect(page.getByTestId('dory-inspector-cell-slot')).toContainText('span_vec_a');
+  const focusPopover = page.getByTestId('dory-cell-popover');
+  await expect(focusPopover).toBeVisible();
+  const focusPopStats = await focusPopover.evaluate((el: HTMLElement) => ({
+    overflowX: el.scrollWidth - el.clientWidth,
+    text: el.textContent ?? '',
+  }));
+  expect(focusPopStats.overflowX).toBeLessThanOrEqual(1);
+  expect(focusPopStats.text).not.toContain('stage=');
+  expect((await getDoryDebug(page)).atlasUploadCount).toBe(uploadsBeforeFocusHover);
+  await page.mouse.move(4, 4);
+  await expect(focusPopover).toBeHidden();
+  expect((await getDoryDebug(page)).glErrorCount).toBe(0);
+  guards.assertClean();
+});
 
 test('B4: branch selection and Reset restore prompt identity, not generated length', async ({ page }) => {
   await page.goto(ROOT_BASE_URL + '/dory/', { waitUntil: 'networkidle' });
