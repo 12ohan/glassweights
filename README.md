@@ -185,6 +185,10 @@ npm run verify:isolation -- --dir test-results/dist-pages
 # Install Chromium once with npx playwright install chromium
 npm run test:e2e
 
+# Optional: run cross-browser WebGL2 smoke checks on Chromium, WebKit (Safari), and Firefox
+# Install engines once with npx playwright install webkit firefox
+npm run test:e2e:cross-browser
+
 # To run only the layout gate using both builds from steps 5 and 6
 PLAYWRIGHT_SKIP_BUILD=1 npx playwright test tests/e2e/visual-layout-gate.spec.ts
 ```
@@ -193,19 +197,19 @@ The [layout gate](tests/e2e/visual-layout-gate.spec.ts) checks all seven routes 
 
 ### Measured production bundle sizes
 
-The isolation audit measures each route's transitive JS and CSS, including lazy chunks. Both builds passed all 42 directional checks. Nano has **3,148 B** of headroom at the root and **3,140 B** under the Pages base path against the **220,160 B (215.00 KiB)** gzip cap.
+The isolation audit measures each route's transitive JS and CSS, including lazy chunks. Both builds passed all 42 directional checks. Nano has **1,751 B** of headroom at the root and **1,744 B** under the Pages base path against the **220,160 B (215.00 KiB)** gzip cap.
 
 | Entry | JS + CSS files | Root raw bytes | Root gzip bytes | Root gzip KiB | Pages raw bytes | Pages gzip bytes | Pages gzip KiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Nano | 5 + 2 | 774,628 | 217,012 | 211.93 | 774,641 | 217,020 | 211.93 |
-| TwoTower | 5 + 2 | 1,132,401 | 322,144 | 314.59 | 1,132,414 | 322,153 | 314.60 |
-| Diffusion | 5 + 2 | 497,099 | 149,138 | 145.64 | 497,112 | 149,147 | 145.65 |
-| NLD-Uni | 4 + 2 | 588,558 | 173,307 | 169.25 | 588,571 | 173,315 | 169.25 |
-| Dory | 4 + 2 | 756,532 | 218,826 | 213.70 | 756,558 | 218,843 | 213.71 |
-| Sigma | 4 + 2 | 1,019,892 | 297,236 | 290.27 | 1,019,905 | 297,243 | 290.28 |
-| Small TwoTower 209M | 4 + 2 | 980,179 | 253,009 | 247.08 | 980,205 | 253,018 | 247.09 |
+| Nano | 4 + 2 | 733,764 | 218,409 | 213.29 | 733,777 | 218,416 | 213.30 |
+| TwoTower | 5 + 2 | 1,218,905 | 353,473 | 345.19 | 1,218,918 | 353,480 | 345.20 |
+| Diffusion | 4 + 2 | 562,069 | 172,020 | 167.99 | 562,082 | 172,030 | 168.00 |
+| NLD-Uni | 3 + 2 | 640,421 | 192,180 | 187.68 | 640,434 | 192,190 | 187.69 |
+| Dory | 3 + 2 | 816,845 | 240,387 | 234.75 | 816,871 | 240,403 | 234.77 |
+| Sigma | 3 + 2 | 1,111,407 | 325,100 | 317.48 | 1,111,420 | 325,108 | 317.49 |
+| Small TwoTower 209M | 4 + 2 | 1,043,925 | 277,097 | 270.60 | 1,043,951 | 277,108 | 270.61 |
 
-Six shared chunks total 127,078 B gzip. All seven entries use the overlay layout helpers. Only Diffusion, Uni, Dory, Sigma and Small TwoTower 209M load the 467 B gzip pinch handler. Nano and TwoTower retain their own camera controls.
+Five shared chunks total 137,972 B gzip. All seven entries share the overlay layout helpers and unified `GlassCameraController` (orbit, pan, wheel zoom, critically damped spring presets, and two-finger touch pinch). GitHub Pages deploys strip `.map` files and `sourceMappingURL` directives via `scripts/strip_deploy_sourcemaps.mjs` after the isolation gate runs.
 
 ---
 

@@ -1,10 +1,8 @@
 import './ui/theme.css';
-import { bindCanvasGestures } from './shared/pinchZoom';
 
 import { NEMOTRON_SPEC, type BayDescriptor, type PrecisionMode } from './model/spec';
 type BayKind = BayDescriptor['kind'];
 import {
-  CAMERA_FLY_DURATION_MS,
   cloneCameraPose,
   createInitialState,
   DEFAULT_FOV_DEG,
@@ -26,15 +24,12 @@ import {
   buildCameraSnapshot,
   fitOpBoundsCamera,
   fitPerspectiveToBounds,
-  interpolateCameraPose,
   makeViewportMetrics,
-  orbitCameraByCssDelta,
-  panCameraByCssDelta,
-  zoomPerspectiveDistance,
   type AABB,
   type CameraSnapshot,
   type ViewportMetrics,
 } from './render/camera';
+import { GlassCameraController } from './render/glassCamera';
 import {
   GQA_STEPPER_STEPS,
   inferGqaCellHead,
@@ -174,7 +169,6 @@ import {
   WALKTHROUGH_BEAT_COUNT,
 } from './story/walkthrough';
 
-const DRAG_THRESHOLD_PX = 5;
 
 function measureHostMetrics(host: HTMLElement): ViewportMetrics | null {
   const rect = host.getBoundingClientRect();
@@ -355,13 +349,6 @@ function cameraPoseForCutaway(
     ...pose,
     target: [pose.target[0], pose.target[1], pose.target[2] + (isStackedNarrow ? 0.1 : 0.55)],
   };
-}
-
-interface FlyAnimation {
-  readonly from: CameraPose;
-  readonly to: CameraPose;
-  readonly startMs: number;
-  readonly durationMs: number;
 }
 
 export type CutawayPulseGateState = Pick<
@@ -559,7 +546,8 @@ function boot(): void {
   let lastChromeKey = '';
   let sceneBuildVersion = 0;
   let lastSpineWaveGeoKey = 'idle';
-  let flyAnim: FlyAnimation | null = null;
+  const camera = new GlassCameraController(initialPose, reducedMotion);
+  let lastCameraTickMs: number | null = null;
   let lastStepperTickMs: number | null = null;
   let lastBookendTickMs: number | null = null;
   let lastArPlayTickMs: number | null = null;
@@ -743,8 +731,14 @@ function boot(): void {
     };
   };
 
+  const snapCamera = (pose: CameraPose) => {
+    camera.snap(pose);
+    state.camera = camera.pose;
+    lastCameraTickMs = null;
+  };
+
   const cancelFly = () => {
-    flyAnim = null;
+    snapCamera(camera.pose);
   };
 
   /** Non-destructive tour exploration marker (V5 Audit S4): never destroys tourActive. */
@@ -757,7 +751,6 @@ function boot(): void {
   };
 
   const markManualCameraControl = () => {
-    cancelFly();
     const enteredExploring = markTourExploring();
     if (!manualCameraOverride || enteredExploring) {
       manualCameraOverride = true;
@@ -766,18 +759,8 @@ function boot(): void {
   };
 
   const flyToPose = (targetPose: CameraPose) => {
-    if (state.reducedMotion) {
-      flyAnim = null;
-      state.camera = cloneCameraPose(targetPose);
-      scheduleDraw();
-      return;
-    }
-    flyAnim = {
-      from: cloneCameraPose(state.camera),
-      to: cloneCameraPose(targetPose),
-      startMs: performance.now(),
-      durationMs: CAMERA_FLY_DURATION_MS,
-    };
+    camera.preset(targetPose);
+    state.camera = camera.pose;
     scheduleDraw();
   };
 
@@ -1914,7 +1897,7 @@ function boot(): void {
     markTourExploring();
     const m = triMeta(mode);
     if (state[m.viewKey] === view && state.mode === mode) return;
-    if (state.mode === mode && !state[m.activeKey] && !flyAnim && manualCameraOverride) {
+    if (state.mode === mode && !state[m.activeKey] && !camera.moving && manualCameraOverride) {
       savedViewPoses[mode][state[m.viewKey]] = cloneCameraPose(state.camera);
     }
     state[m.viewKey] = view;
@@ -2452,15 +2435,16 @@ function boot(): void {
     let spineWaveHudDirty = false;
 
     if (canAnimate) {
-      if (flyAnim) {
-        const elapsed = nowMs - flyAnim.startMs;
-        const t = Math.max(0, Math.min(1, elapsed / flyAnim.durationMs));
-        state.camera = interpolateCameraPose(flyAnim.from, flyAnim.to, t);
-        if (t >= 1) {
-          flyAnim = null;
-        } else {
-          continueAnimating = true;
-        }
+      if (camera.moving) {
+        const dtSec =
+          lastCameraTickMs === null
+            ? 1 / 60
+            : Math.max(0, Math.min(0.1, (nowMs - lastCameraTickMs) / 1000));
+        lastCameraTickMs = nowMs;
+        if (camera.advance(dtSec)) continueAnimating = true;
+        state.camera = camera.pose;
+      } else {
+        lastCameraTickMs = null;
       }
 
       // Continuous Bookend Stepper playback (Embedding 4-stage & Output 6-stage, ~1100 ms/stage — BUG-3)
@@ -2769,10 +2753,13 @@ function boot(): void {
 
     if (continueAnimating && canAnimate) {
       scheduleDraw();
+    } else {
+      canvas.dataset.rafActive = 'false';
     }
   };
 
   const scheduleDraw = () => {
+    canvas.dataset.rafActive = 'true';
     if (pendingRafId !== null) return;
     pendingRafId = window.requestAnimationFrame(drawFrame);
   };
@@ -2782,6 +2769,7 @@ function boot(): void {
       window.cancelAnimationFrame(pendingRafId);
       pendingRafId = null;
     }
+    canvas.dataset.rafActive = 'false';
     drawFrame(performance.now());
   };
 
@@ -2805,30 +2793,34 @@ function boot(): void {
     lastHostW = next.hostWidth;
     lastHostH = next.hostHeight;
     lastDpr = next.dpr;
-    if (state.mode === 'tower' && state.section === 'overview' && !flyAnim && state.selectedBay === null) {
-      state.camera = cameraPoseForSection('overview', next);
+    if (state.mode === 'tower' && state.section === 'overview' && !camera.moving && state.selectedBay === null) {
+      snapCamera(cameraPoseForSection('overview', next));
     } else if (state.mode !== 'tower' && currentCutawayScene && !manualCameraOverride) {
-      flyAnim = null;
+      cancelFly();
       clearSavedViewPoses();
       state.savedEmbedPose = state.savedOutputPose = null;
       const stepper = getActiveCutawayStepper();
       const insets = measureInsets();
       if (stepper?.active && state.stepperAutoFollow) {
         const opBounds = resolveOpFocusBounds(currentCutawayScene, stepper.step);
-        state.camera = cameraPoseForOpStep(
-          state.mode,
-          opBounds ?? currentCutawayScene.fitBounds,
-          next,
-          activeViewAngleForMode(state.mode),
-          insets,
+        snapCamera(
+          cameraPoseForOpStep(
+            state.mode,
+            opBounds ?? currentCutawayScene.fitBounds,
+            next,
+            activeViewAngleForMode(state.mode),
+            insets,
+          ),
         );
       } else {
-        state.camera = cameraPoseForCutaway(
-          state.mode,
-          currentCutawayScene.fitBounds,
-          next,
-          activeViewAngleForMode(state.mode),
-          insets,
+        snapCamera(
+          cameraPoseForCutaway(
+            state.mode,
+            currentCutawayScene.fitBounds,
+            next,
+            activeViewAngleForMode(state.mode),
+            insets,
+          ),
         );
       }
     }
@@ -2856,11 +2848,10 @@ function boot(): void {
   const handleReducedMotionChange = (matches: boolean) => {
     if (state.reducedMotion === matches) return;
     state.reducedMotion = matches;
+    camera.setReducedMotion(matches);
     if (matches) {
-      if (flyAnim) {
-        state.camera = cloneCameraPose(flyAnim.to);
-        flyAnim = null;
-      }
+      state.camera = camera.pose;
+      lastCameraTickMs = null;
       state.gqaStepperPlaying = state.mambaStepperPlaying = state.moeStepperPlaying = false;
       state.mambaTemporalPlaying = state.moeTokenCycling = false;
       state.bookendStepperPlaying = state.arDecodePlaying = false;
@@ -2904,6 +2895,7 @@ function boot(): void {
       window.cancelAnimationFrame(pendingRafId);
       pendingRafId = null;
     }
+    canvas.dataset.rafActive = 'false';
     resident = null;
     lastOverlayRenderKey = '';
     if (device) device.markLost(true);
@@ -2943,16 +2935,7 @@ function boot(): void {
   });
 
   // --- Free 3D Perspective Orbit, Pan, Zoom & Ray Picking ---
-  canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
-
-  let primaryPointerId: number | null = null;
-  let dragMode: 'orbit' | 'pan' = 'orbit';
-  let downX = 0;
-  let downY = 0;
-  let lastX = 0;
-  let lastY = 0;
   let isDragging = false;
-  let pendingSelectionCancelled = false;
 
   const pickAtClient = (clientX: number, clientY: number): PickHit | null => {
     const rect = host.getBoundingClientRect();
@@ -2973,16 +2956,6 @@ function boot(): void {
     const snap = buildCameraSnapshot(state.camera, currentCutawayScene.fitBounds, liveMetrics);
     const ray = clientPointToRay(clientX, clientY, snap);
     return pickMacroBay(ray, currentCutawayScene.solidPickBoxes, []);
-  };
-
-  const onPointerDown = (ev: PointerEvent) => {
-    cancelPendingHover();
-    primaryPointerId = ev.pointerId;
-    dragMode = ev.button === 2 || ev.button === 1 || ev.shiftKey ? 'pan' : 'orbit';
-    downX = lastX = ev.clientX;
-    downY = lastY = ev.clientY;
-    isDragging = false;
-    pendingSelectionCancelled = ev.button !== 0;
   };
 
   const processHoverAt = (clientX: number, clientY: number) => {
@@ -3058,186 +3031,142 @@ function boot(): void {
     }
   };
 
-  const onPointerMove = (ev: PointerEvent) => {
-    if (primaryPointerId === ev.pointerId) {
-      cancelPendingHover();
-      const totalDist = Math.hypot(ev.clientX - downX, ev.clientY - downY);
-      if (!isDragging && totalDist >= DRAG_THRESHOLD_PX) {
-        isDragging = true;
-        canvas.style.cursor = 'grabbing';
-        markManualCameraControl();
+  const handleCanvasPick = (clientX: number, clientY: number) => {
+    const hit = pickAtClient(clientX, clientY);
+    if (state.mode === 'tower') {
+      const hitBay = hit ? hit.bayId : null;
+      if (hitBay !== null) markTourExploring();
+      state.selectedBay = hitBay;
+      state.hoveredBay = hitBay;
+    } else if (state.mode === 'cutaway_embedding') {
+      const payload = activeEmbeddingPayload();
+      const hitPart = hit?.partId ?? null;
+      clearBookends();
+      const hitCell = hit ? pickHitToEmbeddingCell(hit, payload.tokenIds) : null;
+      if (hitPart !== null || hitCell !== null) markTourExploring();
+      if (hitCell?.tokenIndex !== undefined) {
+        state.embeddingFocusToken = Math.max(0, Math.min(payload.tokenIds.length - 1, hitCell.tokenIndex));
       }
-      if (isDragging && currentSnapshot) {
-        const dx = ev.clientX - lastX;
-        const dy = ev.clientY - lastY;
-        lastX = ev.clientX;
-        lastY = ev.clientY;
-        if (dragMode === 'pan' || ev.shiftKey) {
-          state.camera = panCameraByCssDelta(state.camera, currentSnapshot, dx, dy);
-        } else {
-          state.camera = orbitCameraByCssDelta(state.camera, dx, dy);
-        }
-        scheduleDraw();
+      state.selectedPart = hitPart;
+      state.hoveredPart = hitPart;
+      state.embeddingActiveCell = hitCell;
+      embeddingHoveredCell = hitCell;
+    } else if (state.mode === 'cutaway_output') {
+      const payload = activeOutputPayload();
+      const focusTok = clampedOutputFocusToken(payload.tokenLabels.length);
+      const candId = parseOutputCandidatePartId(hit?.partId);
+      const source = activeDecodeSessionOrNull();
+      if (source && candId !== null && focusTok === payload.tokenLabels.length - 1 && state.tokens < source.maxTokens) {
+        staged = { source, id: candId };
       }
-      return;
-    }
-
-    if (primaryPointerId === null && ev.pointerType !== 'touch') {
-      latestHoverClientX = ev.clientX;
-      latestHoverClientY = ev.clientY;
-      if (pendingHoverRafId === null) {
-        pendingHoverRafId = window.requestAnimationFrame(() => {
-          pendingHoverRafId = null;
-          if (primaryPointerId !== null || isDragging) return;
-          processHoverAt(latestHoverClientX, latestHoverClientY);
-        });
+      const hitPart = hit?.partId ?? null;
+      clearBookends();
+      const hitCell = hit ? pickHitToOutputCell(hit, focusTok) : null;
+      if (hitPart !== null || hitCell !== null) markTourExploring();
+      if (hitCell?.tokenIndex !== undefined) {
+        if (focusTok !== hitCell.tokenIndex) staged = null;
+        state.outputFocusToken = Math.max(0, Math.min(payload.tokenLabels.length - 1, hitCell.tokenIndex));
       }
-    }
-  };
-
-  const onPointerUp = (ev: PointerEvent) => {
-    if (primaryPointerId !== ev.pointerId) return;
-    if (!isDragging && !pendingSelectionCancelled) {
-      const hit = pickAtClient(ev.clientX, ev.clientY);
-      if (state.mode === 'tower') {
-        const hitBay = hit ? hit.bayId : null;
-        if (hitBay !== null) markTourExploring();
-        state.selectedBay = hitBay;
-        state.hoveredBay = hitBay;
-      } else if (state.mode === 'cutaway_embedding') {
-        const payload = activeEmbeddingPayload();
-        const hitPart = hit?.partId ?? null;
-        clearBookends();
-        const hitCell = hit ? pickHitToEmbeddingCell(hit, payload.tokenIds) : null;
-        if (hitPart !== null || hitCell !== null) markTourExploring();
-        if (hitCell?.tokenIndex !== undefined) {
-          state.embeddingFocusToken = Math.max(0, Math.min(payload.tokenIds.length - 1, hitCell.tokenIndex));
-        }
-        state.selectedPart = hitPart;
-        state.hoveredPart = hitPart;
-        state.embeddingActiveCell = hitCell;
-        embeddingHoveredCell = hitCell;
-      } else if (state.mode === 'cutaway_output') {
-        const payload = activeOutputPayload();
-        const focusTok = clampedOutputFocusToken(payload.tokenLabels.length);
-        const candId = parseOutputCandidatePartId(hit?.partId);
-        const source = activeDecodeSessionOrNull();
-        if (source && candId !== null && focusTok === payload.tokenLabels.length - 1 && state.tokens < source.maxTokens) {
-          staged = { source, id: candId };
-        }
-        const hitPart = hit?.partId ?? null;
-        clearBookends();
-        const hitCell = hit ? pickHitToOutputCell(hit, focusTok) : null;
-        if (hitPart !== null || hitCell !== null) markTourExploring();
-        if (hitCell?.tokenIndex !== undefined) {
-          if (focusTok !== hitCell.tokenIndex) staged = null;
-          state.outputFocusToken = Math.max(0, Math.min(payload.tokenLabels.length - 1, hitCell.tokenIndex));
-        }
-        state.selectedPart = hitPart;
-        state.hoveredPart = hitPart;
-        state.outputActiveCell = hitCell;
-        outputHoveredCell = hitCell;
-      } else if (state.mode === 'cutaway_gqa') {
-        const hitPart =
-          hit?.headIndex !== undefined ? `q-head-${hit.headIndex}` : hit?.partId ?? null;
-        if (hitPart !== null) markTourExploring();
-        applyHeadSelectionToGroupHeads(hitPart);
-        const hitCell = hit
-          ? pickHitToGqaCell(hit, state.gqaActiveGroup0Head, state.gqaActiveGroup1Head)
-          : null;
-        // Part 0 #1: Synchronize displayed KV group head to clicked cell's owning head (e.g. V_out/Concat Q19)
-        const cellHead = inferGqaCellHead(hitCell);
-        if (cellHead !== null) {
-          selectQueryHead(cellHead);
-        }
-        state.selectedPart = hitPart;
-        state.hoveredPart = hitPart;
-        state.gqaSelectedCell = hitCell;
-        state.gqaHoveredCell = hitCell;
-        if (hitCell !== null) {
-          state.gqaStepperPlaying = false;
-          state.gqaStepperActive = false;
-          lastStepperTickMs = null;
-        }
-      } else if (state.mode === 'cutaway_mamba') {
-        const hitPart =
-          hit?.partId === 'ssm-state' && hit.headIndex !== undefined
+      state.selectedPart = hitPart;
+      state.hoveredPart = hitPart;
+      state.outputActiveCell = hitCell;
+      outputHoveredCell = hitCell;
+    } else if (state.mode === 'cutaway_gqa') {
+      const hitPart =
+        hit?.headIndex !== undefined ? `q-head-${hit.headIndex}` : hit?.partId ?? null;
+      if (hitPart !== null) markTourExploring();
+      applyHeadSelectionToGroupHeads(hitPart);
+      const hitCell = hit
+        ? pickHitToGqaCell(hit, state.gqaActiveGroup0Head, state.gqaActiveGroup1Head)
+        : null;
+      // Part 0 #1: Synchronize displayed KV group head to clicked cell's owning head (e.g. V_out/Concat Q19)
+      const cellHead = inferGqaCellHead(hitCell);
+      if (cellHead !== null) {
+        selectQueryHead(cellHead);
+      }
+      state.selectedPart = hitPart;
+      state.hoveredPart = hitPart;
+      state.gqaSelectedCell = hitCell;
+      state.gqaHoveredCell = hitCell;
+      if (hitCell !== null) {
+        state.gqaStepperPlaying = false;
+        state.gqaStepperActive = false;
+        lastStepperTickMs = null;
+      }
+    } else if (state.mode === 'cutaway_mamba') {
+      const hitPart =
+        hit?.partId === 'ssm-state' && hit.headIndex !== undefined
+          ? `mamba-head-${hit.headIndex}`
+          : hit?.headIndex !== undefined && hit.tensorKey === 'x'
             ? `mamba-head-${hit.headIndex}`
-            : hit?.headIndex !== undefined && hit.tensorKey === 'x'
-              ? `mamba-head-${hit.headIndex}`
-              : hit?.partId ?? null;
-        if (hitPart !== null) markTourExploring();
-        applyHeadSelectionToGroupHeads(hitPart);
-        const hitCell = hit
-          ? pickHitToMambaCell(hit, state.mambaActiveHead, activeCutawayTokens())
-          : null;
-        const cellHead = inferMambaCellHead(hitCell);
-        if (cellHead !== null) {
-          state.mambaActiveHead = cellHead;
-        } else if (hit?.headIndex !== undefined) {
-          state.mambaActiveHead = hit.headIndex;
-        }
-        state.selectedPart = hitPart;
-        state.hoveredPart = hitPart;
-        state.mambaSelectedCell = hitCell;
-        state.mambaHoveredCell = hitCell;
-        if (hitCell !== null) {
-          state.mambaStepperPlaying = false;
-          state.mambaStepperActive = false;
-          state.mambaTemporalPlaying = false;
-          lastStepperTickMs = null;
-          lastMambaTemporalTickMs = null;
-        }
-      } else if (state.mode === 'cutaway_moe') {
-        const sim = currentCutawayScene?.moeSim ?? activeMoeSim();
-        const tok = activeMoeFocusToken();
-        const exp = activeMoeFocusExpert(sim, tok);
-        const pickTok =
-          hit?.tokenIndex !== undefined
-            ? Math.max(0, Math.min(sim.tokens - 1, hit.tokenIndex))
-            : tok;
-        const topkSlice = sim.topk_indices.subarray(pickTok * sim.topK, (pickTok + 1) * sim.topK);
-        const hitCell = hit ? pickHitToMoeCell(hit, tok, exp, topkSlice) : null;
-        const hitPart =
-          (hit?.tensorKey === 'router_bank' || hit?.partId === 'routed-branch') &&
-          hit.headIndex !== undefined
-            ? `moe-expert-${hit.headIndex}`
             : hit?.partId ?? null;
-        if (hitPart !== null) markTourExploring();
-        const cellExp = inferMoeCellExpert(hitCell, sim, exp);
-        if (cellExp !== null) {
-          state.moeActiveExpert = cellExp;
-        } else if (hit?.headIndex !== undefined) {
-          state.moeActiveExpert = hit.headIndex;
-        }
-        if (hitCell?.tokenIndex !== undefined) {
-          state.moeFocusToken = Math.max(0, Math.min(sim.tokens - 1, hitCell.tokenIndex));
-        }
-        state.selectedPart = hitPart;
-        state.hoveredPart = hitPart;
-        state.moeSelectedCell = hitCell;
-        state.moeHoveredCell = hitCell;
-        if (hitCell !== null || hitPart !== null) {
-          state.moeTokenCycling = false;
-          lastMoeCycleTickMs = null;
-        }
-        if (hitCell !== null) {
-          state.moeStepperPlaying = false;
-          state.moeStepperActive = false;
-          lastStepperTickMs = null;
-        }
-      } else {
-        const hitPart = hit?.partId ?? null;
-        if (hitPart !== null) markTourExploring();
-        state.selectedPart = hitPart;
-        state.hoveredPart = hitPart;
+      if (hitPart !== null) markTourExploring();
+      applyHeadSelectionToGroupHeads(hitPart);
+      const hitCell = hit
+        ? pickHitToMambaCell(hit, state.mambaActiveHead, activeCutawayTokens())
+        : null;
+      const cellHead = inferMambaCellHead(hitCell);
+      if (cellHead !== null) {
+        state.mambaActiveHead = cellHead;
+      } else if (hit?.headIndex !== undefined) {
+        state.mambaActiveHead = hit.headIndex;
       }
-      markDirtyAndSchedule(true);
+      state.selectedPart = hitPart;
+      state.hoveredPart = hitPart;
+      state.mambaSelectedCell = hitCell;
+      state.mambaHoveredCell = hitCell;
+      if (hitCell !== null) {
+        state.mambaStepperPlaying = false;
+        state.mambaStepperActive = false;
+        state.mambaTemporalPlaying = false;
+        lastStepperTickMs = null;
+        lastMambaTemporalTickMs = null;
+      }
+    } else if (state.mode === 'cutaway_moe') {
+      const sim = currentCutawayScene?.moeSim ?? activeMoeSim();
+      const tok = activeMoeFocusToken();
+      const exp = activeMoeFocusExpert(sim, tok);
+      const pickTok =
+        hit?.tokenIndex !== undefined
+          ? Math.max(0, Math.min(sim.tokens - 1, hit.tokenIndex))
+          : tok;
+      const topkSlice = sim.topk_indices.subarray(pickTok * sim.topK, (pickTok + 1) * sim.topK);
+      const hitCell = hit ? pickHitToMoeCell(hit, tok, exp, topkSlice) : null;
+      const hitPart =
+        (hit?.tensorKey === 'router_bank' || hit?.partId === 'routed-branch') &&
+        hit.headIndex !== undefined
+          ? `moe-expert-${hit.headIndex}`
+          : hit?.partId ?? null;
+      if (hitPart !== null) markTourExploring();
+      const cellExp = inferMoeCellExpert(hitCell, sim, exp);
+      if (cellExp !== null) {
+        state.moeActiveExpert = cellExp;
+      } else if (hit?.headIndex !== undefined) {
+        state.moeActiveExpert = hit.headIndex;
+      }
+      if (hitCell?.tokenIndex !== undefined) {
+        state.moeFocusToken = Math.max(0, Math.min(sim.tokens - 1, hitCell.tokenIndex));
+      }
+      state.selectedPart = hitPart;
+      state.hoveredPart = hitPart;
+      state.moeSelectedCell = hitCell;
+      state.moeHoveredCell = hitCell;
+      if (hitCell !== null || hitPart !== null) {
+        state.moeTokenCycling = false;
+        lastMoeCycleTickMs = null;
+      }
+      if (hitCell !== null) {
+        state.moeStepperPlaying = false;
+        state.moeStepperActive = false;
+        lastStepperTickMs = null;
+      }
+    } else {
+      const hitPart = hit?.partId ?? null;
+      if (hitPart !== null) markTourExploring();
+      state.selectedPart = hitPart;
+      state.hoveredPart = hitPart;
     }
-
-    primaryPointerId = null;
-    isDragging = false;
-    canvas.style.cursor = '';
+    markDirtyAndSchedule(true);
   };
 
   canvas.addEventListener('dblclick', (ev) => {
@@ -3269,38 +3198,36 @@ function boot(): void {
       markDirtyAndSchedule(true);
     }
   };
-  canvas.addEventListener('pointerleave', clearHover);
-  bindCanvasGestures(canvas, {
-    onPointerDown, onPointerMove, onPointerUp,
-    cancelDrag() {
-      if (primaryPointerId === null) return;
-      primaryPointerId = null;
-      pendingSelectionCancelled = true;
-      isDragging = false;
-      clearHover();
-    },
-    zoom(scale) {
+  camera.bind(canvas, {
+    metrics: () => measureHostMetrics(host) ?? currentMetrics,
+    invalidate: () => {
       markManualCameraControl();
-      state.camera = zoomPerspectiveDistance(state.camera, scale);
+      state.camera = camera.pose;
       scheduleDraw();
     },
+    drag: (active) => {
+      isDragging = active;
+      if (active) cancelPendingHover();
+      canvas.style.cursor = active ? 'grabbing' : '';
+    },
+    hover: (pt) => {
+      if (!pt) {
+        clearHover();
+        return;
+      }
+      latestHoverClientX = pt.clientX;
+      latestHoverClientY = pt.clientY;
+      if (pendingHoverRafId === null) {
+        pendingHoverRafId = window.requestAnimationFrame(() => {
+          pendingHoverRafId = null;
+          if (isDragging) return;
+          processHoverAt(latestHoverClientX, latestHoverClientY);
+        });
+      }
+    },
+    pick: (pt) => handleCanvasPick(pt.clientX, pt.clientY),
   });
   window.addEventListener('pagehide', cancelPendingHover);
-
-  canvas.addEventListener(
-    'wheel',
-    (ev) => {
-      ev.preventDefault();
-      markManualCameraControl();
-      let deltaPx = ev.deltaY;
-      if (ev.deltaMode === WheelEvent.DOM_DELTA_LINE) deltaPx *= 16;
-      else if (ev.deltaMode === WheelEvent.DOM_DELTA_PAGE) deltaPx *= currentMetrics.innerHeight;
-      const scale = Math.exp(0.0012 * deltaPx);
-      state.camera = zoomPerspectiveDistance(state.camera, scale);
-      scheduleDraw();
-    },
-    { passive: false },
-  );
 
   // Keyboard shortcuts (ignored when focus is inside an input/textarea/select,
   // and deferred on Space/Enter for focused interactive controls — RB-3)
@@ -3462,9 +3389,11 @@ function boot(): void {
       if (bootCutaway) {
         const stepper = getActiveCutawayStepper();
         const opBounds = stepper?.active ? resolveOpFocusBounds(bootCutaway, stepper.step) : null;
-        state.camera = opBounds
-          ? cameraPoseForOpStep(bootQuery.view, opBounds, currentMetrics, activeViewAngleForMode(bootQuery.view), measureInsets())
-          : cameraPoseForCutaway(bootQuery.view, bootCutaway.fitBounds, currentMetrics, activeViewAngleForMode(bootQuery.view), measureInsets());
+        snapCamera(
+          opBounds
+            ? cameraPoseForOpStep(bootQuery.view, opBounds, currentMetrics, activeViewAngleForMode(bootQuery.view), measureInsets())
+            : cameraPoseForCutaway(bootQuery.view, bootCutaway.fitBounds, currentMetrics, activeViewAngleForMode(bootQuery.view), measureInsets()),
+        );
       }
       syncUrlFromState(true);
       drawNow();

@@ -3,12 +3,14 @@ import {
   zoomPerspectiveDistance, type CameraPose, type ViewportMetrics,
 } from './camera';
 
-type Point = { clientX: number; clientY: number };
+type Point = { clientX: number; clientY: number; shiftKey?: boolean };
 type GestureHooks = {
   metrics(): ViewportMetrics | undefined;
   invalidate(): void;
   hover(point: Point | null): void;
   pick(point: Point): void;
+  drag?(active: boolean): void;
+  allowShiftPick?: boolean;
 };
 
 /** The host owns the RAF. Advance in seconds, invalidate again only while moving. */
@@ -53,7 +55,18 @@ export class GlassCameraController {
     this.velocity.fill(0);
     const a = this.current.azimuthDeg;
     const turns = Math.round((a - pose.azimuthDeg) / 360);
-    this.aim({ ...cloneCameraPose(pose), azimuthDeg: pose.azimuthDeg + 360 * turns }, 16);
+    const next: CameraPose = { ...cloneCameraPose(pose), azimuthDeg: pose.azimuthDeg + 360 * turns };
+    const c = this.current;
+    if (
+      Math.abs(c.azimuthDeg - next.azimuthDeg) <= 1e-5 &&
+      Math.abs(c.elevationDeg - next.elevationDeg) <= 1e-5 &&
+      Math.abs(c.distance - next.distance) <= 1e-5 &&
+      Math.abs(c.fovDeg - next.fovDeg) <= 1e-5 &&
+      Math.hypot(c.target[0] - next.target[0], c.target[1] - next.target[1], c.target[2] - next.target[2]) <= 1e-5
+    ) {
+      return this.snap(next);
+    }
+    this.aim(next, 16);
   }
 
   orbit(dx: number, dy: number): void {
@@ -127,10 +140,14 @@ export class GlassCameraController {
 
   bind(canvas: HTMLCanvasElement, hooks: GestureHooks): () => void {
     const pointers = new Map<number, PointerEvent>();
-    const controller = new AbortController();
-    const { signal } = controller;
     let start: PointerEvent | null = null;
     let dragged = false;
+    let draggingActive = false;
+    const setDragging = (active: boolean) => {
+      if (draggingActive === active) return;
+      draggingActive = active;
+      hooks.drag?.(active);
+    };
     const midpoint = () => {
       const [a, b] = pointers.values();
       return {
@@ -142,18 +159,24 @@ export class GlassCameraController {
     // the start of the gesture so a reversed pinch also undoes a clamped zoom.
     const beginPinch = () => pointers.size === 2 ? { ...midpoint(), pose: this.goal } : null;
     let pinch: ReturnType<typeof beginPinch> = null;
-    canvas.addEventListener('pointerdown', e => {
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.button !== undefined && e.button !== 0 && e.button !== 1 && e.button !== 2) return;
       pointers.set(e.pointerId, e);
       pinch = beginPinch();
       start = pointers.size === 1 ? e : null;
       dragged = false;
-      hooks.hover(null);
-      if (canvas.hasPointerCapture(e.pointerId) || e.isTrusted) canvas.setPointerCapture(e.pointerId);
-    }, { signal });
-    canvas.addEventListener('pointermove', e => {
+      if (pinch) {
+        setDragging(true);
+        hooks.hover(null);
+      }
+      if (typeof canvas.setPointerCapture === 'function' && (canvas.hasPointerCapture?.(e.pointerId) || e.isTrusted)) {
+        try { canvas.setPointerCapture(e.pointerId); } catch {}
+      }
+    };
+    const onPointerMove = (e: PointerEvent) => {
       const last = pointers.get(e.pointerId);
       if (!last) {
-        if (!pointers.size) hooks.hover(e);
+        if (!pointers.size && e.pointerType !== 'touch') hooks.hover(e);
         return;
       }
       pointers.set(e.pointerId, e);
@@ -165,23 +188,33 @@ export class GlassCameraController {
       } else if (start) {
         const dx = e.clientX - last.clientX, dy = e.clientY - last.clientY;
         dragged ||= Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY) >= 4;
+        if (dragged) {
+          setDragging(true);
+          hooks.hover(null);
+        }
         if (start.button === 1 || start.button === 2 || start.shiftKey) this.pan(dx, dy, metrics);
         else this.orbit(dx, dy);
       } else return;
       hooks.invalidate();
-    }, { signal });
+    };
     const end = (e: PointerEvent) => {
       if (!pointers.delete(e.pointerId)) return;
       pinch = beginPinch();
-      if (start && !dragged && !start.shiftKey && start.button === 0 && e.type === 'pointerup') hooks.pick(e);
+      if (!pointers.size) setDragging(false);
+      if (
+        start &&
+        !dragged &&
+        (!start.shiftKey || hooks.allowShiftPick) &&
+        (start.button === 0 || start.button === undefined) &&
+        e.type === 'pointerup'
+      ) {
+        hooks.pick(e);
+      }
       start = null; // Suppress a stray drag/pick when a pinch ends one finger at a time.
     };
-    canvas.addEventListener('pointerup', end, { signal });
-    canvas.addEventListener('pointercancel', end, { signal });
-    canvas.addEventListener('lostpointercapture', end, { signal });
-    canvas.addEventListener('pointerleave', () => hooks.hover(null), { signal });
-    canvas.addEventListener('contextmenu', e => e.preventDefault(), { signal });
-    canvas.addEventListener('wheel', e => {
+    const onPointerLeave = () => hooks.hover(null);
+    const onContextMenu = (e: Event) => e.preventDefault();
+    const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       const metrics = hooks.metrics();
       if (!metrics) return;
@@ -189,7 +222,26 @@ export class GlassCameraController {
       this.zoom(Math.exp(e.deltaY * unit * 0.0012), metrics, e);
       hooks.hover(null);
       hooks.invalidate();
-    }, { passive: false, signal });
-    return () => controller.abort();
+    };
+    canvas.addEventListener('pointerdown', onPointerDown);
+    canvas.addEventListener('pointermove', onPointerMove);
+    canvas.addEventListener('pointerup', end);
+    canvas.addEventListener('pointercancel', end);
+    canvas.addEventListener('lostpointercapture', end);
+    canvas.addEventListener('pointerleave', onPointerLeave);
+    canvas.addEventListener('contextmenu', onContextMenu);
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      setDragging(false);
+      pointers.clear();
+      canvas.removeEventListener('pointerdown', onPointerDown);
+      canvas.removeEventListener('pointermove', onPointerMove);
+      canvas.removeEventListener('pointerup', end);
+      canvas.removeEventListener('pointercancel', end);
+      canvas.removeEventListener('lostpointercapture', end);
+      canvas.removeEventListener('pointerleave', onPointerLeave);
+      canvas.removeEventListener('contextmenu', onContextMenu);
+      canvas.removeEventListener('wheel', onWheel);
+    };
   }
 }

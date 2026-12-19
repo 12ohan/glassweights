@@ -89,4 +89,52 @@ describe('glass camera', () => {
     expect(c.moving).toBe(false);
     unbind();
   });
+
+  it('fast-snaps zero-delta presets, tracks drag state, and supports optional shift-pick + explicit unbind', () => {
+    const c = new GlassCameraController(pose);
+    c.preset(pose);
+    expect(c.moving).toBe(false);
+
+    const listeners = new Map<string, Set<EventListener>>();
+    const canvas = {
+      addEventListener(type: string, fn: EventListener) {
+        let s = listeners.get(type);
+        if (!s) { s = new Set(); listeners.set(type, s); }
+        s.add(fn);
+      },
+      removeEventListener(type: string, fn: EventListener) {
+        listeners.get(type)?.delete(fn);
+      },
+    } as unknown as HTMLCanvasElement;
+    const emit = (type: string, ev: Record<string, unknown>) => {
+      for (const fn of Array.from(listeners.get(type) ?? [])) fn({ type, preventDefault() {}, ...ev } as unknown as Event);
+    };
+
+    const drags: boolean[] = [];
+    const picks: Array<{ shiftKey?: boolean }> = [];
+    const unbind = c.bind(canvas, {
+      metrics: () => metrics,
+      invalidate() {},
+      hover() {},
+      pick(pt) { picks.push({ shiftKey: pt.shiftKey }); },
+      drag(active) { drags.push(active); },
+      allowShiftPick: true,
+    });
+
+    // Shift-click without dragging invokes pick when allowShiftPick is true
+    emit('pointerdown', { pointerId: 1, clientX: 200, clientY: 200, button: 0, shiftKey: true });
+    emit('pointerup', { pointerId: 1, clientX: 200, clientY: 200, button: 0, shiftKey: true });
+    expect(picks).toEqual([{ shiftKey: true }]);
+    expect(drags).toEqual([]);
+
+    // Drag toggles drag(true) -> drag(false) and suppresses pick
+    emit('pointerdown', { pointerId: 2, clientX: 200, clientY: 200, button: 0 });
+    emit('pointermove', { pointerId: 2, clientX: 220, clientY: 200, button: 0 });
+    emit('pointerup', { pointerId: 2, clientX: 220, clientY: 200, button: 0 });
+    expect(drags).toEqual([true, false]);
+    expect(picks).toHaveLength(1);
+
+    unbind();
+    expect([...listeners.values()].every(s => s.size === 0)).toBe(true);
+  });
 });

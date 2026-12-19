@@ -346,7 +346,7 @@ export class MacroOverlay {
   private showAt(el: HTMLElement, text: string, x: number, y: number): void {
     el.textContent = text;
     el.style.display = 'inline-flex';
-    el.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
+    el.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
   }
 
   private getOrCreateNode(map: Map<string, HTMLDivElement>, id: string, cls: string): HTMLDivElement {
@@ -1073,7 +1073,7 @@ export class MacroOverlay {
       return null;
     }
     this.cellPopover.style.pointerEvents = 'none';
-    this.cellPopover.style.transform = `translate3d(${placed.x.toFixed(1)}px, ${placed.y.toFixed(1)}px, 0)`;
+    this.cellPopover.style.transform = `translate3d(${Math.round(placed.x)}px, ${Math.round(placed.y)}px, 0)`;
 
     const placedRect: PlacedRect = {
       x0: placed.x,

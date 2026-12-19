@@ -2482,6 +2482,7 @@ describe('3. Static CSS/DOM Class Coverage & Clean-Room Hygiene Guard', () => {
 
     const allowedSigmaExternalModules = new Set<string>([
       'src/render/camera',
+      'src/render/glassCamera',
       'src/render/glassPasses',
       'src/render/device',
       'src/render/linePacking',
@@ -2499,7 +2500,6 @@ describe('3. Static CSS/DOM Class Coverage & Clean-Room Hygiene Guard', () => {
       'src/shared/modelSwitcher',
       'src/shared/modelSwitcher.css',
       'src/shared/overlayLayout',
-      'src/shared/pinchZoom',
       'src/shared/playback',
     ]);
 

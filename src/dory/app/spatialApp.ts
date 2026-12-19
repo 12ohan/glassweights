@@ -35,16 +35,12 @@
  * 100% clean-room original TypeScript — zero runtime npm deps, zero ambient RNG.
  */
 
-import { bindCanvasGestures } from '../../shared/pinchZoom';
+import { GlassCameraController } from '../../render/glassCamera';
 import {
   buildCameraSnapshot,
   cloneCameraPose,
   fitOpBoundsCamera,
-  interpolateCameraPose,
   makeViewportMetrics,
-  orbitCameraByCssDelta,
-  panCameraByCssDelta,
-  zoomPerspectiveDistance,
   type CameraPose,
   type CameraSnapshot,
   type ViewportMetrics,
@@ -705,7 +701,6 @@ export function resolveActiveDorySessionConfig(session: DorySession): DoryActive
 // APP UI CONSTANTS & DOM HELPERS
 // ============================================================================
 
-const CAMERA_FLY_DURATION_MS = 420;
 const PLAYBACK_STEP_INTERVAL_MS = 850;
 const STREAM_DECODE_STEP_INTERVAL_MS = 180;
 export const DORY_SWIGLU_REVEAL_SUBSTEPS = 36 as const;
@@ -885,13 +880,6 @@ export function validateDoryFocusPatch(patch: Partial<DorySpatialFocusState>): v
   }
 }
 
-interface CameraFlyState {
-  readonly from: CameraPose;
-  readonly to: CameraPose;
-  readonly durationMs: number;
-  elapsedMs: number;
-}
-
 /**
  * Mounts the full standalone isolated NVIDIA Nemotron-Labs-Dory1.0-4B WebGL2 spatial app
  * onto `options.host` (or bare `HTMLElement`), attaching `window.__dorySpatialDebug` by default.
@@ -996,7 +984,7 @@ export function createDorySpatialApp(
   let allowExtrapolationDepths = initKLoops > 4;
   let sampling: DorySamplingConfig = DORY_DEFAULT_GREEDY_SAMPLING;
   let inspectorTab: DoryInspectorTabId = 'inspect';
-  const narrowScreen = window.matchMedia?.('(width < 900px)');
+  const narrowScreen = window.matchMedia?.('(max-width: 899px)');
   let inspectorCollapsed = (narrowScreen?.matches ?? false);
   let chartsPanelCollapsed = (narrowScreen?.matches ?? false);
   let shortcutsModalOpen = false;
@@ -1020,6 +1008,7 @@ export function createDorySpatialApp(
     readonly ctx: DoryResolvedSessionContext;
   } | null = null;
   let glErrorCount = 0;
+  const reducedMotionMq = window.matchMedia?.('(prefers-reduced-motion: reduce)') ?? null;
   let reducedMotion = isReducedMotionPreferred();
   let dr18ForkNotice: string | null = null;
 
@@ -1043,9 +1032,15 @@ export function createDorySpatialApp(
     activeAtlasBytes: currentScene.valueAtlas?.data.byteLength ?? 0,
   });
 
-  let cameraPose: CameraPose | null = null;
+  const camera = new GlassCameraController(
+    fitOpBoundsCamera(currentScene.cameraPreset.fitBounds, makeViewportMetrics(0, 0, 1280, 720, 1, 0, 0), {
+      azimuthDeg: currentScene.cameraPreset.azimuthDeg,
+      elevationDeg: currentScene.cameraPreset.elevationDeg,
+    }),
+    reducedMotion,
+  );
+  let cameraInitialized = false;
   let cameraSnapshot: CameraSnapshot | null = null;
-  let activeFly: CameraFlyState | null = null;
   let sceneDirtyForGl = true;
 
   // --------------------------------------------------------------------------
@@ -1603,7 +1598,7 @@ export function createDorySpatialApp(
   }
 
   function cancelFlight(): void {
-    activeFly = null;
+    camera.snap(camera.pose);
     scheduler.setContinuousReason('camera_fly', false);
   }
 
@@ -1611,21 +1606,22 @@ export function createDorySpatialApp(
     setSphereFocus(detail && !!currentScene.hypersphereMetadata && !tour.isActive());
     cancelFlight();
     const metrics = readViewportMetrics();
-    if (!metrics) { cameraPose = null; cameraSnapshot = null; return; }
+    if (!metrics) { cameraInitialized = false; cameraSnapshot = null; return; }
     const targetPose = computePresetPose(currentScene, metrics);
     reducedMotion = isReducedMotionPreferred();
-    if (!animate || reducedMotion || !cameraPose) {
-      cameraPose = targetPose;
+    camera.setReducedMotion(reducedMotion);
+    if (!animate || reducedMotion || !cameraInitialized) {
+      camera.snap(targetPose);
+      cameraInitialized = true;
       renderFrameNow();
       return;
     }
-    activeFly = {
-      from: cameraPose,
-      to: targetPose,
-      durationMs: CAMERA_FLY_DURATION_MS,
-      elapsedMs: 0,
-    };
-    scheduler.setContinuousReason('camera_fly', true);
+    camera.preset(targetPose);
+    if (camera.moving) {
+      scheduler.setContinuousReason('camera_fly', true);
+    } else {
+      renderFrameNow();
+    }
   }
 
   function uploadSceneToGpuIfNeeded(glBundle: GlPassesBundle): void {
@@ -1690,11 +1686,12 @@ export function createDorySpatialApp(
     if (disposed) return;
     const metrics = readViewportMetrics();
     if (!metrics) { cameraSnapshot = null; return; }
-    if (!cameraPose) {
-      cameraPose = computePresetPose(currentScene, metrics);
+    if (!cameraInitialized) {
+      camera.snap(computePresetPose(currentScene, metrics));
+      cameraInitialized = true;
     }
 
-    const snapshot = buildCameraSnapshot(cameraPose, currentScene.fitBounds, metrics);
+    const snapshot = buildCameraSnapshot(camera.pose, currentScene.fitBounds, metrics);
     cameraSnapshot = snapshot;
 
     if (glBundle && glBundle.device.isReady) {
@@ -1755,13 +1752,9 @@ export function createDorySpatialApp(
           skipUrlSync: true,
         });
       }
-      if (activeFly) {
-        activeFly.elapsedMs += Math.max(dtMs, 16);
-        const t = Math.min(1, activeFly.elapsedMs / activeFly.durationMs);
-        cameraPose = interpolateCameraPose(activeFly.from, activeFly.to, t);
-        if (t >= 1) {
-          cameraPose = activeFly.to;
-          activeFly = null;
+      if (camera.moving) {
+        const stillMoving = camera.advance(dtMs > 0 ? dtMs / 1000 : 1 / 60);
+        if (!stillMoving) {
           scheduler.setContinuousReason('camera_fly', false);
         }
       }
@@ -2877,7 +2870,7 @@ export function createDorySpatialApp(
       focus: { ...focus },
       activeBranchId: freeSession.getActiveBranch()?.branchId ?? null,
       activeRecordId: freeSession.getActiveRecord()?.recordId ?? null,
-      cameraPose: cameraPose ? cloneCameraPose(cameraPose) : null,
+      cameraPose: cameraInitialized ? cloneCameraPose(camera.destination) : null,
       inspectorTab,
       inspectorOpen: !inspectorCollapsed,
     };
@@ -2972,7 +2965,8 @@ export function createDorySpatialApp(
         applyInspectorCollapsedDom(!restored.inspectorOpen);
       }
       if (restoreFreeExplore && restored.cameraPose) {
-        cameraPose = cloneCameraPose(restored.cameraPose);
+        camera.snap(restored.cameraPose);
+        cameraInitialized = true;
         setSphereFocus(restoreSphereFocus);
       }
     }
@@ -4377,13 +4371,6 @@ export function createDorySpatialApp(
   // POINTER ORBIT / PAN / ZOOM & DR21 RAY-PICKING
   // --------------------------------------------------------------------------
 
-  let dragMode: 'none' | 'orbit' | 'pan' = 'none';
-  let dragStartX = 0;
-  let dragStartY = 0;
-  let lastPtrX = 0;
-  let lastPtrY = 0;
-  let pointerMoved = false;
-
   function pickAtClientPoint(clientX: number, clientY: number): DoryPickIdentity | null {
     const metrics = readViewportMetrics();
     if (!metrics || !cameraSnapshot || currentScene.pickBoxes.length === 0) return null;
@@ -4397,122 +4384,61 @@ export function createDorySpatialApp(
     return pickHitToDoryCell(hit, currentScene.viewMode);
   }
 
-  const onPointerDown = (ev: PointerEvent): void => {
-    if (ev.button !== 0 && ev.button !== 2) return;
-    cancelFlight();
-    dragMode = ev.button === 2 || ev.shiftKey ? 'pan' : 'orbit';
-    dragStartX = ev.clientX;
-    dragStartY = ev.clientY;
-    lastPtrX = ev.clientX;
-    lastPtrY = ev.clientY;
-    pointerMoved = false;
-  };
+  const unbindGestures = camera.bind(canvas, {
+    metrics: () => {
+      const m = readViewportMetrics();
+      if (!m) return undefined;
+      if (!cameraInitialized) {
+        camera.snap(computePresetPose(currentScene, m));
+        cameraInitialized = true;
+      }
+      return m;
+    },
+    invalidate: () => {
+      if (camera.moving) {
+        scheduler.setContinuousReason('camera_fly', true);
+      } else {
+        scheduler.requestFrame();
+      }
+    },
+    hover: (pt) => {
+      const nextHover = pt ? pickAtClientPoint(pt.clientX, pt.clientY) : null;
+      const prevKey = computeDoryPickIdentityKey(hoveredCell);
+      const nextKey = computeDoryPickIdentityKey(nextHover);
+      if (prevKey !== nextKey) {
+        hoveredCell = nextHover;
+        if (inspectorTab === 'inspect') {
+          renderCellInspectOnly();
+        }
+        scheduler.requestFrame();
+      }
+    },
+    pick: (pt) => {
+      const picked = pickAtClientPoint(pt.clientX, pt.clientY);
+      selectedCell = picked;
+      selectedPartId = picked?.partId ?? null;
 
-  const onPointerMove = (ev: PointerEvent): void => {
-    if (dragMode !== 'none' && cameraPose && cameraSnapshot) {
-      const dx = ev.clientX - lastPtrX;
-      const dy = ev.clientY - lastPtrY;
-      lastPtrX = ev.clientX;
-      lastPtrY = ev.clientY;
-      if (Math.hypot(ev.clientX - dragStartX, ev.clientY - dragStartY) > 4) {
-        pointerMoved = true;
-        if (hoveredCell !== null) {
-          hoveredCell = null;
-          if (inspectorTab === 'inspect') {
-            renderCellInspectOnly();
-          }
+      if (picked && !tour.isActive()) {
+        const sessionConfig = resolveActiveDorySessionConfig(getActiveSession());
+        const patch = resolveDoryPickInteraction(
+          viewMode,
+          picked,
+          sessionConfig.kLoops,
+          currentScene.gqaRopeMetadata?.rowWindowStart ?? 0,
+        );
+        if (patch) {
+          focus = { ...focus, ...patch };
+          rebuildSceneAndRefresh({ preserveViewControlsDom: true });
+          return;
         }
       }
-      if (dragMode === 'orbit') {
-        cameraPose = orbitCameraByCssDelta(cameraPose, dx, dy);
-      } else {
-        cameraPose = panCameraByCssDelta(cameraPose, cameraSnapshot, dx, dy);
-      }
-      scheduler.requestFrame();
-      return;
-    }
 
-    const nextHover = pickAtClientPoint(ev.clientX, ev.clientY);
-    const prevKey = computeDoryPickIdentityKey(hoveredCell);
-    const nextKey = computeDoryPickIdentityKey(nextHover);
-    if (prevKey !== nextKey) {
-      hoveredCell = nextHover;
       if (inspectorTab === 'inspect') {
         renderCellInspectOnly();
       }
       scheduler.requestFrame();
-    }
-  };
-
-  const onPointerUp = (ev: PointerEvent): void => {
-    const wasClick = dragMode !== 'none' && !pointerMoved;
-    dragMode = 'none';
-
-    if (!wasClick) return;
-    const picked = pickAtClientPoint(ev.clientX, ev.clientY);
-    selectedCell = picked;
-    selectedPartId = picked?.partId ?? null;
-
-    if (picked && !tour.isActive()) {
-      const sessionConfig = resolveActiveDorySessionConfig(getActiveSession());
-      const patch = resolveDoryPickInteraction(
-        viewMode,
-        picked,
-        sessionConfig.kLoops,
-        currentScene.gqaRopeMetadata?.rowWindowStart ?? 0,
-      );
-      if (patch) {
-        focus = { ...focus, ...patch };
-        rebuildSceneAndRefresh({ preserveViewControlsDom: true });
-        return;
-      }
-    }
-
-    if (inspectorTab === 'inspect') {
-      renderCellInspectOnly();
-    }
-    scheduler.requestFrame();
-  };
-
-  const onPointerLeave = (): void => {
-    if (dragMode !== 'none') return;
-    if (hoveredCell !== null) {
-      hoveredCell = null;
-      if (inspectorTab === 'inspect') {
-        renderCellInspectOnly();
-      }
-      scheduler.requestFrame();
-    }
-  };
-
-  const zoom = (factor: number): void => {
-    if (!cameraPose) return;
-    cancelFlight();
-    cameraPose = zoomPerspectiveDistance(cameraPose, factor);
-    scheduler.requestFrame();
-  };
-
-  const onWheel = (ev: WheelEvent): void => {
-    ev.preventDefault();
-    zoom(ev.deltaY > 0 ? 1.1 : 0.91);
-  };
-
-  const onContextMenu = (ev: MouseEvent): void => {
-    ev.preventDefault();
-  };
-
-  const unbindGestures = bindCanvasGestures(canvas, {
-    onPointerDown,
-    onPointerMove,
-    onPointerUp,
-    cancelDrag() {
-      dragMode = 'none';
     },
-    zoom,
   });
-  canvas.addEventListener('pointerleave', onPointerLeave);
-  canvas.addEventListener('wheel', onWheel, { passive: false });
-  canvas.addEventListener('contextmenu', onContextMenu);
 
   // --------------------------------------------------------------------------
   // GLOBAL KEYBOARD SHORTCUTS & RESIZE OBSERVER
@@ -4602,6 +4528,16 @@ export function createDorySpatialApp(
   };
   narrowScreen?.addEventListener?.('change', onBreakpointChange);
 
+  const onMotionChange = (): void => {
+    reducedMotion = isReducedMotionPreferred();
+    camera.setReducedMotion(reducedMotion);
+    if (reducedMotion) {
+      scheduler.setContinuousReason('camera_fly', false);
+      scheduler.requestFrame();
+    }
+  };
+  reducedMotionMq?.addEventListener?.('change', onMotionChange);
+
   function refreshViewport(): void {
     const m = readViewportMetrics();
     if (!m) { cameraSnapshot = null; return; }
@@ -4609,7 +4545,7 @@ export function createDorySpatialApp(
     if (!previous || previous.hostHeight !== m.hostHeight || previous.hostWidth !== m.hostWidth ||
         previous.hostOriginX !== m.hostOriginX || previous.hostOriginY !== m.hostOriginY ||
         previous.dpr !== m.dpr) {
-      if (activeFly) flyToCurrentScenePreset(false, sphereFocused);
+      if (camera.moving) flyToCurrentScenePreset(false, sphereFocused);
       else scheduler.requestFrame();
     }
   }
@@ -4964,6 +4900,7 @@ export function createDorySpatialApp(
     clearSwigluCtxCache();
     stopWatchDpr();
     narrowScreen?.removeEventListener?.('change', onBreakpointChange);
+    reducedMotionMq?.removeEventListener?.('change', onMotionChange);
     scheduler.dispose();
     shortcutsFocusTrap.deactivate();
     if (resizeObserver) {
@@ -4980,9 +4917,6 @@ export function createDorySpatialApp(
     canvas.removeEventListener('webglcontextlost', onContextLost);
     canvas.removeEventListener('webglcontextrestored', onContextRestored);
     unbindGestures();
-    canvas.removeEventListener('pointerleave', onPointerLeave);
-    canvas.removeEventListener('wheel', onWheel);
-    canvas.removeEventListener('contextmenu', onContextMenu);
 
     overlay.dispose();
     chartsPanel.dispose();
@@ -5005,7 +4939,7 @@ export function createDorySpatialApp(
     getState,
     getCurrentScene: () => currentScene,
     getTourState: () => tour.getState(),
-    getCameraPose: () => (cameraPose ? cloneCameraPose(cameraPose) : null),
+    getCameraPose: () => (cameraInitialized ? cloneCameraPose(camera.pose) : null),
     dispose,
   };
 }

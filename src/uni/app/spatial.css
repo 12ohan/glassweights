@@ -1626,7 +1626,7 @@ input {
   }
 }
 
-@media (width < 900px) {
+@media (max-width: 899px) {
   .uni-topbar {
     padding: 6px 10px;
   }
@@ -1761,7 +1761,7 @@ input {
 }
 .uni-pixel-card { flex-shrink: 0; }
 
-@media (max-height: 650px), (width < 900px) {
+@media (max-height: 650px), (max-width: 899px) {
   .uni-stage-panels:has(.uni-tour-hud:not([hidden]), .uni-pixel-strip:not(:empty)) {
     display: flex;
     flex-direction: column;
@@ -1829,7 +1829,7 @@ input {
   .uni-stage-title-card:not([open]) .uni-stage-title { display: none; }
   .uni-stage-title-card:not([open]) .uni-compact-title { display: inline; }
 }
-@media (width < 600px) {
+@media (max-width: 599px) {
   .uni-stage-main { flex-direction: column; }
   .uni-stage-panels:has(.uni-tour-hud:not([hidden]), .uni-pixel-strip:not(:empty)) {
     flex-basis: min(40%, 216px);

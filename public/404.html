@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>404 · Page Not Found · GlassWeights</title>
+    <meta name="robots" content="noindex" />
+    <meta name="theme-color" content="#0F172A" />
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f7f8fa;
+        --card: #ffffff;
+        --border: #dbe2ee;
+        --fg: #0f172a;
+        --muted: #475569;
+        --accent: #2563eb;
+        --chip-bg: #eef2ff;
+        --chip-fg: #1d4ed8;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0b1120;
+          --card: #111827;
+          --border: #1f2937;
+          --fg: #f8fafc;
+          --muted: #94a3b8;
+          --accent: #60a5fa;
+          --chip-bg: rgba(59, 130, 246, 0.16);
+          --chip-fg: #93c5fd;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        padding: 24px;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--fg);
+      }
+      main {
+        width: 100%;
+        max-width: 720px;
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 28px 28px 24px;
+        box-shadow: 0 12px 32px rgba(15, 23, 42, 0.08);
+      }
+      .kicker {
+        display: inline-block;
+        padding: 3px 9px;
+        border-radius: 999px;
+        background: var(--chip-bg);
+        color: var(--chip-fg);
+        font-size: 12px;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+      }
+      h1 {
+        margin: 12px 0 8px;
+        font-size: 24px;
+        line-height: 1.25;
+      }
+      p {
+        margin: 0 0 20px;
+        color: var(--muted);
+        line-height: 1.55;
+        font-size: 14.5px;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+        gap: 10px;
+      }
+      a.card {
+        display: block;
+        text-decoration: none;
+        color: inherit;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 12px 14px;
+        transition: border-color 140ms ease, transform 140ms ease;
+      }
+      a.card:hover {
+        border-color: var(--accent);
+        transform: translateY(-1px);
+      }
+      .title {
+        font-weight: 600;
+        font-size: 14px;
+        margin-bottom: 4px;
+      }
+      .sub {
+        font-size: 12px;
+        color: var(--muted);
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <span class="kicker">404 · GlassWeights</span>
+      <h1>That visualizer route does not exist.</h1>
+      <p>
+        Choose one of the seven interactive 3D WebGL2 architecture visualizers below:
+      </p>
+      <nav class="grid" id="routes" aria-label="GlassWeights visualizers">
+        <a class="card" data-path="" href="./">
+          <div class="title">Nemotron 3 Nano 30B-A3B</div>
+          <div class="sub">52L Hybrid · Mamba-2 + MoE + GQA</div>
+        </a>
+        <a class="card" data-path="twotower/" href="./twotower/">
+          <div class="title">Nemotron-Labs-TwoTower</div>
+          <div class="sub">2×52L Dual-Tower · Context + Denoiser</div>
+        </a>
+        <a class="card" data-path="diffusion/" href="./diffusion/">
+          <div class="title">Nemotron-Labs-Diffusion-14B</div>
+          <div class="sub">40L Dense · YaRN RoPE + Spec Verify</div>
+        </a>
+        <a class="card" data-path="uni/" href="./uni/">
+          <div class="title">Nemotron-Labs-Diffusion-Uni</div>
+          <div class="sub">34L Elastic-MoT · Multimodal Diffusion</div>
+        </a>
+        <a class="card" data-path="dory/" href="./dory/">
+          <div class="title">Nemotron-Labs-Dory1.0-4B</div>
+          <div class="sub">72L Looped nGPT · SWA/Full + Self-Spec</div>
+        </a>
+        <a class="card" data-path="sigma/" href="./sigma/">
+          <div class="title">Nemotron-Labs-Sigma (3B / 8B)</div>
+          <div class="sub">26L/34L Dual-Stream · Continuous Diffusion</div>
+        </a>
+        <a class="card" data-path="tt209m/" href="./tt209m/">
+          <div class="title">Small TwoTower 209M</div>
+          <div class="sub">2×24L Pure Transformer · 4+2 Arms</div>
+        </a>
+      </nav>
+    </main>
+    <script>
+      (function () {
+        var base = location.pathname.indexOf('/glassweights/') === 0 || location.pathname === '/glassweights'
+          ? '/glassweights/'
+          : '/';
+        var links = document.querySelectorAll('#routes a[data-path]');
+        for (var i = 0; i < links.length; i++) {
+          links[i].setAttribute('href', base + links[i].getAttribute('data-path'));
+        }
+      })();
+    </script>
+  </body>
+</html>

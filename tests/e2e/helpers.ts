@@ -337,7 +337,13 @@ export async function waitForAppSettled(page: Page, appId: ModelEntryId): Promis
   switch (appId) {
     case 'nano':
       await expect(page.locator('#gl-canvas')).toBeVisible();
-      await waitFrames(page, 4);
+      await expect
+        .poll(
+          () => page.locator('#gl-canvas').evaluate((el) => (el as HTMLElement).dataset.rafActive),
+          { timeout: 6000 },
+        )
+        .toBe('false');
+      await waitFrames(page, 2);
       return;
     case 'twotower':
       await expect

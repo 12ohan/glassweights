@@ -1481,7 +1481,13 @@ test('Nano pinch handoff, lost capture, pan and orbit at DPR 2', async ({ browse
       touchPoints: xs.map((x) => ({ x, y: 390, id: x < 750 ? 1 : 2 })),
     });
   const view = async () => {
-    await waitFrames(page, 3);
+    await expect
+      .poll(
+        () => page.locator('#gl-canvas').evaluate((el) => (el as HTMLElement).dataset.rafActive),
+        { timeout: 6000 },
+      )
+      .toBe('false');
+    await waitFrames(page, 2);
     return (await getTelemetry(page)).vp!;
   };
   for (const first of [true, false]) {

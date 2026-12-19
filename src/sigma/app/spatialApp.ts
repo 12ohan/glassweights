@@ -30,19 +30,16 @@
  * and zero forbidden `Infinity`, `∞`, `NaN`, or `undefined` strings anywhere in DOM output.
  */
 
-import { bindCanvasGestures } from '../../shared/pinchZoom';
+import { GlassCameraController } from '../../render/glassCamera';
 import {
   buildCameraSnapshot,
   cloneCameraPose,
+  DEFAULT_FOV_DEG,
   projectWorldToClientCss,
   fitOpBoundsCamera,
-  interpolateCameraPose,
   makeViewportMetrics,
   MAX_CAMERA_DISTANCE,
   MIN_CAMERA_DISTANCE,
-  orbitCameraByCssDelta,
-  panCameraByCssDelta,
-  zoomPerspectiveDistance,
   type CameraPose,
   type CameraSnapshot,
   type ViewportMetrics,
@@ -536,9 +533,7 @@ const DEFAULT_MODED_BASE_TOKENS: readonly number[] = Object.freeze([
   64, 65, 67, 68, 70, 71, 75, 76,
 ]);
 
-const CAMERA_FLY_DURATION_MS = 280;
 const PLAYBACK_STEP_INTERVAL_MS = 650;
-const PICK_CLICK_DRAG_THRESHOLD_PX = 5;
 
 const VIEW_TAB_LABELS: Readonly<Record<SigmaViewId, string>> = Object.freeze({
   macro: 'Macro',
@@ -559,13 +554,6 @@ interface GlPassesBundle {
   floor?: StudioFloorPass;
   readonly flatFlow: FlatFlowRibbonsPass;
   readonly sheets: SheetsPass;
-}
-
-interface CameraFlyState {
-  readonly from: CameraPose;
-  readonly to: CameraPose;
-  elapsedMs: number;
-  readonly durationMs: number;
 }
 
 interface SegmentedGroupHandle<T extends string> {
@@ -1003,7 +991,6 @@ export function createSigmaSpatialApp(
   let playbackAccumMs = 0;
   let playbackDwellActive = false;
   let playback2DTimer: ReturnType<typeof setTimeout> | null = null;
-  let activeCameraFly: CameraFlyState | null = null;
 
   // --------------------------------------------------------------------------
   // 4.2 DOM Shell Construction (Header + Workspace + 3D/2D Stages + Dock + Drawer)
@@ -1706,7 +1693,11 @@ export function createSigmaSpatialApp(
   let lastSortedEye: Vec3 | null = null;
   let hasRendered3DFrame = false;
   let currentScene3D: SigmaSpatialScene | null = null;
-  let cameraPose: CameraPose | null = null;
+  const camera = new GlassCameraController(
+    { target: [0, 0, 0], azimuthDeg: 0, elevationDeg: 18, distance: 20, fovDeg: DEFAULT_FOV_DEG },
+    isReducedMotionPreferred(),
+  );
+  let cameraInitialized = false;
   let cameraSnapshot: CameraSnapshot | null = null;
 
   const atlasTracker = createAtlasUploadTracker();
@@ -1812,18 +1803,11 @@ export function createSigmaSpatialApp(
         return;
       }
 
-      // Advance optional camera fly interpolation
-      if (activeCameraFly !== null) {
-        activeCameraFly.elapsedMs += dtMs;
-        const tRaw =
-          activeCameraFly.durationMs > 0
-            ? Math.min(1, activeCameraFly.elapsedMs / activeCameraFly.durationMs)
-            : 1;
-        const smoothT = tRaw * tRaw * (3 - 2 * tRaw);
-        cameraPose = interpolateCameraPose(activeCameraFly.from, activeCameraFly.to, smoothT);
-        if (tRaw >= 1) {
-          cameraPose = cloneCameraPose(activeCameraFly.to);
-          cancelCameraFlight();
+      // Advance critically damped camera spring
+      if (camera.moving) {
+        const stillMoving = camera.advance(dtMs > 0 ? dtMs / 1000 : 1 / 60);
+        if (!stillMoving) {
+          scheduler.setContinuousReason('camera_fly', false);
         }
       }
 
@@ -2004,40 +1988,26 @@ export function createSigmaSpatialApp(
   }
 
   function cancelCameraFlight(): void {
-    activeCameraFly = null;
+    if (cameraInitialized) camera.snap(camera.pose);
     scheduler.setContinuousReason('camera_fly', false);
   }
 
-  function isCameraPoseApproxEqual(a: CameraPose, b: CameraPose, eps = 1e-5): boolean {
-    return (
-      Math.abs(a.azimuthDeg - b.azimuthDeg) <= eps &&
-      Math.abs(a.elevationDeg - b.elevationDeg) <= eps &&
-      Math.abs(a.distance - b.distance) <= eps &&
-      Math.abs(a.fovDeg - b.fovDeg) <= eps &&
-      Math.abs(a.target[0] - b.target[0]) <= eps &&
-      Math.abs(a.target[1] - b.target[1]) <= eps &&
-      Math.abs(a.target[2] - b.target[2]) <= eps
-    );
-  }
-
   function flyCameraToPose(targetPose: CameraPose): void {
-    if (cameraPose !== null && isCameraPoseApproxEqual(cameraPose, targetPose)) {
-      cancelCameraFlight();
-      return;
-    }
-    if (cameraPose === null || isReducedMotionPreferred()) {
-      cancelCameraFlight();
-      cameraPose = cloneCameraPose(targetPose);
+    const reduced = isReducedMotionPreferred();
+    camera.setReducedMotion(reduced);
+    if (!cameraInitialized || reduced) {
+      camera.snap(targetPose);
+      cameraInitialized = true;
+      scheduler.setContinuousReason('camera_fly', false);
       scheduler.requestFrame();
       return;
     }
-    activeCameraFly = {
-      from: cloneCameraPose(cameraPose),
-      to: cloneCameraPose(targetPose),
-      elapsedMs: 0,
-      durationMs: CAMERA_FLY_DURATION_MS,
-    };
-    scheduler.setContinuousReason('camera_fly', true);
+    camera.preset(targetPose);
+    if (camera.moving) {
+      scheduler.setContinuousReason('camera_fly', true);
+    } else {
+      scheduler.setContinuousReason('camera_fly', false);
+    }
   }
 
   function collectOverlayAvoidRects(metrics: ViewportMetrics): OverlayRect[] {
@@ -2453,10 +2423,11 @@ export function createSigmaSpatialApp(
   function render3DFrameNow(): void {
     if (!currentScene3D || !isSigmaSpatial3DView(state.activeView)) return;
     const metrics = read3DViewportMetrics();
-    if (cameraPose === null) {
-      cameraPose = fitCameraToScenePreset(currentScene3D);
+    if (!cameraInitialized) {
+      camera.snap(fitCameraToScenePreset(currentScene3D));
+      cameraInitialized = true;
     }
-    const snapshot = buildCameraSnapshot(cameraPose, currentScene3D.bounds, metrics);
+    const snapshot = buildCameraSnapshot(camera.pose, currentScene3D.bounds, metrics);
     cameraSnapshot = snapshot;
 
     uploadAndDraw3DScene(snapshot, metrics);
@@ -2519,9 +2490,10 @@ export function createSigmaSpatialApp(
       lockedRepresentationBasis = currentScene3D.viewData.basis;
     }
 
-    if (refitCamera || cameraPose === null) {
+    if (refitCamera || !cameraInitialized) {
       cancelCameraFlight();
-      cameraPose = fitCameraToScenePreset(currentScene3D);
+      camera.snap(fitCameraToScenePreset(currentScene3D));
+      cameraInitialized = true;
     }
 
     renderView3PairedPanels(skipView3DiskWhileDragging);
@@ -3779,7 +3751,7 @@ export function createSigmaSpatialApp(
     });
 
     if (isSigmaSpatial3DView(viewId)) {
-      rebuild3DView(changed || cameraPose === null);
+      rebuild3DView(changed || !cameraInitialized);
     } else {
       renderActive2DView();
     }
@@ -4670,7 +4642,7 @@ export function createSigmaSpatialApp(
 
   function captureFreeExploreTransient(): FreeExploreTransientRestore {
     return {
-      cameraPose: cameraPose ? cloneCameraPose(cameraPose) : null,
+      cameraPose: cameraInitialized ? cloneCameraPose(camera.destination) : null,
       lockedRepresentationBasis,
       steeringLastInversion,
       modeDLastResult,
@@ -4779,7 +4751,7 @@ export function createSigmaSpatialApp(
         prevScale !== beat.scale ||
         (beat.viewId === 'representation' && prevStage !== state.representationStage) ||
         (beat.viewId === 'steering' && prevSubtab !== state.steeringSubtab) ||
-        cameraPose === null;
+        !cameraInitialized;
 
       let beatScene = runtimeState.lastScene;
       if (
@@ -4911,7 +4883,12 @@ export function createSigmaSpatialApp(
     }
 
     if (transient) {
-      cameraPose = transient.cameraPose ? cloneCameraPose(transient.cameraPose) : null;
+      if (transient.cameraPose) {
+        camera.snap(transient.cameraPose);
+        cameraInitialized = true;
+      } else {
+        cameraInitialized = false;
+      }
       lockedRepresentationBasis = transient.lockedRepresentationBasis;
       steeringLastInversion = transient.steeringLastInversion;
       modeDLastResult = transient.modeDLastResult;
@@ -4957,7 +4934,7 @@ export function createSigmaSpatialApp(
 
     // Hide Tour Banner BEFORE refreshing view so viewport height restores cleanly
     syncTourBanner();
-    refreshActiveView(cameraPose === null);
+    refreshActiveView(!cameraInitialized);
     syncUrlFromState();
   }
 
@@ -5135,14 +5112,6 @@ export function createSigmaSpatialApp(
   // --------------------------------------------------------------------------
   // 4.14 Pointer Orbit / Pan / Zoom / Hover-Pick / Click-Ablation & Keyboard
   // --------------------------------------------------------------------------
-  let activePointerId: number | null = null;
-  let pointerDownX = 0;
-  let pointerDownY = 0;
-  let lastPointerX = 0;
-  let lastPointerY = 0;
-  let totalDragDistPx = 0;
-  let isPanGesture = false;
-
   function performRaycastPick(clientX: number, clientY: number): SigmaPickIdentity | null {
     if (!currentScene3D || !cameraSnapshot) return null;
     const ray = clientPointToRay(clientX, clientY, cameraSnapshot);
@@ -5150,123 +5119,10 @@ export function createSigmaSpatialApp(
     return pickHitToSigmaCell(hit, currentScene3D);
   }
 
-  const onCanvasPointerDown = (ev: PointerEvent): void => {
-    if (!isSigmaSpatial3DView(state.activeView)) return;
-    if (ev.button !== 0 && ev.button !== 2) return;
-    activePointerId = ev.pointerId;
-    pointerDownX = ev.clientX;
-    pointerDownY = ev.clientY;
-    lastPointerX = ev.clientX;
-    lastPointerY = ev.clientY;
-    totalDragDistPx = 0;
-    isPanGesture = ev.button === 2 || ev.shiftKey;
-    cancelCameraFlight();
-    canvas.classList.add('is-dragging');
-  };
-
-  const onCanvasPointerMove = (ev: PointerEvent): void => {
-    if (!isSigmaSpatial3DView(state.activeView)) return;
-
-    if (activePointerId === ev.pointerId && cameraPose !== null) {
-      const dx = ev.clientX - lastPointerX;
-      const dy = ev.clientY - lastPointerY;
-      lastPointerX = ev.clientX;
-      lastPointerY = ev.clientY;
-      totalDragDistPx += Math.hypot(dx, dy);
-      if (dx === 0 && dy === 0) return;
-
-      if (isPanGesture && cameraSnapshot !== null) {
-        cameraPose = panCameraByCssDelta(cameraPose, cameraSnapshot, dx, dy);
-      } else {
-        cameraPose = orbitCameraByCssDelta(cameraPose, dx, dy);
-      }
-      scheduler.requestFrame();
-      return;
-    }
-
-    // Hover picking (pure overlay update — ZERO scene rebuilds, ZERO atlas uploads!)
-    if (activePointerId === null && cameraSnapshot !== null && currentScene3D !== null) {
-      const picked = performRaycastPick(ev.clientX, ev.clientY);
-      const nextKey = pickIdentityKey(picked);
-      if (nextKey !== lastHoverKey) {
-        lastHoverKey = nextKey;
-        state = Object.freeze({ ...state, hoverPick: picked });
-        canvas.style.cursor = picked ? 'pointer' : '';
-        updateOverlayOnly();
-      }
-    }
-  };
-
-  const onCanvasPointerUp = (ev: PointerEvent): void => {
-    if (activePointerId !== ev.pointerId) return;
-    const wasClick =
-      totalDragDistPx <= PICK_CLICK_DRAG_THRESHOLD_PX &&
-      Math.hypot(ev.clientX - pointerDownX, ev.clientY - pointerDownY) <= PICK_CLICK_DRAG_THRESHOLD_PX;
-    activePointerId = null;
-    isPanGesture = false;
-    canvas.classList.remove('is-dragging');
-
-    if (wasClick && ev.button === 0 && isSigmaSpatial3DView(state.activeView)) {
-      const picked = performRaycastPick(ev.clientX, ev.clientY);
-      state = Object.freeze({ ...state, selectedPick: picked });
-
-      if (!state.tourActive && picked && state.activeView === 'macro') {
-        const numLayers = session.getWeightsForScale(state.modelScale).config.numHiddenLayers;
-        const action = macroClickAction(picked.partId, picked.role, picked.layerIndex, numLayers, ev.shiftKey);
-        if (action) {
-          if ('ablate' in action) {
-            macroAblateLayerIndex = macroAblateLayerIndex === action.ablate ? null : action.ablate;
-          } else {
-            macroFocusLayerIndex = action.focus;
-          }
-          rebuild3DView(false);
-          return;
-        }
-      } else if (
-        !state.tourActive &&
-        picked &&
-        state.activeView === 'representation' &&
-        state.representationStage === 'readout' &&
-        picked.role === 'a11_curve'
-      ) {
-        setRepresentationA11Internal(!state.representationShowA11);
-        return;
-      }
-
-      updateOverlayOnly();
-    }
-  };
-
-  const onCanvasPointerLeave = (): void => {
-    if (activePointerId !== null) return;
-    if (state.hoverPick !== null) {
-      lastHoverKey = '';
-      state = Object.freeze({ ...state, hoverPick: null });
-      canvas.style.cursor = '';
-      updateOverlayOnly();
-    }
-  };
-
-  const zoom = (factor: number): void => {
-    if (!isSigmaSpatial3DView(state.activeView) || cameraPose === null) return;
-    cancelCameraFlight();
-    cameraPose = zoomPerspectiveDistance(cameraPose, factor);
-    scheduler.requestFrame();
-  };
-
-  const onCanvasWheel = (ev: WheelEvent): void => {
-    ev.preventDefault();
-    zoom(ev.deltaY > 0 ? 1.09 : 1 / 1.09);
-  };
-
   const onCanvasDblClick = (): void => {
     if (isSigmaSpatial3DView(state.activeView)) {
       resetCameraInternal();
     }
-  };
-
-  const onCanvasContextMenu = (ev: MouseEvent): void => {
-    ev.preventDefault();
   };
 
   function resetCameraInternal(): SigmaSpatialDebugSnapshot {
@@ -5370,26 +5226,84 @@ export function createSigmaSpatialApp(
   btnA45Reset.addEventListener('click', onA45ResetClick);
   btnA44Compare.addEventListener('click', onA44CompareClick);
 
-  const unbindGestures = bindCanvasGestures(canvas, {
-    onPointerDown: onCanvasPointerDown,
-    onPointerMove: onCanvasPointerMove,
-    onPointerUp: onCanvasPointerUp,
-    cancelDrag() {
-      activePointerId = null;
-      canvas.classList.remove('is-dragging');
+  const unbindGestures = camera.bind(canvas, {
+    metrics: () =>
+      isSigmaSpatial3DView(state.activeView) && cameraInitialized
+        ? read3DViewportMetrics()
+        : undefined,
+    invalidate: () => {
+      if (!isSigmaSpatial3DView(state.activeView)) return;
+      if (camera.moving) {
+        scheduler.setContinuousReason('camera_fly', true);
+      } else {
+        scheduler.requestFrame();
+      }
     },
-    zoom,
+    drag: (active) => {
+      canvas.classList.toggle('is-dragging', active);
+    },
+    allowShiftPick: true,
+    hover: (pt) => {
+      if (!isSigmaSpatial3DView(state.activeView)) return;
+      if (!pt) {
+        if (state.hoverPick !== null) {
+          lastHoverKey = '';
+          state = Object.freeze({ ...state, hoverPick: null });
+          canvas.style.cursor = '';
+          updateOverlayOnly();
+        }
+        return;
+      }
+      if (cameraSnapshot !== null && currentScene3D !== null) {
+        const picked = performRaycastPick(pt.clientX, pt.clientY);
+        const nextKey = pickIdentityKey(picked);
+        if (nextKey !== lastHoverKey) {
+          lastHoverKey = nextKey;
+          state = Object.freeze({ ...state, hoverPick: picked });
+          canvas.style.cursor = picked ? 'pointer' : '';
+          updateOverlayOnly();
+        }
+      }
+    },
+    pick: (pt) => {
+      if (!isSigmaSpatial3DView(state.activeView)) return;
+      const picked = performRaycastPick(pt.clientX, pt.clientY);
+      state = Object.freeze({ ...state, selectedPick: picked });
+
+      if (!state.tourActive && picked && state.activeView === 'macro') {
+        const numLayers = session.getWeightsForScale(state.modelScale).config.numHiddenLayers;
+        const action = macroClickAction(picked.partId, picked.role, picked.layerIndex, numLayers, Boolean(pt.shiftKey));
+        if (action) {
+          if ('ablate' in action) {
+            macroAblateLayerIndex = macroAblateLayerIndex === action.ablate ? null : action.ablate;
+          } else {
+            macroFocusLayerIndex = action.focus;
+          }
+          rebuild3DView(false);
+          return;
+        }
+      } else if (
+        !state.tourActive &&
+        picked &&
+        state.activeView === 'representation' &&
+        state.representationStage === 'readout' &&
+        picked.role === 'a11_curve'
+      ) {
+        setRepresentationA11Internal(!state.representationShowA11);
+        return;
+      }
+
+      updateOverlayOnly();
+    },
   });
-  canvas.addEventListener('pointerleave', onCanvasPointerLeave);
-  canvas.addEventListener('wheel', onCanvasWheel, { passive: false });
   canvas.addEventListener('dblclick', onCanvasDblClick);
-  canvas.addEventListener('contextmenu', onCanvasContextMenu);
 
   const onWindowResize = (): void => {
     if (destroyed) return;
     if (isSigmaSpatial3DView(state.activeView) && currentScene3D) {
       cancelCameraFlight();
-      cameraPose = fitCameraToScenePreset(currentScene3D);
+      camera.snap(fitCameraToScenePreset(currentScene3D));
+      cameraInitialized = true;
       scheduler.requestFrame();
     }
   };
@@ -5707,7 +5621,7 @@ export function createSigmaSpatialApp(
     goToTourBeat: goToTourBeatInternal,
     exitTour: exitTourInternal,
     resetCamera: resetCameraInternal,
-    getCamera: () => cameraPose ? cloneCameraPose(cameraPose) : null,
+    getCamera: () => (cameraInitialized ? cloneCameraPose(camera.pose) : null),
     projectPoint: p => cameraSnapshot ? projectWorldToClientCss(p, cameraSnapshot) : null,
     waitSettled,
     getActiveScene: () => (isSigmaSpatial3DView(state.activeView) ? currentScene3D : null),
@@ -5772,10 +5686,7 @@ export function createSigmaSpatialApp(
     canvas.removeEventListener('webglcontextlost', onContextLost);
     canvas.removeEventListener('webglcontextrestored', onContextRestored);
     unbindGestures();
-    canvas.removeEventListener('pointerleave', onCanvasPointerLeave);
-    canvas.removeEventListener('wheel', onCanvasWheel);
     canvas.removeEventListener('dblclick', onCanvasDblClick);
-    canvas.removeEventListener('contextmenu', onCanvasContextMenu);
     if (typeof window !== 'undefined') {
       window.removeEventListener('resize', onWindowResize);
       window.removeEventListener('keydown', onWindowKeydown);

@@ -82,7 +82,7 @@ describe('instanced glass', () => {
     expect(slabInstance(sheet).data.slice(12, 16)).toEqual([0, 0, 0, 0]);
   });
 
-  it('limits the glass renderer and spring camera to their respective app entry points', () => {
+  it('limits the glass renderer to the 6 matte/glass apps and unifies spring camera across all 7 entries', () => {
     const renderers = new Set<string>();
     const controllers = new Set<string>();
     for (const file of readdirSync('src', { recursive: true, encoding: 'utf8' })) {
@@ -95,10 +95,10 @@ describe('instanced glass', () => {
       if (/['"][^'"]*\bglassCamera(?:\.ts)?['"]/.test(source)) controllers.add(app);
     }
     expect(renderers).toEqual(new Set(['tt209m', 'sigma', 'dory', 'uni', 'twotower', 'diffusion']));
-    expect(controllers).toEqual(new Set(['tt209m', 'uni', 'twotower', 'diffusion']));
+    expect(controllers).toEqual(new Set(['main.ts', 'tt209m', 'sigma', 'dory', 'uni', 'twotower', 'diffusion']));
   });
 
-  it('keeps both glass modules out of Nano’s transitive source graph', () => {
+  it('keeps glassPasses out of Nano’s transitive source graph', () => {
     const visited = new Set<string>();
     function walk(path: string) {
       if (visited.has(path)) return;
@@ -112,7 +112,7 @@ describe('instanced glass', () => {
     }
     walk(resolve('src/main.ts'));
     expect(visited.size).toBeGreaterThan(10);
-    expect([...visited].filter(p => /glass(Camera|Passes)\.ts$/.test(p))).toEqual([]);
+    expect([...visited].filter(p => /glassPasses\.ts$/.test(p))).toEqual([]);
   });
 
   it('reuses RGBA32F instance table storage via texSubImage2D on orbit and reallocates only when row count changes', () => {

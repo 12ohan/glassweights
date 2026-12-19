@@ -2289,7 +2289,7 @@ input {
   }
 }
 
-@media (width < 900px) {
+@media (max-width: 899px) {
   .dory-topbar {
     padding: 6px 10px;
   }

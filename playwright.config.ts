@@ -20,6 +20,7 @@ export const PAGES_BASE_PATH = '/glassweights/';
 export const PAGES_BASE_URL = `http://127.0.0.1:${PAGES_PREVIEW_PORT}${PAGES_BASE_PATH}`;
 
 const SKIP_BUILD = process.env.PLAYWRIGHT_SKIP_BUILD === '1';
+const INCLUDE_CROSS_BROWSER = process.env.PLAYWRIGHT_CROSS_BROWSER === '1';
 
 export default defineConfig({
   testDir: './tests/e2e',
@@ -56,6 +57,34 @@ export default defineConfig({
         },
       },
     },
+    ...(INCLUDE_CROSS_BROWSER
+      ? [
+          {
+            name: 'webkit-webgl2',
+            testMatch: /cross-browser-smoke\.spec\.ts/,
+            use: {
+              ...devices['Desktop Safari'],
+              viewport: { width: 1440, height: 900 },
+              headless: true,
+            },
+          },
+          {
+            name: 'firefox-webgl2',
+            testMatch: /cross-browser-smoke\.spec\.ts/,
+            use: {
+              ...devices['Desktop Firefox'],
+              viewport: { width: 1440, height: 900 },
+              headless: true,
+              launchOptions: {
+                firefoxUserPrefs: {
+                  'webgl.force-enabled': true,
+                  'webgl.disabled': false,
+                },
+              },
+            },
+          },
+        ]
+      : []),
   ],
   webServer: [
     {

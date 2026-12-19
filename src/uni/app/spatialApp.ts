@@ -684,7 +684,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
   }
 
   let inspectorTab: UniInspectorTabId = 'inspect';
-  const narrowScreen = window.matchMedia('(width < 900px)');
+  const narrowScreen = window.matchMedia('(max-width: 899px)');
   let inspectorCollapsed = narrowScreen.matches;
   let ledgerFilter: LedgerFilterCategory = 'all';
   let ledgerQuery = '';
@@ -1104,7 +1104,7 @@ export function createUniSpatialApp(root: HTMLElement): UniSpatialAppInstance {
     return makeViewportMetrics(rect.left, rect.top, w, h, dpr, 0, 0);
   }
 
-  const separatePanels = window.matchMedia('(max-height: 650px), (width < 900px)');
+  const separatePanels = window.matchMedia('(max-height: 650px), (max-width: 899px)');
   function computePresetPose(
     metrics = readViewportMetrics(),
     azimuthDeg = currentScene.glass?.cloud && metrics.innerWidth < 600 ? 81 : currentScene.cameraPreset.azimuthDeg,

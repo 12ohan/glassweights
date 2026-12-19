@@ -186,7 +186,16 @@ npx playwright test tests/e2e/visual-layout-gate.spec.ts
 PLAYWRIGHT_SKIP_BUILD=1 npx playwright test tests/e2e/visual-layout-gate.spec.ts
 ```
 
-The gate visits every root route at 1440×900 and 390×844. It checks the initial views, TwoTower GQA, Diffusion GQA and Masks, Dory Sphere and GQA, and Sigma Steering, Formation and Representation. It checks for console and page errors, horizontal overflow, clipped controls, overlapping callouts and duplicate mask controls. On phones, Chromium sends two touch points to each of the five canvases using the shared pinch handler and verifies that reversing the gesture restores the rendered scene.
+The gate visits every root route at 1440×900 and 390×844. It checks the initial views, TwoTower GQA, Diffusion GQA and Masks, Dory Sphere and GQA, and Sigma Steering, Formation and Representation. It checks for console and page errors, horizontal overflow, clipped controls, overlapping callouts and duplicate mask controls. On phones, Chromium sends two touch points to all seven canvases via the shared `GlassCameraController` and verifies that reversing the gesture restores the rendered scene.
+
+### Cross-browser WebGL2 smoke verification (WebKit / Safari & Firefox)
+
+Default CI runs Chromium (`npm run test:e2e`). To verify WebGL2 context initialization, camera orbit/zoom, secondary shaders, CSS layout responsiveness, and `/404.html` across Chromium, WebKit (Safari), and Firefox locally:
+
+```bash
+npx playwright install webkit firefox
+npm run test:e2e:cross-browser
+```
 
 For each view the gate intersects the canvas with the viewport, then subtracts the union of overlapping panels. Panels may cover at most 25% of the visible canvas on desktop and 50% on mobile. Dory must leave at least 65% of the desktop viewport for the canvas. Projected labels are checked separately for collisions. Inspect the PNGs and matching JSON measurements in `.local/visual-qa/after/` for typography and placement relative to 3D objects. To compare revisions, save that folder as `.local/visual-qa/before/` before running the gate again.
 

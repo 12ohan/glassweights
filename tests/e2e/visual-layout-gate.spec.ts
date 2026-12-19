@@ -333,7 +333,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
           await test.step(view, async () => {
             if (view !== 'initial') await page.getByTestId(view).click();
             await verifyView(page, id, view, mobile);
-            if (mobile && view === 'initial' && id !== 'nano') {
+            if (mobile && view === 'initial') {
               await checkPinch(page, id);
             }
             guards.assertClean();

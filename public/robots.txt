@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://12ohan.github.io/glassweights/sitemap.xml

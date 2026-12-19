@@ -8,6 +8,9 @@
       name="description"
       content="Interactive 3D WebGL2 architecture visualizer for NVIDIA Nemotron-Labs-Diffusion-14B: 40-layer homogeneous dense decoder backbone, 32Q/8KV GQA with dyadic YaRN RoPE &amp; Llama-4 query scaling, draft-only o_proj LoRA bridge, Dense SwiGLU cutaway, 5-tab Attention Mask Explorer, and Linear Speculative Verify + KV cache strip."
     />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="GlassWeights" />
+    <meta property="og:url" content="https://12ohan.github.io/glassweights/diffusion/" />
     <meta
       property="og:title"
       content="Nemotron-Labs-Diffusion-14B — Interactive 3D Architecture Visualizer"
@@ -16,6 +19,16 @@
       property="og:description"
       content="Interactive 3D WebGL2 drafting-table visualizer for NVIDIA Nemotron-Labs-Diffusion-14B (40L dense decoder, dyadic YaRN RoPE, draft-only LoRA, and speculative verify)."
     />
+    <meta property="og:image" content="https://12ohan.github.io/glassweights/og/diffusion.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="3D interactive architectural visualization of NVIDIA Nemotron-Labs-Diffusion-14B 40-layer dense decoder backbone." />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Nemotron-Labs-Diffusion-14B — Interactive 3D Architecture Visualizer" />
+    <meta name="twitter:description" content="Interactive 3D WebGL2 drafting-table visualizer for NVIDIA Nemotron-Labs-Diffusion-14B (40L dense decoder, dyadic YaRN RoPE, draft-only LoRA, and speculative verify)." />
+    <meta name="twitter:image" content="https://12ohan.github.io/glassweights/og/diffusion.png" />
+    <meta name="theme-color" content="#0F172A" />
+    <link rel="canonical" href="https://12ohan.github.io/glassweights/diffusion/" />
     <link
       rel="icon"
       type="image/svg+xml"
@@ -23,6 +36,11 @@
     />
   </head>
   <body>
+    <noscript>
+      <div style="margin:24px auto;max-width:640px;padding:18px 20px;border:1px solid #cbd5e1;border-radius:10px;background:#f8fafc;color:#0f172a;font-family:system-ui,sans-serif;line-height:1.5">
+        <strong>JavaScript and WebGL2 are required</strong> to render the interactive 3D Nemotron-Labs-Diffusion-14B architecture visualizer. Enable JavaScript in your browser to explore this model.
+      </div>
+    </noscript>
     <div id="diffusion-app" data-testid="diffusion-app"></div>
     <script type="module" src="/src/diffusion/app/main.ts"></script>
   </body>

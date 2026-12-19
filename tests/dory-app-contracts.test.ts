@@ -2442,6 +2442,7 @@ describe('Static architectural isolation & clean-room guardrails across all src/
     const allowedExternalModules = new Set<string>([
       'src/render/device',
       'src/render/camera',
+      'src/render/glassCamera',
       'src/render/glassPasses',
       'src/render/primitives',
       'src/render/solids',
@@ -2458,7 +2459,6 @@ describe('Static architectural isolation & clean-room guardrails across all src/
       'src/shared/modelRegistry',
       'src/shared/modelSwitcher',
       'src/shared/overlayLayout',
-      'src/shared/pinchZoom',
       'src/shared/playback',
     ]);
 
@@ -3040,12 +3040,12 @@ describe('Dory Play-UX (BUG-4, Loop, SwiGLU 36-Step Reveal, Axis A Stream Decode
       expect(app.getState().isPlaying).toBe(false);
       app.debug.switchBranch(branchId0);
 
-      // Auto-pause on view switch (and settles to idle after camera fly)
+      // Auto-pause on view switch (and settles to idle after critically damped camera spring)
       playBtn.click();
       expect(app.getState().isPlaying).toBe(true);
       harness.findByTestId(host, 'dory-view-tab-swiglu')!.click();
       expect(app.getState().isPlaying).toBe(false);
-      tickMs(600);
+      tickMs(1200);
       expect(app.debug.rafActive).toBe(false);
 
       // Auto-pause on manual scrub
@@ -3220,7 +3220,7 @@ describe('Dory Play-UX (BUG-4, Loop, SwiGLU 36-Step Reveal, Axis A Stream Decode
       expect(app.getState().isStreamDecoding).toBe(true);
       harness.findByTestId(host, 'dory-dock-reset-session')!.click();
       expect(app.getState().isStreamDecoding).toBe(false);
-      for (let i = 0; i < 6; i += 1) {
+      for (let i = 0; i < 12; i += 1) {
         clockMs += 100;
         flushRaf(clockMs);
       }

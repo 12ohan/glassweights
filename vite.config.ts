@@ -6,7 +6,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig({
   base: process.env.VITE_BASE_PATH ?? '/',
-  publicDir: false,
+  publicDir: 'public',
   css: {
     postcss: {
       plugins: [],
@@ -32,7 +32,7 @@ export default defineConfig({
         codeSplitting: {
           groups: [{
             name: 'overlayLayout',
-            test: /modulepreload-polyfill|\/src\/(?:render\/(?:camera|device|linePacking|lines|sheetFrame|pick|ribbons|sheets|solids)|scene\/atlasPacker|shared\/(?:a11y|format|modelRegistry|modelSwitcher|overlayLayout|pinchZoom|playback))\.ts$/,
+            test: /modulepreload-polyfill|\/src\/(?:render\/(?:camera|device|glassCamera|linePacking|lines|sheetFrame|pick|ribbons|sheets|solids)|scene\/atlasPacker|shared\/(?:a11y|format|modelRegistry|modelSwitcher|overlayLayout|playback))\.ts$/,
           }],
         },
       },

@@ -1576,6 +1576,7 @@ describe('6. Clean-room boundary isolation & static CSS class coverage guardrail
 
   const allowedExternalModules = new Set<string>([
     'src/render/camera',
+    'src/render/glassCamera',
     'src/render/glassPasses',
     'src/render/device',
     'src/render/linePacking',
@@ -1593,7 +1594,6 @@ describe('6. Clean-room boundary isolation & static CSS class coverage guardrail
     'src/shared/modelSwitcher',
     'src/shared/modelSwitcher.css',
     'src/shared/overlayLayout',
-    'src/shared/pinchZoom',
     'src/shared/playback',
   ]);
 
