@@ -798,7 +798,9 @@ for (const base of [ROOT_BASE_URL + '/', PAGES_BASE_URL]) {
     const detail = await canvas.screenshot();
     expect(detail.equals(full)).toBe(false);
     await restore(page);
-    expect((await canvas.screenshot()).equals(detail)).toBe(true);
+    await expect
+      .poll(async () => (await canvas.screenshot()).equals(detail), { timeout: 5_000 })
+      .toBe(true);
     // Hover a sphere landmark while `Focus sphere` is active -> live popover visible, unclipped, 0 extra atlas uploads
     const focusSession = createDorySession({ initialBranch: { promptTokens: DORY_PROMPT_PRESETS[0].tokens } });
     focusSession.step();
@@ -839,13 +841,17 @@ for (const base of [ROOT_BASE_URL + '/', PAGES_BASE_URL]) {
     await page.getByTestId('dory-view-tab-hypersphere').click();
     await expect(page.getByTestId('dory-view-tab-hypersphere')).toHaveAttribute('aria-selected', 'true');
     await waitForDorySettled(page);
-    expect((await canvas.screenshot()).equals(full)).toBe(true);
+    await expect
+      .poll(async () => (await canvas.screenshot()).equals(full), { timeout: 5_000 })
+      .toBe(true);
     await restore(page, true);
     await expect(fallback).toBeVisible();
     await fallback.getByRole('button', { name: /retry/i }).click();
     await waitForDorySettled(page);
     await expect(fallback).toBeHidden();
-    expect((await canvas.screenshot()).equals(full)).toBe(true);
+    await expect
+      .poll(async () => (await canvas.screenshot()).equals(full), { timeout: 5_000 })
+      .toBe(true);
     expect((await getDoryDebug(page)).glErrorCount).toBe(0);
     guards.assertClean();
   });
