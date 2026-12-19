@@ -3246,6 +3246,39 @@ select {
   }
 }
 
+/* Narrow-phone vertical compaction (e.g. 320x568 iPhone SE canvas >= 150px) */
+@media (max-width: 420px) {
+  .sigma-topbar-main {
+    padding: 3px 6px;
+    gap: 3px;
+  }
+  .sigma-controls-bar {
+    padding: 2px 6px;
+    gap: 2px 5px;
+  }
+  .sigma-controls-meta {
+    gap: 2px 4px;
+  }
+  .sigma-ctrl-group--steps .sigma-seg-btn {
+    padding: 2px 4px;
+    font-size: 9.5px;
+  }
+  .sigma-view-tab {
+    padding: 3px 3px;
+  }
+  .sigma-timeline-dock {
+    padding: 4px 6px;
+    gap: 4px;
+  }
+  .sigma-dock-btn {
+    padding: 2.5px 5px;
+    font-size: 9.5px;
+  }
+  .sigma-branch-group {
+    padding-top: 3px;
+  }
+}
+
 /* Short-viewport compaction guard (e.g. 1280x330 strip / split-pane windows) */
 @media (max-height: 460px) {
   .sigma-topbar-main {
