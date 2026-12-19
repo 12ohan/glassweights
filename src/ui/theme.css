@@ -3205,17 +3205,23 @@ input:focus-visible {
   transition: height 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
+.tour-body-row { display: flex; align-items: stretch; gap: 9px; flex: 1 1 auto; min-height: 0; }
 .tour-progress-rail-dot {
   position: absolute;
   left: 50%;
   width: 8px;
   height: 8px;
+  padding: 0;
+  cursor: pointer;
   border-radius: 999px;
   background-color: var(--accent-blue);
   border: 1.5px solid #FFFFFF;
   box-shadow: 0 0 0 1px rgba(79, 101, 232, 0.35);
   transform: translate(-50%, -50%);
 }
+.tour-progress-rail-pip { position: absolute; left: 50%; transform: translate(-50%, -50%); width: 10px; height: 8px; padding: 0; border: 0; background: transparent; cursor: pointer; display: flex; align-items: center; justify-content: center; }
+.tour-pip-dot { display: block; width: 4px; height: 4px; border-radius: 999px; background-color: #CBD5E1; }
+.tour-pip-dot.is-done { background-color: #93A5F6; }
 
 .tour-beat-bar {
   display: flex;
@@ -3282,6 +3288,9 @@ input:focus-visible {
 .tour-beat-dot {
   width: 5.5px;
   height: 5.5px;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
   border-radius: 999px;
   background-color: #CBD5E1;
 }
@@ -3823,3 +3832,4 @@ input:focus-visible {
 }
 
 .spine-wave-hud button[hidden] { display: none; }
+.tour-space-hint.is-inline { white-space: normal; margin-top: 6px; }

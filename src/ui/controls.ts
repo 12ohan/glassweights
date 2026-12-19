@@ -205,6 +205,34 @@ function buildEmbedVecGrid(X_embed: Float32Array, d: number, T: number, tok: num
   return { grid, rms: Math.sqrt(sumSq / d) };
 }
 
+function setPressed(n: Element, v: boolean): void {
+  n.setAttribute('aria-pressed', String(v));
+}
+
+function mkToggle(
+  cls: string,
+  text: string,
+  onClick: (ev: MouseEvent) => void,
+  pressed: boolean,
+  data?: readonly [string, string],
+  testId?: string,
+  title?: string,
+  disabled?: boolean,
+): HTMLButtonElement {
+  const b = mkBtn(cls, text, onClick, testId, title, disabled);
+  if (data) b.dataset[data[0]] = data[1];
+  setPressed(b, pressed);
+  return b;
+}
+
+function buildProbBar(prob: number, maxProb: number): HTMLDivElement {
+  const track = el('div', 'ed-flow-pred-track');
+  const bar = el('div', 'ed-flow-pred-bar');
+  bar.style.width = `${Math.max(4, Math.min(100, (prob / maxProb) * 100)).toFixed(1)}%`;
+  track.appendChild(bar);
+  return track;
+}
+
 function buildTop5PredList(
   preds: readonly { readonly tokenId: number; readonly label: string; readonly logit: number; readonly prob: number }[],
   probDigits: number,
@@ -216,13 +244,9 @@ function buildTop5PredList(
     const row = el('div', 'ed-flow-pred-row');
     const word = el('span', 'ed-flow-pred-word', pred.label);
     word.title = `vocab #${pred.tokenId}: ${pred.label}`;
-    const track = el('div', 'ed-flow-pred-track');
-    const bar = el('div', 'ed-flow-pred-bar');
-    bar.style.width = `${Math.max(4, Math.min(100, (pred.prob / maxProb) * 100)).toFixed(1)}%`;
-    track.appendChild(bar);
     row.append(
       word,
-      track,
+      buildProbBar(pred.prob, maxProb),
       el('span', 'ed-flow-pred-logit', fmtSigned(pred.logit, 2)),
       el('span', 'ed-flow-pred-prob', `${(pred.prob * 100).toFixed(probDigits)}%`),
     );
@@ -294,61 +318,33 @@ export function buildCrossBayNeighbors(
   const totalBays = spec.bays.length;
   if (totalBays === 0) return null;
 
-  if (mode === 'cutaway_embedding') {
-    return {
-      prev: null,
-      current: makeEmbeddingCrossBayNode(),
-      next: makeBayCrossBayNode(spec.bays[0]),
-    };
+  const fallbackBay: Partial<Record<ViewMode, number>> = {
+    cutaway_embedding: 0,
+    cutaway_mamba: 1,
+    cutaway_moe: 2,
+    cutaway_gqa: 6,
+    cutaway_output: totalBays + 1,
+  };
+  const raw =
+    mode === 'cutaway_embedding' || mode === 'cutaway_output'
+      ? fallbackBay[mode]
+      : bayId !== undefined && Number.isFinite(bayId)
+        ? Math.trunc(bayId)
+        : fallbackBay[mode];
+  if (raw === undefined) return null;
+  if (raw === 0) {
+    return { prev: null, current: makeEmbeddingCrossBayNode(), next: makeBayCrossBayNode(spec.bays[0]) };
   }
-  if (mode === 'cutaway_output') {
-    return {
-      prev: makeBayCrossBayNode(spec.bays[totalBays - 1]),
-      current: makeOutputCrossBayNode(totalBays),
-      next: null,
-    };
+  if (raw > totalBays) {
+    return { prev: makeBayCrossBayNode(spec.bays[totalBays - 1]), current: makeOutputCrossBayNode(totalBays), next: null };
   }
-
-  let resolvedBayId: number | null = null;
-  if (bayId !== undefined && Number.isFinite(bayId)) {
-    const truncated = Math.trunc(bayId);
-    if (truncated === 0) {
-      return {
-        prev: null,
-        current: makeEmbeddingCrossBayNode(),
-        next: makeBayCrossBayNode(spec.bays[0]),
-      };
-    }
-    if (truncated > totalBays) {
-      return {
-        prev: makeBayCrossBayNode(spec.bays[totalBays - 1]),
-        current: makeOutputCrossBayNode(totalBays),
-        next: null,
-      };
-    }
-    resolvedBayId = Math.max(1, Math.min(totalBays, truncated));
-  } else if (mode === 'cutaway_mamba') {
-    resolvedBayId = 1;
-  } else if (mode === 'cutaway_moe') {
-    resolvedBayId = 2;
-  } else if (mode === 'cutaway_gqa') {
-    resolvedBayId = 6;
-  }
-
-  if (resolvedBayId === null) return null;
-  const currentBay = spec.bays[resolvedBayId - 1];
+  const id = Math.max(1, Math.min(totalBays, raw));
+  const currentBay = spec.bays[id - 1];
   if (!currentBay) return null;
-
   return {
-    prev:
-      resolvedBayId === 1
-        ? makeEmbeddingCrossBayNode()
-        : makeBayCrossBayNode(spec.bays[resolvedBayId - 2]),
+    prev: id === 1 ? makeEmbeddingCrossBayNode() : makeBayCrossBayNode(spec.bays[id - 2]),
     current: makeBayCrossBayNode(currentBay),
-    next:
-      resolvedBayId === totalBays
-        ? makeOutputCrossBayNode(totalBays)
-        : makeBayCrossBayNode(spec.bays[resolvedBayId]),
+    next: id === totalBays ? makeOutputCrossBayNode(totalBays) : makeBayCrossBayNode(spec.bays[id]),
   };
 }
 
@@ -598,77 +594,82 @@ export interface ControlsElements {
 }
 
 export function queryControlsElements(): ControlsElements {
-  const get = <T extends HTMLElement>(id: string): T => {
+  const get = (id: string) => {
     const node = document.getElementById(id);
     if (!node) throw new Error(`Missing required DOM element #${id}`);
-    return node as T;
+    return node;
   };
-  const all = <T extends Element>(sel: string): T[] => Array.from(document.querySelectorAll<T>(sel));
-  return {
-    sidebarTop: get<HTMLElement>('sidebar-top'),
-    sidebarTopBody: get<HTMLDivElement>('sidebar-top-body'),
-    sidebarTocToggle: get<HTMLButtonElement>('sidebar-toc-toggle'),
-    sidebarCurrentSection: get<HTMLSpanElement>('sidebar-current-section'),
-    modeButtons: all<HTMLButtonElement>('.mode-btn[data-mode]'),
-    tocButtons: all<HTMLButtonElement>('.toc-btn[data-section]'),
-    presetButtons: all<HTMLButtonElement>('.pill-btn[data-preset]'),
-    mambaBayButtons: all<HTMLButtonElement>('[data-mamba-bay]'),
-    mambaViewButtons: all<HTMLButtonElement>('[data-mamba-view]'),
-    moeBayButtons: all<HTMLButtonElement>('[data-moe-bay]'),
-    moeViewButtons: all<HTMLButtonElement>('[data-moe-view]'),
-    gqaBayButtons: all<HTMLButtonElement>('[data-gqa-bay]'),
-    gqaViewButtons: all<HTMLButtonElement>('[data-gqa-view]'),
-    miniNodes: all<SVGGElement>('.mini-node[data-mini-section]'),
-    tourToggleBtn: get<HTMLButtonElement>('tour-toggle-btn'),
-    floatingToolbar: get<HTMLDivElement>('floating-toolbar'),
-    towerSubbar: get<HTMLDivElement>('tower-subbar'),
-    mambaSubbar: get<HTMLDivElement>('mamba-subbar'),
-    moeSubbar: get<HTMLDivElement>('moe-subbar'),
-    gqaSubbar: get<HTMLDivElement>('gqa-subbar'),
-    floatingBadge: get<HTMLDivElement>('floating-badge'),
-    orbitHint: get<HTMLDivElement>('orbit-hint'),
-    gqaMathDock: get<HTMLElement>('gqa-math-dock'),
-    gqaFormulaTensor: get<HTMLSpanElement>('gqa-formula-tensor'),
-    gqaFormulaCoord: get<HTMLSpanElement>('gqa-formula-coord'),
-    gqaFormulaHead: get<HTMLSpanElement>('gqa-formula-head'),
-    gqaFormulaValue: get<HTMLSpanElement>('gqa-formula-value'),
-    gqaFormulaNoteBtn: get<HTMLButtonElement>('gqa-formula-note-btn'),
-    gqaFormulaNote: get<HTMLDivElement>('gqa-formula-note'),
-    gqaCellClear: get<HTMLButtonElement>('gqa-cell-clear'),
-    gqaFormulaEq: get<HTMLDivElement>('gqa-formula-eq'),
-    gqaFormulaSub: get<HTMLDivElement>('gqa-formula-sub'),
-    gqaStepPrev: get<HTMLButtonElement>('gqa-step-prev'),
-    gqaStepPlay: get<HTMLButtonElement>('gqa-step-play'),
-    gqaStepNext: get<HTMLButtonElement>('gqa-step-next'),
-    gqaStepPills: all<HTMLButtonElement>('[data-gqa-step]'),
-    gqaStepPillsList: document.getElementById('gqa-step-pills'),
-    gqaStepAutoFollow: get<HTMLButtonElement>('gqa-step-autofollow'),
-    gqaStepScrub: get<HTMLInputElement>('gqa-step-scrub'),
-    gqaStepSubReadout: document.getElementById('gqa-step-sub-readout') as HTMLSpanElement | null,
-    editorialPanel: get<HTMLDivElement>('editorial-panel'),
-    execModeFull: get<HTMLButtonElement>('exec-mode-full'),
-    execModeDecode: get<HTMLButtonElement>('exec-mode-decode'),
-    tokenSlider: get<HTMLInputElement>('token-slider'),
-    tokenDec: get<HTMLButtonElement>('token-dec'),
-    tokenInc: get<HTMLButtonElement>('token-inc'),
-    tokenValue: get<HTMLOutputElement>('token-value'),
-    precisionBf16: get<HTMLButtonElement>('precision-bf16'),
-    precisionFp8: get<HTMLButtonElement>('precision-fp8'),
-    memoryReadout: get<HTMLDivElement>('memory-readout'),
-    memoryReadoutLines: get<HTMLDivElement>('memory-readout-lines'),
-    memoryChartBtn: get<HTMLButtonElement>('memory-chart-btn'),
-    bayStepRow: get<HTMLDivElement>('bay-step-row'),
-    bayPrev: get<HTMLButtonElement>('bay-prev'),
-    bayNext: get<HTMLButtonElement>('bay-next'),
-    bayClear: get<HTMLButtonElement>('bay-clear'),
-    zoomBayBtn: get<HTMLButtonElement>('zoom-bay-btn'),
-    fitBtn: get<HTMLButtonElement>('fit-btn'),
-    resetBtn: get<HTMLButtonElement>('reset-btn'),
-    shortcutsBtn: get<HTMLButtonElement>('shortcuts-btn'),
-    shortcutsPopover: get<HTMLDivElement>('shortcuts-popover'),
-    shortcutsCloseBtn: get<HTMLButtonElement>('shortcuts-close'),
-    spineWaveHud: document.getElementById('spine-wave-hud') as HTMLDivElement | null,
+  const all = (sel: string) => Array.from(document.querySelectorAll(sel));
+  const ids = {
+    sidebarTop: 'sidebar-top',
+    sidebarTopBody: 'sidebar-top-body',
+    sidebarTocToggle: 'sidebar-toc-toggle',
+    sidebarCurrentSection: 'sidebar-current-section',
+    tourToggleBtn: 'tour-toggle-btn',
+    floatingToolbar: 'floating-toolbar',
+    towerSubbar: 'tower-subbar',
+    mambaSubbar: 'mamba-subbar',
+    moeSubbar: 'moe-subbar',
+    gqaSubbar: 'gqa-subbar',
+    floatingBadge: 'floating-badge',
+    orbitHint: 'orbit-hint',
+    gqaMathDock: 'gqa-math-dock',
+    gqaFormulaTensor: 'gqa-formula-tensor',
+    gqaFormulaCoord: 'gqa-formula-coord',
+    gqaFormulaHead: 'gqa-formula-head',
+    gqaFormulaValue: 'gqa-formula-value',
+    gqaFormulaNoteBtn: 'gqa-formula-note-btn',
+    gqaFormulaNote: 'gqa-formula-note',
+    gqaCellClear: 'gqa-cell-clear',
+    gqaFormulaEq: 'gqa-formula-eq',
+    gqaFormulaSub: 'gqa-formula-sub',
+    gqaStepPrev: 'gqa-step-prev',
+    gqaStepPlay: 'gqa-step-play',
+    gqaStepNext: 'gqa-step-next',
+    gqaStepAutoFollow: 'gqa-step-autofollow',
+    gqaStepScrub: 'gqa-step-scrub',
+    editorialPanel: 'editorial-panel',
+    execModeFull: 'exec-mode-full',
+    execModeDecode: 'exec-mode-decode',
+    tokenSlider: 'token-slider',
+    tokenDec: 'token-dec',
+    tokenInc: 'token-inc',
+    tokenValue: 'token-value',
+    precisionBf16: 'precision-bf16',
+    precisionFp8: 'precision-fp8',
+    memoryReadout: 'memory-readout',
+    memoryReadoutLines: 'memory-readout-lines',
+    memoryChartBtn: 'memory-chart-btn',
+    bayStepRow: 'bay-step-row',
+    bayPrev: 'bay-prev',
+    bayNext: 'bay-next',
+    bayClear: 'bay-clear',
+    zoomBayBtn: 'zoom-bay-btn',
+    fitBtn: 'fit-btn',
+    resetBtn: 'reset-btn',
+    shortcutsBtn: 'shortcuts-btn',
+    shortcutsPopover: 'shortcuts-popover',
+    shortcutsCloseBtn: 'shortcuts-close',
   };
+  const out: Record<string, unknown> = {};
+  for (const [k, id] of Object.entries(ids)) out[k] = get(id);
+  for (const [k, sel] of [
+    ['modeButtons', '.mode-btn[data-mode]'],
+    ['tocButtons', '.toc-btn[data-section]'],
+    ['presetButtons', '.pill-btn[data-preset]'],
+    ['mambaBayButtons', '[data-mamba-bay]'],
+    ['mambaViewButtons', '[data-mamba-view]'],
+    ['moeBayButtons', '[data-moe-bay]'],
+    ['moeViewButtons', '[data-moe-view]'],
+    ['gqaBayButtons', '[data-gqa-bay]'],
+    ['gqaViewButtons', '[data-gqa-view]'],
+    ['miniNodes', '.mini-node[data-mini-section]'],
+    ['gqaStepPills', '[data-gqa-step]'],
+  ]) out[k] = all(sel);
+  out.gqaStepPillsList = document.getElementById('gqa-step-pills');
+  out.gqaStepSubReadout = document.getElementById('gqa-step-sub-readout');
+  out.spineWaveHud = document.getElementById('spine-wave-hud');
+  return out as unknown as ControlsElements;
 }
 
 /**
@@ -957,36 +958,30 @@ export class MacroControls {
       this.cleanupFns.push(() => window.removeEventListener('resize', onResize));
     }
 
+    const bindTablist = (
+      btns: HTMLButtonElement[],
+      container: HTMLElement | null | undefined,
+      onSelect: (tab: HTMLButtonElement, idx: number) => void,
+    ) => {
+      const host = container ?? btns[0]?.parentElement ?? (btns[0]?.parentNode as HTMLElement | null) ?? null;
+      const onKey = (ev: KeyboardEvent) => handleTablistKeydown(btns, ev, onSelect);
+      if (host) this.on(host, 'keydown', onKey);
+      else for (const btn of btns) this.on(btn, 'keydown', onKey);
+    };
+
     const activateModeBtn = (btn: HTMLButtonElement) => {
-      const rawMode = btn.dataset.mode ?? btn.dataset.view;
+      const m = btn.dataset.mode ?? btn.dataset.view;
       if (
-        rawMode === 'tower' ||
-        rawMode === 'cutaway_embedding' ||
-        rawMode === 'cutaway_mamba' ||
-        rawMode === 'cutaway_moe' ||
-        rawMode === 'cutaway_gqa' ||
-        rawMode === 'cutaway_output'
+        m === 'tower' || m === 'cutaway_embedding' || m === 'cutaway_mamba' ||
+        m === 'cutaway_moe' || m === 'cutaway_gqa' || m === 'cutaway_output'
       ) {
-        this.cb.onSelectMode(rawMode);
+        this.cb.onSelectMode(m);
       }
     };
     for (const btn of this.els.modeButtons) {
       this.on(btn, 'click', () => activateModeBtn(btn));
     }
-    const modeTablist =
-      (this.els.modeButtons[0]?.parentElement ??
-        (this.els.modeButtons[0]?.parentNode as HTMLElement | null)) ??
-      null;
-    const onModeTabKeydown = (ev: KeyboardEvent) => {
-      handleTablistKeydown(this.els.modeButtons, ev, (tab) => activateModeBtn(tab));
-    };
-    if (modeTablist) {
-      this.on(modeTablist, 'keydown', onModeTabKeydown);
-    } else {
-      for (const btn of this.els.modeButtons) {
-        this.on(btn, 'keydown', onModeTabKeydown);
-      }
-    }
+    bindTablist(this.els.modeButtons, null, (tab) => activateModeBtn(tab));
 
     const bindSectionBtns = (nodes: readonly Element[], key: 'section' | 'preset' | 'miniSection') => {
       for (const node of nodes) {
@@ -1117,24 +1112,10 @@ export class MacroControls {
         if (Number.isFinite(step)) this.cb.onGqaStepSelect(step);
       });
     }
-    const stepTablist =
-      this.els.gqaStepPillsList ??
-      (this.els.gqaStepPills[0]?.parentElement ??
-        (this.els.gqaStepPills[0]?.parentNode as HTMLElement | null)) ??
-      null;
-    const onStepTabKeydown = (ev: KeyboardEvent) => {
-      handleTablistKeydown(this.els.gqaStepPills, ev, (tab, tabIdx) => {
-        const step = Number.parseInt(tab.dataset.gqaStep ?? String(tabIdx), 10);
-        if (Number.isFinite(step)) this.cb.onGqaStepSelect(step);
-      });
-    };
-    if (stepTablist) {
-      this.on(stepTablist, 'keydown', onStepTabKeydown);
-    } else {
-      for (const btn of this.els.gqaStepPills) {
-        this.on(btn, 'keydown', onStepTabKeydown);
-      }
-    }
+    bindTablist(this.els.gqaStepPills, this.els.gqaStepPillsList, (tab, tabIdx) => {
+      const step = Number.parseInt(tab.dataset.gqaStep ?? String(tabIdx), 10);
+      if (Number.isFinite(step)) this.cb.onGqaStepSelect(step);
+    });
     bindRange(this.els.gqaStepScrub, value => this.cb.onGqaStepScrub(value / 100), this.cleanupFns);
   }
 
@@ -1184,23 +1165,15 @@ export class MacroControls {
     this.els.gqaSubbar.hidden = state.mode !== 'cutaway_gqa';
 
     // Mamba, MoE & GQA representative bay & camera view toggles
-    for (const btn of this.els.mambaBayButtons) {
-      btn.classList.toggle('is-active', Number(btn.dataset.mambaBay) === state.mambaBayId);
-    }
-    for (const btn of this.els.mambaViewButtons) {
-      btn.classList.toggle('is-active', btn.dataset.mambaView === state.mambaViewAngle);
-    }
-    for (const btn of this.els.moeBayButtons) {
-      btn.classList.toggle('is-active', Number(btn.dataset.moeBay) === state.moeBayId);
-    }
-    for (const btn of this.els.moeViewButtons) {
-      btn.classList.toggle('is-active', btn.dataset.moeView === state.moeViewAngle);
-    }
-    for (const btn of this.els.gqaBayButtons) {
-      btn.classList.toggle('is-active', Number(btn.dataset.gqaBay) === state.gqaBayId);
-    }
-    for (const btn of this.els.gqaViewButtons) {
-      btn.classList.toggle('is-active', btn.dataset.gqaView === state.gqaViewAngle);
+    for (const [btns, attr, val] of [
+      [this.els.mambaBayButtons, 'mambaBay', String(state.mambaBayId)],
+      [this.els.mambaViewButtons, 'mambaView', state.mambaViewAngle],
+      [this.els.moeBayButtons, 'moeBay', String(state.moeBayId)],
+      [this.els.moeViewButtons, 'moeView', state.moeViewAngle],
+      [this.els.gqaBayButtons, 'gqaBay', String(state.gqaBayId)],
+      [this.els.gqaViewButtons, 'gqaView', state.gqaViewAngle],
+    ] as const) {
+      for (const btn of btns) btn.classList.toggle('is-active', btn.dataset[attr] === val);
     }
 
     // Floating corner badge & orbit hint (hidden when shared live Math Dock occupies bottom)
@@ -1211,44 +1184,32 @@ export class MacroControls {
 
     if (!usesLiveMathDock) {
       this.closeFormulaNotePopover();
-      this.els.gqaStepPlay.setAttribute('aria-pressed', 'false');
+      setPressed(this.els.gqaStepPlay, false);
     } else {
       this.syncMathDock(state, activeCutaway, autoFollowManualPaused, decodeSession, activeExecution);
     }
 
-    if (state.mode === 'tower') {
-      this.els.floatingBadge.textContent = 'Nemotron 3 Nano 30B-A3B · 3.2B active';
-    } else if (state.mode === 'cutaway_embedding') {
-      this.els.floatingBadge.textContent = 'Cutaway: Embedding (NoPE) · 131,072 × 2,688 Untied';
-    } else if (state.mode === 'cutaway_mamba') {
-      this.els.floatingBadge.textContent =
-        state.mambaBayId === 42
-          ? 'Cutaway: Mamba-2 · Bay 42 Feeder (BF16 §4.2)'
-          : 'Cutaway: Mamba-2 · Bay 01 (47.1 MiB fixed state)';
-    } else if (state.mode === 'cutaway_moe') {
-      this.els.floatingBadge.textContent =
-        state.moeBayId === 52
-          ? 'Cutaway: MoE 128+1 · Bay 52 Final MoE (6 Active + Shared 3,712)'
-          : 'Cutaway: MoE 128+1 · Bay 02 (6 Active + Shared 3,712)';
-    } else if (state.mode === 'cutaway_output') {
-      this.els.floatingBadge.textContent = 'Cutaway: Output & Untied LM Head · 2,688 → 131,072';
-    } else {
-      this.els.floatingBadge.textContent = `Cutaway: GQA Attention · Bay ${formatBayId(state.gqaBayId)} (32Q / 2KV, NoPE)`;
-    }
+    this.els.floatingBadge.textContent =
+      state.mode === 'tower'
+        ? 'Nemotron 3 Nano 30B-A3B · 3.2B active'
+        : state.mode === 'cutaway_embedding'
+          ? 'Cutaway: Embedding (NoPE) · 131,072 × 2,688 Untied'
+          : state.mode === 'cutaway_mamba'
+            ? state.mambaBayId === 42
+              ? 'Cutaway: Mamba-2 · Bay 42 Feeder (BF16 §4.2)'
+              : 'Cutaway: Mamba-2 · Bay 01 (47.1 MiB fixed state)'
+            : state.mode === 'cutaway_moe'
+              ? state.moeBayId === 52
+                ? 'Cutaway: MoE 128+1 · Bay 52 Final MoE (6 Active + Shared 3,712)'
+                : 'Cutaway: MoE 128+1 · Bay 02 (6 Active + Shared 3,712)'
+              : state.mode === 'cutaway_output'
+                ? 'Cutaway: Output & Untied LM Head · 2,688 → 131,072'
+                : `Cutaway: GQA Attention · Bay ${formatBayId(state.gqaBayId)} (32Q / 2KV, NoPE)`;
 
     // Sync active TOC & mini-diagram highlight
-    const effectiveSection: TocSectionId =
-      state.mode === 'cutaway_embedding'
-        ? 'embedding'
-        : state.mode === 'cutaway_mamba'
-          ? 'mamba'
-          : state.mode === 'cutaway_moe'
-            ? 'moe'
-            : state.mode === 'cutaway_gqa'
-              ? 'gqa'
-              : state.mode === 'cutaway_output'
-                ? 'output'
-                : state.section;
+    const effectiveSection = (
+      state.mode.startsWith('cutaway_') ? state.mode.slice(8) : state.section
+    ) as TocSectionId;
 
     for (const btn of this.els.tocButtons) {
       btn.classList.toggle('is-active', btn.dataset.section === effectiveSection);
@@ -1588,17 +1549,13 @@ export class MacroControls {
 
     const showPause = state.spineWaveMode === 'instructional' && !state.reducedMotion;
     nodes.pauseBtn.hidden = !showPause;
+    nodes.pauseBtn.textContent = showPause ? (state.spineWavePaused ? '▶ Resume' : '❚❚ Pause') : '';
+    nodes.pauseBtn.classList.toggle('is-active', showPause && state.spineWavePaused);
+    setPressed(nodes.pauseBtn, showPause && state.spineWavePaused);
     if (showPause) {
-      nodes.pauseBtn.textContent = state.spineWavePaused ? '▶ Resume' : '❚❚ Pause';
-      nodes.pauseBtn.classList.toggle('is-active', state.spineWavePaused);
-      nodes.pauseBtn.setAttribute('aria-pressed', String(state.spineWavePaused));
       nodes.pauseBtn.title = state.spineWavePaused
         ? 'Resume slow instructional replay'
         : 'Pause slow instructional replay';
-    } else {
-      nodes.pauseBtn.textContent = '';
-      nodes.pauseBtn.classList.remove('is-active');
-      nodes.pauseBtn.setAttribute('aria-pressed', 'false');
     }
 
     hud.hidden = false;
@@ -1651,30 +1608,19 @@ export class MacroControls {
     const isOutput = state.mode === 'cutaway_output';
     const isMamba = state.mode === 'cutaway_mamba';
     const isMoe = state.mode === 'cutaway_moe';
-    const formula = isEmbed
-      ? (cutaway?.embeddingFormula ?? cutaway?.activeFormula ?? null)
-      : isOutput
-        ? (cutaway?.outputFormula ?? cutaway?.activeFormula ?? null)
-        : (cutaway?.activeFormula ?? null);
+    const isBookend = isEmbed || isOutput;
+    const bookendStep = this.bookend?.step ?? null;
+    const [formula, isPinnedCell, steps, stepperActive, stepperPlaying, stepperStep, stepperSub] =
+      isEmbed
+        ? [cutaway?.embeddingFormula ?? cutaway?.activeFormula ?? null, state.embeddingActiveCell !== null, EMBEDDING_STEPPER_STEPS, bookendStep !== null || Boolean(state.bookendStepperPlaying), Boolean(state.bookendStepperPlaying), bookendStep ?? 0, this.bookend?.progress ?? 0]
+        : isOutput
+          ? [cutaway?.outputFormula ?? cutaway?.activeFormula ?? null, state.outputActiveCell !== null, OUTPUT_STEPPER_STEPS, bookendStep !== null || Boolean(state.bookendStepperPlaying), Boolean(state.bookendStepperPlaying), bookendStep ?? 0, this.bookend?.progress ?? 0]
+          : isMamba
+            ? [cutaway?.activeFormula ?? null, state.mambaSelectedCell !== null, MAMBA_STEPPER_STEPS, state.mambaStepperActive, state.mambaStepperPlaying, state.mambaStepperStep, state.mambaStepperSubProgress]
+            : isMoe
+              ? [cutaway?.activeFormula ?? null, state.moeSelectedCell !== null, MOE_STEPPER_STEPS, state.moeStepperActive, state.moeStepperPlaying, state.moeStepperStep, state.moeStepperSubProgress]
+              : [cutaway?.activeFormula ?? null, state.gqaSelectedCell !== null, GQA_STEPPER_STEPS, state.gqaStepperActive, state.gqaStepperPlaying, state.gqaStepperStep, state.gqaStepperSubProgress];
     const activeDecodeStep = decodeSession ? getActiveDecodeStep(decodeSession) : null;
-    const isPinnedCell = isEmbed
-      ? state.embeddingActiveCell !== null
-      : isOutput
-        ? state.outputActiveCell !== null
-        : isMamba
-          ? state.mambaSelectedCell !== null
-          : isMoe
-            ? state.moeSelectedCell !== null
-            : state.gqaSelectedCell !== null;
-    const steps = isEmbed
-      ? EMBEDDING_STEPPER_STEPS
-      : isOutput
-        ? OUTPUT_STEPPER_STEPS
-        : isMamba
-          ? MAMBA_STEPPER_STEPS
-          : isMoe
-            ? MOE_STEPPER_STEPS
-            : GQA_STEPPER_STEPS;
 
     // Update honest miniature simulator disclaimer note inside accessible popover & tooltip
     const gqaEpsLabel = formatEpsLabel(cutaway?.gqaSim?.rmsEps ?? 1e-5);
@@ -1701,10 +1647,14 @@ export class MacroControls {
     e.gqaFormulaNoteBtn.title = noteText;
 
     const accum = cutaway?.focusedAccumulation;
+    const setFormula = (t: string, c: string, eq: string, sub: string) => {
+      e.gqaFormulaTensor.textContent = t;
+      e.gqaFormulaCoord.textContent = c;
+      e.gqaFormulaEq.textContent = eq;
+      e.gqaFormulaSub.textContent = sub;
+    };
 
     if (formula) {
-      e.gqaFormulaTensor.textContent = formula.tensorLabel;
-      e.gqaFormulaCoord.textContent = formula.coordLabel;
       e.gqaFormulaValue.hidden = false;
       e.gqaCellClear.hidden = !isPinnedCell;
       if (accum?.active) {
@@ -1714,8 +1664,7 @@ export class MacroControls {
         e.gqaFormulaValue.textContent = accum.valueBadgeText;
         e.gqaFormulaValue.classList.remove('is-masked');
         e.gqaFormulaValue.classList.add('is-accumulating');
-        e.gqaFormulaEq.textContent = accum.partialEquation;
-        e.gqaFormulaSub.textContent = accum.partialSubEquation;
+        setFormula(formula.tensorLabel, formula.coordLabel, accum.partialEquation, accum.partialSubEquation);
       } else {
         e.gqaFormulaHead.classList.remove('is-accumulating');
         e.gqaFormulaHead.textContent = formula.headBadge ?? '';
@@ -1723,8 +1672,7 @@ export class MacroControls {
         e.gqaFormulaValue.textContent = formula.isMasked ? formula.valueText : `= ${formula.valueText}`;
         e.gqaFormulaValue.classList.toggle('is-masked', formula.isMasked);
         e.gqaFormulaValue.classList.remove('is-accumulating');
-        e.gqaFormulaEq.textContent = formula.equation;
-        e.gqaFormulaSub.textContent = formula.subEquation;
+        setFormula(formula.tensorLabel, formula.coordLabel, formula.equation, formula.subEquation);
       }
     } else {
       // Idle state: keep head badge and numeric value badge completely empty & hidden (Part 0 #2)
@@ -1739,16 +1687,18 @@ export class MacroControls {
         const localTok = Math.max(0, Math.min(totalT - 1, isEmbed ? state.embeddingFocusToken : state.outputFocusToken));
         const absTok = (activeDecodeStep?.prefixTokens ?? 0) + localTok;
         const tokLbl = tokLabels[localTok] ?? `t${absTok}`;
-        e.gqaFormulaTensor.textContent = isEmbed ? 'Miniature Embedding (NoPE)' : 'Miniature Output & Untied LM Head';
-        e.gqaFormulaCoord.textContent = isEmbed
-          ? `Focus: t${absTok} "${tokLbl}" · Untied 32×8 mini (131K×2,688 prod)`
-          : `Focus: t${absTok} "${tokLbl}" · ε=1e−5 · V=32 mini (131K prod)`;
-        e.gqaFormulaEq.textContent = isEmbed
-          ? 'X₀[:, t] = W_embed[tokenId(t), :] — direct row lookup with zero positional embeddings (NoPE).'
-          : 'Bay 52 Y → Final RMSNorm (ε=1e−5) → Untied W_lm_head (≠ W_embed) → Logits → Softmax → Top-5 Next Tokens.';
-        e.gqaFormulaSub.textContent = isEmbed
-          ? 'Hover or click any cell in Input Tokens, W_embed, or X₀ to trace bit-exact hand-off into Bay 01 Mamba-2.'
-          : 'Hover or click any cell in Bay 52 Y, Final Norm, W_lm_head, Logits, or Probs to inspect next-token probabilities.';
+        setFormula(
+          isEmbed ? 'Miniature Embedding (NoPE)' : 'Miniature Output & Untied LM Head',
+          isEmbed
+            ? `Focus: t${absTok} "${tokLbl}" · Untied 32×8 mini (131K×2,688 prod)`
+            : `Focus: t${absTok} "${tokLbl}" · ε=1e−5 · V=32 mini (131K prod)`,
+          isEmbed
+            ? 'X₀[:, t] = W_embed[tokenId(t), :] — direct row lookup with zero positional embeddings (NoPE).'
+            : 'Bay 52 Y → Final RMSNorm (ε=1e−5) → Untied W_lm_head (≠ W_embed) → Logits → Softmax → Top-5 Next Tokens.',
+          isEmbed
+            ? 'Hover or click any cell in Input Tokens, W_embed, or X₀ to trace bit-exact hand-off into Bay 01 Mamba-2.'
+            : 'Hover or click any cell in Bay 52 Y, Final Norm, W_lm_head, Logits, or Probs to inspect next-token probabilities.',
+        );
       } else if (isMamba) {
         const sim = cutaway?.mambaSim;
         const simT = sim?.tokens ?? state.tokens;
@@ -1757,19 +1707,21 @@ export class MacroControls {
         const absT = (sim?.startTokenOffset ?? 0) + activeT;
         const tokLbl = sim?.tokenLabels[activeT] ?? `t${absT}`;
         const zeroPads = Math.max(0, 3 - activeT - (sim?.initialConvHistory ?? 0));
-        e.gqaFormulaTensor.textContent = `Miniature Mamba-2 · Bay ${formatBayId(state.mambaBayId)}`;
-        e.gqaFormulaCoord.textContent = `Active: ${formatMambaHeadId(activeH)} (G${mambaGroupForHead(activeH)}) · t${absT} "${tokLbl}"`;
-        e.gqaFormulaEq.textContent = sim?.hasInitialState
-          ? `Cached AR step at t${absT} "${tokLbl}": carried Hₜ₋₁ & 4-tap Conv1D update in place inside fixed 69 KiB mini / 47.1 MiB prod state.`
-          : zeroPads > 0
-            ? `Recurrence at t${absT} "${tokLbl}": Conv1D left-pads ${zeroPads} tap${zeroPads === 1 ? '' : 's'} with 0; Hₜ updates in place inside fixed 47.1 MiB state.`
-            : 'Hover or click any matrix cell for rounded numerical explanations, step Recurrence t in the sidebar, or press Play.';
         const tokPreview = sim?.tokenLabels ? sim.tokenLabels.map((tok, i) => `${(sim.startTokenOffset ?? 0) + i}:"${tok}"`).join(' ') : '';
-        e.gqaFormulaSub.textContent = tokPreview
-          ? sim?.hasInitialState
-            ? `Incremental step token (S=${simT}, carried prefix P=${sim.startTokenOffset}): ${tokPreview}`
-            : `Educational token labels (T=${simT}): ${tokPreview}`
-          : '';
+        setFormula(
+          `Miniature Mamba-2 · Bay ${formatBayId(state.mambaBayId)}`,
+          `Active: ${formatMambaHeadId(activeH)} (G${mambaGroupForHead(activeH)}) · t${absT} "${tokLbl}"`,
+          sim?.hasInitialState
+            ? `Cached AR step at t${absT} "${tokLbl}": carried Hₜ₋₁ & 4-tap Conv1D update in place inside fixed 69 KiB mini / 47.1 MiB prod state.`
+            : zeroPads > 0
+              ? `Recurrence at t${absT} "${tokLbl}": Conv1D left-pads ${zeroPads} tap${zeroPads === 1 ? '' : 's'} with 0; Hₜ updates in place inside fixed 47.1 MiB state.`
+              : 'Hover or click any matrix cell for rounded numerical explanations, step Recurrence t in the sidebar, or press Play.',
+          tokPreview
+            ? sim?.hasInitialState
+              ? `Incremental step token (S=${simT}, carried prefix P=${sim.startTokenOffset}): ${tokPreview}`
+              : `Educational token labels (T=${simT}): ${tokPreview}`
+            : '',
+        );
       } else if (isMoe) {
         const sim = cutaway?.moeSim;
         const simT = sim?.tokens ?? state.tokens;
@@ -1777,14 +1729,13 @@ export class MacroControls {
         const absTok = (sim?.startTokenOffset ?? 0) + fTok;
         const fExp = cutaway?.moeStats?.focusExpert ?? cutaway?.moeStats?.activeExpertIds[0] ?? 0;
         const tokLabel = sim?.tokenLabels[fTok] ?? `t${absTok}`;
-        e.gqaFormulaTensor.textContent = `Miniature MoE 128+1 · Bay ${formatBayId(state.moeBayId)}`;
-        e.gqaFormulaCoord.textContent = `Focus: t${absTok} "${tokLabel}" · ${formatExpertId(fExp)}`;
-        e.gqaFormulaEq.textContent =
-          'Hover or click any router tile, Top-6 slot, routed ReLU² cell, or 2× shared cell, or press Play to step through parallel MoE.';
         const topList = cutaway?.moeStats?.activeExpertIds?.map(formatExpertId).join(', ') ?? '';
-        e.gqaFormulaSub.textContent = topList
-          ? `Top-6 active for t${absTok} "${tokLabel}": ${topList} (122 idle = 0 contrib) · 0 B token cache`
-          : '';
+        setFormula(
+          `Miniature MoE 128+1 · Bay ${formatBayId(state.moeBayId)}`,
+          `Focus: t${absTok} "${tokLabel}" · ${formatExpertId(fExp)}`,
+          'Hover or click any router tile, Top-6 slot, routed ReLU² cell, or 2× shared cell, or press Play to step through parallel MoE.',
+          topList ? `Top-6 active for t${absTok} "${tokLabel}": ${topList} (122 idle = 0 contrib) · 0 B token cache` : '',
+        );
       } else {
         const sim = cutaway?.gqaSim;
         const g0 = formatQueryHeadId(cutaway?.gqaStats?.activeGroup0Head ?? state.gqaActiveGroup0Head);
@@ -1793,71 +1744,40 @@ export class MacroControls {
           activeDecodeStep && activeDecodeStep.totalTokens > 16
             ? ` · Win t${activeDecodeStep.totalTokens - 16}..t${activeDecodeStep.totalTokens - 1}/${activeDecodeStep.totalTokens}`
             : '';
-        e.gqaFormulaTensor.textContent = `Miniature GQA · Bay ${formatBayId(state.gqaBayId)}`;
-        e.gqaFormulaCoord.textContent =
-          sim && sim.prefixTokens > 0
-            ? `Rect [${sim.tokens}×${sim.keyTokens}]${winNote} · ${g0}→KV₀ · ${g1}→KV₁`
-            : `Displayed: ${g0}→KV₀ · ${g1}→KV₁`;
-        e.gqaFormulaEq.textContent =
-          sim && sim.prefixTokens > 0
-            ? `Cached AR step: ${sim.tokens} query row attends ${sim.prefixTokens} reused prefix KV slots + ${sim.tokens} new KV slot (no prefix recompute).`
-            : 'Hover or click any matrix cell for rounded numerical explanations, or press Play to step through causal attention.';
         const kBase = sim ? Math.max(0, sim.startTokenOffset - sim.prefixTokens) : 0;
         const tokPreview = sim?.keyTokenLabels
           ? sim.keyTokenLabels
               .map((tok, i) => (sim.prefixTokens > 0 && i >= sim.prefixTokens ? `[new ${kBase + i}:"${tok}"]` : `${kBase + i}:"${tok}"`))
               .join(' ')
           : '';
-        e.gqaFormulaSub.textContent = tokPreview
-          ? sim && sim.prefixTokens > 0
-            ? `KV context (${sim.prefixTokens} cached + ${sim.tokens} new): ${tokPreview}`
-            : `Educational token labels (T=${state.tokens}): ${tokPreview}`
-          : '';
+        setFormula(
+          `Miniature GQA · Bay ${formatBayId(state.gqaBayId)}`,
+          sim && sim.prefixTokens > 0
+            ? `Rect [${sim.tokens}×${sim.keyTokens}]${winNote} · ${g0}→KV₀ · ${g1}→KV₁`
+            : `Displayed: ${g0}→KV₀ · ${g1}→KV₁`,
+          sim && sim.prefixTokens > 0
+            ? `Cached AR step: ${sim.tokens} query row attends ${sim.prefixTokens} reused prefix KV slots + ${sim.tokens} new KV slot (no prefix recompute).`
+            : 'Hover or click any matrix cell for rounded numerical explanations, or press Play to step through causal attention.',
+          tokPreview
+            ? sim && sim.prefixTokens > 0
+              ? `KV context (${sim.prefixTokens} cached + ${sim.tokens} new): ${tokPreview}`
+              : `Educational token labels (T=${state.tokens}): ${tokPreview}`
+            : '',
+        );
       }
     }
 
-    const bookendStep = this.bookend?.step ?? null;
-    const isBookend = isEmbed || isOutput;
-    const stepperActive = isBookend
-      ? bookendStep !== null || Boolean(state.bookendStepperPlaying)
-      : isMamba
-        ? state.mambaStepperActive
-        : isMoe
-          ? state.moeStepperActive
-          : state.gqaStepperActive;
-    const stepperPlaying = isBookend
-      ? Boolean(state.bookendStepperPlaying)
-      : isMamba
-        ? state.mambaStepperPlaying
-        : isMoe
-          ? state.moeStepperPlaying
-          : state.gqaStepperPlaying;
-    const stepperStep = isBookend
-      ? (bookendStep ?? 0)
-      : isMamba
-        ? state.mambaStepperStep
-        : isMoe
-          ? state.moeStepperStep
-          : state.gqaStepperStep;
-    const stepperSub = isBookend
-      ? this.bookend?.progress ?? 0
-      : isMamba
-        ? state.mambaStepperSubProgress
-        : isMoe
-          ? state.moeStepperSubProgress
-          : state.gqaStepperSubProgress;
-
     const playing = stepperActive && stepperPlaying;
-    this.els.gqaStepPlay.textContent = playing ? '❚❚ Pause' : '▶ Play';
-    this.els.gqaStepPlay.classList.toggle('is-playing', playing);
-    this.els.gqaStepPlay.setAttribute('aria-pressed', String(playing));
+    e.gqaStepPlay.textContent = playing ? '❚❚ Pause' : '▶ Play';
+    e.gqaStepPlay.classList.toggle('is-playing', playing);
+    setPressed(e.gqaStepPlay, playing);
 
     const autoFollowOn = state.stepperAutoFollow;
     const showManualPaused = autoFollowOn && stepperActive && autoFollowManualPaused;
-    this.els.gqaStepAutoFollow.classList.toggle('is-active', autoFollowOn && !showManualPaused);
-    this.els.gqaStepAutoFollow.classList.toggle('is-paused', showManualPaused);
-    this.els.gqaStepAutoFollow.setAttribute('aria-pressed', String(autoFollowOn && !showManualPaused));
-    this.els.gqaStepAutoFollow.title = showManualPaused
+    e.gqaStepAutoFollow.classList.toggle('is-active', autoFollowOn && !showManualPaused);
+    e.gqaStepAutoFollow.classList.toggle('is-paused', showManualPaused);
+    setPressed(e.gqaStepAutoFollow, autoFollowOn && !showManualPaused);
+    e.gqaStepAutoFollow.title = showManualPaused
       ? 'Manual camera active — click to resume Auto-Follow on current math operation'
       : autoFollowOn
         ? 'Auto-Follow ON: camera smoothly focuses each math step (manual orbit/pan/zoom always overrides)'
@@ -1865,23 +1785,18 @@ export class MacroControls {
 
     const rovingActiveIdx =
       stepperActive && steps[stepperStep] !== undefined ? stepperStep : 0;
-    for (let i = 0; i < this.els.gqaStepPills.length; i++) {
-      const btn = this.els.gqaStepPills[i];
+    for (let i = 0; i < e.gqaStepPills.length; i++) {
+      const btn = e.gqaStepPills[i];
       const stepDef = steps[i];
+      const isAct = Boolean(stepDef) && stepperActive && i === stepperStep;
+      btn.hidden = !stepDef;
       if (stepDef) {
-        btn.hidden = false;
         btn.textContent = stepDef.shortLabel;
         btn.title = stepDef.summary;
-        const isAct = stepperActive && i === stepperStep;
-        btn.classList.toggle('is-active', isAct);
-        btn.setAttribute('aria-selected', String(isAct));
-        btn.setAttribute('tabindex', i === rovingActiveIdx ? '0' : '-1');
-      } else {
-        btn.hidden = true;
-        btn.classList.remove('is-active');
-        btn.setAttribute('aria-selected', 'false');
-        btn.setAttribute('tabindex', '-1');
       }
+      btn.classList.toggle('is-active', isAct);
+      btn.setAttribute('aria-selected', String(isAct));
+      btn.setAttribute('tabindex', stepDef && i === rovingActiveIdx ? '0' : '-1');
     }
 
     const pct = String(Math.round(stepperSub * 100));
@@ -1906,15 +1821,10 @@ export class MacroControls {
     this.lastStepperProgressPct = '';
 
     // 1. Top < Act I/II/III · Beat X.Y (N / 22) > navigation bar
+    const stepPrev = () => (this.cb.onTourBeatPrev ? this.cb.onTourBeatPrev() : this.cb.onTourPrev());
+    const stepNext = () => (this.cb.onTourBeatNext ? this.cb.onTourBeatNext() : this.cb.onTourNext());
     const navBar = el('div', 'tour-nav-bar');
-    const prevBtn = mkBtn(
-      'tour-arrow-btn',
-      '‹',
-      () => (this.cb.onTourBeatPrev ? this.cb.onTourBeatPrev() : this.cb.onTourPrev()),
-      'tour-beat-prev',
-      undefined,
-      beat.index <= 0,
-    );
+    const prevBtn = mkBtn('tour-arrow-btn', '‹', stepPrev, 'tour-beat-prev', undefined, beat.index <= 0);
     prevBtn.setAttribute('aria-label', 'Previous beat');
 
     const counter = el(
@@ -1926,14 +1836,7 @@ export class MacroControls {
     counter.dataset.beatId = beat.id;
     counter.title = `${beat.actLabel} · ${chapter.shortTitle}`;
 
-    const nextBtn = mkBtn(
-      'tour-arrow-btn',
-      '›',
-      () => (this.cb.onTourBeatNext ? this.cb.onTourBeatNext() : this.cb.onTourNext()),
-      'tour-beat-next',
-      undefined,
-      beat.index >= WALKTHROUGH_BEAT_COUNT - 1,
-    );
+    const nextBtn = mkBtn('tour-arrow-btn', '›', stepNext, 'tour-beat-next', undefined, beat.index >= WALKTHROUGH_BEAT_COUNT - 1);
     nextBtn.setAttribute('aria-label', 'Next beat');
     navBar.append(prevBtn, counter, nextBtn);
 
@@ -1959,8 +1862,7 @@ export class MacroControls {
     }
 
     // 3. Body row: slim left 22-beat progress rail + scrollable narrative column
-    const bodyRow = el('div');
-    bodyRow.style.cssText = 'display:flex;align-items:stretch;gap:9px;flex:1 1 auto;min-height:0';
+    const bodyRow = el('div', 'tour-body-row');
 
     const progressRail = el('div', 'tour-progress-rail', undefined, 'tour-progress-rail');
     progressRail.setAttribute('role', 'navigation');
@@ -1984,14 +1886,11 @@ export class MacroControls {
       );
       pip.dataset.tourBeat = String(i);
       pip.setAttribute('aria-label', `Jump to Beat ${b.id}: ${b.title}`);
+      pip.style.top = `${topPct.toFixed(2)}%`;
       if (isCur) {
-        pip.style.cssText = `top:${topPct.toFixed(2)}%;padding:0;cursor:pointer`;
         pip.setAttribute('aria-current', 'step');
       } else {
-        pip.style.cssText = `position:absolute;left:50%;top:${topPct.toFixed(2)}%;transform:translate(-50%,-50%);width:10px;height:8px;padding:0;border:0;background:transparent;cursor:pointer;display:flex;align-items:center;justify-content:center`;
-        const dotInner = el('span');
-        dotInner.style.cssText = `display:block;width:4px;height:4px;border-radius:999px;background-color:${i < beat.index ? '#93A5F6' : '#CBD5E1'}`;
-        pip.appendChild(dotInner);
+        pip.appendChild(el('span', i < beat.index ? 'tour-pip-dot is-done' : 'tour-pip-dot'));
       }
       progressRail.appendChild(pip);
     }
@@ -2041,14 +1940,15 @@ export class MacroControls {
         `Refit camera onto Beat ${beat.id}'s active stage`,
       );
       const isPlaying = this.activeCutawayStepperPlaying(state);
-      const playBtn = mkBtn(
+      const playBtn = mkToggle(
         isPlaying ? 'tour-beat-btn is-playing' : 'tour-beat-btn',
         isPlaying ? '❚❚ Pause' : '▶ Play',
         () => (this.cb.onTourToggleBeatPlay ? this.cb.onTourToggleBeatPlay() : this.cb.onGqaStepTogglePlay()),
+        isPlaying,
+        undefined,
         'tour-beat-play',
         isPlaying ? 'Pause beat stepper animation' : 'Play beat stepper animation',
       );
-      playBtn.setAttribute('aria-pressed', String(isPlaying));
 
       const beatTrack = el('div', 'tour-beat-track');
       const beatFill = el('div', 'tour-beat-fill');
@@ -2071,7 +1971,6 @@ export class MacroControls {
           `Beat ${chBeat.id}: ${chBeat.title}`,
         );
         dot.dataset.tourBeat = String(chBeat.index);
-        dot.style.cssText = 'border:0;padding:0;cursor:pointer';
         dot.setAttribute('aria-label', `Beat ${chBeat.id}: ${chBeat.title}`);
         dotsWrap.appendChild(dot);
       }
@@ -2091,9 +1990,7 @@ export class MacroControls {
 
     // 6. Interactive Space cue hint
     if (beat.interactivePrompt) {
-      const hint = el('div', 'tour-space-hint', beat.interactivePrompt, 'tour-space-hint');
-      hint.style.cssText = 'white-space:normal;margin-top:6px';
-      scrollBody.appendChild(hint);
+      scrollBody.appendChild(el('div', 'tour-space-hint is-inline', beat.interactivePrompt, 'tour-space-hint'));
     }
 
     bodyRow.append(progressRail, scrollBody);
@@ -2102,11 +1999,7 @@ export class MacroControls {
     const actions = el('div', 'ed-actions tour-actions');
     const isLast = beat.index >= WALKTHROUGH_BEAT_COUNT - 1;
     if (!isLast) {
-      const contBtn = mkBtn(
-        'ed-cta-btn tour-continue-btn',
-        'Continue →',
-        () => (this.cb.onTourBeatNext ? this.cb.onTourBeatNext() : this.cb.onTourNext()),
-      );
+      const contBtn = mkBtn('ed-cta-btn tour-continue-btn', 'Continue →', stepNext);
       contBtn.id = 'tour-continue-btn';
       actions.appendChild(contBtn);
     } else {
@@ -2266,30 +2159,32 @@ export class MacroControls {
     // 4b. Non-blocking AR Play / Pause + Horizon Selector (16 / 32 / 40)
     const arPlaying = Boolean(this.lastSyncedState?.arDecodePlaying);
     const playRow = el('div', 'ar-play-row');
-    const arPlayBtn = mkBtn(
-      arPlaying ? 'mtemp-btn mtemp-play-btn is-playing' : 'mtemp-btn mtemp-play-btn',
+    const arPlayBtn = mkToggle(
+      `mtemp-btn mtemp-play-btn${arPlaying ? ' is-playing' : ''}`,
       arPlaying ? '❚❚ Pause' : '▶ Play',
       () => this.cb.onToggleArDecodePlay?.(),
+      arPlaying,
+      undefined,
       'ar-play-toggle',
       arPlaying ? 'Pause non-blocking AR decode playback' : 'Stream 1 AR decode step per tick (~450 ms); auto-rewinds at horizon',
     );
-    arPlayBtn.setAttribute('aria-pressed', String(arPlaying));
     const horizonGroup = el('div', 'ar-horizon-group');
     horizonGroup.setAttribute('role', 'group');
     horizonGroup.setAttribute('aria-label', 'AR decode token horizon');
     horizonGroup.appendChild(el('span', 'ar-mini-label', 'Max:'));
     for (const h of [16, 32, 40] as const) {
       const isAct = session.maxTokens === h;
-      const hBtn = mkBtn(
-        `ed-flow-tok-btn ar-horizon-btn${isAct ? ' is-active' : ''}`,
-        String(h),
-        () => this.cb.onSelectArDecodeHorizon?.(h),
-        `ar-horizon-${h}`,
-        `Set AR decode horizon to ${h} tokens`,
+      horizonGroup.appendChild(
+        mkToggle(
+          `ed-flow-tok-btn ar-horizon-btn${isAct ? ' is-active' : ''}`,
+          String(h),
+          () => this.cb.onSelectArDecodeHorizon?.(h),
+          isAct,
+          ['arHorizon', String(h)],
+          `ar-horizon-${h}`,
+          `Set AR decode horizon to ${h} tokens`,
+        ),
       );
-      hBtn.dataset.arHorizon = String(h);
-      hBtn.setAttribute('aria-pressed', String(isAct));
-      horizonGroup.appendChild(hBtn);
     }
     playRow.append(arPlayBtn, horizonGroup);
     card.appendChild(playRow);
@@ -2304,24 +2199,20 @@ export class MacroControls {
     for (let i = 0; i < preds.length; i++) {
       const pred = preds[i];
       const isSelected = pred.tokenId === stagedPred.tokenId;
-      const row = mkBtn(
+      const row = mkToggle(
         `ar-cand-row${isSelected ? ' is-selected' : ''}`,
         '',
         () => this.cb.onStageCandidate?.(pred.tokenId, session),
+        isSelected,
+        ['decodeCandidate', String(pred.tokenId)],
         undefined,
         `Select synthetic candidate "${pred.label}" (vocab #${pred.tokenId}) for insertion`,
         !canStepMore,
       );
-      row.dataset.decodeCandidate = String(pred.tokenId);
-      row.setAttribute('aria-pressed', String(isSelected));
-      const track = el('div', 'ed-flow-pred-track');
-      const bar = el('div', 'ed-flow-pred-bar');
-      bar.style.width = `${Math.max(4, Math.min(100, (pred.prob / maxProb) * 100)).toFixed(1)}%`;
-      track.appendChild(bar);
       row.append(
         el('span', i === 0 ? 'ar-cand-rank is-greedy' : 'ar-cand-rank', i === 0 ? '★1' : `#${i + 1}`),
         el('span', 'ed-flow-pred-word', pred.label),
-        track,
+        buildProbBar(pred.prob, maxProb),
         el('span', 'ed-flow-pred-prob', `${(pred.prob * 100).toFixed(1)}%`),
       );
       candList.appendChild(row);
@@ -2359,25 +2250,25 @@ export class MacroControls {
     // Fast vs. Slow Instructional Spine Replay controls + cutaway links when viewing the 52-Layer Tower
     if (mode === 'tower') {
       const waveControls = el('div', 'ar-wave-controls', undefined, 'ar-wave-controls');
-      const fastBtn = mkBtn(
-        `ed-flow-tok-btn ar-wave-speed-btn${spineWaveMode === 'fast' ? ' is-active' : ''}`,
-        '⟳ Fast Wave (0.9s)',
-        () => (this.cb.onReplaySpineWaveMode ? this.cb.onReplaySpineWaveMode('fast') : this.cb.onReplaySpineWave?.()),
-        'ar-replay-wave',
-        'Replay the 52-layer forward propagation wave at fast macro pace (~0.9s educational replay)',
-      );
-      fastBtn.setAttribute('aria-pressed', String(spineWaveMode === 'fast'));
-      const slowBtn = mkBtn(
-        `ed-flow-tok-btn ar-wave-speed-btn${spineWaveMode === 'instructional' ? ' is-active' : ''}`,
-        '▶ Slow Replay (5.5s)',
-        () => this.cb.onReplaySpineWaveMode?.('instructional'),
-        'ar-replay-wave-slow',
-        'Replay the 52-layer forward propagation wave at slow instructional pace (~5.5s educational replay with live stage HUD)',
-      );
-      slowBtn.setAttribute('aria-pressed', String(spineWaveMode === 'instructional'));
       waveControls.append(
-        fastBtn,
-        slowBtn,
+        mkToggle(
+          `ed-flow-tok-btn ar-wave-speed-btn${spineWaveMode === 'fast' ? ' is-active' : ''}`,
+          '⟳ Fast Wave (0.9s)',
+          () => (this.cb.onReplaySpineWaveMode ? this.cb.onReplaySpineWaveMode('fast') : this.cb.onReplaySpineWave?.()),
+          spineWaveMode === 'fast',
+          undefined,
+          'ar-replay-wave',
+          'Replay the 52-layer forward propagation wave at fast macro pace (~0.9s educational replay)',
+        ),
+        mkToggle(
+          `ed-flow-tok-btn ar-wave-speed-btn${spineWaveMode === 'instructional' ? ' is-active' : ''}`,
+          '▶ Slow Replay (5.5s)',
+          () => this.cb.onReplaySpineWaveMode?.('instructional'),
+          spineWaveMode === 'instructional',
+          undefined,
+          'ar-replay-wave-slow',
+          'Replay the 52-layer forward propagation wave at slow instructional pace (~5.5s educational replay with live stage HUD)',
+        ),
         el('span', 'ar-wave-controls-label', 'Educational replay (not measured runtime)', 'ar-wave-disclaimer'),
       );
       card.appendChild(waveControls);
@@ -2401,51 +2292,75 @@ export class MacroControls {
     return card;
   }
 
+  private buildFlowCard(
+    cardId: string,
+    title: string,
+    tag: string,
+    labels: readonly string[],
+    offset: number,
+    tok: number,
+    onTok: (i: number) => void,
+    bodyNodes: readonly HTMLElement[],
+    note: string,
+    stripId?: string,
+    tokAttr?: string,
+    noteId?: string,
+    cta?: readonly [string, string, () => void],
+  ): HTMLDivElement {
+    const card = el('div', 'ed-flow-card', undefined, cardId);
+    const head = el('div', 'ed-flow-head');
+    head.append(el('span', 'ed-flow-title', title), el('span', 'ed-flow-tag', tag));
+    const tokStrip = el('div', 'ed-flow-tok-strip', undefined, stripId);
+    for (let i = 0; i < labels.length; i++) {
+      const cls = `ed-flow-tok-btn${i === tok ? ' is-active' : ''}`;
+      const lbl = tokAttr ? `t${offset + i} ${labels[i] ?? ''}`.trim() : `t${offset + i} ${labels[i]}`;
+      tokStrip.appendChild(
+        tokAttr
+          ? mkToggle(cls, lbl, () => onTok(i), i === tok, [tokAttr, String(i)])
+          : mkBtn(cls, lbl, () => onTok(i)),
+      );
+    }
+    card.append(head, tokStrip, ...bodyNodes, el('div', 'ed-flow-note', note, noteId));
+    if (cta) {
+      const actions = el('div', 'ed-actions');
+      actions.appendChild(mkBtn(cta[0], cta[1], cta[2]));
+      card.appendChild(actions);
+    }
+    return card;
+  }
+
   private buildNumericalCard(exec: Stream, embedding: boolean): HTMLDivElement {
     const T = exec.tokens;
     const { ids, labels, offset } = streamTokens(exec);
     const tok = Math.min(T - 1, this.boundaryInspectToken ?? T - 1);
     const position = `t${offset + tok} "${labels[tok]}"`;
-    const card = el('div', 'ed-flow-card', undefined, embedding ? 'embedding-flow-card' : 'output-flow-card');
-    const head = el('div', 'ed-flow-head');
-    head.append(
-      el('span', 'ed-flow-title', embedding ? `Live Mini Embedding · ${position} (id ${ids[tok]})` : `Final RMSNorm & LM Head · ${position}`),
-      el('span', 'ed-flow-tag', embedding ? 'NoPE · X₀' : `ε=${formatEpsLabel(exec.finalNorm.eps)}`),
-    );
-    const tokStrip = el('div', 'ed-flow-tok-strip');
-    for (let i = 0; i < T; i++) {
-      tokStrip.appendChild(
-        mkBtn(`ed-flow-tok-btn${i === tok ? ' is-active' : ''}`, `t${offset + i} ${labels[i]}`, () => this.setBoundaryInspectToken(i)),
+    const onTok = (i: number) => this.setBoundaryInspectToken(i);
+    if (embedding) {
+      const { grid, rms } = buildEmbedVecGrid(exec.X_embed, exec.d, T, tok);
+      return this.buildFlowCard(
+        'embedding-flow-card',
+        `Live Mini Embedding · ${position} (id ${ids[tok]})`,
+        'NoPE · X₀',
+        labels, offset, tok, onTok,
+        [grid, el('div', 'ed-flow-meta', `RMS(X₀[:, t${offset + tok}]) = ${rms.toFixed(3)} · → Bay 01 Mamba-2 Input X (bit-exact)`)],
+        'Synthetic Float32 mini (d=8, V=32, untied W_embed ≠ W_lm_head). Order enters via Bay 01 Mamba-2.',
+        undefined, undefined, undefined,
+        ['ed-cta-btn', 'Inspect Bay 01 Mamba-2 →', () => this.cb.onInspectInternals('M', 1)],
       );
     }
-
-    if (!embedding) return this.buildOutputNumericalCard(exec, tok, card, head, tokStrip);
-    const { grid, rms } = buildEmbedVecGrid(exec.X_embed, exec.d, T, tok);
-    const actions = el('div', 'ed-actions');
-    actions.appendChild(mkBtn('ed-cta-btn', 'Inspect Bay 01 Mamba-2 →', () => this.cb.onInspectInternals('M', 1)));
-    card.append(
-      head,
-      tokStrip,
-      grid,
-      el('div', 'ed-flow-meta', `RMS(X₀[:, t${offset + tok}]) = ${rms.toFixed(3)} · → Bay 01 Mamba-2 Input X (bit-exact)`),
-      el('div', 'ed-flow-note', 'Synthetic Float32 mini (d=8, V=32, untied W_embed ≠ W_lm_head). Order enters via Bay 01 Mamba-2.'),
-      actions,
+    return this.buildFlowCard(
+      'output-flow-card',
+      `Final RMSNorm & LM Head · ${position}`,
+      `ε=${formatEpsLabel(exec.finalNorm.eps)}`,
+      labels, offset, tok, onTok,
+      [
+        el('div', 'ed-flow-meta', `← Bay 52 Final MoE Y (bit-exact) · rms_final = ${exec.finalNorm.rms[tok].toFixed(6)} · Top-5 Next Tokens:`),
+        buildTop5PredList(exec.lmHead.topKByToken[tok], 2),
+      ],
+      'Synthetic V=32 mini vocab & untied W_lm_head (Float32) — educational demo, not 31.6B checkpoint logits.',
+      undefined, undefined, undefined,
+      ['ed-cta-btn ed-cta-secondary', 'Inspect Bay 52 Final MoE →', () => this.cb.onInspectInternals('E', 52)],
     );
-    return card;
-  }
-
-  private buildOutputNumericalCard(exec: Stream, tok: number, card: HTMLDivElement, head: HTMLDivElement, tokStrip: HTMLDivElement) {
-    const actions = el('div', 'ed-actions');
-    actions.appendChild(mkBtn('ed-cta-btn ed-cta-secondary', 'Inspect Bay 52 Final MoE →', () => this.cb.onInspectInternals('E', 52)));
-    card.append(
-      head,
-      tokStrip,
-      el('div', 'ed-flow-meta', `← Bay 52 Final MoE Y (bit-exact) · rms_final = ${exec.finalNorm.rms[tok].toFixed(6)} · Top-5 Next Tokens:`),
-      buildTop5PredList(exec.lmHead.topKByToken[tok], 2),
-      el('div', 'ed-flow-note', 'Synthetic V=32 mini vocab & untied W_lm_head (Float32) — educational demo, not 31.6B checkpoint logits.'),
-      actions,
-    );
-    return card;
   }
 
   private renderTowerEditorial(
@@ -2659,43 +2574,27 @@ export class MacroControls {
     activeExecution: HybridExecutionResult | null,
     decodeSession: HybridDecodeSession | null,
   ): HTMLDivElement | null {
-    const activeDecodeStep = decodeSession ? getActiveDecodeStep(decodeSession) : null;
-    const T = activeDecodeStep?.tokens ?? activeExecution?.tokens ?? 0;
-    const d = activeDecodeStep?.d ?? activeExecution?.d ?? 8;
-    const X_embed = activeDecodeStep?.X_embed ?? activeExecution?.X_embed ?? null;
-    const tokenIds = activeDecodeStep?.newTokenIds ?? activeExecution?.tokenIds ?? null;
-    const tokenLabels = activeDecodeStep?.newTokenLabels ?? activeExecution?.tokenLabels ?? null;
-    const startOffset = activeDecodeStep?.prefixTokens ?? 0;
+    const step = decodeSession ? getActiveDecodeStep(decodeSession) : null;
+    const T = step?.tokens ?? activeExecution?.tokens ?? 0;
+    const d = step?.d ?? activeExecution?.d ?? 8;
+    const X_embed = step?.X_embed ?? activeExecution?.X_embed ?? null;
+    const tokenIds = step?.newTokenIds ?? activeExecution?.tokenIds ?? null;
+    const tokenLabels = step?.newTokenLabels ?? activeExecution?.tokenLabels ?? null;
+    const startOffset = step?.prefixTokens ?? 0;
     if (!X_embed || !tokenIds || !tokenLabels || T <= 0) return null;
-
     const tok = Math.max(0, Math.min(T - 1, this.cb.onSelectEmbeddingToken ? state.embeddingFocusToken : (this.boundaryInspectToken ?? state.embeddingFocusToken)));
     const absTok = startOffset + tok;
-    const card = el('div', 'ed-flow-card', undefined, 'embedding-cutaway-inspector');
-    const head = el('div', 'ed-flow-head');
-    head.append(
-      el('span', 'ed-flow-title', `Active Token · t${absTok} "${tokenLabels[tok] ?? `t${absTok}`}" (id ${tokenIds[tok]})`),
-      el('span', 'ed-flow-tag', 'NoPE · X₀'),
-    );
-    const tokStrip = el('div', 'ed-flow-tok-strip', undefined, 'embedding-token-strip');
-    for (let i = 0; i < T; i++) {
-      const btn = mkBtn(
-        `ed-flow-tok-btn${i === tok ? ' is-active' : ''}`,
-        `t${startOffset + i} ${tokenLabels[i] ?? ''}`.trim(),
-        () => (this.cb.onSelectEmbeddingToken ? this.cb.onSelectEmbeddingToken(i) : this.setBoundaryInspectToken(i)),
-      );
-      btn.dataset.embeddingToken = String(i);
-      btn.setAttribute('aria-pressed', String(i === tok));
-      tokStrip.appendChild(btn);
-    }
     const { grid, rms } = buildEmbedVecGrid(X_embed, d, T, tok);
-    card.append(
-      head,
-      tokStrip,
-      grid,
-      el('div', 'ed-flow-meta', `RMS(X₀[:, t${absTok}]) = ${rms.toFixed(3)} · → Bay 01 Mamba-2 Input X (bit-exact)`, 'embedding-rms-readout'),
-      el('div', 'ed-flow-note', 'Synthetic Float32 mini (d=8, V=32, untied W_embed ≠ W_lm_head). Zero positional embeddings (NoPE); order enters in Bay 01 Mamba-2.'),
+    return this.buildFlowCard(
+      'embedding-cutaway-inspector',
+      `Active Token · t${absTok} "${tokenLabels[tok] ?? `t${absTok}`}" (id ${tokenIds[tok]})`,
+      'NoPE · X₀',
+      tokenLabels.slice(0, T), startOffset, tok,
+      (i) => (this.cb.onSelectEmbeddingToken ? this.cb.onSelectEmbeddingToken(i) : this.setBoundaryInspectToken(i)),
+      [grid, el('div', 'ed-flow-meta', `RMS(X₀[:, t${absTok}]) = ${rms.toFixed(3)} · → Bay 01 Mamba-2 Input X (bit-exact)`, 'embedding-rms-readout')],
+      'Synthetic Float32 mini (d=8, V=32, untied W_embed ≠ W_lm_head). Zero positional embeddings (NoPE); order enters in Bay 01 Mamba-2.',
+      'embedding-token-strip', 'embeddingToken',
     );
-    return card;
   }
 
   /** Interactive token selector & live Top-5 next-token bars inside dedicated Output Cutaway panel. */
@@ -2704,41 +2603,28 @@ export class MacroControls {
     activeExecution: HybridExecutionResult | null,
     decodeSession: HybridDecodeSession | null,
   ): HTMLDivElement | null {
-    const activeDecodeStep = decodeSession ? getActiveDecodeStep(decodeSession) : null;
-    const T = activeDecodeStep?.tokens ?? activeExecution?.tokens ?? 0;
-    const fn = activeDecodeStep?.finalNorm ?? activeExecution?.finalNorm ?? null;
-    const lmHead = activeDecodeStep?.lmHead ?? activeExecution?.lmHead ?? null;
-    const tokenLabels = activeDecodeStep?.newTokenLabels ?? activeExecution?.tokenLabels ?? null;
-    const startOffset = activeDecodeStep?.prefixTokens ?? 0;
+    const step = decodeSession ? getActiveDecodeStep(decodeSession) : null;
+    const T = step?.tokens ?? activeExecution?.tokens ?? 0;
+    const fn = step?.finalNorm ?? activeExecution?.finalNorm ?? null;
+    const lmHead = step?.lmHead ?? activeExecution?.lmHead ?? null;
+    const tokenLabels = step?.newTokenLabels ?? activeExecution?.tokenLabels ?? null;
+    const startOffset = step?.prefixTokens ?? 0;
     if (!fn || !lmHead || !tokenLabels || T <= 0) return null;
-
     const tok = Math.max(0, Math.min(T - 1, this.cb.onSelectOutputToken ? state.outputFocusToken : (this.boundaryInspectToken ?? state.outputFocusToken)));
     const absTok = startOffset + tok;
-    const card = el('div', 'ed-flow-card', undefined, 'output-cutaway-inspector');
-    const head = el('div', 'ed-flow-head');
-    head.append(
-      el('span', 'ed-flow-title', `Final RMSNorm & LM Head · t${absTok} "${tokenLabels[tok] ?? `t${absTok}`}"`),
-      el('span', 'ed-flow-tag', `ε=${formatEpsLabel(fn.eps)}`),
+    return this.buildFlowCard(
+      'output-cutaway-inspector',
+      `Final RMSNorm & LM Head · t${absTok} "${tokenLabels[tok] ?? `t${absTok}`}"`,
+      `ε=${formatEpsLabel(fn.eps)}`,
+      tokenLabels.slice(0, T), startOffset, tok,
+      (i) => (this.cb.onSelectOutputToken ? this.cb.onSelectOutputToken(i) : this.setBoundaryInspectToken(i)),
+      [
+        el('div', 'ed-flow-meta', `← Bay 52 Final MoE Y (bit-exact) · rms_final = ${fn.rms[tok].toFixed(3)} · Top-5 Next Tokens:`),
+        buildTop5PredList(lmHead.topKByToken[tok] ?? [], 1, 'output-top5-bars'),
+      ],
+      'Synthetic miniature demo (d=8, V=32, untied W_lm_head, Float32) — educational next-token probabilities, not 31.6B checkpoint logits.',
+      'output-token-strip', 'outputToken', 'output-synthetic-disclaimer',
     );
-    const tokStrip = el('div', 'ed-flow-tok-strip', undefined, 'output-token-strip');
-    for (let i = 0; i < T; i++) {
-      const btn = mkBtn(
-        `ed-flow-tok-btn${i === tok ? ' is-active' : ''}`,
-        `t${startOffset + i} ${tokenLabels[i] ?? ''}`.trim(),
-        () => (this.cb.onSelectOutputToken ? this.cb.onSelectOutputToken(i) : this.setBoundaryInspectToken(i)),
-      );
-      btn.dataset.outputToken = String(i);
-      btn.setAttribute('aria-pressed', String(i === tok));
-      tokStrip.appendChild(btn);
-    }
-    card.append(
-      head,
-      tokStrip,
-      el('div', 'ed-flow-meta', `← Bay 52 Final MoE Y (bit-exact) · rms_final = ${fn.rms[tok].toFixed(3)} · Top-5 Next Tokens:`),
-      buildTop5PredList(lmHead.topKByToken[tok] ?? [], 1, 'output-top5-bars'),
-      el('div', 'ed-flow-note', 'Synthetic miniature demo (d=8, V=32, untied W_lm_head, Float32) — educational next-token probabilities, not 31.6B checkpoint logits.', 'output-synthetic-disclaimer'),
-    );
-    return card;
   }
 
   private renderCutawayEditorial(
@@ -2960,18 +2846,18 @@ export class MacroControls {
     wrap.appendChild(tokTop);
 
     const cycleRow = el('div', 'mtemp-controls-row');
-    const cycleBtn = mkBtn(
-      state.moeTokenCycling ? 'mtemp-btn mtemp-play-btn is-playing' : 'mtemp-btn mtemp-play-btn',
-      state.moeTokenCycling ? '❚❚ Pause t' : '▶ Cycle t',
-      () => this.cb.onToggleMoeTokenCycle(),
-      'moe-t-cycle',
-      'Cycle tokens t = 0 → T−1 to watch Top-6 active experts switch independently (0 B cache)',
-      simTokens <= 1,
-    );
-    cycleBtn.setAttribute('aria-pressed', String(state.moeTokenCycling));
     cycleRow.append(
       mkBtn('mtemp-btn', '◀', () => this.cb.onStepMoeFocusToken(-1), 'moe-t-prev', 'Previous token (t − 1)', simTokens <= 1),
-      cycleBtn,
+      mkToggle(
+        `mtemp-btn mtemp-play-btn${state.moeTokenCycling ? ' is-playing' : ''}`,
+        state.moeTokenCycling ? '❚❚ Pause t' : '▶ Cycle t',
+        () => this.cb.onToggleMoeTokenCycle(),
+        state.moeTokenCycling,
+        undefined,
+        'moe-t-cycle',
+        'Cycle tokens t = 0 → T−1 to watch Top-6 active experts switch independently (0 B cache)',
+        simTokens <= 1,
+      ),
       mkBtn('mtemp-btn', '▶', () => this.cb.onStepMoeFocusToken(1), 'moe-t-next', 'Next token (t + 1)', simTokens <= 1),
     );
     wrap.appendChild(cycleRow);
@@ -2981,10 +2867,9 @@ export class MacroControls {
       const absT = (sim?.startTokenOffset ?? 0) + t;
       const lbl = sim?.tokenLabels[t] ?? '';
       const isSel = t === focusTok;
-      const btn = mkBtn(`moe-tok-btn${isSel ? ' is-selected' : ''}`, `t${absT} ${lbl}`, () => this.cb.onSelectMoeFocusToken(t), undefined, `Inspect routing for token t${absT} "${lbl}"`);
-      btn.dataset.moeToken = String(t);
-      btn.setAttribute('aria-pressed', String(isSel));
-      tokGrid.appendChild(btn);
+      tokGrid.appendChild(
+        mkToggle(`moe-tok-btn${isSel ? ' is-selected' : ''}`, `t${absT} ${lbl}`, () => this.cb.onSelectMoeFocusToken(t), isSel, ['moeToken', String(t)], undefined, `Inspect routing for token t${absT} "${lbl}"`),
+      );
     }
     wrap.appendChild(tokGrid);
 
@@ -3003,9 +2888,7 @@ export class MacroControls {
               ? w.toFixed(2)
               : '…';
         const isSel = eid === focusExp;
-        const btn = mkBtn(`moe-exp-btn${isSel ? ' is-selected' : ''}`, '', () => this.cb.onSelectMoeExpert(eid));
-        btn.dataset.moeExpert = String(eid);
-        btn.setAttribute('aria-pressed', String(isSel));
+        const btn = mkToggle(`moe-exp-btn${isSel ? ' is-selected' : ''}`, '', () => this.cb.onSelectMoeExpert(eid), isSel, ['moeExpert', String(eid)]);
         btn.innerHTML = `<span>${formatExpertId(eid)}</span><span class="moe-exp-w">${weightText}</span>`;
         expGrid.appendChild(btn);
       }
@@ -3034,14 +2917,9 @@ export class MacroControls {
       const grid = el('div', 'qhead-grid');
       for (let i = grp.start; i <= grp.end; i++) {
         const isSel = pinnedHead === i;
-        const btn = mkBtn(
-          `qhead-btn${isSel ? ' is-selected' : ''}${activeHead === i ? ' is-active' : ''}`,
-          formatQueryHeadId(i),
-          () => this.cb.onSelectPart(isSel ? null : `q-head-${i}`),
+        grid.appendChild(
+          mkToggle(`qhead-btn${isSel ? ' is-selected' : ''}${activeHead === i ? ' is-active' : ''}`, formatQueryHeadId(i), () => this.cb.onSelectPart(isSel ? null : `q-head-${i}`), isSel, ['qhead', String(i)]),
         );
-        btn.dataset.qhead = String(i);
-        btn.setAttribute('aria-pressed', String(isSel));
-        grid.appendChild(btn);
       }
       grpEl.append(el('div', 'qhead-group-label', grp.title), grid);
       wrap.appendChild(grpEl);
@@ -3080,18 +2958,18 @@ export class MacroControls {
     wrap.appendChild(topRow);
 
     const ctrlRow = el('div', 'mtemp-controls-row');
-    const playBtn = mkBtn(
-      state.mambaTemporalPlaying ? 'mtemp-btn mtemp-play-btn is-playing' : 'mtemp-btn mtemp-play-btn',
-      state.mambaTemporalPlaying ? '❚❚ Pause t' : '▶ Step t',
-      () => this.cb.onToggleMambaTemporalPlay(),
-      'mamba-t-play',
-      'Play token recurrence t = 0 → T−1 to watch Conv1D shift & Hₜ overwrite in place',
-      simTokens <= 1,
-    );
-    playBtn.setAttribute('aria-pressed', String(state.mambaTemporalPlaying));
     ctrlRow.append(
       mkBtn('mtemp-btn', '◀', () => this.cb.onStepMambaStateToken(-1), 'mamba-t-prev', 'Previous recurrence token (t − 1)', simTokens <= 1),
-      playBtn,
+      mkToggle(
+        `mtemp-btn mtemp-play-btn${state.mambaTemporalPlaying ? ' is-playing' : ''}`,
+        state.mambaTemporalPlaying ? '❚❚ Pause t' : '▶ Step t',
+        () => this.cb.onToggleMambaTemporalPlay(),
+        state.mambaTemporalPlaying,
+        undefined,
+        'mamba-t-play',
+        'Play token recurrence t = 0 → T−1 to watch Conv1D shift & Hₜ overwrite in place',
+        simTokens <= 1,
+      ),
       mkBtn('mtemp-btn', '▶', () => this.cb.onStepMambaStateToken(1), 'mamba-t-next', 'Next recurrence token (t + 1)', simTokens <= 1),
     );
     if (state.mambaStateToken !== null) {
@@ -3105,16 +2983,9 @@ export class MacroControls {
     for (let t = 0; t < simTokens; t++) {
       const absT = (sim?.startTokenOffset ?? 0) + t;
       const isSel = t === tok;
-      const btn = mkBtn(
-        `mtemp-tok-btn${isSel ? ' is-selected' : ''}`,
-        `t${absT}`,
-        () => this.cb.onSelectMambaStateToken(t),
-        undefined,
-        `Inspect recurrence at t${absT} "${sim?.tokenLabels[t] ?? ''}"`,
+      tokGrid.appendChild(
+        mkToggle(`mtemp-tok-btn${isSel ? ' is-selected' : ''}`, `t${absT}`, () => this.cb.onSelectMambaStateToken(t), isSel, ['mambaToken', String(t)], undefined, `Inspect recurrence at t${absT} "${sim?.tokenLabels[t] ?? ''}"`),
       );
-      btn.dataset.mambaToken = String(t);
-      btn.setAttribute('aria-pressed', String(isSel));
-      tokGrid.appendChild(btn);
     }
     wrap.append(tokGrid, el('div', 'mtemp-note', 'Browser-only H_history playback · Prod keeps 1 fixed buffer (47.1 MiB)'));
     return wrap;
@@ -3142,14 +3013,9 @@ export class MacroControls {
       for (let local = 0; local < 2; local++) {
         const h = g * 2 + local;
         const isSel = pinnedHead === h || (pinnedHead === null && activeMambaHead === h);
-        const btn = mkBtn(
-          `qhead-btn${isSel ? ' is-selected' : ''}${activeHead === h ? ' is-active' : ''}`,
-          formatMambaHeadId(h),
-          () => this.cb.onSelectPart(pinnedHead === h ? null : `mamba-head-${h}`),
+        row.appendChild(
+          mkToggle(`qhead-btn${isSel ? ' is-selected' : ''}${activeHead === h ? ' is-active' : ''}`, formatMambaHeadId(h), () => this.cb.onSelectPart(pinnedHead === h ? null : `mamba-head-${h}`), isSel, ['mhead', String(h)]),
         );
-        btn.dataset.mhead = String(h);
-        btn.setAttribute('aria-pressed', String(isSel));
-        row.appendChild(btn);
       }
       pair.append(el('div', 'mhead-pair-label', `G${g}`), row);
       groupsGrid.appendChild(pair);

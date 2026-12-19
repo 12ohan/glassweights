@@ -262,6 +262,12 @@ export class MemoryScalingDrawer {
     const cross = memoryCrossovers(this.spec, precision);
     const isFp8 = precision === 'fp8_selective';
 
+    const f = (n: number) => n.toFixed(1);
+    const ln = (x1: number, y1: number, x2: number, y2: number, extra: Record<string, string | number>) =>
+      svgEl('line', { x1: f(x1), y1: f(y1), x2: f(x2), y2: f(y2), ...extra });
+    const txt = (x: number, y: number, s: string, extra: Record<string, string | number>) =>
+      svgEl('text', { x: f(x), y: f(y), ...extra }, s);
+
     const svg = svgEl('svg', {
       viewBox: `0 0 ${VB_W} ${VB_H}`,
       class: 'mem-svg',
@@ -269,124 +275,45 @@ export class MemoryScalingDrawer {
       'aria-label': `Log-log memory scaling chart from 1 to 1M tokens in ${isFp8 ? 'FP8 Selective' : 'BF16'} mode`,
     });
 
-    // Background plot area
-    svg.appendChild(
-      svgEl('rect', {
-        x: PAD_L,
-        y: PAD_T,
-        width: PLOT_W,
-        height: PLOT_H,
-        fill: '#FAFBFC',
-        stroke: '#DFE4EC',
-        'stroke-width': 1,
-      }),
-    );
+    svg.appendChild(svgEl('rect', { x: PAD_L, y: PAD_T, width: PLOT_W, height: PLOT_H, fill: '#FAFBFC', stroke: '#DFE4EC', 'stroke-width': 1 }));
 
-    // X gridlines & labels
-    const xTicks: readonly { tokens: number; label: string }[] = [
-      { tokens: 1, label: '1' },
-      { tokens: 10, label: '10' },
-      { tokens: 100, label: '100' },
-      { tokens: 1024, label: '1K' },
-      { tokens: 8192, label: '8K' },
-      { tokens: 32_768, label: '32K' },
-      { tokens: 131_072, label: '128K' },
-      { tokens: MAX_SCALING_TOKENS, label: '1M' },
+    const xTicks: readonly [number, string][] = [
+      [1, '1'], [10, '10'], [100, '100'], [1024, '1K'], [8192, '8K'],
+      [32_768, '32K'], [131_072, '128K'], [MAX_SCALING_TOKENS, '1M'],
     ];
-    for (const tick of xTicks) {
-      const x = mapX(tick.tokens);
-      svg.appendChild(
-        svgEl('line', {
-          x1: x.toFixed(1),
-          y1: PAD_T,
-          x2: x.toFixed(1),
-          y2: PAD_T + PLOT_H,
-          stroke: tick.tokens === MAX_SCALING_TOKENS ? '#CBD5E1' : '#E8EDF5',
-          'stroke-width': 1,
-        }),
-      );
-      svg.appendChild(
-        svgEl(
-          'text',
-          {
-            x: x.toFixed(1),
-            y: PAD_T + PLOT_H + 16,
-            'text-anchor': 'middle',
-            fill: '#475569',
-            'font-size': 10,
-            'font-family': MONO_FONT,
-          },
-          tick.label,
-        ),
+    for (const [tokens, label] of xTicks) {
+      const x = mapX(tokens);
+      svg.append(
+        ln(x, PAD_T, x, PAD_T + PLOT_H, { stroke: tokens === MAX_SCALING_TOKENS ? '#CBD5E1' : '#E8EDF5', 'stroke-width': 1 }),
+        txt(x, PAD_T + PLOT_H + 16, label, { 'text-anchor': 'middle', fill: '#475569', 'font-size': 10, 'font-family': MONO_FONT }),
       );
     }
 
-    // X axis title
-    svg.appendChild(
-      svgEl(
-        'text',
-        {
-          x: PAD_L + PLOT_W * 0.5,
-          y: VB_H - 4,
-          'text-anchor': 'middle',
-          fill: '#64748B',
-          'font-size': 10,
-          'font-weight': 600,
-        },
-        'Cached sequence length (tokens, log scale)',
-      ),
-    );
+    svg.appendChild(txt(PAD_L + PLOT_W * 0.5, VB_H - 4, 'Cached sequence length (tokens, log scale)', { 'text-anchor': 'middle', fill: '#64748B', 'font-size': 10, 'font-weight': 600 }));
 
-    // Y gridlines & labels
-    const yTicks: readonly { bytes: number; label: string; isMambaBase?: boolean }[] = [
-      { bytes: 32 * 1024, label: '32 KiB' },
-      { bytes: 256 * 1024, label: '256 KiB' },
-      { bytes: 4 * 1024 * 1024, label: '4 MiB' },
-      { bytes: cross.at1M.fixedMambaBytes, label: '47.1 MiB', isMambaBase: true },
-      { bytes: 512 * 1024 * 1024, label: '512 MiB' },
-      { bytes: 4 * 1024 * 1024 * 1024, label: '4 GiB' },
-      { bytes: 64 * 1024 * 1024 * 1024, label: '64 GiB' },
+    const yTicks: readonly [number, string, boolean?][] = [
+      [32 * 1024, '32 KiB'], [256 * 1024, '256 KiB'], [4 * 1024 * 1024, '4 MiB'],
+      [cross.at1M.fixedMambaBytes, '47.1 MiB', true],
+      [512 * 1024 * 1024, '512 MiB'], [4 * 1024 * 1024 * 1024, '4 GiB'], [64 * 1024 * 1024 * 1024, '64 GiB'],
     ];
-    for (const tick of yTicks) {
-      const y = mapY(tick.bytes);
-      svg.appendChild(
-        svgEl('line', {
-          x1: PAD_L,
-          y1: y.toFixed(1),
-          x2: PAD_L + PLOT_W,
-          y2: y.toFixed(1),
-          stroke: tick.isMambaBase ? '#38BDF8' : '#E8EDF5',
-          'stroke-width': tick.isMambaBase ? 1.2 : 1,
-          'stroke-dasharray': tick.isMambaBase ? '4 3' : 'none',
+    for (const [bytes, label, isMambaBase] of yTicks) {
+      const y = mapY(bytes);
+      svg.append(
+        ln(PAD_L, y, PAD_L + PLOT_W, y, {
+          stroke: isMambaBase ? '#38BDF8' : '#E8EDF5',
+          'stroke-width': isMambaBase ? 1.2 : 1,
+          'stroke-dasharray': isMambaBase ? '4 3' : 'none',
         }),
-      );
-      svg.appendChild(
-        svgEl(
-          'text',
-          {
-            x: PAD_L - 8,
-            y: (y + 3.5).toFixed(1),
-            'text-anchor': 'end',
-            fill: tick.isMambaBase ? '#0284C7' : '#475569',
-            'font-size': 10,
-            'font-weight': tick.isMambaBase ? 700 : 500,
-            'font-family': MONO_FONT,
-          },
-          tick.label,
-        ),
+        txt(PAD_L - 8, y + 3.5, label, {
+          'text-anchor': 'end', fill: isMambaBase ? '#0284C7' : '#475569',
+          'font-size': 10, 'font-weight': isMambaBase ? 700 : 500, 'font-family': MONO_FONT,
+        }),
       );
     }
 
     // Build smooth sample curves (96 log-spaced points + exact milestone tokens)
-    const sampleSet = new Set<number>([
-      1,
-      cross.beatsGqaTokens,
-      cross.kvExceedsMambaTokens,
-      MAX_SCALING_TOKENS,
-    ]);
-    for (let i = 0; i <= 96; i++) {
-      sampleSet.add(tokensFromLogPosition(i / 96));
-    }
+    const sampleSet = new Set<number>([1, cross.beatsGqaTokens, cross.kvExceedsMambaTokens, MAX_SCALING_TOKENS]);
+    for (let i = 0; i <= 96; i++) sampleSet.add(tokensFromLogPosition(i / 96));
     const sampleTokens = Array.from(sampleSet).sort((a, b) => a - b);
 
     const gqaPts: string[] = [];
@@ -396,77 +323,37 @@ export class MemoryScalingDrawer {
 
     for (const t of sampleTokens) {
       const m = memoryFor(this.spec, t, precision);
-      const x = mapX(t);
-      const yGqa = mapY(m.referenceBytes);
-      const yNem = mapY(m.hybridTotalBytes);
-      gqaPts.push(`${x.toFixed(1)},${yGqa.toFixed(1)}`);
-      nemotronPts.push(`${x.toFixed(1)},${yNem.toFixed(1)}`);
-
+      const x = f(mapX(t));
+      const yGqa = f(mapY(m.referenceBytes));
+      const yNem = f(mapY(m.hybridTotalBytes));
+      gqaPts.push(`${x},${yGqa}`);
+      nemotronPts.push(`${x},${yNem}`);
       if (t >= cross.beatsGqaTokens) {
-        savingsUpper.push(`${x.toFixed(1)},${yGqa.toFixed(1)}`);
-        savingsLower.unshift(`${x.toFixed(1)},${yNem.toFixed(1)}`);
+        savingsUpper.push(`${x},${yGqa}`);
+        savingsLower.unshift(`${x},${yNem}`);
       }
     }
 
-    // Shaded savings wedge where Nemotron beats 52-layer GQA
     if (savingsUpper.length > 1) {
-      svg.appendChild(
-        svgEl('polygon', {
-          points: [...savingsUpper, ...savingsLower].join(' '),
-          fill: 'rgba(22, 163, 74, 0.10)',
-        }),
-      );
+      svg.appendChild(svgEl('polygon', { points: [...savingsUpper, ...savingsLower].join(' '), fill: 'rgba(22, 163, 74, 0.10)' }));
     }
-
-    // 52-Layer GQA Reference line
-    svg.appendChild(
-      svgEl('polyline', {
-        points: gqaPts.join(' '),
-        fill: 'none',
-        stroke: '#64748B',
-        'stroke-width': 2.1,
-        'stroke-dasharray': '6 4',
-      }),
+    svg.append(
+      svgEl('polyline', { points: gqaPts.join(' '), fill: 'none', stroke: '#64748B', 'stroke-width': 2.1, 'stroke-dasharray': '6 4' }),
+      svgEl('polyline', { points: nemotronPts.join(' '), fill: 'none', stroke: '#1B2340', 'stroke-width': 2.6 }),
+      txt(PAD_L + 8, mapY(cross.at1M.fixedMambaBytes) - 7, 'Mamba-2 fixed floor (47.1 MiB · 23 bays)', { fill: '#0284C7', 'font-size': 9.5, 'font-weight': 600 }),
     );
 
-    // Nemotron 3 Nano Total line
-    svg.appendChild(
-      svgEl('polyline', {
-        points: nemotronPts.join(' '),
-        fill: 'none',
-        stroke: '#1B2340',
-        'stroke-width': 2.6,
-      }),
-    );
-
-    // Subtle Mamba fixed label inside left plateau
-    const mambaBaseY = mapY(cross.at1M.fixedMambaBytes);
-    svg.appendChild(
-      svgEl(
-        'text',
-        {
-          x: PAD_L + 8,
-          y: (mambaBaseY - 7).toFixed(1),
-          fill: '#0284C7',
-          'font-size': 9.5,
-          'font-weight': 600,
-        },
-        'Mamba-2 fixed floor (47.1 MiB · 23 bays)',
-      ),
-    );
-
-    // --- Milestone Dots 1 & 2 ---
     const addMilestone = (
       x: number, y: number, x2: number, y2: number,
       tagX: number, tagY: number, tagW: number,
       stroke: string, titleFill: string, title: string, subtitle: string,
     ) => {
       svg.append(
-        svgEl('line', { x1: x.toFixed(1), y1: y.toFixed(1), x2: x2.toFixed(1), y2: y2.toFixed(1), stroke, 'stroke-width': 1.1 }),
-        svgEl('circle', { cx: x.toFixed(1), cy: y.toFixed(1), r: 4.5, fill: stroke, stroke: '#FFFFFF', 'stroke-width': 1.6 }),
-        svgEl('rect', { x: tagX.toFixed(1), y: tagY.toFixed(1), width: tagW, height: 28, rx: 4, fill: '#FFFFFF', stroke, 'stroke-width': 1 }),
-        svgEl('text', { x: (tagX + 6).toFixed(1), y: (tagY + 12).toFixed(1), fill: titleFill, 'font-size': 9.2, 'font-weight': 700 }, title),
-        svgEl('text', { x: (tagX + 6).toFixed(1), y: (tagY + 23).toFixed(1), fill: '#1E2430', 'font-size': 9.2, 'font-family': MONO_FONT }, subtitle),
+        ln(x, y, x2, y2, { stroke, 'stroke-width': 1.1 }),
+        svgEl('circle', { cx: f(x), cy: f(y), r: 4.5, fill: stroke, stroke: '#FFFFFF', 'stroke-width': 1.6 }),
+        svgEl('rect', { x: f(tagX), y: f(tagY), width: tagW, height: 28, rx: 4, fill: '#FFFFFF', stroke, 'stroke-width': 1 }),
+        txt(tagX + 6, tagY + 12, title, { fill: titleFill, 'font-size': 9.2, 'font-weight': 700 }),
+        txt(tagX + 6, tagY + 23, subtitle, { fill: '#1E2430', 'font-size': 9.2, 'font-family': MONO_FONT }),
       );
     };
     const bx = mapX(cross.beatsGqaTokens);
@@ -477,84 +364,34 @@ export class MemoryScalingDrawer {
     const ky = mapY(memoryFor(this.spec, cross.kvExceedsMambaTokens, precision).hybridTotalBytes);
     addMilestone(kx, ky, kx + 12, ky + 32, Math.min(PAD_L + PLOT_W - 134, kx + 4), ky + 32, 132, '#D97706', '#B45309', 'KV > Mamba fixed', `${cross.kvExceedsMambaTokens.toLocaleString('en-US')} tokens`);
 
-    // --- 1M Endpoint Callouts in right gutter ---
     const endX = mapX(MAX_SCALING_TOKENS);
     const endYGqa = mapY(cross.at1M.referenceBytes);
     const endYNem = mapY(cross.at1M.hybridTotalBytes);
     const addEndTag = (y: number, r: number, fill: string, labelFill: string, top: string, val: string) => {
       svg.append(
-        svgEl('circle', { cx: endX.toFixed(1), cy: y.toFixed(1), r, fill, stroke: '#FFFFFF', 'stroke-width': 1.5 }),
-        svgEl('text', { x: endX + 10, y: (y - 2).toFixed(1), fill: labelFill, 'font-size': 9.5, 'font-weight': 700 }, top),
-        svgEl('text', { x: endX + 10, y: (y + 10).toFixed(1), fill: labelFill, 'font-size': 10.5, 'font-weight': 700, 'font-family': MONO_FONT }, val),
+        svgEl('circle', { cx: f(endX), cy: f(y), r, fill, stroke: '#FFFFFF', 'stroke-width': 1.5 }),
+        txt(endX + 10, y - 2, top, { fill: labelFill, 'font-size': 9.5, 'font-weight': 700 }),
+        txt(endX + 10, y + 10, val, { fill: labelFill, 'font-size': 10.5, 'font-weight': 700, 'font-family': MONO_FONT }),
       );
     };
     addEndTag(endYGqa, 4, '#64748B', '#475569', '52-Layer GQA @ 1M', formatBytesAdaptive(cross.at1M.referenceBytes));
     addEndTag(endYNem, 4.5, '#1B2340', '#1B2340', 'Nemotron 3 Nano @ 1M', `${formatBytesAdaptive(cross.at1M.hybridTotalBytes)} (~${cross.savingsRatioAt1M.toFixed(1)}× less)`);
+    svg.appendChild(ln(endX + 4, endYGqa + 6, endX + 4, endYNem - 6, { stroke: '#16A34A', 'stroke-width': 2 }));
 
-    svg.appendChild(
-      svgEl('line', { x1: endX + 4, y1: (endYGqa + 6).toFixed(1), x2: endX + 4, y2: (endYNem - 6).toFixed(1), stroke: '#16A34A', 'stroke-width': 2 }),
-    );
-
-    // --- Interactive Probe Vertical Line & Dots ---
-    this.probeLine = svgEl('line', {
-      y1: PAD_T, y2: PAD_T + PLOT_H, stroke: '#E04F33',
-      'stroke-width': 1.3, 'stroke-dasharray': '3 2',
-    });
+    this.probeLine = svgEl('line', { y1: PAD_T, y2: PAD_T + PLOT_H, stroke: '#E04F33', 'stroke-width': 1.3, 'stroke-dasharray': '3 2' });
     this.probeDots = [
       svgEl('circle', { r: 4, fill: '#64748B', stroke: '#E04F33', 'stroke-width': 1.5 }),
       svgEl('circle', { r: 5, fill: '#E04F33', stroke: '#FFFFFF', 'stroke-width': 1.8 }),
     ];
     svg.append(this.probeLine, ...this.probeDots);
 
-    // Top-left legend inside plot
     const legX = PAD_L + 10;
     const legY = PAD_T + 14;
-    svg.appendChild(
-      svgEl('line', {
-        x1: legX,
-        y1: legY,
-        x2: legX + 18,
-        y2: legY,
-        stroke: '#1B2340',
-        'stroke-width': 2.6,
-      }),
-    );
-    svg.appendChild(
-      svgEl(
-        'text',
-        {
-          x: legX + 24,
-          y: legY + 3.5,
-          fill: '#1E2430',
-          'font-size': 10,
-          'font-weight': 600,
-        },
-        `Nemotron 3 Nano (${isFp8 ? 'FP8 KV +3 KiB/tok' : 'BF16 KV +6 KiB/tok'})`,
-      ),
-    );
-    svg.appendChild(
-      svgEl('line', {
-        x1: legX,
-        y1: legY + 15,
-        x2: legX + 18,
-        y2: legY + 15,
-        stroke: '#64748B',
-        'stroke-width': 2,
-        'stroke-dasharray': '5 3',
-      }),
-    );
-    svg.appendChild(
-      svgEl(
-        'text',
-        {
-          x: legX + 24,
-          y: legY + 18.5,
-          fill: '#475569',
-          'font-size': 10,
-          'font-weight': 500,
-        },
-        `52-Layer GQA Ref (${isFp8 ? '+26 KiB/tok' : '+52 KiB/tok'})`,
-      ),
+    svg.append(
+      ln(legX, legY, legX + 18, legY, { stroke: '#1B2340', 'stroke-width': 2.6 }),
+      txt(legX + 24, legY + 3.5, `Nemotron 3 Nano (${isFp8 ? 'FP8 KV +3 KiB/tok' : 'BF16 KV +6 KiB/tok'})`, { fill: '#1E2430', 'font-size': 10, 'font-weight': 600 }),
+      ln(legX, legY + 15, legX + 18, legY + 15, { stroke: '#64748B', 'stroke-width': 2, 'stroke-dasharray': '5 3' }),
+      txt(legX + 24, legY + 18.5, `52-Layer GQA Ref (${isFp8 ? '+26 KiB/tok' : '+52 KiB/tok'})`, { fill: '#475569', 'font-size': 10, 'font-weight': 500 }),
     );
 
     this.chartHost.innerHTML = '';

@@ -132,6 +132,27 @@ function overlapsAny(rects: readonly OverlayRect[], x0: number, y0: number, x1: 
   return false;
 }
 
+function placeWithNudges(
+  occupied: readonly PlacedRect[],
+  lx: number,
+  ly: number,
+  w: number,
+  h: number,
+  candidates: readonly (readonly [number, number])[],
+): readonly [number, number] | null {
+  if (!overlapsAny(occupied, lx, ly, lx + w, ly + h)) return [lx, ly];
+  for (const [cx, cy] of candidates) {
+    if (!overlapsAny(occupied, cx, cy, cx + w, cy + h)) return [cx, cy];
+  }
+  return null;
+}
+
+function applyTone(el: HTMLElement, base: string, actCls: string, isAct: boolean, tone: LandmarkAnchor['tone'], pfx: string): void {
+  el.className = base;
+  if (isAct) el.classList.add(actCls);
+  else if (tone === 'gold' || tone === 'cyan' || tone === 'muted') el.classList.add(pfx + tone);
+}
+
 /**
  * Inject low-precedence (`@layer` + prepended in `<head>`) default styles for V3 floating callouts,
  * curved provenance pointers, zoom-adaptive cell readouts, axis headers, and dimmed labels so the
@@ -144,40 +165,7 @@ function ensureOverlayV3Styles(): void {
   }
   const style = document.createElement('style');
   style.id = OVERLAY_V3_STYLE_ID;
-  style.textContent = `@layer overlay-v3-defaults {
-  .ov-sheet-label { transition: opacity 110ms ease; }
-  .ov-sheet-label.is-dimmed { opacity: 0.46; }
-  @media (prefers-reduced-motion: reduce) {
-    .ov-sheet-label { transition: none !important; }
-  }
-  .overlay-popover-leader { fill: none; stroke: #14181F; stroke-width: 1.5; stroke-linecap: round; }
-  .overlay-popover-dot { fill: #DC4C34; stroke: #FFFFFF; stroke-width: 1.4; }
-  .overlay-popover-source { fill: none; stroke-width: 1.25; stroke-dasharray: 3 2.5; stroke-linecap: round; stroke-opacity: 0.68; }
-  .overlay-popover-source-indigo { stroke: #3861BD; }
-  .overlay-popover-source-teal { stroke: #1A8A7A; }
-  .ov-cell-popover { flex-direction: column; gap: 3px; }
-  .ov-cell-popover-head { font-size: 10px; line-height: 13px; }
-  .ov-cell-popover-body { white-space: nowrap; }
-  .ov-cell-popover-dots {
-    display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0;
-  }
-  .ov-operand-dot {
-    width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0;
-  }
-  .ov-cell-popover-eq { text-overflow: ellipsis; }
-  .ov-cell-popover-val {
-    padding: 1px 5px; border-radius: 3px; background-color: #C83E27; line-height: 14px;
-  }
-  .ov-cell-popover-val.is-masked {
-    background-color: rgba(100, 116, 139, 0.45); color: #E2E8F0;
-  }
-  .ov-cell-num { height: 13px; align-items: center; justify-content: center; }
-  .ov-axis-header { height: 15px; align-items: center; }
-  .ov-axis-header.is-dim {
-    background-color: rgba(238, 242, 248, 0.94);
-    border-color: rgba(56, 97, 189, 0.36); color: #2B4C96;
-  }
-}`;
+  style.textContent = `@layer overlay-v3-defaults{.ov-sheet-label{transition:opacity 110ms ease}.ov-sheet-label.is-dimmed{opacity: 0.46}@media (prefers-reduced-motion: reduce){.ov-sheet-label { transition: none !important; }}.overlay-popover-leader{fill:none;stroke:#14181F;stroke-width:1.5;stroke-linecap:round}.overlay-popover-dot{fill:#DC4C34;stroke:#fff;stroke-width:1.4}.overlay-popover-source{fill:none;stroke-width:1.25;stroke-dasharray:3 2.5;stroke-linecap:round;stroke-opacity:.68}.overlay-popover-source-indigo{stroke:#3861BD}.overlay-popover-source-teal{stroke:#1A8A7A}.ov-cell-popover{flex-direction:column;gap:3px}.ov-cell-popover-head{font-size:10px;line-height:13px}.ov-cell-popover-body{white-space:nowrap}.ov-cell-popover-dots{display:inline-flex;align-items:center;gap:3px;flex-shrink:0}.ov-operand-dot{width:6px;height:6px;border-radius:50%;flex-shrink:0}.ov-cell-popover-eq{text-overflow:ellipsis}.ov-cell-popover-val{padding:1px 5px;border-radius:3px;background-color:#C83E27;line-height:14px}.ov-cell-popover-val.is-masked{background-color:rgba(100,116,139,.45);color:#E2E8F0}.ov-cell-num{height:13px;align-items:center;justify-content:center}.ov-axis-header{height:15px;align-items:center}.ov-axis-header.is-dim{background-color:rgba(238,242,248,.94);border-color:rgba(56,97,189,.36);color:#2B4C96}}`;
   if (typeof document.head.prepend === 'function') {
     document.head.prepend(style);
   } else {
@@ -642,28 +630,16 @@ export class MacroOverlay {
 
       const w = this.measureText(lm.label, pillFont) + 16;
       const h = 21;
-      let lx = clamp(pt.x - w * 0.5, 10, hostWidth - w - 10);
-      let ly = clamp(pt.y - h - 6, minY, maxY - h);
-
-      // Try subtle vertical / horizontal nudges if two slab pills collide
-      if (overlapsAny(occupied, lx, ly, lx + w, ly + h)) {
-        const candidates: readonly [number, number][] = [
-          [lx, clamp(pt.y + 8, minY, maxY - h)],
-          [lx, clamp(ly - (h + 5), minY, maxY - h)],
-          [clamp(pt.x + 14, 10, hostWidth - w - 10), clamp(pt.y - h * 0.5, minY, maxY - h)],
-          [clamp(pt.x - w - 14, 10, hostWidth - w - 10), clamp(pt.y - h * 0.5, minY, maxY - h)],
-        ];
-        let placed = false;
-        for (const [cx, cy] of candidates) {
-          if (!overlapsAny(occupied, cx, cy, cx + w, cy + h)) {
-            lx = cx;
-            ly = cy;
-            placed = true;
-            break;
-          }
-        }
-        if (!placed) continue;
-      }
+      const lx0 = clamp(pt.x - w * 0.5, 10, hostWidth - w - 10);
+      const ly0 = clamp(pt.y - h - 6, minY, maxY - h);
+      const pos = placeWithNudges(occupied, lx0, ly0, w, h, [
+        [lx0, clamp(pt.y + 8, minY, maxY - h)],
+        [lx0, clamp(ly0 - (h + 5), minY, maxY - h)],
+        [clamp(pt.x + 14, 10, hostWidth - w - 10), clamp(pt.y - h * 0.5, minY, maxY - h)],
+        [clamp(pt.x - w - 14, 10, hostWidth - w - 10), clamp(pt.y - h * 0.5, minY, maxY - h)],
+      ]);
+      if (!pos) continue;
+      const [lx, ly] = pos;
 
       const el = this.getOrCreateNode(this.cutawayNodes, lm.id, 'ov-pill');
       const isAct = lm.partId !== undefined && lm.partId === activePart;
@@ -673,11 +649,7 @@ export class MacroOverlay {
         (lm.partId !== undefined && activeOpPartIds!.has(lm.partId)) ||
         activeOpPartIds!.has(lm.id);
 
-      el.className = 'ov-pill';
-      if (isAct) el.classList.add('ov-pill-active');
-      else if (lm.tone === 'gold') el.classList.add('ov-pill-gold');
-      else if (lm.tone === 'cyan') el.classList.add('ov-pill-cyan');
-      else if (lm.tone === 'muted') el.classList.add('ov-pill-muted');
+      applyTone(el, 'ov-pill', 'ov-pill-active', isAct, lm.tone, 'ov-pill-');
       el.classList.toggle('is-dimmed', !isParticipating);
       el.style.opacity = isParticipating ? '1' : DIMMED_LABEL_OPACITY;
 
@@ -795,36 +767,21 @@ export class MacroOverlay {
       const padX = hostWidth < 760 ? 6 : 8;
       const maxX = Math.max(padX, hostWidth - w - padX);
       const maxTopY = Math.max(minY, maxY - h);
-      let lx = clamp(idealLx, padX, maxX);
-      let ly = clamp(idealLy, minY, maxTopY);
-
-      if (overlapsAny(occupied, lx, ly, lx + w, ly + h)) {
-        const nudges: readonly [number, number][] = [
-          [lx, clamp(ly - (h + 3), minY, maxTopY)],
-          [lx, clamp(ly + (h + 3), minY, maxTopY)],
-          [clamp(lx - 14, padX, maxX), ly],
-          [clamp(lx + 14, padX, maxX), ly],
-          [lx, clamp(ly - (h * 2 + 6), minY, maxTopY)],
-          [lx, clamp(ly + (h * 2 + 6), minY, maxTopY)],
-        ];
-        let placed = false;
-        for (const [cx, cy] of nudges) {
-          if (!overlapsAny(occupied, cx, cy, cx + w, cy + h)) {
-            lx = cx;
-            ly = cy;
-            placed = true;
-            break;
-          }
-        }
-        if (!placed) continue;
-      }
+      const lx0 = clamp(idealLx, padX, maxX);
+      const ly0 = clamp(idealLy, minY, maxTopY);
+      const pos = placeWithNudges(occupied, lx0, ly0, w, h, [
+        [lx0, clamp(ly0 - (h + 3), minY, maxTopY)],
+        [lx0, clamp(ly0 + (h + 3), minY, maxTopY)],
+        [clamp(lx0 - 14, padX, maxX), ly0],
+        [clamp(lx0 + 14, padX, maxX), ly0],
+        [lx0, clamp(ly0 - (h * 2 + 6), minY, maxTopY)],
+        [lx0, clamp(ly0 + (h * 2 + 6), minY, maxTopY)],
+      ]);
+      if (!pos) continue;
+      const [lx, ly] = pos;
 
       const el = this.getOrCreateNode(this.cutawayNodes, lm.id, 'ov-pill');
-      el.className = isDetail ? 'ov-sheet-label ov-sheet-detail' : 'ov-sheet-label';
-      if (isAct) el.classList.add('is-active');
-      else if (lm.tone === 'gold') el.classList.add('is-gold');
-      else if (lm.tone === 'cyan') el.classList.add('is-cyan');
-      else if (lm.tone === 'muted') el.classList.add('is-muted');
+      applyTone(el, isDetail ? 'ov-sheet-label ov-sheet-detail' : 'ov-sheet-label', 'is-active', isAct, lm.tone, 'is-');
 
       // V1 Active-op label dimming: dim secondary/non-participating labels to 0.46
       el.classList.toggle('is-dimmed', !isParticipating);
@@ -1387,91 +1344,46 @@ export class MacroOverlay {
       const showColLabels = !grid.suppressColHeaders && Boolean(grid.colLabels && grid.colLabels.length > 0);
       const showRowLabels = !grid.suppressRowHeaders && Boolean(grid.rowLabels && grid.rowLabels.length > 0);
 
-      // Prioritize active row & active column headers first
-      if (
-        showRowLabels &&
-        grid.rowLabels &&
-        grid.activeRow !== undefined &&
-        grid.activeRow >= 0 &&
-        grid.activeRow < grid.rowLabels.length
-      ) {
-        const r = grid.activeRow;
+      const emitRow = (r: number, active: boolean) =>
         placeExteriorHeader(
-          grid.rowLabels[r],
+          grid.rowLabels![r],
           localToWorldOnFrame(frame, -0.5, faceLy, (r + 0.5) / safeRows - 0.5),
           localToWorldOnFrame(frame, 0.5 / safeCols - 0.5, faceLy, (r + 0.5) / safeRows - 0.5),
-          true,
-          false,
+          active, false,
         );
-      }
-
-      if (
-        showColLabels &&
-        grid.colLabels &&
-        grid.activeCol !== undefined &&
-        grid.activeCol >= 0 &&
-        grid.activeCol < grid.colLabels.length
-      ) {
-        const c = grid.activeCol;
+      const emitCol = (c: number, active: boolean) =>
         placeExteriorHeader(
-          grid.colLabels[c],
+          grid.colLabels![c],
           localToWorldOnFrame(frame, (c + 0.5) / safeCols - 0.5, faceLy, -0.5),
           localToWorldOnFrame(frame, (c + 0.5) / safeCols - 0.5, faceLy, 0.5 / safeRows - 0.5),
-          true,
-          false,
+          active, false,
         );
+
+      if (showRowLabels && grid.rowLabels && grid.activeRow !== undefined && grid.activeRow >= 0 && grid.activeRow < grid.rowLabels.length) {
+        emitRow(grid.activeRow, true);
+      }
+      if (showColLabels && grid.colLabels && grid.activeCol !== undefined && grid.activeCol >= 0 && grid.activeCol < grid.colLabels.length) {
+        emitCol(grid.activeCol, true);
       }
 
-      // Dimension badges (e.g. "K = 6", "Q = 1") on opposite clean exterior edges
       if (grid.colDimLabel) {
-        const edgeLz = grid.colLabels && grid.colLabels.length > 0 ? 0.5 : -0.5;
-        placeExteriorHeader(
-          grid.colDimLabel,
-          localToWorldOnFrame(frame, 0, faceLy, edgeLz),
-          localToWorldOnFrame(frame, 0, faceLy, edgeLz * 0.5),
-          false,
-          true,
-        );
+        const z = grid.colLabels && grid.colLabels.length > 0 ? 0.5 : -0.5;
+        placeExteriorHeader(grid.colDimLabel, localToWorldOnFrame(frame, 0, faceLy, z), localToWorldOnFrame(frame, 0, faceLy, z * 0.5), false, true);
       }
-
       if (grid.rowDimLabel) {
-        const edgeLx = grid.rowLabels && grid.rowLabels.length > 0 ? 0.5 : -0.5;
-        placeExteriorHeader(
-          grid.rowDimLabel,
-          localToWorldOnFrame(frame, edgeLx, faceLy, 0),
-          localToWorldOnFrame(frame, edgeLx * 0.5, faceLy, 0),
-          false,
-          true,
-        );
+        const x = grid.rowLabels && grid.rowLabels.length > 0 ? 0.5 : -0.5;
+        placeExteriorHeader(grid.rowDimLabel, localToWorldOnFrame(frame, x, faceLy, 0), localToWorldOnFrame(frame, x * 0.5, faceLy, 0), false, true);
       }
-
-      // Remaining row labels (left edge)
       if (showRowLabels && grid.rowLabels) {
         const count = Math.min(grid.rows, grid.rowLabels.length);
         for (let r = 0; r < count && headerCursor < MAX_OVERLAY_AXIS_HEADER_NODES; r++) {
-          if (r === grid.activeRow) continue;
-          placeExteriorHeader(
-            grid.rowLabels[r],
-            localToWorldOnFrame(frame, -0.5, faceLy, (r + 0.5) / safeRows - 0.5),
-            localToWorldOnFrame(frame, 0.5 / safeCols - 0.5, faceLy, (r + 0.5) / safeRows - 0.5),
-            false,
-            false,
-          );
+          if (r !== grid.activeRow) emitRow(r, false);
         }
       }
-
-      // Remaining column labels (top edge)
       if (showColLabels && grid.colLabels) {
         const count = Math.min(grid.cols, grid.colLabels.length);
         for (let c = 0; c < count && headerCursor < MAX_OVERLAY_AXIS_HEADER_NODES; c++) {
-          if (c === grid.activeCol) continue;
-          placeExteriorHeader(
-            grid.colLabels[c],
-            localToWorldOnFrame(frame, (c + 0.5) / safeCols - 0.5, faceLy, -0.5),
-            localToWorldOnFrame(frame, (c + 0.5) / safeCols - 0.5, faceLy, 0.5 / safeRows - 0.5),
-            false,
-            false,
-          );
+          if (c !== grid.activeCol) emitCol(c, false);
         }
       }
     }

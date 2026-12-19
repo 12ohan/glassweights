@@ -32,7 +32,7 @@ export default defineConfig({
         codeSplitting: {
           groups: [{
             name: 'overlayLayout',
-            test: /modulepreload-polyfill|\/src\/(?:render\/(?:camera|device|linePacking|lines|sheetFrame|pick|ribbons|sheets|solids)|scene\/atlasPacker|shared\/(?:a11y|modelRegistry|modelSwitcher|overlayLayout))\.ts$/,
+            test: /modulepreload-polyfill|\/src\/(?:render\/(?:camera|device|linePacking|lines|sheetFrame|pick|ribbons|sheets|solids)|scene\/atlasPacker|shared\/(?:a11y|format|modelRegistry|modelSwitcher|overlayLayout|pinchZoom|playback))\.ts$/,
           }],
         },
       },

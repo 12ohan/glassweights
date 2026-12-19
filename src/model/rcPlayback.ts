@@ -64,6 +64,14 @@ export function computeSubCellFraction(subProgress: number, cellCount: number): 
  * Forces `1` (unrestricted inspection) whenever `!stepperActive`, `reducedMotion`,
  * `hasDirectCellOverride` (hover/pinned cell), non-accumulating steps, or settled `subProgress >= 0.999`.
  */
+const isAccumActive = (p: number, active: boolean, rm: boolean, ov: boolean) =>
+  active && !rm && !ov && Number.isFinite(p) && p < ACCUM_SETTLE_THRESHOLD;
+
+const termBucketFor = (p: number, totalTerms: number) =>
+  !Number.isFinite(p) || p >= ACCUM_SETTLE_THRESHOLD || totalTerms <= 1
+    ? -1
+    : Math.min(totalTerms - 1, Math.floor(Math.max(0, p) * totalTerms));
+
 export function resolveGqaAccumTermProgress(
   sim: GqaSimResult,
   stepperStep: number,
@@ -72,19 +80,10 @@ export function resolveGqaAccumTermProgress(
   reducedMotion: boolean,
   hasDirectCellOverride: boolean,
 ): number {
-  if (!stepperActive || reducedMotion || hasDirectCellOverride) return 1;
-  if (!Number.isFinite(subProgress) || subProgress >= ACCUM_SETTLE_THRESHOLD) return 1;
-
+  if (!isAccumActive(subProgress, stepperActive, reducedMotion, hasDirectCellOverride)) return 1;
   const step = boundedIndex(stepperStep, 6);
-  if (step === 2) {
-    // 3. QK^T/sqrt(d): sweeps K = sim.keyTokens cells along latest query row
-    return computeSubCellFraction(subProgress, sim.keyTokens);
-  }
-  if (step === 4) {
-    // 5. Weighted V: sweeps dHead = 4 channels in V_out bank
-    return computeSubCellFraction(subProgress, sim.dHead);
-  }
-  return 1;
+  return step === 2 ? computeSubCellFraction(subProgress, sim.keyTokens)
+    : step === 4 ? computeSubCellFraction(subProgress, sim.dHead) : 1;
 }
 
 /**
@@ -101,26 +100,12 @@ export function resolveMambaAccumTermProgress(
   hasDirectCellOverride: boolean,
   pin: number | null = null,
 ): number {
-  if (!stepperActive || reducedMotion || hasDirectCellOverride) return 1;
-  if (!Number.isFinite(subProgress) || subProgress >= ACCUM_SETTLE_THRESHOLD) return 1;
-
+  if (!isAccumActive(subProgress, stepperActive, reducedMotion, hasDirectCellOverride)) return 1;
   const step = boundedIndex(stepperStep, 6);
-  const p01 = Math.max(0, Math.min(0.9999, subProgress));
-  if (step === 2) {
-    // 3. Causal Conv1D: [0, 0.45) sweeps convKernel slots; [0.45, 1) sweeps dHead post-SiLU x channels
-    if (p01 < 0.45) {
-      return computeSubCellFraction(p01 / 0.45, sim.convKernel);
-    }
-    return computeSubCellFraction((p01 - 0.45) / 0.55, sim.dHead);
-  }
-  if (step === 3) {
-    // 4. SSM Update: sweeps dHead * dState cells of H_t
-    return computeSubCellFraction(p01, sim.dHead * sim.dState);
-  }
-  if (step === 4) {
-    // 5. Readout + D: sweeps y cells along max(tokens, dHead)
-    return computeSubCellFraction(p01, readoutCells(sim, pin));
-  }
+  const p = Math.max(0, Math.min(0.9999, subProgress));
+  if (step === 2) return p < 0.45 ? computeSubCellFraction(p / 0.45, sim.convKernel) : computeSubCellFraction((p - 0.45) / 0.55, sim.dHead);
+  if (step === 3) return computeSubCellFraction(p, sim.dHead * sim.dState);
+  if (step === 4) return computeSubCellFraction(p, readoutCells(sim, pin));
   return 1;
 }
 
@@ -137,23 +122,12 @@ export function resolveMoeAccumTermProgress(
   reducedMotion: boolean,
   hasDirectCellOverride: boolean,
 ): number {
-  if (!stepperActive || reducedMotion || hasDirectCellOverride) return 1;
-  if (!Number.isFinite(subProgress) || subProgress >= ACCUM_SETTLE_THRESHOLD) return 1;
-
+  if (!isAccumActive(subProgress, stepperActive, reducedMotion, hasDirectCellOverride)) return 1;
   const step = boundedIndex(stepperStep, 6);
   const p = Math.max(0, Math.min(0.9999, subProgress));
-  if (step === 2) {
-    // 3. Top-6 (×2.5): sweeps topK = 6 slots
-    return computeSubCellFraction(p, sim.topK);
-  }
-  if (step === 3 && p >= MOE_STEP3_SUM_SPLIT) {
-    const localP = (p - MOE_STEP3_SUM_SPLIT) / (1 - MOE_STEP3_SUM_SPLIT);
-    return computeSubCellFraction(localP, sim.d);
-  }
-  if (step === 5 && p < MOE_STEP5_RESIDUAL_SPLIT) {
-    const localP = p / MOE_STEP5_RESIDUAL_SPLIT;
-    return computeSubCellFraction(localP, sim.d);
-  }
+  if (step === 2) return computeSubCellFraction(p, sim.topK);
+  if (step === 3 && p >= MOE_STEP3_SUM_SPLIT) return computeSubCellFraction((p - MOE_STEP3_SUM_SPLIT) / (1 - MOE_STEP3_SUM_SPLIT), sim.d);
+  if (step === 5 && p < MOE_STEP5_RESIDUAL_SPLIT) return computeSubCellFraction(p / MOE_STEP5_RESIDUAL_SPLIT, sim.d);
   return 1;
 }
 
@@ -218,40 +192,19 @@ export function moeStepPlayDurationSec(sim: MoeSimResult, stepperStep: number): 
 }
 
 /** Discrete operand-term index bucket used to trigger dirty geometry rebuilds on term ticks. */
-export function gqaAccumTermBucket(
-  sim: GqaSimResult,
-  stepperStep: number,
-  termProgress: number,
-): number {
-  if (!Number.isFinite(termProgress) || termProgress >= ACCUM_SETTLE_THRESHOLD) return -1;
+export function gqaAccumTermBucket(sim: GqaSimResult, stepperStep: number, termProgress: number): number {
   const step = boundedIndex(stepperStep, 6);
-  const totalTerms = step === 2 ? sim.dHead : step === 4 ? sim.keyTokens : 0;
-  if (totalTerms <= 1) return -1;
-  return Math.min(totalTerms - 1, Math.floor(Math.max(0, termProgress) * totalTerms));
+  return termBucketFor(termProgress, step === 2 ? sim.dHead : step === 4 ? sim.keyTokens : 0);
 }
 
-export function mambaAccumTermBucket(
-  sim: MambaSimResult,
-  stepperStep: number,
-  termProgress: number,
-): number {
-  if (!Number.isFinite(termProgress) || termProgress >= ACCUM_SETTLE_THRESHOLD) return -1;
+export function mambaAccumTermBucket(sim: MambaSimResult, stepperStep: number, termProgress: number): number {
   const step = boundedIndex(stepperStep, 6);
-  const totalTerms = step === 2 ? sim.convKernel : step === 3 ? 2 : step === 4 ? sim.dState + 1 : 0;
-  if (totalTerms <= 1) return -1;
-  return Math.min(totalTerms - 1, Math.floor(Math.max(0, termProgress) * totalTerms));
+  return termBucketFor(termProgress, step === 2 ? sim.convKernel : step === 3 ? 2 : step === 4 ? sim.dState + 1 : 0);
 }
 
-export function moeAccumTermBucket(
-  sim: MoeSimResult,
-  stepperStep: number,
-  termProgress: number,
-): number {
-  if (!Number.isFinite(termProgress) || termProgress >= ACCUM_SETTLE_THRESHOLD) return -1;
+export function moeAccumTermBucket(sim: MoeSimResult, stepperStep: number, termProgress: number): number {
   const step = boundedIndex(stepperStep, 6);
-  const totalTerms = step === 2 || step === 3 || step === 5 ? sim.topK : 0;
-  if (totalTerms <= 1) return -1;
-  return Math.min(totalTerms - 1, Math.floor(Math.max(0, termProgress) * totalTerms));
+  return termBucketFor(termProgress, step === 2 || step === 3 || step === 5 ? sim.topK : 0);
 }
 
 // ============================================================================

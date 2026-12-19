@@ -197,42 +197,32 @@ function showFallbackCard(
 ): void {
   el.innerHTML = '';
 
+  const mk = <K extends keyof HTMLElementTagNameMap>(t: K, cls: string, text: string) => {
+    const n = document.createElement(t);
+    n.className = cls;
+    n.textContent = text;
+    return n;
+  };
   const card = document.createElement('div');
   card.className = 'webgl-fallback-card';
-
-  const title = document.createElement('h2');
-  title.className = 'webgl-fallback-title';
-  title.textContent = heading;
-
-  const body = document.createElement('p');
-  body.className = 'webgl-fallback-body';
-  body.textContent = detail;
-
-  const summary = document.createElement('div');
-  summary.className = 'webgl-fallback-summary';
-  summary.textContent =
-    'Nemotron 3 Nano 30B-A3B · 52 layers (23 Mamba-2 · 23 MoE 128+1 · 6 GQA) · 3.2B active / 31.6B total · 47.1 MiB fixed SSM + 6 KiB/tok BF16 KV';
-
   const actions = document.createElement('div');
   actions.className = 'webgl-fallback-actions';
-
-  const chartBtn = document.createElement('button');
+  const chartBtn = mk('button', 'ed-cta-btn', 'Open Memory Scaling (1 → 1M) ↗');
   chartBtn.type = 'button';
-  chartBtn.className = 'ed-cta-btn';
-  chartBtn.textContent = 'Open Memory Scaling (1 → 1M) ↗';
   chartBtn.addEventListener('click', onOpenMemoryChart);
   actions.appendChild(chartBtn);
-
   if (canRetry) {
-    const reloadBtn = document.createElement('button');
+    const reloadBtn = mk('button', 'ed-cta-btn ed-cta-secondary', 'Reload Page');
     reloadBtn.type = 'button';
-    reloadBtn.className = 'ed-cta-btn ed-cta-secondary';
-    reloadBtn.textContent = 'Reload Page';
     reloadBtn.addEventListener('click', () => window.location.reload());
     actions.appendChild(reloadBtn);
   }
-
-  card.append(title, body, summary, actions);
+  card.append(
+    mk('h2', 'webgl-fallback-title', heading),
+    mk('p', 'webgl-fallback-body', detail),
+    mk('div', 'webgl-fallback-summary', 'Nemotron 3 Nano 30B-A3B · 52 layers (23 Mamba-2 · 23 MoE 128+1 · 6 GQA) · 3.2B active / 31.6B total · 47.1 MiB fixed SSM + 6 KiB/tok BF16 KV'),
+    actions,
+  );
   el.appendChild(card);
   el.hidden = false;
 }
@@ -241,48 +231,19 @@ function hideFallbackMessage(el: HTMLElement): void {
   el.hidden = true;
 }
 
-function cameraPoseForSection(
-  section: TocSectionId,
-  metrics: ViewportMetrics,
-): CameraPose {
-  const bounds = boundsForSection(section);
-  switch (section) {
-    case 'overview':
-      return fitPerspectiveToBounds(
-        bounds,
-        MACRO_DEFAULT_AZIMUTH_DEG,
-        MACRO_DEFAULT_ELEVATION_DEG,
-        metrics.innerWidth,
-        metrics.innerHeight,
-        DEFAULT_FOV_DEG,
-        0.84,
-      );
-    case 'embedding':
-      return fitPerspectiveToBounds(
-        bounds, 26, 18, metrics.innerWidth, metrics.innerHeight, DEFAULT_FOV_DEG, 0.78,
-      );
-    case 'mamba':
-      return fitPerspectiveToBounds(
-        bounds, 22, 16, metrics.innerWidth, metrics.innerHeight, DEFAULT_FOV_DEG, 0.76,
-      );
-    case 'moe':
-      return fitPerspectiveToBounds(
-        bounds, 24, 24, metrics.innerWidth, metrics.innerHeight, DEFAULT_FOV_DEG, 0.78,
-      );
-    case 'gqa':
-      // Part A #1: Clean 3/4 front-left perspective angle matching MoE (02) & Feeder+Attn (42-43)
-      return fitPerspectiveToBounds(
-        bounds, 24, 24, metrics.innerWidth, metrics.innerHeight, DEFAULT_FOV_DEG, 0.78,
-      );
-    case 'kv_fp8':
-      return fitPerspectiveToBounds(
-        bounds, 30, 20, metrics.innerWidth, metrics.innerHeight, DEFAULT_FOV_DEG, 0.80,
-      );
-    case 'output':
-      return fitPerspectiveToBounds(
-        bounds, 26, 16, metrics.innerWidth, metrics.innerHeight, DEFAULT_FOV_DEG, 0.78,
-      );
-  }
+const SECTION_CAMERA: Record<TocSectionId, readonly [number, number, number]> = {
+  overview: [MACRO_DEFAULT_AZIMUTH_DEG, MACRO_DEFAULT_ELEVATION_DEG, 0.84],
+  embedding: [26, 18, 0.78],
+  mamba: [22, 16, 0.76],
+  moe: [24, 24, 0.78],
+  gqa: [24, 24, 0.78],
+  kv_fp8: [30, 20, 0.80],
+  output: [26, 16, 0.78],
+};
+
+function cameraPoseForSection(section: TocSectionId, metrics: ViewportMetrics): CameraPose {
+  const [az, el, fill] = SECTION_CAMERA[section];
+  return fitPerspectiveToBounds(boundsForSection(section), az, el, metrics.innerWidth, metrics.innerHeight, DEFAULT_FOV_DEG, fill);
 }
 
 function sameCell<T extends object>(a: T | null, b: T | null): boolean {
@@ -1645,20 +1606,14 @@ function boot(): void {
       clearBookends();
       state.arDecodePlaying = false;
       lastArPlayTickMs = null;
-      if (nextMode !== 'tower') {
-        clearSpineWave(true);
-      }
-      if (nextMode !== 'cutaway_gqa') {
-        state.gqaStepperPlaying = false;
-      }
+      if (nextMode !== 'tower') clearSpineWave(true);
+      if (nextMode !== 'cutaway_gqa') state.gqaStepperPlaying = false;
       if (nextMode !== 'cutaway_mamba') {
-        state.mambaStepperPlaying = false;
-        state.mambaTemporalPlaying = false;
+        state.mambaStepperPlaying = state.mambaTemporalPlaying = false;
         lastMambaTemporalTickMs = null;
       }
       if (nextMode !== 'cutaway_moe') {
-        state.moeStepperPlaying = false;
-        state.moeTokenCycling = false;
+        state.moeStepperPlaying = state.moeTokenCycling = false;
         lastMoeCycleTickMs = null;
       }
       lastStepperTickMs = null;
@@ -1668,11 +1623,7 @@ function boot(): void {
       state.section = savedSection;
       state.selectedBay = savedBay;
     }
-    if (nextMode === 'cutaway_embedding') state.section = 'embedding';
-    else if (nextMode === 'cutaway_mamba') state.section = 'mamba';
-    else if (nextMode === 'cutaway_moe') state.section = 'moe';
-    else if (nextMode === 'cutaway_gqa') state.section = 'gqa';
-    else if (nextMode === 'cutaway_output') state.section = 'output';
+    if (nextMode.startsWith('cutaway_')) state.section = nextMode.slice(8) as TocSectionId;
 
     manualCameraOverride = false;
     lastAutoFollowedStepKey = '';
@@ -1712,27 +1663,9 @@ function boot(): void {
   const selectSection = (section: TocSectionId) => {
     markTourExploring();
     // If already in a cutaway and user clicks any cutaway section in TOC, switch cutaways cleanly!
-    if (state.mode !== 'tower') {
-      if (section === 'embedding') {
-        selectMode('cutaway_embedding');
-        return;
-      }
-      if (section === 'mamba') {
-        selectMode('cutaway_mamba');
-        return;
-      }
-      if (section === 'moe') {
-        selectMode('cutaway_moe');
-        return;
-      }
-      if (section === 'gqa') {
-        selectMode('cutaway_gqa');
-        return;
-      }
-      if (section === 'output') {
-        selectMode('cutaway_output');
-        return;
-      }
+    if (state.mode !== 'tower' && section !== 'overview' && section !== 'kv_fp8') {
+      selectMode(`cutaway_${section}` as ViewMode);
+      return;
     }
 
     state.section = section;
@@ -2054,6 +1987,28 @@ function boot(): void {
     focusCameraOnActiveOpStep(true);
   };
 
+  const selectBay = <K extends 'mambaBayId' | 'moeBayId' | 'gqaBayId'>(
+    mode: TriCutawayMode,
+    bayKey: K,
+    clear: () => void,
+    bayId: SceneState[K],
+  ) => {
+    markTourExploring();
+    if (state[bayKey] === bayId && state.mode === mode) return;
+    state[bayKey] = bayId;
+    state.selectedPart = state.hoveredPart = null;
+    clear();
+    markDirtyAndSchedule(true);
+  };
+  const stepTour = (delta: -1 | 1) => {
+    const next = delta < 0 ? prevBeatIndex(state.tourBeat) : nextBeatIndex(state.tourBeat);
+    if (next !== null) applyTourBeat(next);
+  };
+  const replayWave = (mode: SpineWaveMode) => {
+    if (state.mode !== 'tower') selectMode('tower', cameraPoseForSection('overview', currentMetrics), true);
+    startSpineWave(mode);
+  };
+
   const controls = new MacroControls(
     NEMOTRON_SPEC,
     {
@@ -2065,16 +2020,7 @@ function boot(): void {
     {
     onSelectMode: (mode) => selectMode(mode),
     onSelectSection: selectSection,
-    onSelectMambaBay: (bayId) => {
-      markTourExploring();
-      if (state.mambaBayId === bayId && state.mode === 'cutaway_mamba') return;
-      state.mambaBayId = bayId;
-      state.selectedPart = null;
-      state.hoveredPart = null;
-      state.mambaSelectedCell = null;
-      state.mambaHoveredCell = null;
-      markDirtyAndSchedule(true);
-    },
+    onSelectMambaBay: (bayId) => selectBay('cutaway_mamba', 'mambaBayId', () => { state.mambaSelectedCell = state.mambaHoveredCell = null; }, bayId),
     onSelectMambaView: (view: GqaViewAngle) => selectCutawayViewAngle('cutaway_mamba', view),
     onSelectMambaStateToken: (tokenIdx: number | null) => {
       markTourExploring();
@@ -2145,16 +2091,7 @@ function boot(): void {
       lastMambaTemporalTickMs = null;
       markDirtyAndSchedule(true);
     },
-    onSelectMoeBay: (bayId) => {
-      markTourExploring();
-      if (state.moeBayId === bayId && state.mode === 'cutaway_moe') return;
-      state.moeBayId = bayId;
-      state.selectedPart = null;
-      state.hoveredPart = null;
-      state.moeSelectedCell = null;
-      state.moeHoveredCell = null;
-      markDirtyAndSchedule(true);
-    },
+    onSelectMoeBay: (bayId) => selectBay('cutaway_moe', 'moeBayId', () => { state.moeSelectedCell = state.moeHoveredCell = null; }, bayId),
     onSelectMoeView: (view: GqaViewAngle) => selectCutawayViewAngle('cutaway_moe', view),
     onSelectMoeFocusToken: (tokenIdx: number) => {
       markTourExploring();
@@ -2248,16 +2185,7 @@ function boot(): void {
       state.moeHoveredCell = null;
       markDirtyAndSchedule(true);
     },
-    onSelectGqaBay: (bayId) => {
-      markTourExploring();
-      if (state.gqaBayId === bayId && state.mode === 'cutaway_gqa') return;
-      state.gqaBayId = bayId;
-      state.selectedPart = null;
-      state.hoveredPart = null;
-      state.gqaSelectedCell = null;
-      state.gqaHoveredCell = null;
-      markDirtyAndSchedule(true);
-    },
+    onSelectGqaBay: (bayId) => selectBay('cutaway_gqa', 'gqaBayId', () => { state.gqaSelectedCell = state.gqaHoveredCell = null; }, bayId),
     onSelectGqaView: (view: GqaViewAngle) => selectCutawayViewAngle('cutaway_gqa', view),
     onSelectPart: (partId: string | null) => {
       markTourExploring();
@@ -2286,31 +2214,18 @@ function boot(): void {
       if (clamped === state.tokens) return;
       markTourExploring();
       state.tokens = clamped;
-      if (state.embeddingFocusToken >= clamped) {
-        state.embeddingFocusToken = clamped - 1;
-      }
-      if (state.outputFocusToken >= clamped) {
-        state.outputFocusToken = clamped - 1;
-      }
-      if (state.embeddingActiveCell && (state.embeddingActiveCell.tokenIndex ?? 0) >= clamped) {
-        state.embeddingActiveCell = null;
-      }
-      if (state.outputActiveCell && (state.outputActiveCell.tokenIndex ?? 0) >= clamped) {
-        state.outputActiveCell = null;
-      }
-      if (state.mambaStateToken !== null && state.mambaStateToken >= clamped) {
-        state.mambaStateToken = clamped - 1;
-      }
-      if (state.mambaSelectedCell && (state.mambaSelectedCell.tokenIndex ?? 0) >= clamped) {
-        state.mambaSelectedCell = null;
-      }
+      const last = clamped - 1;
+      if (state.embeddingFocusToken >= clamped) state.embeddingFocusToken = last;
+      if (state.outputFocusToken >= clamped) state.outputFocusToken = last;
+      if (state.mambaStateToken !== null && state.mambaStateToken >= clamped) state.mambaStateToken = last;
       if (state.moeFocusToken !== null && state.moeFocusToken >= clamped) {
-        state.moeFocusToken = clamped - 1;
+        state.moeFocusToken = last;
         state.moeActiveExpert = null;
       }
-      if (state.moeSelectedCell && (state.moeSelectedCell.tokenIndex ?? 0) >= clamped) {
-        state.moeSelectedCell = null;
-      }
+      if ((state.embeddingActiveCell?.tokenIndex ?? 0) >= clamped) state.embeddingActiveCell = null;
+      if ((state.outputActiveCell?.tokenIndex ?? 0) >= clamped) state.outputActiveCell = null;
+      if ((state.mambaSelectedCell?.tokenIndex ?? 0) >= clamped) state.mambaSelectedCell = null;
+      if ((state.moeSelectedCell?.tokenIndex ?? 0) >= clamped) state.moeSelectedCell = null;
       markDirtyAndSchedule(true);
     },
     onPrecisionChange: (mode: PrecisionMode) => {
@@ -2328,45 +2243,15 @@ function boot(): void {
     onReset: resetAll,
     onStepBay: stepBay,
     onClearSelection: () => {
-      state.selectedBay = null;
-      state.hoveredBay = null;
-      state.selectedPart = null;
-      state.hoveredPart = null;
-      state.gqaSelectedCell = null;
-      state.gqaHoveredCell = null;
-      state.mambaSelectedCell = null;
-      state.mambaHoveredCell = null;
-      state.moeSelectedCell = null;
-      state.moeHoveredCell = null;
-      state.embeddingActiveCell = null;
-      state.outputActiveCell = null;
-      embeddingHoveredCell = null;
-      outputHoveredCell = null;
+      state.selectedBay = state.hoveredBay = state.selectedPart = state.hoveredPart = null;
+      clearCutawayCells(true);
       markDirtyAndSchedule(true);
     },
-    onTourToggle: () => {
-      if (state.tourActive) {
-        exitTourToFreeExplore();
-      } else {
-        applyTourBeat(state.tourBeat);
-      }
-    },
-    onTourPrev: () => {
-      const prev = prevBeatIndex(state.tourBeat);
-      if (prev !== null) applyTourBeat(prev);
-    },
-    onTourNext: () => {
-      const next = nextBeatIndex(state.tourBeat);
-      if (next !== null) applyTourBeat(next);
-    },
-    onTourBeatPrev: () => {
-      const prev = prevBeatIndex(state.tourBeat);
-      if (prev !== null) applyTourBeat(prev);
-    },
-    onTourBeatNext: () => {
-      const next = nextBeatIndex(state.tourBeat);
-      if (next !== null) applyTourBeat(next);
-    },
+    onTourToggle: () => (state.tourActive ? exitTourToFreeExplore() : applyTourBeat(state.tourBeat)),
+    onTourPrev: () => stepTour(-1),
+    onTourNext: () => stepTour(1),
+    onTourBeatPrev: () => stepTour(-1),
+    onTourBeatNext: () => stepTour(1),
     onTourJumpBeat: (beatIndex: number) => applyTourBeat(beatIndex),
     onTourResumeBeat: () => applyTourBeat(state.tourBeat),
     onTourRefitBeat: () => {
@@ -2427,18 +2312,8 @@ function boot(): void {
       if (neighbor.kind === 'embedding' || neighbor.kind === 'output') selectMode(neighbor.mode);
       else inspectInternals(neighbor.kind, neighbor.bayId);
     },
-    onReplaySpineWave: () => {
-      if (state.mode !== 'tower') {
-        selectMode('tower', cameraPoseForSection('overview', currentMetrics), true);
-      }
-      startSpineWave('fast');
-    },
-    onReplaySpineWaveMode: (mode: SpineWaveMode) => {
-      if (state.mode !== 'tower') {
-        selectMode('tower', cameraPoseForSection('overview', currentMetrics), true);
-      }
-      startSpineWave(mode);
-    },
+    onReplaySpineWave: () => replayWave('fast'),
+    onReplaySpineWaveMode: replayWave,
     onToggleSpineWavePause: () => {
       if (state.mode !== 'tower' || spineWaveClock.mode !== 'instructional' || spineWaveClock.progress === null || state.reducedMotion) return;
       const toggled = toggleSpineWavePlaybackPause(spineWaveClock, state.reducedMotion);
@@ -2630,60 +2505,46 @@ function boot(): void {
           ? triMeta(state.mode)
           : null;
       if (triMode && state[triMode.activeKey] && state[triMode.playKey] && !state.reducedMotion) {
-        const dtSec =
-          lastStepperTickMs === null ? 0 : Math.max(0, Math.min(0.1, (nowMs - lastStepperTickMs) / 1000));
+        const dtSec = lastStepperTickMs === null ? 0 : Math.max(0, Math.min(0.1, (nowMs - lastStepperTickMs) / 1000));
         lastStepperTickMs = nowMs;
         const stepIdx = state[triMode.stepKey];
-        let durationSec: number;
+        const advanceSub = (durationSec: number) => {
+          const nextP = state[triMode.subKey] + dtSec / durationSec;
+          if (nextP >= 1) {
+            state[triMode.subKey] = nextP % 1;
+            state[triMode.stepKey] = (stepIdx + 1) % triMode.len;
+            stepperStageAdvanced = true;
+          } else {
+            state[triMode.subKey] = nextP;
+          }
+        };
         let termP: number;
         let termBucket: number;
-        let key: string;
+        let cell: { tensor: string; row: number; col: number; headIndex?: number; expertId?: number } | null;
+        let tag: string;
         if (triMode.mode === 'cutaway_gqa') {
           const sim = activeGqaSim();
-          durationSec = gqaStepPlayDurationSec(sim, stepIdx);
-          const nextP = state.gqaStepperSubProgress + dtSec / durationSec;
-          if (nextP >= 1) {
-            state.gqaStepperSubProgress = nextP % 1;
-            state.gqaStepperStep = (stepIdx + 1) % triMode.len;
-            stepperStageAdvanced = true;
-          } else {
-            state.gqaStepperSubProgress = nextP;
-          }
+          advanceSub(gqaStepPlayDurationSec(sim, stepIdx));
           termP = resolveGqaAccumTermProgress(sim, state.gqaStepperStep, state.gqaStepperSubProgress, true, false, state.gqaHoveredCell !== null || state.gqaSelectedCell !== null);
           termBucket = gqaAccumTermBucket(sim, state.gqaStepperStep, termP);
-          const cell = resolveActiveGqaCell();
-          key = cell ? `gqa:${state.gqaStepperStep}:${cell.tensor}:${cell.row}:${cell.col}:${cell.headIndex ?? -1}:t${termBucket}` : '';
+          cell = resolveActiveGqaCell();
+          tag = 'gqa';
         } else if (triMode.mode === 'cutaway_mamba') {
           const sim = activeMambaSim();
-          durationSec = mambaStepPlayDurationSec(sim, stepIdx, state.mambaStateToken);
-          const nextP = state.mambaStepperSubProgress + dtSec / durationSec;
-          if (nextP >= 1) {
-            state.mambaStepperSubProgress = nextP % 1;
-            state.mambaStepperStep = (stepIdx + 1) % triMode.len;
-            stepperStageAdvanced = true;
-          } else {
-            state.mambaStepperSubProgress = nextP;
-          }
+          advanceSub(mambaStepPlayDurationSec(sim, stepIdx, state.mambaStateToken));
           termP = resolveMambaAccumTermProgress(sim, state.mambaStepperStep, state.mambaStepperSubProgress, true, false, state.mambaHoveredCell !== null || state.mambaSelectedCell !== null, state.mambaStateToken);
           termBucket = mambaAccumTermBucket(sim, state.mambaStepperStep, termP);
-          const cell = resolveActiveMambaCell();
-          key = cell ? `mamba:${state.mambaStepperStep}:${cell.tensor}:${cell.row}:${cell.col}:${cell.headIndex ?? -1}:t${termBucket}` : '';
+          cell = resolveActiveMambaCell();
+          tag = 'mamba';
         } else {
           const sim = activeMoeSim();
-          durationSec = moeStepPlayDurationSec(sim, stepIdx);
-          const nextP = state.moeStepperSubProgress + dtSec / durationSec;
-          if (nextP >= 1) {
-            state.moeStepperSubProgress = nextP % 1;
-            state.moeStepperStep = (stepIdx + 1) % triMode.len;
-            stepperStageAdvanced = true;
-          } else {
-            state.moeStepperSubProgress = nextP;
-          }
+          advanceSub(moeStepPlayDurationSec(sim, stepIdx));
           termP = resolveMoeAccumTermProgress(sim, state.moeStepperStep, state.moeStepperSubProgress, true, false, state.moeHoveredCell !== null || state.moeSelectedCell !== null);
           termBucket = moeAccumTermBucket(sim, state.moeStepperStep, termP);
-          const cell = resolveActiveMoeCell();
-          key = cell ? `moe:${state.moeStepperStep}:${cell.tensor}:${cell.row}:${cell.col}:${cell.expertId ?? -1}:t${termBucket}` : '';
+          cell = resolveActiveMoeCell();
+          tag = 'moe';
         }
+        const key = cell ? `${tag}:${state[triMode.stepKey]}:${cell.tensor}:${cell.row}:${cell.col}:${(tag === 'moe' ? cell.expertId : cell.headIndex) ?? -1}:t${termBucket}` : '';
         state[triMode.termKey] = termP;
         if (key !== lastStepperCellKey || stepperStageAdvanced) {
           lastStepperCellKey = key;
@@ -3127,6 +2988,13 @@ function boot(): void {
   const processHoverAt = (clientX: number, clientY: number) => {
     const hit = pickAtClient(clientX, clientY);
     canvas.style.cursor = hit !== null ? 'pointer' : '';
+    const apply = <T extends object>(part: string | null, prev: T | null, next: T | null, set: (c: T | null) => void, force = false) => {
+      if (force || part !== state.hoveredPart || !sameCell(next, prev)) {
+        state.hoveredPart = part;
+        set(next);
+        markDirtyAndSchedule(true);
+      }
+    };
     if (state.mode === 'tower') {
       const hitBay = hit ? hit.bayId : null;
       if (hitBay !== state.hoveredBay) {
@@ -3134,35 +3002,17 @@ function boot(): void {
         markDirtyAndSchedule(true);
       }
     } else if (state.mode === 'cutaway_embedding') {
-      const payload = activeEmbeddingPayload();
-      const hitPart = hit?.partId ?? null;
-      const hitCell = hit ? pickHitToEmbeddingCell(hit, payload.tokenIds) : null;
-      if (hitPart !== state.hoveredPart || !sameCell(hitCell, embeddingHoveredCell)) {
-        state.hoveredPart = hitPart;
-        embeddingHoveredCell = hitCell;
-        markDirtyAndSchedule(true);
-      }
+      apply(hit?.partId ?? null, embeddingHoveredCell, hit ? pickHitToEmbeddingCell(hit, activeEmbeddingPayload().tokenIds) : null, (c) => { embeddingHoveredCell = c; });
     } else if (state.mode === 'cutaway_output') {
-      const payload = activeOutputPayload();
-      const focusTok = clampedOutputFocusToken(payload.tokenLabels.length);
-      const hitPart = hit?.partId ?? null;
-      const hitCell = hit ? pickHitToOutputCell(hit, focusTok) : null;
-      if (hitPart !== state.hoveredPart || !sameCell(hitCell, outputHoveredCell)) {
-        state.hoveredPart = hitPart;
-        outputHoveredCell = hitCell;
-        markDirtyAndSchedule(true);
-      }
+      const focusTok = clampedOutputFocusToken(activeOutputPayload().tokenLabels.length);
+      apply(hit?.partId ?? null, outputHoveredCell, hit ? pickHitToOutputCell(hit, focusTok) : null, (c) => { outputHoveredCell = c; });
     } else if (state.mode === 'cutaway_gqa') {
-      const hitPart =
-        hit?.headIndex !== undefined ? `q-head-${hit.headIndex}` : hit?.partId ?? null;
-      const hitCell = hit
-        ? pickHitToGqaCell(hit, state.gqaActiveGroup0Head, state.gqaActiveGroup1Head)
-        : null;
-      if (hitPart !== state.hoveredPart || !sameCell(hitCell, state.gqaHoveredCell)) {
-        state.hoveredPart = hitPart;
-        state.gqaHoveredCell = hitCell;
-        markDirtyAndSchedule(true);
-      }
+      apply(
+        hit?.headIndex !== undefined ? `q-head-${hit.headIndex}` : hit?.partId ?? null,
+        state.gqaHoveredCell,
+        hit ? pickHitToGqaCell(hit, state.gqaActiveGroup0Head, state.gqaActiveGroup1Head) : null,
+        (c) => { state.gqaHoveredCell = c; },
+      );
     } else if (state.mode === 'cutaway_mamba') {
       const hitPart =
         hit?.partId === 'ssm-state'
@@ -3171,72 +3021,40 @@ function boot(): void {
             ? `mamba-head-${hit.headIndex}`
             : hit?.partId ?? null;
       const cutT = activeCutawayTokens();
-      const rawHitCell = hit
-        ? pickHitToMambaCell(hit, state.mambaActiveHead, cutT)
-        : null;
-      const resolvedHover = resolveMambaHoverDuringPlayback(
-        rawHitCell,
+      const res = resolveMambaHoverDuringPlayback(
+        hit ? pickHitToMambaCell(hit, state.mambaActiveHead, cutT) : null,
         state.mambaTemporalPlaying,
         activeMambaStateToken(),
         cutT,
       );
-      const hitCell = resolvedHover.hoveredCell;
-      const pausePlayback = resolvedHover.shouldPauseTemporalPlayback;
-      if (
-        pausePlayback ||
-        hitPart !== state.hoveredPart ||
-        !sameCell(hitCell, state.mambaHoveredCell)
-      ) {
-        if (pausePlayback) {
-          state.mambaTemporalPlaying = false;
-          lastMambaTemporalTickMs = null;
-        }
-        state.hoveredPart = hitPart;
-        state.mambaHoveredCell = hitCell;
-        markDirtyAndSchedule(true);
+      if (res.shouldPauseTemporalPlayback) {
+        state.mambaTemporalPlaying = false;
+        lastMambaTemporalTickMs = null;
       }
+      apply(hitPart, state.mambaHoveredCell, res.hoveredCell, (c) => { state.mambaHoveredCell = c; }, res.shouldPauseTemporalPlayback);
     } else if (state.mode === 'cutaway_moe') {
       const sim = currentCutawayScene?.moeSim ?? activeMoeSim();
       const tok = activeMoeFocusToken();
       const exp = activeMoeFocusExpert(sim, tok);
-      const pickTok =
-        hit?.tokenIndex !== undefined
-          ? Math.max(0, Math.min(sim.tokens - 1, hit.tokenIndex))
-          : tok;
-      const topkSlice = sim.topk_indices.subarray(pickTok * sim.topK, (pickTok + 1) * sim.topK);
-      const rawHitCell = hit ? pickHitToMoeCell(hit, tok, exp, topkSlice) : null;
-      const resolvedHover = resolveMoeHoverDuringCycling(
-        rawHitCell,
+      const pickTok = hit?.tokenIndex !== undefined ? Math.max(0, Math.min(sim.tokens - 1, hit.tokenIndex)) : tok;
+      const res = resolveMoeHoverDuringCycling(
+        hit ? pickHitToMoeCell(hit, tok, exp, sim.topk_indices.subarray(pickTok * sim.topK, (pickTok + 1) * sim.topK)) : null,
         state.moeTokenCycling,
         tok,
         sim,
       );
-      const hitCell = resolvedHover.hoveredCell;
-      const pauseCycling = resolvedHover.shouldPauseTokenCycling;
       const hitPart =
-        (hit?.tensorKey === 'router_bank' || hit?.partId === 'routed-branch') &&
-        hit.headIndex !== undefined
+        (hit?.tensorKey === 'router_bank' || hit?.partId === 'routed-branch') && hit.headIndex !== undefined
           ? `moe-expert-${hit.headIndex}`
           : hit?.partId ?? null;
-      if (
-        pauseCycling ||
-        hitPart !== state.hoveredPart ||
-        !sameCell(hitCell, state.moeHoveredCell)
-      ) {
-        if (pauseCycling) {
-          state.moeTokenCycling = false;
-          lastMoeCycleTickMs = null;
-        }
-        state.hoveredPart = hitPart;
-        state.moeHoveredCell = hitCell;
-        markDirtyAndSchedule(true);
+      if (res.shouldPauseTokenCycling) {
+        state.moeTokenCycling = false;
+        lastMoeCycleTickMs = null;
       }
-    } else {
-      const hitPart = hit?.partId ?? null;
-      if (hitPart !== state.hoveredPart) {
-        state.hoveredPart = hitPart;
-        markDirtyAndSchedule(true);
-      }
+      apply(hitPart, state.moeHoveredCell, res.hoveredCell, (c) => { state.moeHoveredCell = c; }, res.shouldPauseTokenCycling);
+    } else if ((hit?.partId ?? null) !== state.hoveredPart) {
+      state.hoveredPart = hit?.partId ?? null;
+      markDirtyAndSchedule(true);
     }
   };
 
@@ -3516,19 +3334,10 @@ function boot(): void {
     if (key === ' ') {
       if (state.tourActive) {
         ev.preventDefault();
-        const targetBeat = ev.shiftKey
-          ? prevBeatIndex(state.tourBeat)
-          : nextBeatIndex(state.tourBeat);
-        if (targetBeat !== null) applyTourBeat(targetBeat);
+        stepTour(ev.shiftKey ? -1 : 1);
         return;
       }
-      if (
-        state.mode === 'cutaway_gqa' ||
-        state.mode === 'cutaway_mamba' ||
-        state.mode === 'cutaway_moe' ||
-        state.mode === 'cutaway_embedding' ||
-        state.mode === 'cutaway_output'
-      ) {
+      if (state.mode !== 'tower') {
         ev.preventDefault();
         toggleCutawayStepperPlay(false);
         return;
@@ -3596,26 +3405,14 @@ function boot(): void {
       return;
     }
 
-    if (key === 'ArrowRight') {
+    if (key === 'ArrowRight' || key === 'ArrowLeft') {
+      const dir = key === 'ArrowRight' ? 1 : -1;
       if (state.tourActive) {
         ev.preventDefault();
-        const next = nextBeatIndex(state.tourBeat);
-        if (next !== null) applyTourBeat(next);
+        stepTour(dir);
       } else if (state.mode === 'tower') {
         ev.preventDefault();
-        stepBay(1);
-      }
-      return;
-    }
-
-    if (key === 'ArrowLeft') {
-      if (state.tourActive) {
-        ev.preventDefault();
-        const prev = prevBeatIndex(state.tourBeat);
-        if (prev !== null) applyTourBeat(prev);
-      } else if (state.mode === 'tower') {
-        ev.preventDefault();
-        stepBay(-1);
+        stepBay(dir);
       }
       return;
     }
@@ -3649,28 +3446,14 @@ function boot(): void {
     } else {
       state.tourActive = false;
       state.mode = bootQuery.view;
-      state.section =
-        bootQuery.view === 'cutaway_embedding'
-          ? 'embedding'
-          : bootQuery.view === 'cutaway_mamba'
-            ? 'mamba'
-            : bootQuery.view === 'cutaway_moe'
-              ? 'moe'
-              : bootQuery.view === 'cutaway_gqa'
-                ? 'gqa'
-                : 'output';
+      state.section = bootQuery.view.slice(8) as TocSectionId;
       if (bootQuery.step !== null) {
         if (activeBookend()) {
           applyBookendStepFocus(bootQuery.step, undefined, true);
-        } else if (bootQuery.view === 'cutaway_mamba') {
-          state.mambaStepperActive = true;
-          state.mambaStepperStep = Math.min(MAMBA_STEPPER_STEPS.length - 1, bootQuery.step);
-        } else if (bootQuery.view === 'cutaway_moe') {
-          state.moeStepperActive = true;
-          state.moeStepperStep = Math.min(MOE_STEPPER_STEPS.length - 1, bootQuery.step);
-        } else if (bootQuery.view === 'cutaway_gqa') {
-          state.gqaStepperActive = true;
-          state.gqaStepperStep = Math.min(GQA_STEPPER_STEPS.length - 1, bootQuery.step);
+        } else {
+          const m = triMeta(bootQuery.view);
+          state[m.activeKey] = true;
+          state[m.stepKey] = Math.min(m.len - 1, bootQuery.step);
         }
       }
       rebuildSceneIfNeeded();
